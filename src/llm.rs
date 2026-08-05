@@ -4,54 +4,29 @@ use reqwest::{Client, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::config::Config;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LlmConfig {
-    pub base_url: Url,
-    pub api_key: Option<String>,
-    pub model: String,
-}
-
-impl From<&Config> for LlmConfig {
-    fn from(config: &Config) -> Self {
-        Self {
-            base_url: config.llm_base_url.clone(),
-            api_key: config.llm_api_key.clone(),
-            model: config.llm_model.clone(),
-        }
-    }
-}
+use crate::config::LlmSettings;
 
 #[derive(Clone, Debug)]
 pub struct LlmClient {
-    config: LlmConfig,
+    settings: LlmSettings,
     http_client: Client,
 }
 
 impl LlmClient {
-    pub fn new(config: LlmConfig) -> Self {
+    pub fn new(settings: LlmSettings) -> Self {
         Self {
-            config,
+            settings,
             http_client: Client::new(),
         }
-    }
-
-    pub fn config(&self) -> &LlmConfig {
-        &self.config
-    }
-
-    pub fn http_client(&self) -> &Client {
-        &self.http_client
     }
 
     pub async fn complete(
         &self,
         request: CompletionRequest,
     ) -> Result<CompletionResponse, LlmError> {
-        let endpoint = completion_url(&self.config.base_url)?;
+        let endpoint = completion_url(&self.settings.base_url)?;
         let payload = ChatCompletionRequest {
-            model: &self.config.model,
+            model: &self.settings.model,
             messages: &request.messages,
         };
         let mut request_builder = self
@@ -60,7 +35,7 @@ impl LlmClient {
             .timeout(Duration::from_secs(120))
             .json(&payload);
 
-        if let Some(api_key) = &self.config.api_key {
+        if let Some(api_key) = &self.settings.api_key {
             request_builder = request_builder.bearer_auth(api_key);
         }
 
@@ -202,7 +177,9 @@ mod tests {
         matchers::{bearer_token, body_json, method, path},
     };
 
-    use super::{ChatMessage, ChatRole, CompletionRequest, LlmClient, LlmConfig, LlmError};
+    use crate::config::LlmSettings;
+
+    use super::{ChatMessage, ChatRole, CompletionRequest, LlmClient, LlmError};
 
     #[tokio::test]
     async fn sends_chat_completion_request_and_parses_response() {
@@ -335,7 +312,7 @@ mod tests {
     }
 
     fn client(base_url: &str, api_key: Option<&str>) -> LlmClient {
-        LlmClient::new(LlmConfig {
+        LlmClient::new(LlmSettings {
             base_url: Url::parse(base_url).expect("base URL should parse"),
             api_key: api_key.map(ToOwned::to_owned),
             model: "test-model".to_owned(),

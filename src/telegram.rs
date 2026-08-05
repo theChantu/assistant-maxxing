@@ -8,52 +8,34 @@ use thiserror::Error;
 use tracing::{info, warn};
 
 use crate::{
-    config::Config,
-    llm::{ChatMessage, ChatRole, CompletionRequest, LlmClient, LlmConfig, LlmError},
-    scheduler::Scheduler,
+    assistant::{Assistant, AssistantError},
+    config::TelegramSettings,
 };
 
-const SYSTEM_PROMPT: &str = "You are a helpful personal assistant. Respond clearly and concisely.";
 const TELEGRAM_MESSAGE_LIMIT: usize = 4096;
 
 #[derive(Debug)]
-pub struct BotApp {
-    config: Config,
-    llm_client: LlmClient,
-    scheduler: Scheduler,
+pub(crate) struct TelegramBot {
+    settings: TelegramSettings,
+    assistant: Assistant,
 }
 
-impl BotApp {
-    pub fn new(config: Config) -> Self {
-        let llm_client = LlmClient::new(LlmConfig::from(&config));
-
+impl TelegramBot {
+    pub(crate) fn new(settings: TelegramSettings, assistant: Assistant) -> Self {
         Self {
-            config,
-            llm_client,
-            scheduler: Scheduler::new(),
+            settings,
+            assistant,
         }
     }
 
-    pub fn config(&self) -> &Config {
-        &self.config
-    }
-
-    pub fn llm_client(&self) -> &LlmClient {
-        &self.llm_client
-    }
-
-    pub fn scheduler(&self) -> &Scheduler {
-        &self.scheduler
-    }
-
-    pub async fn run(&self) -> Result<(), BotError> {
-        let bot = Bot::new(&self.config.telegram_bot_token);
+    pub(crate) async fn run(&self) -> Result<(), TelegramError> {
+        let bot = Bot::new(&self.settings.bot_token);
         let bot_info = bot.get_me().await?;
 
         info!(bot_username = bot_info.username(), "connected to Telegram");
 
-        Dispatcher::builder(bot, message_handler(self.config.telegram_owner_id))
-            .dependencies(dptree::deps![self.llm_client.clone()])
+        Dispatcher::builder(bot, message_handler(self.settings.owner_id))
+            .dependencies(dptree::deps![self.assistant.clone()])
             .enable_ctrlc_handler()
             .build()
             .dispatch()
@@ -63,7 +45,7 @@ impl BotApp {
     }
 }
 
-fn message_handler(owner_id: UserId) -> UpdateHandler<BotError> {
+fn message_handler(owner_id: UserId) -> UpdateHandler<TelegramError> {
     Update::filter_message().branch(
         dptree::filter(move |message: Message| authorize_message(owner_id, &message))
             .endpoint(receive_message),
@@ -93,8 +75,8 @@ fn is_authorized(owner_id: UserId, sender_id: Option<UserId>, is_private_chat: b
 async fn receive_message(
     bot: Bot,
     message: Message,
-    llm_client: LlmClient,
-) -> Result<(), BotError> {
+    assistant: Assistant,
+) -> Result<(), TelegramError> {
     let Some(text) = message.text() else {
         return Ok(());
     };
@@ -107,22 +89,9 @@ async fn receive_message(
         "received Telegram text message"
     );
 
-    let response = llm_client
-        .complete(CompletionRequest {
-            messages: vec![
-                ChatMessage {
-                    role: ChatRole::System,
-                    content: SYSTEM_PROMPT.to_owned(),
-                },
-                ChatMessage {
-                    role: ChatRole::User,
-                    content: text.to_owned(),
-                },
-            ],
-        })
-        .await?;
+    let response = assistant.respond(text).await?;
 
-    for chunk in split_message(&response.message, TELEGRAM_MESSAGE_LIMIT) {
+    for chunk in split_message(&response, TELEGRAM_MESSAGE_LIMIT) {
         bot.send_message(message.chat.id, chunk).await?;
     }
 
@@ -164,12 +133,12 @@ fn split_message(message: &str, max_chars: usize) -> Vec<&str> {
 }
 
 #[derive(Debug, Error)]
-pub enum BotError {
+pub(crate) enum TelegramError {
     #[error("Telegram request failed")]
-    Telegram(#[from] teloxide::RequestError),
+    Request(#[from] teloxide::RequestError),
 
     #[error(transparent)]
-    Llm(#[from] LlmError),
+    Assistant(#[from] AssistantError),
 }
 
 #[cfg(test)]

@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use assistant_maxxing::{bot::BotApp, config::Config};
+use assistant_maxxing::{App, Config};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -7,10 +7,7 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
 
     let config = Config::from_env().context("failed to load configuration")?;
-    BotApp::new(config)
-        .run()
-        .await
-        .context("bot runtime failed")?;
+    App::new(config).run().await.context("bot runtime failed")?;
 
     Ok(())
 }

@@ -4,13 +4,23 @@ use reqwest::Url;
 use teloxide::types::UserId;
 use thiserror::Error;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Config {
-    pub telegram_bot_token: String,
-    pub telegram_owner_id: UserId,
-    pub llm_base_url: Url,
-    pub llm_api_key: Option<String>,
-    pub llm_model: String,
+    pub(crate) telegram: TelegramSettings,
+    pub(crate) llm: LlmSettings,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct TelegramSettings {
+    pub(crate) bot_token: String,
+    pub(crate) owner_id: UserId,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct LlmSettings {
+    pub(crate) base_url: Url,
+    pub(crate) api_key: Option<String>,
+    pub(crate) model: String,
 }
 
 impl Config {
@@ -22,12 +32,47 @@ impl Config {
         mut lookup: impl FnMut(&str) -> Option<String>,
     ) -> Result<Self, ConfigError> {
         Ok(Self {
-            telegram_bot_token: required_value(&mut lookup, ConfigKey::TelegramBotToken)?,
-            telegram_owner_id: required_user_id(&mut lookup, ConfigKey::TelegramOwnerId)?,
-            llm_base_url: required_http_url(&mut lookup, ConfigKey::LlmBaseUrl)?,
-            llm_api_key: optional_value(&mut lookup, ConfigKey::LlmApiKey),
-            llm_model: required_value(&mut lookup, ConfigKey::LlmModel)?,
+            telegram: TelegramSettings {
+                bot_token: required_value(&mut lookup, ConfigKey::TelegramBotToken)?,
+                owner_id: required_user_id(&mut lookup, ConfigKey::TelegramOwnerId)?,
+            },
+            llm: LlmSettings {
+                base_url: required_http_url(&mut lookup, ConfigKey::LlmBaseUrl)?,
+                api_key: optional_value(&mut lookup, ConfigKey::LlmApiKey),
+                model: required_value(&mut lookup, ConfigKey::LlmModel)?,
+            },
         })
+    }
+}
+
+impl fmt::Debug for Config {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Config")
+            .field("telegram", &self.telegram)
+            .field("llm", &self.llm)
+            .finish()
+    }
+}
+
+impl fmt::Debug for TelegramSettings {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("TelegramSettings")
+            .field("bot_token", &"[REDACTED]")
+            .field("owner_id", &self.owner_id)
+            .finish()
+    }
+}
+
+impl fmt::Debug for LlmSettings {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("LlmSettings")
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("model", &self.model)
+            .finish()
     }
 }
 
@@ -140,11 +185,11 @@ mod tests {
         let config = Config::from_lookup(|key| values.get(key).map(|value| value.to_string()))
             .expect("config should load");
 
-        assert_eq!(config.telegram_bot_token, "telegram-token");
-        assert_eq!(config.telegram_owner_id, teloxide::types::UserId(123456789));
-        assert_eq!(config.llm_base_url.as_str(), "http://localhost:8080/v1");
-        assert_eq!(config.llm_api_key.as_deref(), Some("llm-key"));
-        assert_eq!(config.llm_model, "local-model");
+        assert_eq!(config.telegram.bot_token, "telegram-token");
+        assert_eq!(config.telegram.owner_id, teloxide::types::UserId(123456789));
+        assert_eq!(config.llm.base_url.as_str(), "http://localhost:8080/v1");
+        assert_eq!(config.llm.api_key.as_deref(), Some("llm-key"));
+        assert_eq!(config.llm.model, "local-model");
     }
 
     #[test]
@@ -212,7 +257,7 @@ mod tests {
         let config = Config::from_lookup(|key| values.get(key).map(|value| value.to_string()))
             .expect("config should load");
 
-        assert_eq!(config.llm_api_key, None);
+        assert_eq!(config.llm.api_key, None);
     }
 
     #[test]
@@ -228,7 +273,7 @@ mod tests {
         let config = Config::from_lookup(|key| values.get(key).map(|value| value.to_string()))
             .expect("config should load");
 
-        assert_eq!(config.llm_api_key, None);
+        assert_eq!(config.llm.api_key, None);
     }
 
     #[test]
@@ -243,5 +288,24 @@ mod tests {
             .expect_err("config should fail");
 
         assert_eq!(error, ConfigError::Invalid(ConfigKey::LlmBaseUrl));
+    }
+
+    #[test]
+    fn redacts_secrets_from_debug_output() {
+        let values = HashMap::from([
+            ("TELEGRAM_BOT_TOKEN", "telegram-secret"),
+            ("TELEGRAM_OWNER_ID", "123456789"),
+            ("LLM_BASE_URL", "http://localhost:8080/v1"),
+            ("LLM_API_KEY", "llm-secret"),
+            ("LLM_MODEL", "local-model"),
+        ]);
+        let config = Config::from_lookup(|key| values.get(key).map(|value| value.to_string()))
+            .expect("config should load");
+
+        let debug_output = format!("{config:?}");
+
+        assert!(!debug_output.contains("telegram-secret"));
+        assert!(!debug_output.contains("llm-secret"));
+        assert!(debug_output.contains("[REDACTED]"));
     }
 }
