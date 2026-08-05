@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            UPDATE reminders\n            SET\n                status = 'pending',\n                next_attempt_at_unix = ?,\n                claimed_at_unix = NULL,\n                last_error = ?\n            WHERE id = ?\n                AND status = 'processing'\n                AND claimed_at_unix = ?\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "c9296041326f03c8e966ad279778c74ae544fe94115019073a5f03af0bcbd17e"
+}

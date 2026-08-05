@@ -81,6 +81,133 @@ impl ReminderStore {
 
         row.map(Reminder::try_from).transpose()
     }
+
+    pub(crate) async fn claim_due(
+        &self,
+        now: DateTime<Utc>,
+        stale_before: DateTime<Utc>,
+    ) -> Result<Option<Reminder>, StoreError> {
+        let now_unix = now.timestamp();
+        let stale_before_unix = stale_before.timestamp();
+
+        sqlx::query!(
+            r#"
+            UPDATE reminders
+            SET
+                status = 'pending',
+                next_attempt_at_unix = MIN(next_attempt_at_unix, ?),
+                claimed_at_unix = NULL,
+                last_error = 'claim_expired'
+            WHERE status = 'processing'
+                AND (claimed_at_unix IS NULL OR claimed_at_unix <= ?)
+            "#,
+            now_unix,
+            stale_before_unix,
+        )
+        .execute(&self.pool)
+        .await?;
+
+        let row = sqlx::query_as!(
+            ReminderRow,
+            r#"
+            UPDATE reminders
+            SET
+                status = 'processing',
+                attempt_count = attempt_count + 1,
+                claimed_at_unix = ?
+            WHERE id = (
+                SELECT id
+                FROM reminders
+                WHERE status = 'pending'
+                    AND next_attempt_at_unix <= ?
+                ORDER BY next_attempt_at_unix, created_at_unix, id
+                LIMIT 1
+            )
+                AND status = 'pending'
+            RETURNING
+                id,
+                chat_id,
+                content,
+                due_at_unix,
+                status,
+                attempt_count,
+                next_attempt_at_unix,
+                claimed_at_unix,
+                last_error,
+                created_at_unix,
+                delivered_at_unix,
+                cancelled_at_unix
+            "#,
+            now_unix,
+            now_unix,
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+
+        row.map(Reminder::try_from).transpose()
+    }
+
+    pub(crate) async fn mark_delivered(
+        &self,
+        reminder: &Reminder,
+        delivered_at: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        let id = reminder.id.to_string();
+        let claimed_at_unix = claim_timestamp(reminder)?.timestamp();
+        let delivered_at_unix = delivered_at.timestamp();
+        let result = sqlx::query!(
+            r#"
+            UPDATE reminders
+            SET
+                status = 'delivered',
+                claimed_at_unix = NULL,
+                last_error = NULL,
+                delivered_at_unix = ?
+            WHERE id = ?
+                AND status = 'processing'
+                AND claimed_at_unix = ?
+            "#,
+            delivered_at_unix,
+            id,
+            claimed_at_unix,
+        )
+        .execute(&self.pool)
+        .await?;
+
+        ensure_transition(result.rows_affected(), reminder.id, "delivered")
+    }
+
+    pub(crate) async fn mark_failed(
+        &self,
+        reminder: &Reminder,
+        next_attempt_at: DateTime<Utc>,
+        failure: &str,
+    ) -> Result<(), StoreError> {
+        let id = reminder.id.to_string();
+        let claimed_at_unix = claim_timestamp(reminder)?.timestamp();
+        let next_attempt_at_unix = next_attempt_at.timestamp();
+        let result = sqlx::query!(
+            r#"
+            UPDATE reminders
+            SET
+                status = 'pending',
+                next_attempt_at_unix = ?,
+                claimed_at_unix = NULL,
+                last_error = ?
+            WHERE id = ?
+                AND status = 'processing'
+                AND claimed_at_unix = ?
+            "#,
+            next_attempt_at_unix,
+            failure,
+            id,
+            claimed_at_unix,
+        )
+        .execute(&self.pool)
+        .await?;
+
+        ensure_transition(result.rows_affected(), reminder.id, "pending")
+    }
 }
 
 #[derive(Debug)]
@@ -134,6 +261,20 @@ fn optional_timestamp(
     value.map(|value| timestamp(field, value)).transpose()
 }
 
+fn claim_timestamp(reminder: &Reminder) -> Result<DateTime<Utc>, StoreError> {
+    reminder
+        .claimed_at
+        .ok_or(StoreError::MissingClaim(reminder.id))
+}
+
+fn ensure_transition(rows_affected: u64, id: Uuid, target: &'static str) -> Result<(), StoreError> {
+    if rows_affected == 1 {
+        Ok(())
+    } else {
+        Err(StoreError::TransitionConflict { id, target })
+    }
+}
+
 #[derive(Debug, Error)]
 pub(crate) enum StoreError {
     #[error("reminder database operation failed")]
@@ -153,12 +294,20 @@ pub(crate) enum StoreError {
 
     #[error("inserted reminder {0} could not be read back")]
     InsertedReminderMissing(Uuid),
+
+    #[error("reminder {0} has no active claim")]
+    MissingClaim(Uuid),
+
+    #[error("reminder {id} could not transition to {target}")]
+    TransitionConflict { id: Uuid, target: &'static str },
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration as StdDuration;
+
     use chrono::{Duration, TimeZone, Utc};
-    use sqlx::sqlite::SqliteConnectOptions;
+    use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode};
     use tempfile::TempDir;
 
     use crate::storage::connect_with_options;
@@ -240,12 +389,175 @@ mod tests {
         assert!(matches!(error, StoreError::Database(_)));
     }
 
+    #[tokio::test]
+    async fn claims_due_reminders_in_order_and_only_once() {
+        let (_directory, options) = test_database();
+        let pool = connect_with_options(options)
+            .await
+            .expect("database should connect");
+        let store = ReminderStore::new(pool);
+        let mut later = new_reminder();
+        let mut earlier = new_reminder();
+        earlier.due_at -= Duration::minutes(30);
+        later.due_at += Duration::minutes(30);
+        store.insert(&later).await.expect("reminder should insert");
+        store
+            .insert(&earlier)
+            .await
+            .expect("reminder should insert");
+        let now = later.due_at + Duration::hours(1);
+
+        let first = store
+            .claim_due(now, now - Duration::minutes(5))
+            .await
+            .expect("claim should succeed")
+            .expect("oldest reminder should be claimed");
+        let (competing_one, competing_two) = tokio::join!(
+            store.claim_due(now, now - Duration::minutes(5)),
+            store.claim_due(now, now - Duration::minutes(5)),
+        );
+        let competing_claims = [competing_one, competing_two]
+            .into_iter()
+            .filter_map(|result| result.expect("claim should succeed"))
+            .collect::<Vec<_>>();
+
+        assert_eq!(first.id, earlier.id);
+        assert_eq!(first.status, ReminderStatus::Processing);
+        assert_eq!(first.attempt_count, 1);
+        assert_eq!(competing_claims.len(), 1);
+        assert_eq!(competing_claims[0].id, later.id);
+        assert_eq!(competing_claims[0].attempt_count, 1);
+        assert!(
+            store
+                .claim_due(now, now - Duration::minutes(5))
+                .await
+                .expect("claim should succeed")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn does_not_claim_future_reminder() {
+        let (_directory, options) = test_database();
+        let pool = connect_with_options(options)
+            .await
+            .expect("database should connect");
+        let store = ReminderStore::new(pool);
+        let reminder = new_reminder();
+        store
+            .insert(&reminder)
+            .await
+            .expect("reminder should insert");
+
+        let claimed = store
+            .claim_due(reminder.due_at - Duration::seconds(1), reminder.created_at)
+            .await
+            .expect("claim should succeed");
+
+        assert!(claimed.is_none());
+    }
+
+    #[tokio::test]
+    async fn reclaims_expired_processing_reminder() {
+        let (_directory, options) = test_database();
+        let pool = connect_with_options(options)
+            .await
+            .expect("database should connect");
+        let store = ReminderStore::new(pool);
+        let reminder = new_reminder();
+        store
+            .insert(&reminder)
+            .await
+            .expect("reminder should insert");
+        let first_claim_at = reminder.due_at;
+        store
+            .claim_due(first_claim_at, first_claim_at - Duration::minutes(5))
+            .await
+            .expect("claim should succeed")
+            .expect("reminder should be claimed");
+        let second_claim_at = first_claim_at + Duration::minutes(6);
+
+        let reclaimed = store
+            .claim_due(second_claim_at, second_claim_at - Duration::minutes(5))
+            .await
+            .expect("claim should succeed")
+            .expect("expired reminder should be reclaimed");
+
+        assert_eq!(reclaimed.id, reminder.id);
+        assert_eq!(reclaimed.attempt_count, 2);
+        assert_eq!(reclaimed.claimed_at, Some(second_claim_at));
+        assert_eq!(reclaimed.last_error.as_deref(), Some("claim_expired"));
+    }
+
+    #[tokio::test]
+    async fn records_delivery_and_failed_retry_transitions() {
+        let (_directory, options) = test_database();
+        let pool = connect_with_options(options)
+            .await
+            .expect("database should connect");
+        let store = ReminderStore::new(pool);
+        let delivered = new_reminder();
+        let failed = new_reminder();
+        store
+            .insert(&delivered)
+            .await
+            .expect("reminder should insert");
+        store.insert(&failed).await.expect("reminder should insert");
+        let claim_at = delivered.due_at + Duration::hours(1);
+        let first = store
+            .claim_due(claim_at, claim_at - Duration::minutes(5))
+            .await
+            .expect("claim should succeed")
+            .expect("reminder should be claimed");
+        let second = store
+            .claim_due(claim_at, claim_at - Duration::minutes(5))
+            .await
+            .expect("claim should succeed")
+            .expect("reminder should be claimed");
+        let (delivered_claim, failed_claim) = if first.id == delivered.id {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        let delivered_at = claim_at + Duration::seconds(1);
+        let retry_at = claim_at + Duration::seconds(30);
+
+        store
+            .mark_delivered(&delivered_claim, delivered_at)
+            .await
+            .expect("delivery should be recorded");
+        store
+            .mark_failed(&failed_claim, retry_at, "network")
+            .await
+            .expect("failure should be recorded");
+
+        let delivered = store
+            .find(delivered.id)
+            .await
+            .expect("lookup should succeed")
+            .expect("reminder should exist");
+        let failed = store
+            .find(failed.id)
+            .await
+            .expect("lookup should succeed")
+            .expect("reminder should exist");
+        assert_eq!(delivered.status, ReminderStatus::Delivered);
+        assert_eq!(delivered.delivered_at, Some(delivered_at));
+        assert_eq!(delivered.claimed_at, None);
+        assert_eq!(failed.status, ReminderStatus::Pending);
+        assert_eq!(failed.next_attempt_at, retry_at);
+        assert_eq!(failed.last_error.as_deref(), Some("network"));
+        assert_eq!(failed.claimed_at, None);
+    }
+
     fn test_database() -> (TempDir, SqliteConnectOptions) {
         let directory = tempfile::tempdir().expect("temp directory should be created");
         let path = directory.path().join("assistant.db");
         let options = SqliteConnectOptions::new()
             .filename(path)
-            .create_if_missing(true);
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .busy_timeout(StdDuration::from_secs(5));
 
         (directory, options)
     }

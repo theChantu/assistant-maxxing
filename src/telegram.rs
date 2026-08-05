@@ -13,27 +13,34 @@ use crate::{assistant::Assistant, config::TelegramSettings};
 const TELEGRAM_MESSAGE_LIMIT: usize = 4096;
 const ASSISTANT_FAILURE_MESSAGE: &str = "I couldn't reach the model just now. Please try again.";
 
-#[derive(Debug)]
 pub(crate) struct TelegramBot {
-    settings: TelegramSettings,
+    bot: Bot,
+    owner_id: UserId,
     assistant: Assistant,
 }
 
 impl TelegramBot {
     pub(crate) fn new(settings: TelegramSettings, assistant: Assistant) -> Self {
+        let bot = Bot::new(settings.bot_token);
+
         Self {
-            settings,
+            bot,
+            owner_id: settings.owner_id,
             assistant,
         }
     }
 
+    pub(crate) fn client(&self) -> Bot {
+        self.bot.clone()
+    }
+
     pub(crate) async fn run(&self) -> Result<(), TelegramError> {
-        let bot = Bot::new(&self.settings.bot_token);
+        let bot = self.bot.clone();
         let bot_info = bot.get_me().await?;
 
         info!(bot_username = bot_info.username(), "connected to Telegram");
 
-        Dispatcher::builder(bot, message_handler(self.settings.owner_id))
+        Dispatcher::builder(bot, message_handler(self.owner_id))
             .dependencies(dptree::deps![self.assistant.clone()])
             .error_handler(LoggingErrorHandler::with_custom_text(
                 "Telegram update handler failed",

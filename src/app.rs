@@ -1,18 +1,18 @@
 use thiserror::Error;
+use tokio::{sync::watch, task::JoinError};
 
 use crate::{
     assistant::Assistant,
     config::Config,
     llm::LlmClient,
-    reminder::store::ReminderStore,
+    reminder::{store::ReminderStore, worker::ReminderWorker},
     storage::{self, StorageError},
     telegram::{TelegramBot, TelegramError},
 };
 
-#[derive(Debug)]
 pub struct App {
     telegram_bot: TelegramBot,
-    _reminder_store: ReminderStore,
+    reminder_worker: ReminderWorker<teloxide::Bot>,
     _reminder_timezone: chrono_tz::Tz,
 }
 
@@ -23,16 +23,24 @@ impl App {
         let llm_client = LlmClient::new(config.llm);
         let assistant = Assistant::new(llm_client);
         let telegram_bot = TelegramBot::new(config.telegram, assistant);
+        let reminder_worker = ReminderWorker::new(reminder_store, telegram_bot.client());
 
         Ok(Self {
             telegram_bot,
-            _reminder_store: reminder_store,
+            reminder_worker,
             _reminder_timezone: config.reminder.timezone,
         })
     }
 
     pub async fn run(&self) -> Result<(), AppError> {
-        self.telegram_bot.run().await?;
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let reminder_worker = self.reminder_worker.clone();
+        let worker_task = tokio::spawn(async move { reminder_worker.run(shutdown_rx).await });
+        let telegram_result = self.telegram_bot.run().await;
+
+        let _ = shutdown_tx.send(true);
+        worker_task.await?;
+        telegram_result?;
 
         Ok(())
     }
@@ -49,6 +57,9 @@ enum AppErrorKind {
 
     #[error(transparent)]
     Telegram(#[from] TelegramError),
+
+    #[error("reminder worker task failed")]
+    Worker(#[source] JoinError),
 }
 
 impl From<StorageError> for AppError {
@@ -60,5 +71,11 @@ impl From<StorageError> for AppError {
 impl From<TelegramError> for AppError {
     fn from(error: TelegramError) -> Self {
         Self(AppErrorKind::Telegram(error))
+    }
+}
+
+impl From<JoinError> for AppError {
+    fn from(error: JoinError) -> Self {
+        Self(AppErrorKind::Worker(error))
     }
 }

@@ -4,7 +4,7 @@ mod config;
 mod llm;
 #[allow(
     dead_code,
-    reason = "the reminder API is staged for the background worker milestone"
+    reason = "reminder creation is staged for the natural-language scheduling milestone"
 )]
 mod reminder;
 mod storage;

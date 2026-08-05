@@ -9,8 +9,8 @@
 - [x] Handle Telegram and LLM failures without stopping the bot
 - [x] Add a configured timezone for reminders
 - [x] Store reminders in SQLite with SQLx migrations
-- [ ] Run a background worker with graceful shutdown that sends due reminders
-- [ ] Keep failed reminders pending so they can be retried
+- [x] Run a background worker with graceful shutdown that sends due reminders
+- [x] Keep failed reminders pending so they can be retried
 - [ ] Let the model schedule reminders from natural language
 - [ ] Add commands to list and cancel reminders
 - [ ] Document local setup and provide an example environment file

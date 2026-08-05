@@ -3,6 +3,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 pub(crate) mod store;
+pub(crate) mod worker;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Reminder {
