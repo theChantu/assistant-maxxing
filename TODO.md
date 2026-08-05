@@ -5,7 +5,7 @@
 - [x] Add the initial bot, LLM, scheduler, and tool modules
 - [x] Add basic tool call parsing tests
 - [x] Connect to Telegram and receive messages
-- [ ] Restrict the bot to its configured owner
+- [x] Restrict the bot to its configured owner
 - [ ] Send chat requests to an OpenAI-compatible endpoint
 - [ ] Reply to Telegram messages with the model's response
 - [ ] Handle Telegram and LLM failures without stopping the bot

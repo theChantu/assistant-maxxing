@@ -1,10 +1,12 @@
 use std::{env, fmt};
 
+use teloxide::types::UserId;
 use thiserror::Error;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
     pub telegram_bot_token: String,
+    pub telegram_owner_id: UserId,
     pub llm_base_url: String,
     pub llm_api_key: String,
     pub llm_model: String,
@@ -20,6 +22,7 @@ impl Config {
     ) -> Result<Self, ConfigError> {
         Ok(Self {
             telegram_bot_token: required_value(&mut lookup, ConfigKey::TelegramBotToken)?,
+            telegram_owner_id: required_user_id(&mut lookup, ConfigKey::TelegramOwnerId)?,
             llm_base_url: required_value(&mut lookup, ConfigKey::LlmBaseUrl)?,
             llm_api_key: required_value(&mut lookup, ConfigKey::LlmApiKey)?,
             llm_model: required_value(&mut lookup, ConfigKey::LlmModel)?,
@@ -30,6 +33,7 @@ impl Config {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigKey {
     TelegramBotToken,
+    TelegramOwnerId,
     LlmBaseUrl,
     LlmApiKey,
     LlmModel,
@@ -39,6 +43,7 @@ impl ConfigKey {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::TelegramBotToken => "TELEGRAM_BOT_TOKEN",
+            Self::TelegramOwnerId => "TELEGRAM_OWNER_ID",
             Self::LlmBaseUrl => "LLM_BASE_URL",
             Self::LlmApiKey => "LLM_API_KEY",
             Self::LlmModel => "LLM_MODEL",
@@ -56,6 +61,9 @@ impl fmt::Display for ConfigKey {
 pub enum ConfigError {
     #[error("missing required environment variable {0}")]
     Missing(ConfigKey),
+
+    #[error("invalid value for environment variable {0}")]
+    Invalid(ConfigKey),
 }
 
 fn required_value(
@@ -68,6 +76,23 @@ fn required_value(
         .ok_or(ConfigError::Missing(key))
 }
 
+fn required_user_id(
+    lookup: &mut impl FnMut(&str) -> Option<String>,
+    key: ConfigKey,
+) -> Result<UserId, ConfigError> {
+    let value = required_value(lookup, key)?;
+    let user_id = value
+        .parse::<u64>()
+        .map(UserId)
+        .map_err(|_| ConfigError::Invalid(key))?;
+
+    if user_id.0 == 0 || !(UserId::MIN..=UserId::MAX).contains(&user_id) {
+        return Err(ConfigError::Invalid(key));
+    }
+
+    Ok(user_id)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -78,6 +103,7 @@ mod tests {
     fn loads_required_values() {
         let values = HashMap::from([
             ("TELEGRAM_BOT_TOKEN", "telegram-token"),
+            ("TELEGRAM_OWNER_ID", "123456789"),
             ("LLM_BASE_URL", "http://localhost:8080/v1"),
             ("LLM_API_KEY", "llm-key"),
             ("LLM_MODEL", "local-model"),
@@ -87,6 +113,7 @@ mod tests {
             .expect("config should load");
 
         assert_eq!(config.telegram_bot_token, "telegram-token");
+        assert_eq!(config.telegram_owner_id, teloxide::types::UserId(123456789));
         assert_eq!(config.llm_base_url, "http://localhost:8080/v1");
         assert_eq!(config.llm_api_key, "llm-key");
         assert_eq!(config.llm_model, "local-model");
@@ -107,5 +134,41 @@ mod tests {
             .expect_err("config should fail");
 
         assert_eq!(error, ConfigError::Missing(ConfigKey::TelegramBotToken));
+    }
+
+    #[test]
+    fn rejects_missing_owner_id() {
+        let values = HashMap::from([("TELEGRAM_BOT_TOKEN", "telegram-token")]);
+
+        let error = Config::from_lookup(|key| values.get(key).map(|value| value.to_string()))
+            .expect_err("config should fail");
+
+        assert_eq!(error, ConfigError::Missing(ConfigKey::TelegramOwnerId));
+    }
+
+    #[test]
+    fn rejects_invalid_owner_id() {
+        let values = HashMap::from([
+            ("TELEGRAM_BOT_TOKEN", "telegram-token"),
+            ("TELEGRAM_OWNER_ID", "not-a-user-id"),
+        ]);
+
+        let error = Config::from_lookup(|key| values.get(key).map(|value| value.to_string()))
+            .expect_err("config should fail");
+
+        assert_eq!(error, ConfigError::Invalid(ConfigKey::TelegramOwnerId));
+    }
+
+    #[test]
+    fn rejects_out_of_range_owner_id() {
+        let values = HashMap::from([
+            ("TELEGRAM_BOT_TOKEN", "telegram-token"),
+            ("TELEGRAM_OWNER_ID", "0"),
+        ]);
+
+        let error = Config::from_lookup(|key| values.get(key).map(|value| value.to_string()))
+            .expect_err("config should fail");
+
+        assert_eq!(error, ConfigError::Invalid(ConfigKey::TelegramOwnerId));
     }
 }
