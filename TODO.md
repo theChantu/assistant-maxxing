@@ -1,23 +1,11 @@
 # TODO
 
-- [x] Set up the Rust project and Tokio runtime
-- [x] Load Telegram and LLM settings from the environment
-- [x] Connect to Telegram and receive messages
-- [x] Restrict the bot to its configured owner
-- [x] Send chat requests to an OpenAI-compatible endpoint
-- [x] Reply to Telegram messages with the model's response
-- [x] Handle Telegram and LLM failures without stopping the bot
-- [x] Add a configured timezone for reminders
-- [x] Store reminders in SQLite with SQLx migrations
-- [x] Run a background worker with graceful shutdown that sends due reminders
-- [x] Keep failed reminders pending so they can be retried
-- [ ] Let the model schedule reminders from natural language
-- [ ] Add commands to list and cancel reminders
-- [ ] Document local setup and provide an example environment file
-- [ ] Add useful runtime logging
-- [ ] Add a simple deployment option for an always-on server
-- [ ] Persist conversation history and long-term memory
-- [ ] Add recurring proactive check-ins
-- [ ] Add web search and other useful tools
-- [ ] Support configurable personalities
-- [ ] Add a TUI for viewing reminders and conversation history
+The full product and technical plan is in [ROADMAP.md](ROADMAP.md).
+
+- [ ] Add invite-only multi-user identity and strict data isolation
+- [ ] Build the OpenRouter and local multi-provider model gateway
+- [ ] Add administrator model aliases and per-user model selection
+- [ ] Persist multi-turn conversations with bounded context
+- [ ] Add native tool calling with approval-gated writes
+- [ ] Expose reminder scheduling, listing, and cancellation as tools
+- [ ] Add hybrid long-term memory with review and deletion controls

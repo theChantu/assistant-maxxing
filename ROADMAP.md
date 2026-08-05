@@ -1,0 +1,437 @@
+# Roadmap
+
+## Product Direction
+
+Build an invitation-only, multi-user Telegram companion with:
+
+- Strict isolation between users
+- Administrator-approved OpenRouter and local model choices
+- Persistent conversations and hybrid long-term memory
+- User-facing to-dos and reminders
+- Bounded proactive check-ins and recurring automations
+- Automatic read-only tools
+- Approval-gated write and destructive tools
+- Web search, local Markdown vaults, and Google Calendar
+
+The application should remain one Rust service backed by SQLite until usage requires multiple
+instances or demonstrates sustained database contention.
+
+## Product Terms
+
+These concepts remain distinct even when they share execution infrastructure:
+
+| Term | Meaning |
+| --- | --- |
+| Todo | A user-managed actionable item |
+| Reminder | A one-time notification |
+| Automation | A recurring user-defined behavior |
+| Job | An internal durable execution attempt |
+| Tool call | An action requested by the model |
+| Approval | User authorization for a side effect |
+
+Todos, reminders, and automations should not become one polymorphic domain table. Schedules,
+jobs, retries, and delivery can be shared after a second scheduled domain proves the common
+abstraction.
+
+## Architecture
+
+```text
+Telegram Adapter
+      |
+Identity and Authorization
+      |
+Conversation Service
+      |
+Assistant Engine
+  |        |         |
+Context   Memory   Tool Registry
+                     |
+              Policy / Approvals
+                     |
+          Domain and Integration Tools
+                     |
+         Jobs / Scheduler / Outbox
+```
+
+Recommended module boundaries:
+
+| Module | Responsibility |
+| --- | --- |
+| `identity` | Users, Telegram identities, invitations, roles, and account status |
+| `conversation` | Threads, messages, summaries, and context selection |
+| `assistant` | Bounded model and tool orchestration |
+| `model` | Provider-neutral gateway, model catalog, capabilities, and adapters |
+| `memory` | Explicit and conservatively inferred durable memories |
+| `tools` | Registry, schemas, validation, policy, and execution |
+| `approval` | Immutable pending actions and confirmation lifecycle |
+| `todo` | User-facing tasks and state transitions |
+| `reminder` | One-time scheduled notifications |
+| `automation` | Recurring schedules and proactive behavior |
+| `jobs` | Durable execution queue, claims, retries, and run history |
+| `delivery` | Telegram outbox and retryable outbound messages |
+| `integrations` | Web, Markdown vault, and calendar adapters |
+| `telegram` | Transport-specific updates and callbacks |
+| `storage` | Database setup and migrations |
+| `app` | Worker supervision and coordinated shutdown |
+
+Do not introduce microservices, dynamic plugins, a workflow language, or a vector database
+without a demonstrated need.
+
+## Model Providers
+
+The assistant must not depend directly on one provider's request schema. `Assistant` talks to a
+provider-neutral `ModelGateway`, which resolves a stable model alias through an administrator
+controlled catalog and invokes exactly one provider adapter.
+
+```text
+Assistant
+   |
+ModelGateway
+   |
+ModelCatalog
+   |
+   +-- OpenRouterProvider
+   +-- OpenAiCompatibleProvider
+```
+
+Initial provider support:
+
+- OpenRouter through its OpenAI-compatible chat completions API
+- Administrator-configured local OpenAI-compatible endpoints such as Ollama and LM Studio
+
+Deployment configuration owns provider URLs and credentials. Users choose only from stable model
+aliases approved by the administrator. User-supplied endpoint URLs and credentials are deferred.
+
+### Model Contract
+
+Provider-neutral requests support:
+
+- System, user, assistant, and tool messages
+- Text and image content parts
+- JSON Schema tool definitions and tool results
+- Output token limits and optional sampling settings
+- Optional structured output
+
+Provider-neutral responses include:
+
+- Text content and normalized tool calls
+- A normalized finish reason
+- Token usage and optional provider-reported cost
+- Provider request ID and actual model identifier
+
+Provider failures normalize to safe categories: authentication, rate limited, timeout,
+unavailable, invalid request, unsupported capability, invalid response, content rejected, and
+configuration. Provider response bodies must not appear in errors, logs, Telegram messages, or
+persisted failure details.
+
+### Model Catalog
+
+Each model alias declares capabilities rather than inheriting assumptions from an API shape:
+
+- Text
+- Tools
+- Vision
+- Structured output
+- Streaming
+- Parallel tools
+- Tool choice
+- Context window
+- Maximum output tokens
+
+The gateway rejects unsupported requests before contacting a provider. Provider model APIs may
+validate configured metadata, but must not automatically expose newly discovered models.
+
+Non-secret providers and aliases belong in an administrator-managed configuration file. API keys
+remain in environment variables referenced by that file. Startup rejects duplicate aliases,
+unknown providers, invalid URLs, and impossible capability combinations.
+
+Each user setting stores a default model alias. Conversations and model invocation records retain
+both the selected alias and the actual provider model identifier. Background purposes such as
+summarization, memory extraction, and proactive generation use explicit deployment-configured
+aliases rather than an automatic router.
+
+### Routing Policy
+
+The application does not automatically switch models, providers, or endpoints after a failure.
+A complete tool-calling turn remains on the same model alias so tool-call identifiers and provider
+semantics stay consistent.
+
+OpenRouter requests:
+
+- Send one `model` and never use multi-model fallback fields.
+- Allow OpenRouter to route that same model across upstream hosts.
+- Set `provider.data_collection` to `deny`.
+- Require parameter support when tools or structured output are requested.
+- Send an opaque internal user identifier instead of Telegram identity data.
+
+Local endpoint URLs are static administrator configuration. Their capabilities are declared per
+model because OpenAI compatibility is partial. For example, a local endpoint may support tools
+and base64 vision while omitting `tool_choice` or remote image URLs.
+
+### Images
+
+Images are represented internally as validated attachments rather than provider URLs. Telegram
+downloads enforce MIME type, byte-size, and dimension limits. Provider adapters encode the same
+attachment as a data URL or base64 payload according to model capabilities. Image bytes and
+encoded payloads must never be logged.
+
+### Provider Testing
+
+A shared conformance suite covers text, tool calls, tool results, images, usage, empty responses,
+invalid JSON, rate limits, timeouts, capability rejection, and error redaction. Adapter-specific
+tests verify OpenRouter privacy fields, the absence of application-level fallback, local optional
+authentication, and omission of unsupported parameters.
+
+## Data Ownership
+
+Every tenant-owned record must include `user_id`. Repository operations must require a user ID,
+and tests must verify that one user cannot read or mutate another user's records.
+
+Identity tables:
+
+- `users`
+- `user_identities`
+- `user_settings`
+- `invite_codes`
+
+Conversation and memory tables:
+
+- `conversations`
+- `messages`
+- `conversation_summaries`
+- `memories`
+
+Productivity tables:
+
+- `todos`
+- `reminders`, extended with `user_id`
+- `automations`
+- `schedules`
+
+Execution and safety tables:
+
+- `jobs`
+- `job_attempts`
+- `approvals`
+- `tool_runs`
+- `model_invocations`
+- `outbox`
+
+Integration tables:
+
+- `integration_accounts`
+- `vaults`
+- `documents`
+
+`TELEGRAM_OWNER_ID` becomes the initial administrator identity. The administrator creates
+hashed, expiring, one-time invitation codes for additional users. Private Telegram chats remain
+the only supported ingress initially.
+
+## Assistant Turn
+
+Each inbound message follows this flow:
+
+1. Resolve the Telegram identity to an active user.
+2. Reject unknown, disabled, group, or mismatched users.
+3. Persist the inbound message before invoking the model.
+4. Load recent messages, a conversation summary, relevant memories, and available tool schemas.
+5. Ask the model for text or native tool calls.
+6. Validate tool names and arguments against server-owned schemas.
+7. Execute read-only tools automatically.
+8. Persist write actions as approvals and ask the user to approve or reject them.
+9. Feed successful tool results back to the model.
+10. Stop after a bounded number of tool rounds.
+11. Persist the final assistant response.
+12. Deliver through a durable outbox.
+
+Use tool calls normalized by the selected provider adapter. If a configured model does not
+support tools, normal chat remains available while tools are explicitly disabled. Do not treat
+JSON embedded in model text as a trusted tool call.
+
+## Tool Safety
+
+| Risk | Initial policy |
+| --- | --- |
+| Read-only | Execute automatically |
+| Internal write | Require approval |
+| External write | Require approval |
+| Destructive or financial | Require explicit approval every time |
+
+An approval stores immutable arguments, user ownership, expiration, and an idempotency key.
+Telegram callbacks must verify that the confirming user owns the approval. Tool execution must
+remain bounded by call count, timeout, result size, and per-user rate limits.
+
+Tool output is untrusted model input. Tools must never expose credentials, unrestricted local
+paths, internal network access, or another user's data.
+
+## Memory
+
+Conversation continuity has three layers:
+
+- Recent turns for immediate context
+- Rolling summaries for older conversation
+- Curated durable memories for preferences, relationships, goals, and important facts
+
+Explicit requests such as "remember this" create memory immediately. Inferred memories are
+stored only at high confidence, exclude sensitive categories by default, and retain their source
+message. Users can list, correct, forget, export, or disable inferred memories.
+
+Personality settings remain separate from inferred memories. Start retrieval with SQLite FTS5
+and structured filters. Add embeddings only if lexical retrieval is demonstrably insufficient.
+
+## Scheduling And Proactivity
+
+Keep the existing reminder worker specialized until another scheduled domain exists. The shared
+model will then use:
+
+- `schedules` for timing and recurrence definitions
+- `jobs` for concrete executable work
+- `job_attempts` for outcomes and retry history
+- `outbox` for durable channel delivery
+
+Recurring schedules retain the user's timezone and local-time intent while storing the next run
+as UTC. Ambiguous or nonexistent DST times require clarification.
+
+Proactive behavior is bounded by per-user quiet hours, daily initiation limits, relevance
+thresholds, and snooze or disable controls. Each proactive message should have an inspectable
+reason. The model cannot create unrestricted high-frequency schedules.
+
+## Initial Integrations
+
+### Web Search
+
+- Read-only and automatic
+- Provider behind a small adapter
+- URL validation, SSRF protection, timeouts, result limits, and citations
+- Retrieved content treated as untrusted
+
+### Markdown Vault
+
+- One configured root per user
+- Read-only indexing and retrieval first
+- Canonical path checks and symlink-escape prevention
+- Writes require approval and atomic file replacement
+
+### Google Calendar
+
+- Per-user OAuth
+- Read-only scopes first
+- Refresh tokens encrypted with a deployment master key
+- Event creation and modification require approval
+- Added after HTTPS deployment supports a reliable OAuth callback
+
+## Runtime
+
+As workers are added, `App` should become a central supervisor for:
+
+- Telegram dispatch
+- Scheduled jobs
+- Outbox delivery
+- Memory summarization and extraction
+- Document indexing
+- OAuth callbacks
+
+One cancellation mechanism should stop ingress, allow in-flight work to finish, await workers,
+and close the database pool. Durable work belongs in SQLite rather than in-memory channels.
+
+SQLite WAL is the expected production database for a single process and modest user count.
+Reassess PostgreSQL only for multiple application instances or sustained write contention.
+
+## Security And Operations
+
+- Never log conversations, reminder contents, tool arguments, credentials, or provider bodies.
+- Include safe user, conversation, job, and trace identifiers in structured logs.
+- Encrypt integration credentials at rest with a deployment-provided key.
+- Hash invitation codes and make them short-lived and single-use.
+- Record approval and tool execution audit events without sensitive payloads.
+- Back up SQLite consistently and test restoration.
+- Support user data export, retention controls, and account deletion.
+
+## Delivery Phases
+
+### Phase 1: Multi-User Identity
+
+- Add users, Telegram identities, settings, and administrator invitations.
+- Make timezone, quiet hours, and proactive limits user-scoped.
+- Backfill existing reminders to the configured administrator.
+- Add strict cross-user isolation tests.
+
+### Phase 2: Multi-Provider Model Gateway
+
+- Add provider-neutral messages, content parts, tool calls, responses, usage, and errors.
+- Add the model catalog with static aliases and explicit capabilities.
+- Add OpenRouter and local OpenAI-compatible adapters.
+- Enforce no application-level fallback and OpenRouter's no-data-collection policy.
+- Add per-user model selection and administrator-configured background model aliases.
+- Add provider conformance, capability, routing, and error-redaction tests.
+
+### Phase 3: Persistent Conversation
+
+- Store conversations and messages.
+- Build multi-turn context with explicit token and history limits.
+- Add history deletion and export foundations.
+
+### Phase 4: Native Tools And Approvals
+
+- Add native tool-call request and response support.
+- Build the registry, schema validation, bounded execution loop, and audit records.
+- Add immutable approvals with Telegram approve and reject callbacks.
+- Detect models that do not support tool calls.
+
+### Phase 5: Reminder Tools
+
+- Make natural-language reminder scheduling the first approval-gated write tool.
+- Add list and cancel commands and tools.
+- Preserve per-user ownership and DST clarification.
+
+### Phase 6: Companion Memory
+
+- Add conversation summaries.
+- Add explicit memory commands and conservative inference.
+- Add FTS retrieval and memory review controls.
+
+### Phase 7: User Todos
+
+- Add status, priority, notes, due dates, and completion history.
+- Link optional due notifications without merging todos and reminders.
+- Add list, filter, complete, reopen, and cancel operations.
+
+### Phase 8: Web Search
+
+- Add a safe read-only web search and fetch tool.
+- Return citations and enforce per-user limits.
+
+### Phase 9: Shared Scheduling
+
+- Extract durable jobs and attempts after the second scheduled use case exists.
+- Add recurring automations and bounded proactive check-ins.
+- Add a shared delivery outbox.
+
+### Phase 10: Markdown Vault
+
+- Add per-user vault roots, indexing, and read-only search.
+- Add approval-gated writes after read behavior is stable.
+
+### Phase 11: Deployment And Calendar
+
+- Add always-on deployment, HTTPS, backups, and health checks.
+- Add Google OAuth and encrypted per-user credentials.
+- Add calendar reads, followed by approval-gated writes.
+
+### Phase 12: Operational Interfaces
+
+- Add a TUI for conversations, jobs, approvals, memories, and reminders.
+- Add metrics, audit views, retention controls, and account administration.
+
+## Deferred Decisions
+
+Choose these when their phase begins:
+
+- Web search provider
+- Per-user Markdown vault path provisioning
+- Public hostname and Google OAuth callback deployment
+- Conversation and document retention defaults
+- Additional native provider adapters beyond OpenRouter and OpenAI-compatible endpoints
+- User-provided provider credentials and endpoints
+- The measured threshold for moving from FTS5 to embeddings
+- The measured threshold for moving from SQLite to PostgreSQL
