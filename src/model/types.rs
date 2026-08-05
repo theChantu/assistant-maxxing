@@ -60,6 +60,24 @@ impl ModelMessage {
             tool_call_id: None,
         }
     }
+
+    pub(crate) fn assistant(text: Option<String>, tool_calls: Vec<ToolCall>) -> Self {
+        Self {
+            role: MessageRole::Assistant,
+            content: text.into_iter().map(ContentPart::Text).collect(),
+            tool_calls,
+            tool_call_id: None,
+        }
+    }
+
+    pub(crate) fn tool(call_id: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: MessageRole::Tool,
+            content: vec![ContentPart::Text(content.into())],
+            tool_calls: Vec::new(),
+            tool_call_id: Some(call_id.into()),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -80,15 +98,7 @@ pub(crate) struct ImageContent {
 pub(crate) enum MessageRole {
     System,
     User,
-    #[allow(
-        dead_code,
-        reason = "native tool orchestration is the next model milestone"
-    )]
     Assistant,
-    #[allow(
-        dead_code,
-        reason = "native tool orchestration is the next model milestone"
-    )]
     Tool,
 }
 
@@ -99,11 +109,22 @@ pub(crate) struct ToolDefinition {
     pub(crate) parameters: Value,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct ToolCall {
     pub(crate) id: String,
     pub(crate) name: String,
     pub(crate) arguments: Value,
+}
+
+impl std::fmt::Debug for ToolCall {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ToolCall")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("arguments", &"[REDACTED]")
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

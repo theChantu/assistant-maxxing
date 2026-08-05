@@ -2,8 +2,9 @@ use teloxide::{
     dispatching::{UpdateFilterExt, UpdateHandler},
     dptree,
     error_handlers::LoggingErrorHandler,
+    payloads::SendMessageSetters,
     prelude::{Bot, Dispatcher, Message, Requester, Update},
-    types::UserId,
+    types::{CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, UserId},
 };
 use thiserror::Error;
 use tracing::{error, info, warn};
@@ -13,8 +14,8 @@ mod model_commands;
 
 use crate::{
     conversation::{
-        ConversationError,
-        service::{ConversationService, model_failure_message},
+        ApprovalChannel, ApprovalDecision, ApprovalSummary, ConversationError,
+        service::{ApprovalRequest, ConversationService, model_failure_message},
     },
     identity::{IdentityError, IdentityStore, User},
     model::catalog::{CatalogError, ModelCatalogStore},
@@ -82,7 +83,9 @@ impl TelegramBot {
 }
 
 fn message_handler() -> UpdateHandler<TelegramError> {
-    Update::filter_message().endpoint(receive_message)
+    dptree::entry()
+        .branch(Update::filter_message().endpoint(receive_message))
+        .branch(Update::filter_callback_query().endpoint(receive_callback))
 }
 
 fn reject_non_private_message(message: &Message) -> bool {
@@ -240,6 +243,33 @@ async fn receive_message(
             return model_commands::disable_model(&bot, &message, &model_catalog, &user, alias)
                 .await;
         }
+        Some(Command::Approvals) => {
+            return send_pending_approvals(&bot, message.chat.id, &conversations, &user).await;
+        }
+        Some(Command::Approve(id)) => {
+            return handle_approval_decision(
+                &bot,
+                message.chat.id,
+                &conversations,
+                &user,
+                id,
+                ApprovalDecision::Approve,
+                ApprovalChannel::TelegramCommand,
+            )
+            .await;
+        }
+        Some(Command::Reject(id)) => {
+            return handle_approval_decision(
+                &bot,
+                message.chat.id,
+                &conversations,
+                &user,
+                id,
+                ApprovalDecision::Reject,
+                ApprovalChannel::TelegramCommand,
+            )
+            .await;
+        }
         None => {}
     }
 
@@ -264,6 +294,7 @@ async fn receive_message(
             message.chat.id.0,
             i64::from(message.id.0),
             text,
+            user.timezone,
             chrono::Utc::now(),
         )
         .await
@@ -277,6 +308,9 @@ async fn receive_message(
             response.text
         }
         Err(failure) => {
+            if matches!(failure, ConversationError::ApprovalRequired) {
+                return send_pending_approvals(&bot, message.chat.id, &conversations, &user).await;
+            }
             let failure_kind = failure.model_failure_kind();
             error!(
                 chat_id = message.chat.id.0,
@@ -293,6 +327,10 @@ async fn receive_message(
                 ConversationError::PreviousTurnFailed => {
                     "That message already failed. Send it again as a new message to retry."
                 }
+                ConversationError::ToolLimitExceeded => {
+                    "The model requested too many tool calls. Please try again."
+                }
+                ConversationError::ApprovalRequired => "This action is waiting for your approval.",
                 _ => model_failure_message(&failure).unwrap_or(ASSISTANT_FAILURE_MESSAGE),
             };
             bot.send_message(message.chat.id, response).await?;
@@ -304,6 +342,151 @@ async fn receive_message(
         bot.send_message(message.chat.id, chunk).await?;
     }
 
+    Ok(())
+}
+
+async fn receive_callback(
+    bot: Bot,
+    query: CallbackQuery,
+    conversations: ConversationService,
+    identities: IdentityStore,
+) -> Result<(), TelegramError> {
+    bot.answer_callback_query(query.id.clone()).await?;
+    let Some((decision, approval_id)) = query.data.as_deref().and_then(parse_approval_callback)
+    else {
+        return Ok(());
+    };
+    let Some(message) = query.message.as_ref() else {
+        return Ok(());
+    };
+    let chat = message.chat();
+    if !chat.is_private() || chat.id.0 != query.from.id.0 as i64 {
+        return Ok(());
+    }
+    let Some(user) = identities.resolve_telegram_user(query.from.id).await? else {
+        return Ok(());
+    };
+    if !user.is_active() {
+        return Ok(());
+    }
+
+    handle_approval_decision(
+        &bot,
+        chat.id,
+        &conversations,
+        &user,
+        Some(approval_id),
+        decision,
+        ApprovalChannel::TelegramCallback,
+    )
+    .await
+}
+
+fn parse_approval_callback(value: &str) -> Option<(ApprovalDecision, &str)> {
+    let (action, approval_id) = value.split_once(':')?;
+    if uuid::Uuid::parse_str(approval_id).is_err() {
+        return None;
+    }
+    match action {
+        "approve" => Some((ApprovalDecision::Approve, approval_id)),
+        "reject" => Some((ApprovalDecision::Reject, approval_id)),
+        _ => None,
+    }
+}
+
+async fn send_pending_approvals(
+    bot: &Bot,
+    chat_id: teloxide::types::ChatId,
+    conversations: &ConversationService,
+    user: &User,
+) -> Result<(), TelegramError> {
+    let approvals = conversations
+        .pending_approvals(user.id, chat_id.0, chrono::Utc::now())
+        .await?;
+    if approvals.is_empty() {
+        bot.send_message(chat_id, "No actions are waiting for approval.")
+            .await?;
+        return Ok(());
+    }
+    for approval in approvals {
+        send_approval(bot, chat_id, approval).await?;
+    }
+    Ok(())
+}
+
+async fn send_approval(
+    bot: &Bot,
+    chat_id: teloxide::types::ChatId,
+    approval: ApprovalSummary,
+) -> Result<(), TelegramError> {
+    let keyboard = InlineKeyboardMarkup::new([[
+        InlineKeyboardButton::callback("Approve", format!("approve:{}", approval.id)),
+        InlineKeyboardButton::callback("Reject", format!("reject:{}", approval.id)),
+    ]]);
+    let text = format!(
+        "Approval {}\n{}\nExpires: {}",
+        approval.id,
+        approval.summary,
+        chrono::DateTime::from_timestamp(approval.expires_at_unix, 0)
+            .map_or_else(|| "unknown".to_owned(), |value| value.to_rfc3339())
+    );
+    bot.send_message(chat_id, text)
+        .reply_markup(keyboard)
+        .await?;
+    Ok(())
+}
+
+async fn handle_approval_decision(
+    bot: &Bot,
+    chat_id: teloxide::types::ChatId,
+    conversations: &ConversationService,
+    user: &User,
+    approval_id: Option<&str>,
+    decision: ApprovalDecision,
+    channel: ApprovalChannel,
+) -> Result<(), TelegramError> {
+    let Some(approval_id) = approval_id.filter(|id| uuid::Uuid::parse_str(id).is_ok()) else {
+        bot.send_message(
+            chat_id,
+            "Usage: /approve <approval-id> or /reject <approval-id>",
+        )
+        .await?;
+        return Ok(());
+    };
+    let result = match conversations
+        .decide_approval(ApprovalRequest {
+            user_id: user.id,
+            thread_id: chat_id.0,
+            approval_id,
+            decision,
+            channel,
+            timezone: user.timezone,
+            now: chrono::Utc::now(),
+        })
+        .await
+    {
+        Ok(result) => result,
+        Err(ConversationError::ApprovalUnavailable) => {
+            bot.send_message(
+                chat_id,
+                "That approval is unavailable or was already decided.",
+            )
+            .await?;
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let status = if result.approved {
+        "Action approved."
+    } else {
+        "Action rejected or expired."
+    };
+    bot.send_message(chat_id, status).await?;
+    if let Some(response) = result.response {
+        for chunk in split_message(&response.text, TELEGRAM_MESSAGE_LIMIT) {
+            bot.send_message(chat_id, chunk).await?;
+        }
+    }
     Ok(())
 }
 
@@ -440,6 +623,9 @@ enum Command<'a> {
     ModelAdd(&'a str),
     ModelDefault(Option<&'a str>),
     ModelDisable(Option<&'a str>),
+    Approvals,
+    Approve(Option<&'a str>),
+    Reject(Option<&'a str>),
 }
 
 fn parse_command(text: &str) -> Option<Command<'_>> {
@@ -471,6 +657,9 @@ fn parse_command(text: &str) -> Option<Command<'_>> {
         "/model_add" => Some(Command::ModelAdd(arguments)),
         "/model_default" => Some(Command::ModelDefault(first_argument)),
         "/model_disable" => Some(Command::ModelDisable(first_argument)),
+        "/approvals" if arguments.is_empty() => Some(Command::Approvals),
+        "/approve" if argument_count <= 1 => Some(Command::Approve(first_argument)),
+        "/reject" if argument_count <= 1 => Some(Command::Reject(first_argument)),
         _ => None,
     }
 }
@@ -537,7 +726,10 @@ pub(crate) enum TelegramError {
 
 #[cfg(test)]
 mod tests {
-    use super::{Command, command_targets_other_bot, parse_command, split_message};
+    use super::{
+        ApprovalDecision, Command, command_targets_other_bot, parse_approval_callback,
+        parse_command, split_message,
+    };
 
     #[test]
     fn parses_identity_commands() {
@@ -614,6 +806,25 @@ mod tests {
             "@alice please summarize this",
             "assistant_bot"
         ));
+    }
+
+    #[test]
+    fn parses_approval_commands_and_callbacks() {
+        let id = "550e8400-e29b-41d4-a716-446655440000";
+        assert_eq!(parse_command("/approvals"), Some(Command::Approvals));
+        assert_eq!(
+            parse_command(&format!("/approve {id}")),
+            Some(Command::Approve(Some(id)))
+        );
+        assert_eq!(
+            parse_command(&format!("/reject {id}")),
+            Some(Command::Reject(Some(id)))
+        );
+        assert_eq!(
+            parse_approval_callback(&format!("approve:{id}")),
+            Some((ApprovalDecision::Approve, id))
+        );
+        assert_eq!(parse_approval_callback("approve:not-a-uuid"), None);
     }
 
     #[test]

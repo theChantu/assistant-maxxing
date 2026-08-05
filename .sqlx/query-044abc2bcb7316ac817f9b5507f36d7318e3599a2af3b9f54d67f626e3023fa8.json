@@ -1,0 +1,50 @@
+{
+  "db_name": "SQLite",
+  "query": "\n                SELECT provider_tool_call_id, tool_name, arguments_json\n                FROM message_tool_calls\n                WHERE assistant_message_id = ? AND user_id = ? AND conversation_id = ?\n                ORDER BY ordinal\n                ",
+  "describe": {
+    "columns": [
+      {
+        "name": "provider_tool_call_id",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "message_tool_calls",
+            "name": "provider_tool_call_id"
+          }
+        }
+      },
+      {
+        "name": "tool_name",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "message_tool_calls",
+            "name": "tool_name"
+          }
+        }
+      },
+      {
+        "name": "arguments_json",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "message_tool_calls",
+            "name": "arguments_json"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "044abc2bcb7316ac817f9b5507f36d7318e3599a2af3b9f54d67f626e3023fa8"
+}

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            INSERT INTO approval_decisions (approval_id, user_id, decision, channel, decided_at_unix)\n            VALUES (?, ?, ?, ?, ?)\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 5
+    },
+    "nullable": []
+  },
+  "hash": "71899fd8e36c55c7846e32ab4f3a9d1ab39813c02991649bad7452bb54b87b3c"
+}

@@ -1,0 +1,62 @@
+{
+  "db_name": "SQLite",
+  "query": "\n        SELECT\n            tool_runs.model_invocation_id,\n            tool_runs.conversation_id,\n            tool_runs.result_json AS \"result_json!: String\",\n            message_tool_calls.provider_tool_call_id\n        FROM tool_runs\n        JOIN message_tool_calls ON message_tool_calls.id = tool_runs.message_tool_call_id\n        JOIN model_invocation_rounds ON model_invocation_rounds.id = tool_runs.model_invocation_round_id\n        WHERE tool_runs.user_id = ?\n            AND tool_runs.status IN ('succeeded', 'failed', 'rejected', 'expired', 'outcome_unknown')\n            AND EXISTS (\n                SELECT 1 FROM approvals\n                JOIN approval_decisions ON approval_decisions.approval_id = approvals.id\n                WHERE approvals.model_invocation_id = tool_runs.model_invocation_id\n                    AND approval_decisions.decision = 'expired'\n            )\n            AND NOT EXISTS (\n                SELECT 1 FROM messages\n                WHERE messages.model_invocation_id = tool_runs.model_invocation_id\n                    AND messages.tool_call_id = message_tool_calls.provider_tool_call_id\n            )\n        ORDER BY model_invocation_rounds.round_number, tool_runs.ordinal\n        ",
+  "describe": {
+    "columns": [
+      {
+        "name": "model_invocation_id",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tool_runs",
+            "name": "model_invocation_id"
+          }
+        }
+      },
+      {
+        "name": "conversation_id",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tool_runs",
+            "name": "conversation_id"
+          }
+        }
+      },
+      {
+        "name": "result_json!: String",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tool_runs",
+            "name": "result_json"
+          }
+        }
+      },
+      {
+        "name": "provider_tool_call_id",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "message_tool_calls",
+            "name": "provider_tool_call_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "aa0ccd7d1a748773f93317090dc145130f00c2f26ed1876e26f58814f677f1f6"
+}

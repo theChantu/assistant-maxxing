@@ -49,6 +49,7 @@ impl ModelCatalogStore {
         let kind = initial_provider.kind.as_str();
         let base_url = initial_provider.base_url.as_str();
         let api_key_env = initial_provider.api_key_env;
+        let capabilities = settings.capabilities;
         let now_unix = now.timestamp();
         let provider = sqlx::query!(
             r#"
@@ -85,11 +86,17 @@ impl ModelCatalogStore {
                 created_at_unix,
                 updated_at_unix
             )
-            VALUES (?, ?, ?, 0, 0, 0, 0, 0, 0, ?, ?, 1, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
             "#,
             INITIAL_MODEL_ALIAS,
             provider_id,
             settings.model,
+            capabilities.tools,
+            capabilities.vision,
+            capabilities.structured_output,
+            capabilities.streaming,
+            capabilities.parallel_tools,
+            capabilities.tool_choice,
             settings.context_window,
             settings.max_output_tokens,
             now_unix,
@@ -191,6 +198,50 @@ impl ModelCatalogStore {
                 AND model_profiles.enabled = 1
                 AND model_providers.enabled = 1
             "#,
+            user_id,
+        )
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(CatalogError::ModelUnavailable)?;
+
+        ModelProfile::try_from(row)
+    }
+
+    pub(crate) async fn model_for_alias(
+        &self,
+        user_id: UserId,
+        alias: &str,
+    ) -> Result<ModelProfile, CatalogError> {
+        let user_id = user_id.as_i64();
+        let row = sqlx::query_as!(
+            ModelProfileRow,
+            r#"
+            SELECT
+                model_profiles.alias,
+                model_profiles.model_id,
+                model_profiles.supports_tools,
+                model_profiles.supports_vision,
+                model_profiles.supports_structured_output,
+                model_profiles.supports_streaming,
+                model_profiles.supports_parallel_tools,
+                model_profiles.supports_tool_choice,
+                model_profiles.context_window,
+                model_profiles.max_output_tokens,
+                model_profiles.enabled AS model_enabled,
+                model_providers.name AS provider_name,
+                model_providers.kind AS provider_kind,
+                model_providers.base_url,
+                model_providers.api_key_env,
+                model_providers.enabled AS provider_enabled
+            FROM users
+            JOIN model_profiles ON model_profiles.alias = ?
+            JOIN model_providers ON model_providers.id = model_profiles.provider_id
+            WHERE users.id = ?
+                AND users.status = 'active'
+                AND model_profiles.enabled = 1
+                AND model_providers.enabled = 1
+            "#,
+            alias,
             user_id,
         )
         .fetch_optional(&self.pool)
@@ -1144,6 +1195,7 @@ mod tests {
             model: model.to_owned(),
             context_window: 8_192,
             max_output_tokens: 2_048,
+            capabilities: ModelCapabilities::default(),
         }
     }
 

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            UPDATE model_invocations\n            SET status = 'failed', failure_kind = 'interrupted', completed_at_unix = ?\n            WHERE status = 'awaiting_approval'\n                AND NOT EXISTS (\n                    SELECT 1\n                    FROM approvals\n                    LEFT JOIN approval_decisions\n                        ON approval_decisions.approval_id = approvals.id\n                    WHERE approvals.model_invocation_id = model_invocations.id\n                        AND approval_decisions.approval_id IS NULL\n                )\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "60b404ed869b937afc4cc13113a3adf8a07764b6f6215b9912809277979352b3"
+}

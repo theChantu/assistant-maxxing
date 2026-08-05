@@ -1,0 +1,50 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            SELECT approvals.id, approvals.approval_summary, approvals.expires_at_unix\n            FROM approvals\n            JOIN users ON users.id = approvals.user_id AND users.status = 'active'\n            LEFT JOIN approval_decisions ON approval_decisions.approval_id = approvals.id\n            WHERE approvals.user_id = ? AND approval_decisions.approval_id IS NULL\n            ORDER BY approvals.created_at_unix, approvals.id\n            ",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "approvals",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "approval_summary",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "approvals",
+            "name": "approval_summary"
+          }
+        }
+      },
+      {
+        "name": "expires_at_unix",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "approvals",
+            "name": "expires_at_unix"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "94169c795640853b74eaf1ff9411fc998149f29fb2b030d3f2d67fd96eb00c33"
+}

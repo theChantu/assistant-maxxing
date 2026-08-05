@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            SELECT conversation_id, total_rounds\n            FROM model_invocations\n            WHERE id = ? AND user_id = ? AND status = 'running'\n            ",
+  "describe": {
+    "columns": [
+      {
+        "name": "conversation_id",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "model_invocations",
+            "name": "conversation_id"
+          }
+        }
+      },
+      {
+        "name": "total_rounds",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "model_invocations",
+            "name": "total_rounds"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "efae0aa4df059c9545232001082de889cd8d9b907532df0ea26524fb4e2da3f6"
+}

@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "\n        SELECT EXISTS(\n            SELECT 1 FROM model_invocations\n            WHERE user_id = ? AND status = 'awaiting_approval'\n        ) AS \"pending!\"\n        ",
+  "describe": {
+    "columns": [
+      {
+        "name": "pending!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "442d5374d9184a95e798f6bb4b51c60f3221b3ce316568f7b95c934c956cfa52"
+}

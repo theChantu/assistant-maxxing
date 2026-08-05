@@ -5,7 +5,7 @@ use reqwest::Url;
 use teloxide::types::UserId;
 use thiserror::Error;
 
-use crate::model::ProviderKind;
+use crate::model::{ModelCapabilities, ProviderKind};
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Config {
@@ -29,6 +29,7 @@ pub(crate) struct InitialModelSettings {
     pub(crate) model: String,
     pub(crate) context_window: u32,
     pub(crate) max_output_tokens: u32,
+    pub(crate) capabilities: ModelCapabilities,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,6 +99,7 @@ impl fmt::Debug for InitialModelSettings {
             .field("model", &self.model)
             .field("context_window", &self.context_window)
             .field("max_output_tokens", &self.max_output_tokens)
+            .field("capabilities", &self.capabilities)
             .finish()
     }
 }
@@ -112,6 +114,7 @@ pub enum ConfigKey {
     LlmModel,
     LlmContextWindow,
     LlmMaxOutputTokens,
+    LlmCapabilities,
     Timezone,
     DatabaseUrl,
 }
@@ -127,6 +130,7 @@ impl ConfigKey {
             Self::LlmModel => "LLM_MODEL",
             Self::LlmContextWindow => "LLM_CONTEXT_WINDOW",
             Self::LlmMaxOutputTokens => "LLM_MAX_OUTPUT_TOKENS",
+            Self::LlmCapabilities => "LLM_CAPABILITIES",
             Self::Timezone => "TIMEZONE",
             Self::DatabaseUrl => "DATABASE_URL",
         }
@@ -176,6 +180,7 @@ fn optional_initial_model_settings(
     let model = optional_value(lookup, ConfigKey::LlmModel);
     let context_window = optional_value(lookup, ConfigKey::LlmContextWindow);
     let max_output_tokens = optional_value(lookup, ConfigKey::LlmMaxOutputTokens);
+    let capabilities = optional_value(lookup, ConfigKey::LlmCapabilities);
 
     if provider.is_none()
         && base_url.is_none()
@@ -183,6 +188,7 @@ fn optional_initial_model_settings(
         && model.is_none()
         && context_window.is_none()
         && max_output_tokens.is_none()
+        && capabilities.is_none()
     {
         return Ok(None);
     }
@@ -211,6 +217,13 @@ fn optional_initial_model_settings(
     if max_output_tokens >= context_window {
         return Err(ConfigError::Invalid(ConfigKey::LlmMaxOutputTokens));
     }
+    let capabilities = capabilities
+        .map(|value| {
+            ModelCapabilities::parse(&value)
+                .map_err(|_| ConfigError::Invalid(ConfigKey::LlmCapabilities))
+        })
+        .transpose()?
+        .unwrap_or_default();
 
     Ok(Some(InitialModelSettings {
         provider_kind,
@@ -219,6 +232,7 @@ fn optional_initial_model_settings(
         model: model.ok_or(ConfigError::Missing(ConfigKey::LlmModel))?,
         context_window,
         max_output_tokens,
+        capabilities,
     }))
 }
 

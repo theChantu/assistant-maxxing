@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            UPDATE tool_runs\n            SET status = 'outcome_unknown', result_json = '{\"error\":{\"code\":\"interrupted\"}}',\n                failure_kind = 'interrupted', completed_at_unix = ?\n            WHERE status = 'running'\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "62c98a905e15abb82807faf81041f35b52053956c14b10234834588e3cf7eb44"
+}

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            INSERT INTO model_invocation_rounds (\n                id, user_id, conversation_id, model_invocation_id,\n                round_number, status, started_at_unix\n            )\n            VALUES (?, ?, ?, ?, ?, 'running', ?)\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 6
+    },
+    "nullable": []
+  },
+  "hash": "66d7d8665dd63e612edfb1bf9a018991c54252ef264f461ede9c445981688103"
+}

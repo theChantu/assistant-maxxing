@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            SELECT EXISTS(\n                SELECT 1 FROM tool_runs\n                WHERE model_invocation_id = ? AND user_id = ?\n                    AND status IN ('awaiting_approval', 'running')\n            ) AS \"unfinished!\"\n            ",
+  "describe": {
+    "columns": [
+      {
+        "name": "unfinished!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "35e8e7e8303aba6aeeefb05b60e7df40460aee7d97349ac7c8ad53b268ea4be6"
+}

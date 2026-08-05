@@ -6,7 +6,10 @@ use crate::{
     identity::UserId,
     model::{
         gateway::{ModelError, ModelFailureKind, ModelGateway, PreparedModel},
-        types::{FinishReason, MessageRole, ModelMessage, ModelRequest, ModelUsage},
+        types::{
+            FinishReason, MessageRole, ModelMessage, ModelRequest, ModelUsage, ToolCall,
+            ToolDefinition,
+        },
     },
 };
 
@@ -28,6 +31,16 @@ impl Assistant {
     ) -> Result<PreparedAssistantTurn, AssistantError> {
         Ok(PreparedAssistantTurn {
             model: self.model_gateway.prepare(user_id).await?,
+        })
+    }
+
+    pub(crate) async fn prepare_alias(
+        &self,
+        user_id: UserId,
+        alias: &str,
+    ) -> Result<PreparedAssistantTurn, AssistantError> {
+        Ok(PreparedAssistantTurn {
+            model: self.model_gateway.prepare_alias(user_id, alias).await?,
         })
     }
 
@@ -58,21 +71,31 @@ impl PreparedAssistantTurn {
         self.model.max_output_tokens()
     }
 
+    pub(crate) const fn supports_tools(&self) -> bool {
+        self.model.supports_tools()
+    }
+
+    pub(crate) const fn supports_parallel_tools(&self) -> bool {
+        self.model.supports_parallel_tools()
+    }
+
     pub(crate) async fn respond(
         &self,
         messages: Vec<ModelMessage>,
+        tools: Vec<ToolDefinition>,
         max_output_tokens: u32,
-    ) -> Result<AssistantReply, AssistantError> {
+    ) -> Result<AssistantStep, AssistantError> {
         let mut request_messages = Vec::with_capacity(messages.len() + 1);
         request_messages.push(ModelMessage::text(MessageRole::System, SYSTEM_PROMPT));
         request_messages.extend(messages);
         let mut request = ModelRequest::text(request_messages);
+        request.tools = tools;
         request.max_output_tokens = Some(max_output_tokens);
         let response = self.model.complete(request).await?;
-        let text = response.text.ok_or(AssistantError::MissingText)?;
 
-        Ok(AssistantReply {
-            text,
+        Ok(AssistantStep {
+            text: response.text,
+            tool_calls: response.tool_calls,
             finish_reason: response.finish_reason,
             usage: response.usage,
             provider_request_id: response.provider_request_id,
@@ -82,8 +105,9 @@ impl PreparedAssistantTurn {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct AssistantReply {
-    pub(crate) text: String,
+pub(crate) struct AssistantStep {
+    pub(crate) text: Option<String>,
+    pub(crate) tool_calls: Vec<ToolCall>,
     pub(crate) finish_reason: FinishReason,
     pub(crate) usage: Option<ModelUsage>,
     pub(crate) provider_request_id: Option<String>,
@@ -94,23 +118,18 @@ pub(crate) struct AssistantReply {
 pub(crate) enum AssistantError {
     #[error(transparent)]
     Model(#[from] ModelError),
-
-    #[error("model response did not contain text")]
-    MissingText,
 }
 
 impl AssistantError {
     pub(crate) fn kind(&self) -> ModelFailureKind {
         match self {
             Self::Model(error) => error.kind(),
-            Self::MissingText => ModelFailureKind::EmptyResponse,
         }
     }
 
     pub(crate) fn status(&self) -> Option<StatusCode> {
         match self {
             Self::Model(error) => error.status(),
-            Self::MissingText => None,
         }
     }
 }

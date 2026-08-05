@@ -2,6 +2,7 @@ pub(crate) mod context;
 pub(crate) mod service;
 pub(crate) mod store;
 
+use crate::model::types::ToolCall;
 use serde::Serialize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -9,6 +10,7 @@ use serde::Serialize;
 pub(crate) enum ConversationRole {
     User,
     Assistant,
+    Tool,
 }
 
 impl TryFrom<&str> for ConversationRole {
@@ -18,15 +20,18 @@ impl TryFrom<&str> for ConversationRole {
         match value {
             "user" => Ok(Self::User),
             "assistant" => Ok(Self::Assistant),
+            "tool" => Ok(Self::Tool),
             _ => Err(ConversationError::InvalidStoredValue("message role")),
         }
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ContextMessage {
     pub(crate) role: ConversationRole,
-    pub(crate) content: String,
+    pub(crate) content: Option<String>,
+    pub(crate) tool_calls: Vec<ToolCall>,
+    pub(crate) tool_call_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,8 +88,9 @@ pub(crate) struct InvocationPlan<'a> {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct InvocationSuccess<'a> {
-    pub(crate) text: &'a str,
+pub(crate) struct RoundSuccess<'a> {
+    pub(crate) text: Option<&'a str>,
+    pub(crate) tool_calls: &'a [crate::tools::PreparedToolCall],
     pub(crate) actual_provider_model_id: Option<&'a str>,
     pub(crate) provider_request_id: Option<&'a str>,
     pub(crate) finish_reason: &'static str,
@@ -92,6 +98,83 @@ pub(crate) struct InvocationSuccess<'a> {
     pub(crate) completion_tokens: Option<u64>,
     pub(crate) total_tokens: Option<u64>,
     pub(crate) provider_cost: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StoredRound {
+    pub(crate) assistant_message_id: String,
+    pub(crate) tool_runs: Vec<StoredToolRun>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StoredToolRun {
+    pub(crate) id: String,
+    pub(crate) provider_tool_call_id: String,
+    pub(crate) idempotency_key: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ToolRunOutcome {
+    pub(crate) tool_run_id: String,
+    pub(crate) provider_tool_call_id: String,
+    pub(crate) result_json: String,
+    pub(crate) failure_kind: Option<&'static str>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ApprovalSummary {
+    pub(crate) id: String,
+    pub(crate) summary: String,
+    pub(crate) expires_at_unix: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ApprovalDecision {
+    Approve,
+    Reject,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ApprovalChannel {
+    TelegramCallback,
+    TelegramCommand,
+}
+
+impl ApprovalChannel {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::TelegramCallback => "telegram_callback",
+            Self::TelegramCommand => "telegram_command",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ClaimedApproval {
+    pub(crate) invocation_id: String,
+    pub(crate) tool_run_id: String,
+    pub(crate) provider_tool_call_id: String,
+    pub(crate) tool_name: String,
+    pub(crate) tool_version: u32,
+    pub(crate) risk: String,
+    pub(crate) arguments: serde_json::Value,
+    pub(crate) arguments_sha256: String,
+    pub(crate) idempotency_key: String,
+    pub(crate) approved: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct InvocationResume {
+    pub(crate) id: String,
+    pub(crate) selected_model_alias: String,
+    pub(crate) requested_output_tokens: u32,
+    pub(crate) conversation_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ApprovalResult {
+    pub(crate) approved: bool,
+    pub(crate) response: Option<TurnResult>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -114,7 +197,7 @@ pub(crate) struct ExportedMessage {
     pub(crate) id: String,
     pub(crate) sequence: u32,
     pub(crate) role: ConversationRole,
-    pub(crate) content: String,
+    pub(crate) content: Option<String>,
     pub(crate) created_at_unix: i64,
 }
 
@@ -153,6 +236,21 @@ pub(crate) enum ConversationError {
 
     #[error("this message was already processed unsuccessfully")]
     PreviousTurnFailed,
+
+    #[error("the model exceeded the tool execution limits")]
+    ToolLimitExceeded,
+
+    #[error("the model returned an invalid tool call sequence")]
+    InvalidToolCall,
+
+    #[error("one or more tool calls require approval")]
+    ApprovalRequired,
+
+    #[error("the approval is unavailable or was already decided")]
+    ApprovalUnavailable,
+
+    #[error(transparent)]
+    Tool(#[from] crate::tools::ToolError),
 
     #[error(transparent)]
     Assistant(#[from] crate::assistant::AssistantError),

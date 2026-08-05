@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "\n        UPDATE model_invocations\n        SET status = 'failed', failure_kind = 'approval_expired', completed_at_unix = ?\n        WHERE user_id = ? AND status = 'awaiting_approval'\n            AND EXISTS (\n                SELECT 1 FROM approvals\n                JOIN approval_decisions ON approval_decisions.approval_id = approvals.id\n                WHERE approvals.model_invocation_id = model_invocations.id\n                    AND approval_decisions.decision = 'expired'\n            )\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "abf77a953749ddcd4bb5d6baa2a0e85a40f08ad50cf68014a7e9c4889e78a1e1"
+}

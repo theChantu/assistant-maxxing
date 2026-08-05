@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "\n            SELECT conversation_id\n            FROM model_invocations\n            WHERE id = ? AND user_id = ? AND status = 'running'\n            ",
+  "query": "SELECT conversation_id FROM model_invocations WHERE id = ? AND user_id = ? AND status = 'running'",
   "describe": {
     "columns": [
       {
@@ -22,5 +22,5 @@
       false
     ]
   },
-  "hash": "1e14c06461b16985957937493caf9148d278c8d5e04a76e4412286fea7fa50f5"
+  "hash": "763eb6e700dd6f3fa91a9e67c8c6ad90a855428a018f2751f1662f40128fc09a"
 }

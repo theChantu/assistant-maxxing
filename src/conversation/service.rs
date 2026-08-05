@@ -1,20 +1,26 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use chrono::{DateTime, Utc};
+use chrono_tz::Tz;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use crate::{
-    assistant::Assistant,
+    assistant::{Assistant, PreparedAssistantTurn},
     identity::UserId,
     model::{
         gateway::ModelFailureKind,
-        types::{MessageRole, ModelMessage},
+        types::{MessageRole, ModelMessage, ToolDefinition},
     },
+    tools::{PreparedToolCall, ToolContext, ToolRegistry},
 };
 
 use super::{
-    ContextMessage, ConversationError, ConversationExport, ConversationRole, ConversationSummary,
-    InvocationPlan, InvocationSuccess, TurnResult,
+    ApprovalChannel, ApprovalDecision, ApprovalResult, ApprovalSummary, ContextMessage,
+    ConversationError, ConversationExport, ConversationRole, ConversationSummary, InvocationPlan,
+    RoundSuccess, StoredToolRun, ToolRunOutcome, TurnResult,
     context::{build_context, estimate_fixed_input, output_limit},
     store::ConversationStore,
 };
@@ -22,18 +28,41 @@ use super::{
 type ScopeKey = (i64, i64);
 type ScopeLocks = Arc<Mutex<HashMap<ScopeKey, Arc<Mutex<()>>>>>;
 
+struct InvocationExecution {
+    user_id: UserId,
+    timezone: Tz,
+    now: DateTime<Utc>,
+    prepared: PreparedAssistantTurn,
+    tool_definitions: Vec<ToolDefinition>,
+    messages: Vec<ModelMessage>,
+    requested_output_tokens: u32,
+    invocation_id: String,
+}
+
+pub(crate) struct ApprovalRequest<'a> {
+    pub(crate) user_id: UserId,
+    pub(crate) thread_id: i64,
+    pub(crate) approval_id: &'a str,
+    pub(crate) decision: ApprovalDecision,
+    pub(crate) channel: ApprovalChannel,
+    pub(crate) timezone: Tz,
+    pub(crate) now: DateTime<Utc>,
+}
+
 #[derive(Clone)]
 pub(crate) struct ConversationService {
     store: ConversationStore,
     assistant: Assistant,
+    tools: ToolRegistry,
     locks: ScopeLocks,
 }
 
 impl ConversationService {
-    pub(crate) fn new(store: ConversationStore, assistant: Assistant) -> Self {
+    pub(crate) fn new(store: ConversationStore, assistant: Assistant, tools: ToolRegistry) -> Self {
         Self {
             store,
             assistant,
+            tools,
             locks: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -44,6 +73,7 @@ impl ConversationService {
         thread_id: i64,
         source_message_id: i64,
         content: &str,
+        timezone: Tz,
         now: DateTime<Utc>,
     ) -> Result<TurnResult, ConversationError> {
         let _guard = self.scope_guard(user_id, thread_id).await;
@@ -56,12 +86,18 @@ impl ConversationService {
         }
         match inbound.existing_attempt_status.as_deref() {
             Some("running") => return Err(ConversationError::TurnInProgress),
+            Some("awaiting_approval") => return Err(ConversationError::ApprovalRequired),
             Some("failed") => return Err(ConversationError::PreviousTurnFailed),
             Some(_) => return Err(ConversationError::InvalidStoredValue("invocation status")),
             None => {}
         }
 
         let prepared = self.assistant.prepare(user_id).await?;
+        let tool_definitions = if prepared.supports_tools() {
+            self.tools.definitions()
+        } else {
+            Vec::new()
+        };
         let history = self
             .store
             .context_messages(user_id, &inbound.conversation_id, &inbound.message_id)
@@ -69,6 +105,7 @@ impl ConversationService {
         let context = match build_context(
             self.assistant.system_prompt(),
             &history,
+            &tool_definitions,
             prepared.context_window(),
             prepared.max_output_tokens(),
         ) {
@@ -82,7 +119,8 @@ impl ConversationService {
                     estimated_input_tokens: estimate_fixed_input(
                         self.assistant.system_prompt(),
                         current,
-                    ),
+                    )
+                    .saturating_add(super::context::estimate_tools(&tool_definitions)),
                     requested_output_tokens: output_limit(prepared.max_output_tokens()),
                     included_message_count: 2,
                 };
@@ -126,16 +164,382 @@ impl ConversationService {
             .into_iter()
             .map(model_message)
             .collect::<Vec<_>>();
-        let reply = match prepared
-            .respond(messages, context.requested_output_tokens)
+        self.run_invocation(InvocationExecution {
+            user_id,
+            timezone,
+            now,
+            prepared,
+            tool_definitions,
+            messages,
+            requested_output_tokens: context.requested_output_tokens,
+            invocation_id,
+        })
+        .await
+    }
+
+    async fn run_invocation(
+        &self,
+        execution: InvocationExecution,
+    ) -> Result<TurnResult, ConversationError> {
+        let InvocationExecution {
+            user_id,
+            timezone,
+            now,
+            prepared,
+            tool_definitions,
+            mut messages,
+            requested_output_tokens,
+            invocation_id,
+        } = execution;
+        loop {
+            let (round_id, round_number) = self
+                .store
+                .begin_round(user_id, &invocation_id, Utc::now())
+                .await?;
+            let step = match prepared
+                .respond(
+                    messages.clone(),
+                    tool_definitions.clone(),
+                    requested_output_tokens,
+                )
+                .await
+            {
+                Ok(step) => step,
+                Err(error) => {
+                    let failure_kind = error.kind().as_str();
+                    let status = error.status().map(|status| status.as_u16());
+                    self.store
+                        .fail_round(user_id, &round_id, failure_kind, status, Utc::now())
+                        .await?;
+                    self.store
+                        .fail_invocation(user_id, &invocation_id, failure_kind, status, Utc::now())
+                        .await?;
+                    return Err(error.into());
+                }
+            };
+            if step.tool_calls.len() > 4
+                || (!prepared.supports_parallel_tools() && step.tool_calls.len() > 1)
+                || (round_number == 4 && !step.tool_calls.is_empty())
+            {
+                self.fail_for_tool_limit(user_id, &invocation_id, &round_id)
+                    .await?;
+                return Err(ConversationError::ToolLimitExceeded);
+            }
+            let mut call_ids = messages
+                .iter()
+                .flat_map(|message| message.tool_calls.iter().map(|call| call.id.as_str()))
+                .collect::<HashSet<_>>();
+            if step
+                .tool_calls
+                .iter()
+                .any(|call| !call_ids.insert(call.id.as_str()))
+            {
+                self.fail_invocation_round(
+                    user_id,
+                    &invocation_id,
+                    &round_id,
+                    "duplicate_tool_call_id",
+                )
+                .await?;
+                return Err(ConversationError::InvalidToolCall);
+            }
+            let calls = match step
+                .tool_calls
+                .iter()
+                .cloned()
+                .map(|call| self.tools.prepare(call))
+                .collect::<Result<Vec<_>, _>>()
+            {
+                Ok(calls) => calls,
+                Err(error) => {
+                    let failure_kind = error.code();
+                    self.store
+                        .fail_round(user_id, &round_id, failure_kind, None, Utc::now())
+                        .await?;
+                    self.store
+                        .fail_invocation(user_id, &invocation_id, failure_kind, None, Utc::now())
+                        .await?;
+                    return Err(error.into());
+                }
+            };
+            let usage = step.usage.as_ref();
+            let stored_round = match self
+                .store
+                .complete_round(
+                    user_id,
+                    &invocation_id,
+                    &round_id,
+                    &RoundSuccess {
+                        text: step.text.as_deref(),
+                        tool_calls: &calls,
+                        actual_provider_model_id: step.provider_model_id.as_deref(),
+                        provider_request_id: step.provider_request_id.as_deref(),
+                        finish_reason: step.finish_reason.as_str(),
+                        prompt_tokens: usage.map(|usage| usage.prompt_tokens),
+                        completion_tokens: usage.map(|usage| usage.completion_tokens),
+                        total_tokens: usage.map(|usage| usage.total_tokens),
+                        provider_cost: usage.and_then(|usage| usage.cost),
+                    },
+                    Utc::now(),
+                )
+                .await
+            {
+                Ok(round) => round,
+                Err(ConversationError::ToolLimitExceeded) => {
+                    self.fail_for_tool_limit(user_id, &invocation_id, &round_id)
+                        .await?;
+                    return Err(ConversationError::ToolLimitExceeded);
+                }
+                Err(error) => {
+                    self.fail_invocation_round(
+                        user_id,
+                        &invocation_id,
+                        &round_id,
+                        "round_persistence_failed",
+                    )
+                    .await?;
+                    return Err(error);
+                }
+            };
+            if calls.is_empty() {
+                let text = step
+                    .text
+                    .ok_or(ConversationError::InvalidStoredValue("assistant response"))?;
+                self.store
+                    .complete_invocation(
+                        user_id,
+                        &invocation_id,
+                        &stored_round.assistant_message_id,
+                        Utc::now(),
+                    )
+                    .await?;
+                return Ok(TurnResult {
+                    text,
+                    reused: false,
+                });
+            }
+            let requires_approval = calls.iter().any(|call| call.risk.requires_approval());
+            let (automatic_calls, automatic_runs): (Vec<_>, Vec<_>) = calls
+                .iter()
+                .cloned()
+                .zip(stored_round.tool_runs.iter().cloned())
+                .filter(|(call, _)| !call.risk.requires_approval())
+                .unzip();
+            let outcomes = self
+                .execute_tools(user_id, timezone, now, automatic_calls, automatic_runs)
+                .await;
+            if !outcomes.is_empty() {
+                self.store
+                    .complete_tool_runs(user_id, &invocation_id, &outcomes, Utc::now())
+                    .await?;
+            }
+            if requires_approval {
+                return Err(ConversationError::ApprovalRequired);
+            }
+
+            messages.push(ModelMessage::assistant(step.text, step.tool_calls));
+            messages.extend(outcomes.iter().map(|outcome| {
+                ModelMessage::tool(
+                    outcome.provider_tool_call_id.clone(),
+                    outcome.result_json.clone(),
+                )
+            }));
+        }
+    }
+
+    async fn execute_tools(
+        &self,
+        user_id: UserId,
+        timezone: Tz,
+        now: DateTime<Utc>,
+        calls: Vec<PreparedToolCall>,
+        stored_runs: Vec<StoredToolRun>,
+    ) -> Vec<ToolRunOutcome> {
+        let mut tasks = Vec::with_capacity(calls.len());
+        for (call, stored) in calls.into_iter().zip(stored_runs) {
+            let registry = self.tools.clone();
+            let fallback = stored.clone();
+            let task = tokio::spawn(async move {
+                let result = registry
+                    .execute(
+                        &call,
+                        ToolContext {
+                            user_id,
+                            timezone,
+                            now,
+                            idempotency_key: stored.idempotency_key.clone(),
+                        },
+                    )
+                    .await;
+                let (result_json, failure_kind) = match result {
+                    Ok(value) => (
+                        serde_json::to_string(&value).expect("validated tool result should encode"),
+                        None,
+                    ),
+                    Err(error) => (
+                        serde_json::json!({"error": {"code": error.code()}}).to_string(),
+                        Some(error.code()),
+                    ),
+                };
+                ToolRunOutcome {
+                    tool_run_id: stored.id,
+                    provider_tool_call_id: stored.provider_tool_call_id,
+                    result_json,
+                    failure_kind,
+                }
+            });
+            tasks.push((fallback, task));
+        }
+
+        let mut outcomes = Vec::with_capacity(tasks.len());
+        for (stored, task) in tasks {
+            outcomes.push(task.await.unwrap_or_else(|_| ToolRunOutcome {
+                tool_run_id: stored.id,
+                provider_tool_call_id: stored.provider_tool_call_id,
+                result_json: serde_json::json!({"error": {"code": "execution_failed"}}).to_string(),
+                failure_kind: Some("execution_failed"),
+            }));
+        }
+        outcomes
+    }
+
+    async fn fail_for_tool_limit(
+        &self,
+        user_id: UserId,
+        invocation_id: &str,
+        round_id: &str,
+    ) -> Result<(), ConversationError> {
+        self.store
+            .fail_round(user_id, round_id, "tool_limit", None, Utc::now())
+            .await?;
+        self.store
+            .fail_invocation(user_id, invocation_id, "tool_limit", None, Utc::now())
+            .await
+    }
+
+    async fn fail_invocation_round(
+        &self,
+        user_id: UserId,
+        invocation_id: &str,
+        round_id: &str,
+        failure_kind: &str,
+    ) -> Result<(), ConversationError> {
+        self.store
+            .fail_round(user_id, round_id, failure_kind, None, Utc::now())
+            .await?;
+        self.store
+            .fail_invocation(user_id, invocation_id, failure_kind, None, Utc::now())
+            .await
+    }
+
+    pub(crate) async fn pending_approvals(
+        &self,
+        user_id: UserId,
+        thread_id: i64,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<ApprovalSummary>, ConversationError> {
+        let _guard = self.scope_guard(user_id, thread_id).await;
+        self.store.pending_approvals(user_id, now).await
+    }
+
+    pub(crate) async fn decide_approval(
+        &self,
+        request: ApprovalRequest<'_>,
+    ) -> Result<ApprovalResult, ConversationError> {
+        let ApprovalRequest {
+            user_id,
+            thread_id,
+            approval_id,
+            decision,
+            channel,
+            timezone,
+            now,
+        } = request;
+        let _guard = self.scope_guard(user_id, thread_id).await;
+        let claim = self
+            .store
+            .claim_approval(user_id, approval_id, decision, channel, now)
+            .await?;
+        if claim.approved {
+            let call = crate::model::types::ToolCall {
+                id: claim.provider_tool_call_id.clone(),
+                name: claim.tool_name.clone(),
+                arguments: claim.arguments,
+            };
+            let (result_json, failure_kind) = match self.tools.prepare(call) {
+                Ok(prepared)
+                    if prepared.version == claim.tool_version
+                        && prepared.risk.as_str() == claim.risk
+                        && prepared.arguments_hash == claim.arguments_sha256 =>
+                {
+                    match self
+                        .tools
+                        .execute(
+                            &prepared,
+                            ToolContext {
+                                user_id,
+                                timezone,
+                                now,
+                                idempotency_key: claim.idempotency_key.clone(),
+                            },
+                        )
+                        .await
+                    {
+                        Ok(result) => (
+                            serde_json::to_string(&result)
+                                .expect("validated tool result should encode"),
+                            None,
+                        ),
+                        Err(error) => (
+                            serde_json::json!({"error": {"code": error.code()}}).to_string(),
+                            Some(error.code()),
+                        ),
+                    }
+                }
+                Ok(_) => (
+                    serde_json::json!({"error": {"code": "tool_definition_changed"}}).to_string(),
+                    Some("tool_definition_changed"),
+                ),
+                Err(error) => (
+                    serde_json::json!({"error": {"code": error.code()}}).to_string(),
+                    Some(error.code()),
+                ),
+            };
+            self.store
+                .complete_approved_tool(
+                    user_id,
+                    &ToolRunOutcome {
+                        tool_run_id: claim.tool_run_id,
+                        provider_tool_call_id: claim.provider_tool_call_id,
+                        result_json,
+                        failure_kind,
+                    },
+                    Utc::now(),
+                )
+                .await?;
+        }
+
+        let Some(resume) = self
+            .store
+            .resume_ready_invocation(user_id, &claim.invocation_id, Utc::now())
+            .await?
+        else {
+            return Ok(ApprovalResult {
+                approved: claim.approved,
+                response: None,
+            });
+        };
+        let prepared = match self
+            .assistant
+            .prepare_alias(user_id, &resume.selected_model_alias)
             .await
         {
-            Ok(reply) => reply,
+            Ok(prepared) => prepared,
             Err(error) => {
                 self.store
                     .fail_invocation(
                         user_id,
-                        &invocation_id,
+                        &resume.id,
                         error.kind().as_str(),
                         error.status().map(|status| status.as_u16()),
                         Utc::now(),
@@ -144,28 +548,50 @@ impl ConversationService {
                 return Err(error.into());
             }
         };
-        let usage = reply.usage.as_ref();
-        self.store
-            .complete_invocation(
-                user_id,
-                &invocation_id,
-                &InvocationSuccess {
-                    text: &reply.text,
-                    actual_provider_model_id: reply.provider_model_id.as_deref(),
-                    provider_request_id: reply.provider_request_id.as_deref(),
-                    finish_reason: reply.finish_reason.as_str(),
-                    prompt_tokens: usage.map(|usage| usage.prompt_tokens),
-                    completion_tokens: usage.map(|usage| usage.completion_tokens),
-                    total_tokens: usage.map(|usage| usage.total_tokens),
-                    provider_cost: usage.and_then(|usage| usage.cost),
-                },
-                Utc::now(),
-            )
+        let tool_definitions = if prepared.supports_tools() {
+            self.tools.definitions()
+        } else {
+            Vec::new()
+        };
+        let history = self
+            .store
+            .invocation_context_messages(user_id, &resume.id)
             .await?;
-
-        Ok(TurnResult {
-            text: reply.text,
-            reused: false,
+        let context = match build_context(
+            self.assistant.system_prompt(),
+            &history,
+            &tool_definitions,
+            prepared.context_window(),
+            prepared.max_output_tokens(),
+        ) {
+            Ok(context) => context,
+            Err(error) => {
+                self.store
+                    .fail_invocation(user_id, &resume.id, "context_error", None, Utc::now())
+                    .await?;
+                return Err(error);
+            }
+        };
+        let messages = context
+            .messages
+            .into_iter()
+            .map(model_message)
+            .collect::<Vec<_>>();
+        let response = self
+            .run_invocation(InvocationExecution {
+                user_id,
+                timezone,
+                now,
+                prepared,
+                tool_definitions,
+                messages,
+                requested_output_tokens: resume.requested_output_tokens,
+                invocation_id: resume.id,
+            })
+            .await?;
+        Ok(ApprovalResult {
+            approved: claim.approved,
+            response: Some(response),
         })
     }
 
@@ -212,7 +638,7 @@ impl ConversationService {
     ) -> Result<(), ConversationError> {
         let _guard = self.scope_guard(user_id, thread_id).await;
         self.store
-            .delete_conversation(user_id, thread_id, conversation_id)
+            .delete_conversation(user_id, thread_id, conversation_id, Utc::now())
             .await
     }
 
@@ -239,11 +665,19 @@ impl ConversationService {
 }
 
 fn model_message(message: ContextMessage) -> ModelMessage {
-    let role = match message.role {
-        ConversationRole::User => MessageRole::User,
-        ConversationRole::Assistant => MessageRole::Assistant,
-    };
-    ModelMessage::text(role, message.content)
+    match message.role {
+        ConversationRole::User => ModelMessage::text(
+            MessageRole::User,
+            message.content.expect("stored user message has content"),
+        ),
+        ConversationRole::Assistant => ModelMessage::assistant(message.content, message.tool_calls),
+        ConversationRole::Tool => ModelMessage::tool(
+            message
+                .tool_call_id
+                .expect("stored tool message has a call identifier"),
+            message.content.expect("stored tool message has content"),
+        ),
+    }
 }
 
 pub(crate) fn model_failure_message(error: &ConversationError) -> Option<&'static str> {
@@ -258,9 +692,9 @@ pub(crate) fn model_failure_message(error: &ConversationError) -> Option<&'stati
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{sync::Arc, time::Duration};
 
-    use chrono::{TimeZone, Utc};
+    use chrono::{TimeDelta, TimeZone, Utc};
     use reqwest::Url;
     use serde_json::json;
     use sqlx::sqlite::SqliteConnectOptions;
@@ -273,13 +707,14 @@ mod tests {
     use crate::{
         assistant::Assistant,
         config::InitialModelSettings,
-        conversation::{ConversationError, store::ConversationStore},
+        conversation::{ConversationError, ConversationRole, store::ConversationStore},
         identity::IdentityStore,
         model::{ProviderKind, catalog::ModelCatalogStore, gateway::ModelGateway},
         storage::connect_with_options,
+        tools::{Tool, ToolContext, ToolError, ToolFuture, ToolRegistry, ToolRisk},
     };
 
-    use super::ConversationService;
+    use super::{ApprovalChannel, ApprovalDecision, ApprovalRequest, ConversationService};
 
     #[tokio::test]
     async fn persists_and_reuses_multi_turn_context() {
@@ -332,7 +767,14 @@ mod tests {
         let first_service = service.clone();
         let first = tokio::spawn(async move {
             first_service
-                .respond(user_id, 1, 10, "My name is Ada", timestamp())
+                .respond(
+                    user_id,
+                    1,
+                    10,
+                    "My name is Ada",
+                    chrono_tz::UTC,
+                    timestamp(),
+                )
                 .await
         });
         for _ in 0..50 {
@@ -344,13 +786,27 @@ mod tests {
         let second_service = service.clone();
         let second = tokio::spawn(async move {
             second_service
-                .respond(user_id, 1, 11, "What is my name?", timestamp())
+                .respond(
+                    user_id,
+                    1,
+                    11,
+                    "What is my name?",
+                    chrono_tz::UTC,
+                    timestamp(),
+                )
                 .await
         });
         let first = first.await.unwrap().unwrap();
         let second = second.await.unwrap().unwrap();
         let duplicate = service
-            .respond(user_id, 1, 10, "My name is Ada", timestamp())
+            .respond(
+                user_id,
+                1,
+                10,
+                "My name is Ada",
+                chrono_tz::UTC,
+                timestamp(),
+            )
             .await
             .unwrap();
         let export = service
@@ -382,11 +838,11 @@ mod tests {
         let (service, user_id) = service(&server).await;
 
         let error = service
-            .respond(user_id, 1, 10, "Hello", timestamp())
+            .respond(user_id, 1, 10, "Hello", chrono_tz::UTC, timestamp())
             .await
             .expect_err("provider request should fail");
         let duplicate = service
-            .respond(user_id, 1, 10, "Hello", timestamp())
+            .respond(user_id, 1, 10, "Hello", chrono_tz::UTC, timestamp())
             .await
             .expect_err("failed Telegram update should not be reinvoked");
         let export = service
@@ -402,7 +858,574 @@ mod tests {
         assert_eq!(export.conversations[0].invocations[0].status, "failed");
     }
 
+    #[tokio::test]
+    async fn executes_native_tool_and_feeds_persisted_result_back_to_model() {
+        let server = MockServer::start().await;
+        let tool = json!({
+            "type": "function",
+            "function": {
+                "name": "current_time",
+                "description": "Get the current date and time in the user's configured timezone.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }
+            }
+        });
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_json(json!({
+                "model": "local-model",
+                "messages": [
+                    {"role": "system", "content": "You are a helpful personal assistant. Respond clearly and concisely."},
+                    {"role": "user", "content": "What time is it?"}
+                ],
+                "tools": [tool.clone()],
+                "max_tokens": 2048
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "request-1",
+                "model": "actual-model",
+                "choices": [{
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "content": null,
+                        "tool_calls": [{
+                            "id": "call-1",
+                            "type": "function",
+                            "function": {"name": "current_time", "arguments": "{}"}
+                        }]
+                    }
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_json(json!({
+                "model": "local-model",
+                "messages": [
+                    {"role": "system", "content": "You are a helpful personal assistant. Respond clearly and concisely."},
+                    {"role": "user", "content": "What time is it?"},
+                    {
+                        "role": "assistant",
+                        "tool_calls": [{
+                            "id": "call-1",
+                            "type": "function",
+                            "function": {"name": "current_time", "arguments": "{}"}
+                        }]
+                    },
+                    {
+                        "role": "tool",
+                        "content": "{\"local_time\":\"2026-08-05T08:00:00-04:00\",\"timezone\":\"America/New_York\"}",
+                        "tool_call_id": "call-1"
+                    }
+                ],
+                "tools": [tool],
+                "max_tokens": 2048
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "request-2",
+                "model": "actual-model",
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {"content": "It is 8:00 AM."}
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let capabilities = crate::model::ModelCapabilities {
+            tools: true,
+            ..Default::default()
+        };
+        let (service, user_id) = service_with_capabilities(&server, capabilities).await;
+
+        let response = service
+            .respond(
+                user_id,
+                1,
+                10,
+                "What time is it?",
+                chrono_tz::America::New_York,
+                timestamp(),
+            )
+            .await
+            .unwrap();
+        let export = service
+            .export_conversations(user_id, 1, None)
+            .await
+            .unwrap();
+
+        assert_eq!(response.text, "It is 8:00 AM.");
+        assert_eq!(export.conversations[0].messages.len(), 4);
+        assert_eq!(export.conversations[0].messages[1].content, None);
+        assert_eq!(
+            export.conversations[0].messages[2].role,
+            ConversationRole::Tool
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn approval_executes_immutable_write_and_resumes_same_invocation() {
+        let server = MockServer::start().await;
+        let tool = json!({
+            "type": "function",
+            "function": {
+                "name": "test_write",
+                "description": "Write a test value.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }
+            }
+        });
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_json(json!({
+                "model": "local-model",
+                "messages": [
+                    {"role": "system", "content": "You are a helpful personal assistant. Respond clearly and concisely."},
+                    {"role": "user", "content": "Write it"}
+                ],
+                "tools": [tool.clone()],
+                "max_tokens": 2048
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{
+                    "finish_reason": "tool_calls",
+                    "message": {"tool_calls": [{
+                        "id": "write-1",
+                        "type": "function",
+                        "function": {"name": "test_write", "arguments": "{}"}
+                    }]}
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_json(json!({
+                "model": "local-model",
+                "messages": [
+                    {"role": "system", "content": "You are a helpful personal assistant. Respond clearly and concisely."},
+                    {"role": "user", "content": "Write it"},
+                    {"role": "assistant", "tool_calls": [{
+                        "id": "write-1",
+                        "type": "function",
+                        "function": {"name": "test_write", "arguments": "{}"}
+                    }]},
+                    {"role": "tool", "content": "{\"saved\":true}", "tool_call_id": "write-1"}
+                ],
+                "tools": [tool],
+                "max_tokens": 2048
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{"finish_reason": "stop", "message": {"content": "Saved."}}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let registry = ToolRegistry::new(vec![Arc::new(TestWriteTool)]).unwrap();
+        let capabilities = crate::model::ModelCapabilities {
+            tools: true,
+            ..Default::default()
+        };
+        let (service, user_id) = service_with_registry(&server, capabilities, registry).await;
+
+        let error = service
+            .respond(user_id, 1, 10, "Write it", chrono_tz::UTC, timestamp())
+            .await
+            .expect_err("write should wait for approval");
+        assert!(matches!(error, ConversationError::ApprovalRequired));
+        let pending = service
+            .pending_approvals(user_id, 1, timestamp())
+            .await
+            .unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].summary, "Write the test value");
+
+        let result = service
+            .decide_approval(ApprovalRequest {
+                user_id,
+                thread_id: 1,
+                approval_id: &pending[0].id,
+                decision: ApprovalDecision::Approve,
+                channel: ApprovalChannel::TelegramCommand,
+                timezone: chrono_tz::UTC,
+                now: timestamp(),
+            })
+            .await
+            .unwrap();
+
+        assert!(result.approved);
+        assert_eq!(result.response.unwrap().text, "Saved.");
+        assert!(
+            service
+                .pending_approvals(user_id, 1, timestamp())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(matches!(
+            service
+                .decide_approval(ApprovalRequest {
+                    user_id,
+                    thread_id: 1,
+                    approval_id: &pending[0].id,
+                    decision: ApprovalDecision::Approve,
+                    channel: ApprovalChannel::TelegramCommand,
+                    timezone: chrono_tz::UTC,
+                    now: timestamp(),
+                })
+                .await,
+            Err(ConversationError::ApprovalUnavailable)
+        ));
+    }
+
+    #[tokio::test]
+    async fn expired_approval_unblocks_conversation_changes() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{
+                    "finish_reason": "tool_calls",
+                    "message": {"tool_calls": [{
+                        "id": "write-1",
+                        "type": "function",
+                        "function": {"name": "test_write", "arguments": "{}"}
+                    }]}
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let registry = ToolRegistry::new(vec![Arc::new(TestWriteTool)]).unwrap();
+        let capabilities = crate::model::ModelCapabilities {
+            tools: true,
+            ..Default::default()
+        };
+        let (service, user_id) = service_with_registry(&server, capabilities, registry).await;
+        service
+            .respond(user_id, 1, 10, "Write it", chrono_tz::UTC, timestamp())
+            .await
+            .expect_err("write should wait for approval");
+
+        assert!(matches!(
+            service.new_conversation(user_id, 1, timestamp()).await,
+            Err(ConversationError::ApprovalRequired)
+        ));
+        let expires_at = service
+            .pending_approvals(user_id, 1, timestamp())
+            .await
+            .unwrap()[0]
+            .expires_at_unix;
+        let after_expiry =
+            chrono::DateTime::from_timestamp(expires_at, 0).unwrap() + TimeDelta::seconds(1);
+        assert!(
+            service
+                .pending_approvals(user_id, 1, after_expiry)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        service
+            .new_conversation(user_id, 1, after_expiry)
+            .await
+            .expect("expired approval should no longer block lifecycle changes");
+    }
+
+    #[tokio::test]
+    async fn restart_terminates_claimed_write_with_unknown_outcome() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{
+                    "finish_reason": "tool_calls",
+                    "message": {"tool_calls": [{
+                        "id": "write-1",
+                        "type": "function",
+                        "function": {"name": "test_write", "arguments": "{}"}
+                    }]}
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let registry = ToolRegistry::new(vec![Arc::new(TestWriteTool)]).unwrap();
+        let capabilities = crate::model::ModelCapabilities {
+            tools: true,
+            ..Default::default()
+        };
+        let (service, user_id) = service_with_registry(&server, capabilities, registry).await;
+        service
+            .respond(user_id, 1, 10, "Write it", chrono_tz::UTC, timestamp())
+            .await
+            .expect_err("write should wait for approval");
+        let approval = service
+            .pending_approvals(user_id, 1, timestamp())
+            .await
+            .unwrap()
+            .remove(0);
+        service
+            .store
+            .claim_approval(
+                user_id,
+                &approval.id,
+                ApprovalDecision::Approve,
+                ApprovalChannel::TelegramCommand,
+                timestamp(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            service
+                .store
+                .recover_interrupted(timestamp())
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(
+            service
+                .pending_approvals(user_id, 1, timestamp())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        service
+            .new_conversation(user_id, 1, timestamp())
+            .await
+            .expect("recovery should unblock the user");
+    }
+
+    #[tokio::test]
+    async fn mixed_read_write_batch_executes_read_and_resumes_after_approval() {
+        let server = MockServer::start().await;
+        let read_tool = test_tool_definition("test_read", "Read a test value.");
+        let write_tool = test_tool_definition("test_write", "Write a test value.");
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_json(json!({
+                "model": "local-model",
+                "messages": [
+                    {"role": "system", "content": "You are a helpful personal assistant. Respond clearly and concisely."},
+                    {"role": "user", "content": "Read and write"}
+                ],
+                "tools": [read_tool.clone(), write_tool.clone()],
+                "max_tokens": 2048
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{
+                    "finish_reason": "tool_calls",
+                    "message": {"tool_calls": [
+                        {"id": "read-1", "type": "function", "function": {"name": "test_read", "arguments": "{}"}},
+                        {"id": "write-1", "type": "function", "function": {"name": "test_write", "arguments": "{}"}}
+                    ]}
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_json(json!({
+                "model": "local-model",
+                "messages": [
+                    {"role": "system", "content": "You are a helpful personal assistant. Respond clearly and concisely."},
+                    {"role": "user", "content": "Read and write"},
+                    {"role": "assistant", "tool_calls": [
+                        {"id": "read-1", "type": "function", "function": {"name": "test_read", "arguments": "{}"}},
+                        {"id": "write-1", "type": "function", "function": {"name": "test_write", "arguments": "{}"}}
+                    ]},
+                    {"role": "tool", "content": "{\"read\":true}", "tool_call_id": "read-1"},
+                    {"role": "tool", "content": "{\"saved\":true}", "tool_call_id": "write-1"}
+                ],
+                "tools": [read_tool, write_tool],
+                "max_tokens": 2048
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{"finish_reason": "stop", "message": {"content": "Finished."}}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let registry =
+            ToolRegistry::new(vec![Arc::new(TestWriteTool), Arc::new(TestReadTool)]).unwrap();
+        let capabilities = crate::model::ModelCapabilities {
+            tools: true,
+            parallel_tools: true,
+            ..Default::default()
+        };
+        let (service, user_id) = service_with_registry(&server, capabilities, registry).await;
+        service
+            .respond(
+                user_id,
+                1,
+                10,
+                "Read and write",
+                chrono_tz::UTC,
+                timestamp(),
+            )
+            .await
+            .expect_err("write should wait for approval");
+        let approval = service
+            .pending_approvals(user_id, 1, timestamp())
+            .await
+            .unwrap()
+            .remove(0);
+
+        let result = service
+            .decide_approval(ApprovalRequest {
+                user_id,
+                thread_id: 1,
+                approval_id: &approval.id,
+                decision: ApprovalDecision::Approve,
+                channel: ApprovalChannel::TelegramCommand,
+                timezone: chrono_tz::UTC,
+                now: timestamp(),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(result.response.unwrap().text, "Finished.");
+    }
+
+    struct TestWriteTool;
+
+    struct TestReadTool;
+
+    fn test_tool_definition(name: &str, description: &str) -> serde_json::Value {
+        json!({
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": description,
+                "parameters": {
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }
+            }
+        })
+    }
+
+    impl Tool for TestReadTool {
+        fn name(&self) -> &'static str {
+            "test_read"
+        }
+
+        fn version(&self) -> u32 {
+            1
+        }
+
+        fn risk(&self) -> ToolRisk {
+            ToolRisk::ReadOnly
+        }
+
+        fn definition(&self) -> crate::model::types::ToolDefinition {
+            crate::model::types::ToolDefinition {
+                name: self.name().to_owned(),
+                description: "Read a test value.".to_owned(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }),
+            }
+        }
+
+        fn validate(&self, arguments: &serde_json::Value) -> Result<(), ToolError> {
+            if arguments.as_object().is_some_and(serde_json::Map::is_empty) {
+                Ok(())
+            } else {
+                Err(ToolError::InvalidArguments)
+            }
+        }
+
+        fn approval_summary(&self, _arguments: &serde_json::Value) -> Result<String, ToolError> {
+            Err(ToolError::InvalidCall)
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _context: ToolContext,
+            _arguments: &'a serde_json::Value,
+        ) -> ToolFuture<'a> {
+            Box::pin(async { Ok(json!({"read": true})) })
+        }
+    }
+
+    impl Tool for TestWriteTool {
+        fn name(&self) -> &'static str {
+            "test_write"
+        }
+
+        fn version(&self) -> u32 {
+            1
+        }
+
+        fn risk(&self) -> ToolRisk {
+            ToolRisk::InternalWrite
+        }
+
+        fn definition(&self) -> crate::model::types::ToolDefinition {
+            crate::model::types::ToolDefinition {
+                name: self.name().to_owned(),
+                description: "Write a test value.".to_owned(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }),
+            }
+        }
+
+        fn validate(&self, arguments: &serde_json::Value) -> Result<(), ToolError> {
+            if arguments.as_object().is_some_and(serde_json::Map::is_empty) {
+                Ok(())
+            } else {
+                Err(ToolError::InvalidArguments)
+            }
+        }
+
+        fn approval_summary(&self, _arguments: &serde_json::Value) -> Result<String, ToolError> {
+            Ok("Write the test value".to_owned())
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _context: ToolContext,
+            _arguments: &'a serde_json::Value,
+        ) -> ToolFuture<'a> {
+            Box::pin(async { Ok(json!({"saved": true})) })
+        }
+    }
+
     async fn service(server: &MockServer) -> (ConversationService, crate::identity::UserId) {
+        service_with_capabilities(server, crate::model::ModelCapabilities::default()).await
+    }
+
+    async fn service_with_capabilities(
+        server: &MockServer,
+        capabilities: crate::model::ModelCapabilities,
+    ) -> (ConversationService, crate::identity::UserId) {
+        service_with_registry(server, capabilities, ToolRegistry::standard().unwrap()).await
+    }
+
+    async fn service_with_registry(
+        server: &MockServer,
+        capabilities: crate::model::ModelCapabilities,
+        registry: ToolRegistry,
+    ) -> (ConversationService, crate::identity::UserId) {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.keep().join("assistant.db");
         let options = SqliteConnectOptions::new()
@@ -424,6 +1447,7 @@ mod tests {
                     model: "local-model".to_owned(),
                     context_window: 8_192,
                     max_output_tokens: 2_048,
+                    capabilities,
                 }),
                 timestamp(),
             )
@@ -431,7 +1455,7 @@ mod tests {
             .unwrap();
         let assistant = Assistant::new(ModelGateway::new(catalog));
         (
-            ConversationService::new(ConversationStore::new(pool), assistant),
+            ConversationService::new(ConversationStore::new(pool), assistant, registry),
             user.id,
         )
     }

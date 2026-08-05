@@ -1,0 +1,50 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            SELECT conversation_id, selected_model_alias, requested_output_tokens\n            FROM model_invocations\n            WHERE id = ? AND user_id = ? AND status = 'awaiting_approval'\n            ",
+  "describe": {
+    "columns": [
+      {
+        "name": "conversation_id",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "model_invocations",
+            "name": "conversation_id"
+          }
+        }
+      },
+      {
+        "name": "selected_model_alias",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "model_invocations",
+            "name": "selected_model_alias"
+          }
+        }
+      },
+      {
+        "name": "requested_output_tokens",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "model_invocations",
+            "name": "requested_output_tokens"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "e257f822a4761a4cd6e27fcd93f62c89c47470c5b5ad3e9943418c9a0b7fa706"
+}

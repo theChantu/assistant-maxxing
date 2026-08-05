@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            SELECT EXISTS(\n                SELECT 1 FROM model_invocation_rounds\n                WHERE id = ? AND model_invocation_id = ? AND user_id = ? AND status = 'running'\n            ) AS \"owns_round!\"\n            ",
+  "describe": {
+    "columns": [
+      {
+        "name": "owns_round!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "aa64fe60b5ec719423ad08f9ce8156fb0ee8e0411e78f0c99b03ca0be50fc95b"
+}

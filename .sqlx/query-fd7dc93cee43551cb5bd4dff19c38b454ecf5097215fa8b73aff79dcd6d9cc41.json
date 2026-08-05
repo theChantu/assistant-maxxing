@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "\n                INSERT INTO message_tool_calls (\n                    id, user_id, conversation_id, model_invocation_id,\n                    assistant_message_id, ordinal, provider_tool_call_id,\n                    tool_name, arguments_json, created_at_unix\n                )\n                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)\n                ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 10
+    },
+    "nullable": []
+  },
+  "hash": "fd7dc93cee43551cb5bd4dff19c38b454ecf5097215fa8b73aff79dcd6d9cc41"
+}

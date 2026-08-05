@@ -13,6 +13,7 @@ use crate::{
     reminder::{store::ReminderStore, worker::ReminderWorker},
     storage::{self, StorageError},
     telegram::{TelegramBot, TelegramError},
+    tools::{ToolError, ToolRegistry},
 };
 
 pub struct App {
@@ -41,7 +42,8 @@ impl App {
             .await?;
         let reminder_store = ReminderStore::new(pool);
         let assistant = Assistant::new(ModelGateway::new(model_catalog.clone()));
-        let conversations = ConversationService::new(conversation_store, assistant);
+        let conversations =
+            ConversationService::new(conversation_store, assistant, ToolRegistry::standard()?);
         let telegram_bot = TelegramBot::new(
             config.telegram.bot_token,
             conversations,
@@ -90,6 +92,9 @@ enum AppErrorKind {
     Conversation(#[from] ConversationError),
 
     #[error(transparent)]
+    Tool(#[from] ToolError),
+
+    #[error(transparent)]
     Telegram(#[from] TelegramError),
 
     #[error("reminder worker task failed")]
@@ -117,6 +122,12 @@ impl From<CatalogError> for AppError {
 impl From<ConversationError> for AppError {
     fn from(error: ConversationError) -> Self {
         Self(AppErrorKind::Conversation(error))
+    }
+}
+
+impl From<ToolError> for AppError {
+    fn from(error: ToolError) -> Self {
+        Self(AppErrorKind::Tool(error))
     }
 }
 

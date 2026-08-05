@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "\n        UPDATE tool_runs\n        SET status = 'expired', result_json = '{\"error\":{\"code\":\"approval_expired\"}}',\n            completed_at_unix = ?\n        WHERE user_id = ? AND status = 'awaiting_approval'\n            AND EXISTS (\n                SELECT 1 FROM approvals\n                JOIN approval_decisions ON approval_decisions.approval_id = approvals.id\n                WHERE approvals.tool_run_id = tool_runs.id\n                    AND approval_decisions.decision = 'expired'\n            )\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "419dc8d24e095f2309ff5a103add9a86c9b89297db85f9284e8659355bd342d6"
+}

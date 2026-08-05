@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE model_invocations SET status = 'running' WHERE id = ? AND user_id = ? AND status = 'awaiting_approval'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "3d4ea350e28bb231eadb2b44b2e2b326269d5833aeebd032de468f64ca825e98"
+}

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            UPDATE model_invocations\n            SET total_tool_calls = ?, status = ?\n            WHERE id = ? AND user_id = ? AND status = 'running'\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "b902946ca4cec60d139fe59036826f50b56ef0752a09d843541caef5002aa7b4"
+}

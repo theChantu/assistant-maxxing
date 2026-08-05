@@ -1,0 +1,350 @@
+use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc, time::Duration};
+
+use chrono::{DateTime, Utc};
+use chrono_tz::Tz;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
+use crate::{
+    identity::UserId,
+    model::types::{ToolCall, ToolDefinition},
+};
+
+const MAX_ARGUMENT_BYTES: usize = 16 * 1024;
+const MAX_RESULT_BYTES: usize = 32 * 1024;
+const MAX_APPROVAL_SUMMARY_BYTES: usize = 2_048;
+const TOOL_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub(crate) type ToolFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Value, ToolError>> + Send + 'a>>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(
+    dead_code,
+    reason = "write risk classes are used by tools added after the initial read-only tool"
+)]
+pub(crate) enum ToolRisk {
+    ReadOnly,
+    InternalWrite,
+    ExternalWrite,
+    Destructive,
+    Financial,
+}
+
+impl ToolRisk {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::InternalWrite => "internal_write",
+            Self::ExternalWrite => "external_write",
+            Self::Destructive => "destructive",
+            Self::Financial => "financial",
+        }
+    }
+
+    pub(crate) const fn requires_approval(self) -> bool {
+        !matches!(self, Self::ReadOnly)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ToolContext {
+    #[allow(dead_code, reason = "user-scoped tools use this ownership boundary")]
+    pub(crate) user_id: UserId,
+    pub(crate) timezone: Tz,
+    pub(crate) now: DateTime<Utc>,
+    #[allow(
+        dead_code,
+        reason = "write tools use this key to make external side effects idempotent"
+    )]
+    pub(crate) idempotency_key: String,
+}
+
+pub(crate) trait Tool: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn version(&self) -> u32;
+    fn risk(&self) -> ToolRisk;
+    fn definition(&self) -> ToolDefinition;
+    fn validate(&self, arguments: &Value) -> Result<(), ToolError>;
+    fn approval_summary(&self, arguments: &Value) -> Result<String, ToolError>;
+    fn execute<'a>(&'a self, context: ToolContext, arguments: &'a Value) -> ToolFuture<'a>;
+}
+
+#[derive(Clone)]
+pub(crate) struct ToolRegistry {
+    tools: Arc<HashMap<String, Arc<dyn Tool>>>,
+}
+
+impl ToolRegistry {
+    pub(crate) fn standard() -> Result<Self, ToolError> {
+        Self::new(vec![Arc::new(CurrentTimeTool)])
+    }
+
+    pub(crate) fn new(tools: Vec<Arc<dyn Tool>>) -> Result<Self, ToolError> {
+        let mut registered = HashMap::new();
+        for tool in tools {
+            validate_tool_name(tool.name())?;
+            if tool.version() == 0 || registered.insert(tool.name().to_owned(), tool).is_some() {
+                return Err(ToolError::InvalidRegistry);
+            }
+        }
+        Ok(Self {
+            tools: Arc::new(registered),
+        })
+    }
+
+    pub(crate) fn definitions(&self) -> Vec<ToolDefinition> {
+        let mut definitions = self
+            .tools
+            .values()
+            .map(|tool| tool.definition())
+            .collect::<Vec<_>>();
+        definitions.sort_by(|left, right| left.name.cmp(&right.name));
+        definitions
+    }
+
+    pub(crate) fn prepare(&self, call: ToolCall) -> Result<PreparedToolCall, ToolError> {
+        if call.id.is_empty() || call.id.len() > 256 {
+            return Err(ToolError::InvalidCall);
+        }
+        let tool = Arc::clone(self.tools.get(&call.name).ok_or(ToolError::UnknownTool)?);
+        let canonical_arguments =
+            serde_json::to_string(&call.arguments).map_err(|_| ToolError::InvalidArguments)?;
+        if canonical_arguments.len() > MAX_ARGUMENT_BYTES {
+            return Err(ToolError::ArgumentsTooLarge);
+        }
+        tool.validate(&call.arguments)?;
+        let approval_summary = if tool.risk().requires_approval() {
+            let summary = tool.approval_summary(&call.arguments)?;
+            if summary.trim().is_empty() || summary.len() > MAX_APPROVAL_SUMMARY_BYTES {
+                return Err(ToolError::InvalidApprovalSummary);
+            }
+            Some(summary)
+        } else {
+            None
+        };
+
+        Ok(PreparedToolCall {
+            provider_call_id: call.id,
+            name: call.name,
+            version: tool.version(),
+            risk: tool.risk(),
+            arguments: call.arguments,
+            arguments_hash: sha256_hex(canonical_arguments.as_bytes()),
+            canonical_arguments,
+            approval_summary,
+            tool,
+        })
+    }
+
+    pub(crate) async fn execute(
+        &self,
+        call: &PreparedToolCall,
+        context: ToolContext,
+    ) -> Result<Value, ToolError> {
+        let result =
+            tokio::time::timeout(TOOL_TIMEOUT, call.tool.execute(context, &call.arguments))
+                .await
+                .map_err(|_| ToolError::Timeout)??;
+        let encoded = serde_json::to_vec(&result).map_err(|_| ToolError::InvalidResult)?;
+        if encoded.len() > MAX_RESULT_BYTES {
+            return Err(ToolError::ResultTooLarge);
+        }
+        Ok(result)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct PreparedToolCall {
+    pub(crate) provider_call_id: String,
+    pub(crate) name: String,
+    pub(crate) version: u32,
+    pub(crate) risk: ToolRisk,
+    pub(crate) arguments: Value,
+    pub(crate) canonical_arguments: String,
+    pub(crate) arguments_hash: String,
+    pub(crate) approval_summary: Option<String>,
+    tool: Arc<dyn Tool>,
+}
+
+impl std::fmt::Debug for PreparedToolCall {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PreparedToolCall")
+            .field("provider_call_id", &self.provider_call_id)
+            .field("name", &self.name)
+            .field("version", &self.version)
+            .field("risk", &self.risk)
+            .field("arguments", &"[REDACTED]")
+            .field("arguments_hash", &self.arguments_hash)
+            .finish()
+    }
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub(crate) enum ToolError {
+    #[error("tool registry is invalid")]
+    InvalidRegistry,
+    #[error("tool call is invalid")]
+    InvalidCall,
+    #[error("tool is not registered")]
+    UnknownTool,
+    #[error("tool arguments are invalid")]
+    InvalidArguments,
+    #[error("tool arguments exceed the size limit")]
+    ArgumentsTooLarge,
+    #[error("tool approval summary is invalid")]
+    InvalidApprovalSummary,
+    #[error("tool execution timed out")]
+    Timeout,
+    #[error("tool result is invalid")]
+    InvalidResult,
+    #[error("tool result exceeds the size limit")]
+    ResultTooLarge,
+    #[error("tool execution failed")]
+    #[allow(dead_code, reason = "fallible tools use this generic safe failure")]
+    Execution,
+}
+
+impl ToolError {
+    pub(crate) const fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidRegistry => "invalid_registry",
+            Self::InvalidCall => "invalid_call",
+            Self::UnknownTool => "unknown_tool",
+            Self::InvalidArguments => "invalid_arguments",
+            Self::ArgumentsTooLarge => "arguments_too_large",
+            Self::InvalidApprovalSummary => "invalid_approval_summary",
+            Self::Timeout => "timeout",
+            Self::InvalidResult => "invalid_result",
+            Self::ResultTooLarge => "result_too_large",
+            Self::Execution => "execution_failed",
+        }
+    }
+}
+
+struct CurrentTimeTool;
+
+impl Tool for CurrentTimeTool {
+    fn name(&self) -> &'static str {
+        "current_time"
+    }
+
+    fn version(&self) -> u32 {
+        1
+    }
+
+    fn risk(&self) -> ToolRisk {
+        ToolRisk::ReadOnly
+    }
+
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: self.name().to_owned(),
+            description: "Get the current date and time in the user's configured timezone."
+                .to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    fn validate(&self, arguments: &Value) -> Result<(), ToolError> {
+        if arguments.as_object().is_some_and(serde_json::Map::is_empty) {
+            Ok(())
+        } else {
+            Err(ToolError::InvalidArguments)
+        }
+    }
+
+    fn approval_summary(&self, _arguments: &Value) -> Result<String, ToolError> {
+        Err(ToolError::InvalidCall)
+    }
+
+    fn execute<'a>(&'a self, context: ToolContext, _arguments: &'a Value) -> ToolFuture<'a> {
+        Box::pin(async move {
+            let local = context.now.with_timezone(&context.timezone);
+            Ok(json!({
+                "local_time": local.to_rfc3339(),
+                "timezone": context.timezone.name()
+            }))
+        })
+    }
+}
+
+fn validate_tool_name(name: &str) -> Result<(), ToolError> {
+    if name.is_empty()
+        || name.len() > 64
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+    {
+        Err(ToolError::InvalidRegistry)
+    } else {
+        Ok(())
+    }
+}
+
+fn sha256_hex(value: &[u8]) -> String {
+    let digest = Sha256::digest(value);
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::{TimeZone, Utc};
+    use serde_json::json;
+
+    use super::{ToolContext, ToolError, ToolRegistry};
+    use crate::{identity::UserId, model::types::ToolCall};
+
+    #[tokio::test]
+    async fn validates_and_executes_current_time_without_exposing_arguments() {
+        let registry = ToolRegistry::standard().unwrap();
+        let prepared = registry
+            .prepare(ToolCall {
+                id: "call-1".to_owned(),
+                name: "current_time".to_owned(),
+                arguments: json!({}),
+            })
+            .unwrap();
+        let result = registry
+            .execute(
+                &prepared,
+                ToolContext {
+                    user_id: UserId::from_i64(1),
+                    timezone: chrono_tz::America::New_York,
+                    now: Utc.with_ymd_and_hms(2026, 8, 5, 16, 0, 0).single().unwrap(),
+                    idempotency_key: "test-call".to_owned(),
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(prepared.risk.as_str(), "read_only");
+        assert_eq!(result["timezone"], "America/New_York");
+        assert_eq!(result["local_time"], "2026-08-05T12:00:00-04:00");
+        assert!(format!("{prepared:?}").contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn rejects_unknown_and_invalid_arguments() {
+        let registry = ToolRegistry::standard().unwrap();
+        let unknown = registry.prepare(ToolCall {
+            id: "call-1".to_owned(),
+            name: "missing".to_owned(),
+            arguments: json!({}),
+        });
+        let invalid = registry.prepare(ToolCall {
+            id: "call-2".to_owned(),
+            name: "current_time".to_owned(),
+            arguments: json!({"timezone": "UTC"}),
+        });
+
+        assert!(matches!(unknown, Err(ToolError::UnknownTool)));
+        assert!(matches!(invalid, Err(ToolError::InvalidArguments)));
+    }
+}

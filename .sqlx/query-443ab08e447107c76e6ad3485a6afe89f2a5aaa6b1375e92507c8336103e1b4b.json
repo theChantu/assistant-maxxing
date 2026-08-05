@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            SELECT conversation_id, total_tool_calls\n            FROM model_invocations\n            WHERE id = ? AND user_id = ? AND status = 'running'\n            ",
+  "describe": {
+    "columns": [
+      {
+        "name": "conversation_id",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "model_invocations",
+            "name": "conversation_id"
+          }
+        }
+      },
+      {
+        "name": "total_tool_calls",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "model_invocations",
+            "name": "total_tool_calls"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "443ab08e447107c76e6ad3485a6afe89f2a5aaa6b1375e92507c8336103e1b4b"
+}

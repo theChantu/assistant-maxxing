@@ -1,0 +1,107 @@
+{
+  "db_name": "SQLite",
+  "query": "\n                SELECT\n                    invocations.id,\n                    invocations.status,\n                    invocations.selected_model_alias,\n                    (\n                        SELECT rounds.finish_reason\n                        FROM model_invocation_rounds AS rounds\n                        WHERE rounds.model_invocation_id = invocations.id\n                        ORDER BY rounds.round_number DESC\n                        LIMIT 1\n                    ) AS \"finish_reason?: String\",\n                    (\n                        SELECT SUM(rounds.prompt_tokens)\n                        FROM model_invocation_rounds AS rounds\n                        WHERE rounds.model_invocation_id = invocations.id\n                    ) AS \"prompt_tokens?: i64\",\n                    (\n                        SELECT SUM(rounds.completion_tokens)\n                        FROM model_invocation_rounds AS rounds\n                        WHERE rounds.model_invocation_id = invocations.id\n                    ) AS \"completion_tokens?: i64\",\n                    (\n                        SELECT SUM(rounds.total_tokens)\n                        FROM model_invocation_rounds AS rounds\n                        WHERE rounds.model_invocation_id = invocations.id\n                    ) AS \"total_tokens?: i64\",\n                    invocations.started_at_unix,\n                    invocations.completed_at_unix\n                FROM model_invocations AS invocations\n                WHERE invocations.user_id = ? AND invocations.conversation_id = ?\n                ORDER BY invocations.started_at_unix, invocations.attempt_number\n                ",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "model_invocations",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "status",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "model_invocations",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "name": "selected_model_alias",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "model_invocations",
+            "name": "selected_model_alias"
+          }
+        }
+      },
+      {
+        "name": "finish_reason?: String",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "model_invocation_rounds",
+            "name": "finish_reason"
+          }
+        }
+      },
+      {
+        "name": "prompt_tokens?: i64",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "completion_tokens?: i64",
+        "ordinal": 5,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "total_tokens?: i64",
+        "ordinal": 6,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "started_at_unix",
+        "ordinal": 7,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "model_invocations",
+            "name": "started_at_unix"
+          }
+        }
+      },
+      {
+        "name": "completed_at_unix",
+        "ordinal": 8,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "model_invocations",
+            "name": "completed_at_unix"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      false,
+      true
+    ]
+  },
+  "hash": "f68435cad8bb2bcc6a35343cf79012ab12aabe0cba9f9f5a7d8fd0fd1ab4db86"
+}

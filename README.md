@@ -6,6 +6,10 @@ Copy the variable names from `.env.example` into `.env`. Every configured model 
 real `LLM_CONTEXT_WINDOW` and `LLM_MAX_OUTPUT_TOKENS`; startup rejects missing or inconsistent
 limits. Administrator-created aliases require the same limits through `/model_add`.
 
+`LLM_CAPABILITIES` is a comma-separated list such as `text,tools,parallel_tools`. Tool schemas are
+only sent when the selected model declares `tools`; declare `parallel_tools` only when the provider
+supports multiple calls in one assistant response.
+
 ## Conversations
 
 Text messages are persisted and recent complete turns are included within the selected model's
@@ -20,6 +24,19 @@ context window. Conversation commands are:
 Model selection applies per turn, so changing `/model` affects subsequent messages without changing
 stored history. Responses are committed before Telegram delivery. Delivery retries remain deferred
 until the durable outbox milestone.
+
+## Tools And Approvals
+
+The initial `current_time` tool runs automatically in the user's configured timezone. Tool calls
+are persisted and bounded to four model rounds, eight calls per turn, and four calls per parallel
+batch. Write-capable tools require an immutable, user-owned approval before execution.
+
+- `/approvals` lists actions waiting for approval.
+- `/approve <approval-id>` approves an action.
+- `/reject <approval-id>` rejects an action.
+
+Approval prompts also include inline Approve and Reject buttons. Approvals expire after 30 minutes;
+pending approvals block new messages and conversation lifecycle changes until decided or expired.
 
 ## Model Selection
 

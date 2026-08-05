@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            SELECT\n                tool_runs.result_json AS \"result_json!: String\",\n                message_tool_calls.provider_tool_call_id\n            FROM tool_runs\n            JOIN message_tool_calls ON message_tool_calls.id = tool_runs.message_tool_call_id\n            JOIN model_invocation_rounds ON model_invocation_rounds.id = tool_runs.model_invocation_round_id\n            WHERE tool_runs.model_invocation_id = ? AND tool_runs.user_id = ?\n                AND tool_runs.status IN ('succeeded', 'failed', 'rejected', 'expired', 'outcome_unknown')\n                AND NOT EXISTS (\n                    SELECT 1 FROM messages\n                    WHERE messages.model_invocation_id = tool_runs.model_invocation_id\n                        AND messages.tool_call_id = message_tool_calls.provider_tool_call_id\n                )\n            ORDER BY model_invocation_rounds.round_number, tool_runs.ordinal\n            ",
+  "describe": {
+    "columns": [
+      {
+        "name": "result_json!: String",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tool_runs",
+            "name": "result_json"
+          }
+        }
+      },
+      {
+        "name": "provider_tool_call_id",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "message_tool_calls",
+            "name": "provider_tool_call_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      true,
+      false
+    ]
+  },
+  "hash": "7e6b860a60e35c17224db62e31c331aa13e9d6f6b41b4422b1170f3787e38fee"
+}

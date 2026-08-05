@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            UPDATE tool_runs\n            SET status = ?, result_json = ?, started_at_unix = ?, completed_at_unix = ?\n            WHERE id = ? AND user_id = ? AND status = 'awaiting_approval'\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 6
+    },
+    "nullable": []
+  },
+  "hash": "a20892e5bd2cf33a814ed86a758a34df8ec7deff536a234954ab96c4eca33c87"
+}

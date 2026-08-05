@@ -54,12 +54,26 @@ impl ModelGateway {
     pub(crate) async fn prepare(&self, user_id: UserId) -> Result<PreparedModel, ModelError> {
         let profile = self.catalog.model_for_user(user_id).await?;
 
-        Ok(PreparedModel {
+        Ok(self.prepared(user_id, profile))
+    }
+
+    pub(crate) async fn prepare_alias(
+        &self,
+        user_id: UserId,
+        alias: &str,
+    ) -> Result<PreparedModel, ModelError> {
+        let profile = self.catalog.model_for_alias(user_id, alias).await?;
+
+        Ok(self.prepared(user_id, profile))
+    }
+
+    fn prepared(&self, user_id: UserId, profile: super::ModelProfile) -> PreparedModel {
+        PreparedModel {
             profile,
             user_id,
             http_client: self.http_client.clone(),
             secret_lookup: Arc::clone(&self.secret_lookup),
-        })
+        }
     }
 }
 
@@ -86,6 +100,14 @@ impl PreparedModel {
 
     pub(crate) const fn max_output_tokens(&self) -> u32 {
         self.profile.max_output_tokens
+    }
+
+    pub(crate) const fn supports_tools(&self) -> bool {
+        self.profile.capabilities.tools
+    }
+
+    pub(crate) const fn supports_parallel_tools(&self) -> bool {
+        self.profile.capabilities.parallel_tools
     }
 
     pub(crate) async fn complete(
@@ -896,6 +918,7 @@ mod tests {
             model: "local-model".to_owned(),
             context_window: 8_192,
             max_output_tokens: 2_048,
+            capabilities: ModelCapabilities::default(),
         };
         let catalog = ModelCatalogStore::new(pool.clone());
         catalog

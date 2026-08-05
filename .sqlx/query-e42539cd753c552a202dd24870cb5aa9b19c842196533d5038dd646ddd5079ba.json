@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            UPDATE tool_runs\n            SET status = ?, result_json = ?, failure_kind = ?, completed_at_unix = ?\n            WHERE id = ? AND user_id = ? AND status = 'running'\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 6
+    },
+    "nullable": []
+  },
+  "hash": "e42539cd753c552a202dd24870cb5aa9b19c842196533d5038dd646ddd5079ba"
+}

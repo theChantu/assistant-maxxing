@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT conversation_id, status FROM model_invocations WHERE id = ? AND user_id = ? AND status IN ('running', 'awaiting_approval')",
+  "describe": {
+    "columns": [
+      {
+        "name": "conversation_id",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "model_invocations",
+            "name": "conversation_id"
+          }
+        }
+      },
+      {
+        "name": "status",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "model_invocations",
+            "name": "status"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "549b935f7e620ccb9a873de2d88d3da6e3e5c43ae18991c059998b7738a284eb"
+}
