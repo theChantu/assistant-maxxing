@@ -4,6 +4,7 @@ use tokio::{sync::watch, task::JoinError};
 use crate::{
     assistant::Assistant,
     config::Config,
+    identity::{IdentityError, IdentityStore},
     llm::LlmClient,
     reminder::{store::ReminderStore, worker::ReminderWorker},
     storage::{self, StorageError},
@@ -13,22 +14,33 @@ use crate::{
 pub struct App {
     telegram_bot: TelegramBot,
     reminder_worker: ReminderWorker<teloxide::Bot>,
-    _reminder_timezone: chrono_tz::Tz,
 }
 
 impl App {
     pub async fn new(config: Config) -> Result<Self, AppError> {
         let pool = storage::connect(&config.storage).await?;
+        let identities = IdentityStore::new(pool.clone());
+        identities
+            .bootstrap_admin(
+                config.telegram.owner_id,
+                config.user_defaults.timezone,
+                chrono::Utc::now(),
+            )
+            .await?;
         let reminder_store = ReminderStore::new(pool);
         let llm_client = LlmClient::new(config.llm);
         let assistant = Assistant::new(llm_client);
-        let telegram_bot = TelegramBot::new(config.telegram, assistant);
+        let telegram_bot = TelegramBot::new(
+            config.telegram.bot_token,
+            assistant,
+            identities,
+            config.user_defaults.timezone,
+        );
         let reminder_worker = ReminderWorker::new(reminder_store, telegram_bot.client());
 
         Ok(Self {
             telegram_bot,
             reminder_worker,
-            _reminder_timezone: config.reminder.timezone,
         })
     }
 
@@ -56,6 +68,9 @@ enum AppErrorKind {
     Storage(#[from] StorageError),
 
     #[error(transparent)]
+    Identity(#[from] IdentityError),
+
+    #[error(transparent)]
     Telegram(#[from] TelegramError),
 
     #[error("reminder worker task failed")]
@@ -65,6 +80,12 @@ enum AppErrorKind {
 impl From<StorageError> for AppError {
     fn from(error: StorageError) -> Self {
         Self(AppErrorKind::Storage(error))
+    }
+}
+
+impl From<IdentityError> for AppError {
+    fn from(error: IdentityError) -> Self {
+        Self(AppErrorKind::Identity(error))
     }
 }
 

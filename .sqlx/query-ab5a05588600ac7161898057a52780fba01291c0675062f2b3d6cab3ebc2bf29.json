@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            UPDATE invite_codes\n            SET redeemed_at_unix = ?\n            WHERE token_hash = ?\n                AND redeemed_at_unix IS NULL\n                AND expires_at_unix > ?\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "ab5a05588600ac7161898057a52780fba01291c0675062f2b3d6cab3ebc2bf29"
+}

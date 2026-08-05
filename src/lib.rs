@@ -1,6 +1,7 @@
 mod app;
 mod assistant;
 mod config;
+mod identity;
 mod llm;
 #[allow(
     dead_code,

@@ -2,12 +2,15 @@ use chrono::{DateTime, Utc};
 use thiserror::Error;
 use uuid::Uuid;
 
+use crate::identity::UserId;
+
 pub(crate) mod store;
 pub(crate) mod worker;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Reminder {
     pub(crate) id: Uuid,
+    pub(crate) user_id: UserId,
     pub(crate) chat_id: i64,
     pub(crate) content: String,
     pub(crate) due_at: DateTime<Utc>,
@@ -24,6 +27,7 @@ pub(crate) struct Reminder {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NewReminder {
     pub(crate) id: Uuid,
+    pub(crate) user_id: UserId,
     pub(crate) chat_id: i64,
     pub(crate) content: String,
     pub(crate) due_at: DateTime<Utc>,
@@ -32,6 +36,7 @@ pub(crate) struct NewReminder {
 
 impl NewReminder {
     pub(crate) fn new(
+        user_id: UserId,
         chat_id: i64,
         content: impl Into<String>,
         due_at: DateTime<Utc>,
@@ -44,6 +49,7 @@ impl NewReminder {
 
         Ok(Self {
             id: Uuid::new_v4(),
+            user_id,
             chat_id,
             content,
             due_at,
@@ -99,13 +105,16 @@ pub(crate) struct ReminderStatusError(String);
 mod tests {
     use chrono::Utc;
 
+    use crate::identity::UserId;
+
     use super::{NewReminder, ReminderStatus, ReminderValidationError};
 
     #[test]
     fn rejects_blank_content() {
         let now = Utc::now();
 
-        let error = NewReminder::new(1, "   ", now, now).expect_err("reminder should fail");
+        let error = NewReminder::new(UserId::from_i64(1), 1, "   ", now, now)
+            .expect_err("reminder should fail");
 
         assert_eq!(error, ReminderValidationError::EmptyContent);
     }

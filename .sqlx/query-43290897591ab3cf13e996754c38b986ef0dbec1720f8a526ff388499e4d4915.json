@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "\n            SELECT\n                id,\n                chat_id,\n                content,\n                due_at_unix,\n                status,\n                attempt_count,\n                next_attempt_at_unix,\n                claimed_at_unix,\n                last_error,\n                created_at_unix,\n                delivered_at_unix,\n                cancelled_at_unix\n            FROM reminders\n            WHERE id = ?\n            ",
+  "query": "\n            SELECT\n                id,\n                user_id,\n                chat_id,\n                content,\n                due_at_unix,\n                status,\n                attempt_count,\n                next_attempt_at_unix,\n                claimed_at_unix,\n                last_error,\n                created_at_unix,\n                delivered_at_unix,\n                cancelled_at_unix\n            FROM reminders\n            WHERE id = ? AND user_id = ?\n            ",
   "describe": {
     "columns": [
       {
@@ -15,8 +15,19 @@
         }
       },
       {
-        "name": "chat_id",
+        "name": "user_id",
         "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "reminders",
+            "name": "user_id"
+          }
+        }
+      },
+      {
+        "name": "chat_id",
+        "ordinal": 2,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -27,7 +38,7 @@
       },
       {
         "name": "content",
-        "ordinal": 2,
+        "ordinal": 3,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -38,7 +49,7 @@
       },
       {
         "name": "due_at_unix",
-        "ordinal": 3,
+        "ordinal": 4,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -49,7 +60,7 @@
       },
       {
         "name": "status",
-        "ordinal": 4,
+        "ordinal": 5,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -60,7 +71,7 @@
       },
       {
         "name": "attempt_count",
-        "ordinal": 5,
+        "ordinal": 6,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -71,7 +82,7 @@
       },
       {
         "name": "next_attempt_at_unix",
-        "ordinal": 6,
+        "ordinal": 7,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -82,7 +93,7 @@
       },
       {
         "name": "claimed_at_unix",
-        "ordinal": 7,
+        "ordinal": 8,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -93,7 +104,7 @@
       },
       {
         "name": "last_error",
-        "ordinal": 8,
+        "ordinal": 9,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -104,7 +115,7 @@
       },
       {
         "name": "created_at_unix",
-        "ordinal": 9,
+        "ordinal": 10,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -115,7 +126,7 @@
       },
       {
         "name": "delivered_at_unix",
-        "ordinal": 10,
+        "ordinal": 11,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -126,7 +137,7 @@
       },
       {
         "name": "cancelled_at_unix",
-        "ordinal": 11,
+        "ordinal": 12,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -137,9 +148,10 @@
       }
     ],
     "parameters": {
-      "Right": 1
+      "Right": 2
     },
     "nullable": [
+      false,
       false,
       false,
       false,
@@ -154,5 +166,5 @@
       true
     ]
   },
-  "hash": "5e48b023b166854272df6f7410bee9251283815e7759196c0e6b51e45c88d1e4"
+  "hash": "43290897591ab3cf13e996754c38b986ef0dbec1720f8a526ff388499e4d4915"
 }

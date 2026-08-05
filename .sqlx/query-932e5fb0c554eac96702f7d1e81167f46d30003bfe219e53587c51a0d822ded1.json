@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            INSERT INTO invite_codes (\n                id,\n                token_hash,\n                created_by_user_id,\n                expires_at_unix,\n                redeemed_by_user_id,\n                redeemed_at_unix,\n                created_at_unix\n            )\n            SELECT ?, ?, ?, ?, NULL, NULL, ?\n            FROM users\n            WHERE id = ? AND role = 'admin' AND status = 'active'\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 6
+    },
+    "nullable": []
+  },
+  "hash": "932e5fb0c554eac96702f7d1e81167f46d30003bfe219e53587c51a0d822ded1"
+}

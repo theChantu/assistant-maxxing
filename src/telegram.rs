@@ -8,25 +8,35 @@ use teloxide::{
 use thiserror::Error;
 use tracing::{error, info, warn};
 
-use crate::{assistant::Assistant, config::TelegramSettings};
+use crate::{
+    assistant::Assistant,
+    identity::{IdentityError, IdentityStore, User},
+};
 
 const TELEGRAM_MESSAGE_LIMIT: usize = 4096;
 const ASSISTANT_FAILURE_MESSAGE: &str = "I couldn't reach the model just now. Please try again.";
+const ACCESS_REQUIRED_MESSAGE: &str = "This assistant is invitation-only.";
+const INVALID_INVITE_MESSAGE: &str = "That invitation is invalid or expired.";
 
 pub(crate) struct TelegramBot {
     bot: Bot,
-    owner_id: UserId,
     assistant: Assistant,
+    identities: IdentityStore,
+    default_timezone: chrono_tz::Tz,
 }
 
 impl TelegramBot {
-    pub(crate) fn new(settings: TelegramSettings, assistant: Assistant) -> Self {
-        let bot = Bot::new(settings.bot_token);
-
+    pub(crate) fn new(
+        bot_token: String,
+        assistant: Assistant,
+        identities: IdentityStore,
+        default_timezone: chrono_tz::Tz,
+    ) -> Self {
         Self {
-            bot,
-            owner_id: settings.owner_id,
+            bot: Bot::new(bot_token),
             assistant,
+            identities,
+            default_timezone,
         }
     }
 
@@ -37,11 +47,17 @@ impl TelegramBot {
     pub(crate) async fn run(&self) -> Result<(), TelegramError> {
         let bot = self.bot.clone();
         let bot_info = bot.get_me().await?;
+        let bot_username = bot_info.username().to_owned();
 
-        info!(bot_username = bot_info.username(), "connected to Telegram");
+        info!(bot_username, "connected to Telegram");
 
-        Dispatcher::builder(bot, message_handler(self.owner_id))
-            .dependencies(dptree::deps![self.assistant.clone()])
+        Dispatcher::builder(bot, message_handler())
+            .dependencies(dptree::deps![
+                self.assistant.clone(),
+                self.identities.clone(),
+                self.default_timezone,
+                bot_username
+            ])
             .error_handler(LoggingErrorHandler::with_custom_text(
                 "Telegram update handler failed",
             ))
@@ -54,45 +70,104 @@ impl TelegramBot {
     }
 }
 
-fn message_handler(owner_id: UserId) -> UpdateHandler<TelegramError> {
-    Update::filter_message().branch(
-        dptree::filter(move |message: Message| authorize_message(owner_id, &message))
-            .endpoint(receive_message),
-    )
+fn message_handler() -> UpdateHandler<TelegramError> {
+    Update::filter_message().endpoint(receive_message)
 }
 
-fn authorize_message(owner_id: UserId, message: &Message) -> bool {
-    let sender_id = message.from.as_ref().map(|user| user.id);
-    let authorized = is_authorized(owner_id, sender_id, message.chat.is_private());
-
-    if !authorized {
+fn reject_non_private_message(message: &Message) -> bool {
+    if !message.chat.is_private() {
         warn!(
             chat_id = message.chat.id.0,
-            user_id = ?sender_id.map(|id| id.0),
+            telegram_user_id = ?message.from.as_ref().map(|user| user.id.0),
             message_id = message.id.0,
-            "ignored unauthorized Telegram message"
+            "ignored non-private Telegram message"
         );
+        return true;
     }
 
-    authorized
-}
-
-fn is_authorized(owner_id: UserId, sender_id: Option<UserId>, is_private_chat: bool) -> bool {
-    is_private_chat && sender_id == Some(owner_id)
+    false
 }
 
 async fn receive_message(
     bot: Bot,
     message: Message,
     assistant: Assistant,
+    identities: IdentityStore,
+    default_timezone: chrono_tz::Tz,
+    bot_username: String,
 ) -> Result<(), TelegramError> {
+    if reject_non_private_message(&message) {
+        return Ok(());
+    }
+
+    let Some(sender) = message.from.as_ref() else {
+        warn!(
+            chat_id = message.chat.id.0,
+            message_id = message.id.0,
+            "ignored Telegram message without sender"
+        );
+        return Ok(());
+    };
     let Some(text) = message.text() else {
         return Ok(());
     };
+    let command = parse_command(text);
+
+    if let Some(Command::Start(Some(token))) = command {
+        return redeem_invite(
+            &bot,
+            &message,
+            &identities,
+            sender.id,
+            token,
+            default_timezone,
+        )
+        .await;
+    }
+
+    let Some(user) = identities.resolve_telegram_user(sender.id).await? else {
+        warn!(
+            chat_id = message.chat.id.0,
+            telegram_user_id = sender.id.0,
+            message_id = message.id.0,
+            "ignored unregistered Telegram user"
+        );
+        bot.send_message(message.chat.id, ACCESS_REQUIRED_MESSAGE)
+            .await?;
+        return Ok(());
+    };
+
+    if !user.is_active() {
+        warn!(
+            user_id = user.id.as_i64(),
+            telegram_user_id = sender.id.0,
+            message_id = message.id.0,
+            "ignored disabled Telegram user"
+        );
+        bot.send_message(message.chat.id, ACCESS_REQUIRED_MESSAGE)
+            .await?;
+        return Ok(());
+    }
+
+    match command {
+        Some(Command::Start(_)) => {
+            bot.send_message(message.chat.id, "Your account is already active.")
+                .await?;
+            return Ok(());
+        }
+        Some(Command::Invite) => {
+            return create_invite(&bot, &message, &identities, &user, &bot_username).await;
+        }
+        Some(Command::Disable(target)) => {
+            return disable_user(&bot, &message, &identities, &user, target).await;
+        }
+        None => {}
+    }
 
     info!(
+        user_id = user.id.as_i64(),
         chat_id = message.chat.id.0,
-        user_id = ?message.from.as_ref().map(|user| user.id.0),
+        telegram_user_id = sender.id.0,
         message_id = message.id.0,
         text_length = text.chars().count(),
         "received Telegram text message"
@@ -119,6 +194,138 @@ async fn receive_message(
     }
 
     Ok(())
+}
+
+async fn redeem_invite(
+    bot: &Bot,
+    message: &Message,
+    identities: &IdentityStore,
+    telegram_id: UserId,
+    token: &str,
+    default_timezone: chrono_tz::Tz,
+) -> Result<(), TelegramError> {
+    match identities
+        .redeem_invite(telegram_id, token, default_timezone, chrono::Utc::now())
+        .await
+    {
+        Ok(user) => {
+            info!(
+                user_id = user.id.as_i64(),
+                telegram_user_id = telegram_id.0,
+                "Telegram user accepted invitation"
+            );
+            bot.send_message(message.chat.id, "Welcome. Your account is now active.")
+                .await?;
+        }
+        Err(IdentityError::InvalidInvite) => {
+            bot.send_message(message.chat.id, INVALID_INVITE_MESSAGE)
+                .await?;
+        }
+        Err(IdentityError::AlreadyRegistered) => {
+            bot.send_message(message.chat.id, "Your account is already registered.")
+                .await?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+
+    Ok(())
+}
+
+async fn create_invite(
+    bot: &Bot,
+    message: &Message,
+    identities: &IdentityStore,
+    user: &User,
+    bot_username: &str,
+) -> Result<(), TelegramError> {
+    if !user.is_admin() {
+        bot.send_message(
+            message.chat.id,
+            "Only administrators can create invitations.",
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let invite = identities
+        .create_invite(user.id, chrono::Utc::now())
+        .await?;
+    let link = format!("https://t.me/{bot_username}?start={}", invite.token);
+    let response = format!(
+        "One-time invitation (expires {}):\n{link}",
+        invite.expires_at.to_rfc3339()
+    );
+    bot.send_message(message.chat.id, response).await?;
+
+    Ok(())
+}
+
+async fn disable_user(
+    bot: &Bot,
+    message: &Message,
+    identities: &IdentityStore,
+    user: &User,
+    target: Option<&str>,
+) -> Result<(), TelegramError> {
+    if !user.is_admin() {
+        bot.send_message(message.chat.id, "Only administrators can disable users.")
+            .await?;
+        return Ok(());
+    }
+
+    let Some(target) = target
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(UserId)
+    else {
+        bot.send_message(message.chat.id, "Usage: /disable <telegram-user-id>")
+            .await?;
+        return Ok(());
+    };
+    let Some(target_user) = identities.resolve_telegram_user(target).await? else {
+        bot.send_message(message.chat.id, "No registered user has that Telegram ID.")
+            .await?;
+        return Ok(());
+    };
+
+    match identities
+        .disable_user(user.id, target_user.id, chrono::Utc::now())
+        .await
+    {
+        Ok(()) => {
+            info!(
+                actor_user_id = user.id.as_i64(),
+                disabled_user_id = target_user.id.as_i64(),
+                "disabled assistant user"
+            );
+            bot.send_message(message.chat.id, "User disabled.").await?;
+        }
+        Err(IdentityError::Forbidden) => {
+            bot.send_message(message.chat.id, "That user cannot be disabled.")
+                .await?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Command<'a> {
+    Start(Option<&'a str>),
+    Invite,
+    Disable(Option<&'a str>),
+}
+
+fn parse_command(text: &str) -> Option<Command<'_>> {
+    let mut parts = text.split_whitespace();
+    let command = parts.next()?.split('@').next()?;
+
+    match command {
+        "/start" => Some(Command::Start(parts.next())),
+        "/invite" => Some(Command::Invite),
+        "/disable" => Some(Command::Disable(parts.next())),
+        _ => None,
+    }
 }
 
 fn split_message(message: &str, max_chars: usize) -> Vec<&str> {
@@ -159,34 +366,30 @@ fn split_message(message: &str, max_chars: usize) -> Vec<&str> {
 pub(crate) enum TelegramError {
     #[error("Telegram request failed")]
     Request(#[from] teloxide::RequestError),
+
+    #[error(transparent)]
+    Identity(#[from] IdentityError),
 }
 
 #[cfg(test)]
 mod tests {
-    use teloxide::types::UserId;
-
-    use super::{is_authorized, split_message};
-
-    const OWNER_ID: UserId = UserId(123456789);
+    use super::{Command, parse_command, split_message};
 
     #[test]
-    fn allows_owner_in_private_chat() {
-        assert!(is_authorized(OWNER_ID, Some(OWNER_ID), true));
-    }
-
-    #[test]
-    fn rejects_different_user() {
-        assert!(!is_authorized(OWNER_ID, Some(UserId(987654321)), true));
-    }
-
-    #[test]
-    fn rejects_owner_in_group_chat() {
-        assert!(!is_authorized(OWNER_ID, Some(OWNER_ID), false));
-    }
-
-    #[test]
-    fn rejects_message_without_sender() {
-        assert!(!is_authorized(OWNER_ID, None, true));
+    fn parses_identity_commands() {
+        assert_eq!(
+            parse_command("/start abc123"),
+            Some(Command::Start(Some("abc123")))
+        );
+        assert_eq!(
+            parse_command("/invite@assistant_bot"),
+            Some(Command::Invite)
+        );
+        assert_eq!(
+            parse_command("/disable 123456789"),
+            Some(Command::Disable(Some("123456789")))
+        );
+        assert_eq!(parse_command("hello"), None);
     }
 
     #[test]

@@ -3,6 +3,8 @@ use sqlx::SqlitePool;
 use thiserror::Error;
 use uuid::Uuid;
 
+use crate::identity::UserId;
+
 use super::{NewReminder, Reminder, ReminderStatus, ReminderStatusError};
 
 #[derive(Clone, Debug)]
@@ -17,6 +19,7 @@ impl ReminderStore {
 
     pub(crate) async fn insert(&self, reminder: &NewReminder) -> Result<Reminder, StoreError> {
         let id = reminder.id.to_string();
+        let user_id = reminder.user_id.as_i64();
         let due_at_unix = reminder.due_at.timestamp();
         let created_at_unix = reminder.created_at.timestamp();
 
@@ -24,6 +27,7 @@ impl ReminderStore {
             r#"
             INSERT INTO reminders (
                 id,
+                user_id,
                 chat_id,
                 content,
                 due_at_unix,
@@ -36,9 +40,10 @@ impl ReminderStore {
                 delivered_at_unix,
                 cancelled_at_unix
             )
-            VALUES (?, ?, ?, ?, 'pending', 0, ?, NULL, NULL, ?, NULL, NULL)
+            VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, NULL, NULL, ?, NULL, NULL)
             "#,
             id,
+            user_id,
             reminder.chat_id,
             reminder.content,
             due_at_unix,
@@ -48,18 +53,24 @@ impl ReminderStore {
         .execute(&self.pool)
         .await?;
 
-        self.find(reminder.id)
+        self.find(reminder.user_id, reminder.id)
             .await?
             .ok_or(StoreError::InsertedReminderMissing(reminder.id))
     }
 
-    pub(crate) async fn find(&self, id: Uuid) -> Result<Option<Reminder>, StoreError> {
+    pub(crate) async fn find(
+        &self,
+        user_id: UserId,
+        id: Uuid,
+    ) -> Result<Option<Reminder>, StoreError> {
         let id = id.to_string();
+        let user_id = user_id.as_i64();
         let row = sqlx::query_as!(
             ReminderRow,
             r#"
             SELECT
                 id,
+                user_id,
                 chat_id,
                 content,
                 due_at_unix,
@@ -72,9 +83,10 @@ impl ReminderStore {
                 delivered_at_unix,
                 cancelled_at_unix
             FROM reminders
-            WHERE id = ?
+            WHERE id = ? AND user_id = ?
             "#,
             id,
+            user_id,
         )
         .fetch_optional(&self.pool)
         .await?;
@@ -126,6 +138,7 @@ impl ReminderStore {
                 AND status = 'pending'
             RETURNING
                 id,
+                user_id,
                 chat_id,
                 content,
                 due_at_unix,
@@ -213,6 +226,7 @@ impl ReminderStore {
 #[derive(Debug)]
 struct ReminderRow {
     id: String,
+    user_id: i64,
     chat_id: i64,
     content: String,
     due_at_unix: i64,
@@ -232,6 +246,7 @@ impl TryFrom<ReminderRow> for Reminder {
     fn try_from(row: ReminderRow) -> Result<Self, Self::Error> {
         Ok(Self {
             id: Uuid::parse_str(&row.id)?,
+            user_id: UserId::from_i64(row.user_id),
             chat_id: row.chat_id,
             content: row.content,
             due_at: timestamp("due_at_unix", row.due_at_unix)?,
@@ -307,34 +322,39 @@ mod tests {
     use std::time::Duration as StdDuration;
 
     use chrono::{Duration, TimeZone, Utc};
-    use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode};
+    use sqlx::{
+        SqlitePool,
+        sqlite::{SqliteConnectOptions, SqliteJournalMode},
+    };
+    use teloxide::types::UserId as TelegramUserId;
     use tempfile::TempDir;
 
-    use crate::storage::connect_with_options;
+    use crate::{
+        identity::{IdentityStore, UserId},
+        storage::connect_with_options,
+    };
 
     use super::{NewReminder, ReminderStatus, ReminderStore, StoreError};
 
     #[tokio::test]
     async fn inserts_and_finds_reminder() {
-        let (_directory, options) = test_database();
-        let pool = connect_with_options(options)
-            .await
-            .expect("database should connect");
+        let (_directory, _options, pool, user_id) = test_database().await;
         let store = ReminderStore::new(pool);
-        let reminder = new_reminder();
+        let reminder = new_reminder(user_id);
 
         let inserted = store
             .insert(&reminder)
             .await
             .expect("reminder should insert");
         let found = store
-            .find(reminder.id)
+            .find(user_id, reminder.id)
             .await
             .expect("reminder lookup should succeed")
             .expect("reminder should exist");
 
         assert_eq!(inserted, found);
         assert_eq!(found.id, reminder.id);
+        assert_eq!(found.user_id, user_id);
         assert_eq!(found.chat_id, reminder.chat_id);
         assert_eq!(found.content, reminder.content);
         assert_eq!(found.due_at, reminder.due_at);
@@ -346,11 +366,8 @@ mod tests {
 
     #[tokio::test]
     async fn persists_reminder_across_reconnect() {
-        let (_directory, options) = test_database();
-        let reminder = new_reminder();
-        let pool = connect_with_options(options.clone())
-            .await
-            .expect("database should connect");
+        let (_directory, options, pool, user_id) = test_database().await;
+        let reminder = new_reminder(user_id);
         ReminderStore::new(pool.clone())
             .insert(&reminder)
             .await
@@ -361,7 +378,7 @@ mod tests {
             .await
             .expect("database should reconnect");
         let found = ReminderStore::new(pool)
-            .find(reminder.id)
+            .find(user_id, reminder.id)
             .await
             .expect("reminder lookup should succeed");
 
@@ -370,12 +387,9 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_duplicate_id() {
-        let (_directory, options) = test_database();
-        let pool = connect_with_options(options)
-            .await
-            .expect("database should connect");
+        let (_directory, _options, pool, user_id) = test_database().await;
         let store = ReminderStore::new(pool);
-        let reminder = new_reminder();
+        let reminder = new_reminder(user_id);
         store
             .insert(&reminder)
             .await
@@ -391,13 +405,10 @@ mod tests {
 
     #[tokio::test]
     async fn claims_due_reminders_in_order_and_only_once() {
-        let (_directory, options) = test_database();
-        let pool = connect_with_options(options)
-            .await
-            .expect("database should connect");
+        let (_directory, _options, pool, user_id) = test_database().await;
         let store = ReminderStore::new(pool);
-        let mut later = new_reminder();
-        let mut earlier = new_reminder();
+        let mut later = new_reminder(user_id);
+        let mut earlier = new_reminder(user_id);
         earlier.due_at -= Duration::minutes(30);
         later.due_at += Duration::minutes(30);
         store.insert(&later).await.expect("reminder should insert");
@@ -438,12 +449,9 @@ mod tests {
 
     #[tokio::test]
     async fn does_not_claim_future_reminder() {
-        let (_directory, options) = test_database();
-        let pool = connect_with_options(options)
-            .await
-            .expect("database should connect");
+        let (_directory, _options, pool, user_id) = test_database().await;
         let store = ReminderStore::new(pool);
-        let reminder = new_reminder();
+        let reminder = new_reminder(user_id);
         store
             .insert(&reminder)
             .await
@@ -459,12 +467,9 @@ mod tests {
 
     #[tokio::test]
     async fn reclaims_expired_processing_reminder() {
-        let (_directory, options) = test_database();
-        let pool = connect_with_options(options)
-            .await
-            .expect("database should connect");
+        let (_directory, _options, pool, user_id) = test_database().await;
         let store = ReminderStore::new(pool);
-        let reminder = new_reminder();
+        let reminder = new_reminder(user_id);
         store
             .insert(&reminder)
             .await
@@ -491,13 +496,10 @@ mod tests {
 
     #[tokio::test]
     async fn records_delivery_and_failed_retry_transitions() {
-        let (_directory, options) = test_database();
-        let pool = connect_with_options(options)
-            .await
-            .expect("database should connect");
+        let (_directory, _options, pool, user_id) = test_database().await;
         let store = ReminderStore::new(pool);
-        let delivered = new_reminder();
-        let failed = new_reminder();
+        let delivered = new_reminder(user_id);
+        let failed = new_reminder(user_id);
         store
             .insert(&delivered)
             .await
@@ -532,12 +534,12 @@ mod tests {
             .expect("failure should be recorded");
 
         let delivered = store
-            .find(delivered.id)
+            .find(user_id, delivered.id)
             .await
             .expect("lookup should succeed")
             .expect("reminder should exist");
         let failed = store
-            .find(failed.id)
+            .find(user_id, failed.id)
             .await
             .expect("lookup should succeed")
             .expect("reminder should exist");
@@ -550,25 +552,57 @@ mod tests {
         assert_eq!(failed.claimed_at, None);
     }
 
-    fn test_database() -> (TempDir, SqliteConnectOptions) {
+    #[tokio::test]
+    async fn does_not_find_another_users_reminder() {
+        let (_directory, _options, pool, owner_id) = test_database().await;
+        let identities = IdentityStore::new(pool.clone());
+        let other = identities
+            .bootstrap_admin(TelegramUserId(987654321), chrono_tz::UTC, Utc::now())
+            .await
+            .expect("other user should be created");
+        let store = ReminderStore::new(pool);
+        let reminder = new_reminder(owner_id);
+        store
+            .insert(&reminder)
+            .await
+            .expect("reminder should insert");
+
+        let found = store
+            .find(other.id, reminder.id)
+            .await
+            .expect("lookup should succeed");
+
+        assert!(found.is_none());
+    }
+
+    async fn test_database() -> (TempDir, SqliteConnectOptions, SqlitePool, UserId) {
         let directory = tempfile::tempdir().expect("temp directory should be created");
         let path = directory.path().join("assistant.db");
         let options = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true)
+            .foreign_keys(true)
             .journal_mode(SqliteJournalMode::Wal)
             .busy_timeout(StdDuration::from_secs(5));
+        let pool = connect_with_options(options.clone())
+            .await
+            .expect("database should connect");
+        let user = IdentityStore::new(pool.clone())
+            .bootstrap_admin(TelegramUserId(123456789), chrono_tz::UTC, Utc::now())
+            .await
+            .expect("admin should bootstrap");
 
-        (directory, options)
+        (directory, options, pool, user.id)
     }
 
-    fn new_reminder() -> NewReminder {
+    fn new_reminder(user_id: UserId) -> NewReminder {
         let created_at = Utc
             .with_ymd_and_hms(2026, 8, 5, 12, 0, 0)
             .single()
             .expect("timestamp should be valid");
 
         NewReminder::new(
+            user_id,
             123456789,
             "Call Mom",
             created_at + Duration::hours(1),

@@ -9,7 +9,7 @@ use thiserror::Error;
 pub struct Config {
     pub(crate) telegram: TelegramSettings,
     pub(crate) llm: LlmSettings,
-    pub(crate) reminder: ReminderSettings,
+    pub(crate) user_defaults: UserDefaults,
     pub(crate) storage: StorageSettings,
 }
 
@@ -27,7 +27,7 @@ pub(crate) struct LlmSettings {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ReminderSettings {
+pub(crate) struct UserDefaults {
     pub(crate) timezone: Tz,
 }
 
@@ -54,7 +54,7 @@ impl Config {
                 api_key: optional_value(&mut lookup, ConfigKey::LlmApiKey),
                 model: required_value(&mut lookup, ConfigKey::LlmModel)?,
             },
-            reminder: ReminderSettings {
+            user_defaults: UserDefaults {
                 timezone: required_timezone(&mut lookup, ConfigKey::Timezone)?,
             },
             storage: StorageSettings {
@@ -71,7 +71,7 @@ impl fmt::Debug for Config {
             .debug_struct("Config")
             .field("telegram", &self.telegram)
             .field("llm", &self.llm)
-            .field("reminder", &self.reminder)
+            .field("user_defaults", &self.user_defaults)
             .field("storage", &self.storage)
             .finish()
     }
@@ -226,7 +226,7 @@ mod tests {
         assert_eq!(config.llm.base_url.as_str(), "http://localhost:8080/v1");
         assert_eq!(config.llm.api_key.as_deref(), Some("llm-key"));
         assert_eq!(config.llm.model, "local-model");
-        assert_eq!(config.reminder.timezone, chrono_tz::America::New_York);
+        assert_eq!(config.user_defaults.timezone, chrono_tz::America::New_York);
         assert_eq!(config.storage.database_url, "sqlite://assistant.db");
     }
 

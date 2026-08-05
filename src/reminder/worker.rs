@@ -196,10 +196,12 @@ mod tests {
 
     use chrono::{TimeDelta, TimeZone, Utc};
     use sqlx::sqlite::SqliteConnectOptions;
+    use teloxide::types::UserId as TelegramUserId;
     use tempfile::TempDir;
     use tokio::sync::watch;
 
     use crate::{
+        identity::{IdentityStore, UserId},
         reminder::{NewReminder, ReminderStatus, store::ReminderStore},
         storage::connect_with_options,
     };
@@ -211,9 +213,10 @@ mod tests {
 
     #[tokio::test]
     async fn delivers_due_reminder() {
-        let (_directory, store) = test_store().await;
+        let (_directory, store, user_id) = test_store().await;
         let now = timestamp();
         let reminder = NewReminder::new(
+            user_id,
             123456789,
             "Call Mom",
             now - TimeDelta::minutes(1),
@@ -235,7 +238,7 @@ mod tests {
         );
 
         let stored = store
-            .find(reminder.id)
+            .find(user_id, reminder.id)
             .await
             .expect("lookup should succeed")
             .expect("reminder should exist");
@@ -246,9 +249,10 @@ mod tests {
 
     #[tokio::test]
     async fn keeps_failed_reminder_pending_for_retry() {
-        let (_directory, store) = test_store().await;
+        let (_directory, store, user_id) = test_store().await;
         let now = timestamp();
         let reminder = NewReminder::new(
+            user_id,
             123456789,
             "Call Mom",
             now - TimeDelta::minutes(1),
@@ -271,7 +275,7 @@ mod tests {
         );
 
         let stored = store
-            .find(reminder.id)
+            .find(user_id, reminder.id)
             .await
             .expect("lookup should succeed")
             .expect("reminder should exist");
@@ -294,7 +298,7 @@ mod tests {
 
     #[tokio::test]
     async fn shuts_down_without_waiting_for_poll_interval() {
-        let (_directory, store) = test_store().await;
+        let (_directory, store, _user_id) = test_store().await;
         let worker = ReminderWorker::new(store, FakeSender::default());
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let task = tokio::spawn(async move { worker.run(shutdown_rx).await });
@@ -343,16 +347,21 @@ mod tests {
         }
     }
 
-    async fn test_store() -> (TempDir, ReminderStore) {
+    async fn test_store() -> (TempDir, ReminderStore, UserId) {
         let directory = tempfile::tempdir().expect("temp directory should be created");
         let options = SqliteConnectOptions::new()
             .filename(directory.path().join("assistant.db"))
-            .create_if_missing(true);
+            .create_if_missing(true)
+            .foreign_keys(true);
         let pool = connect_with_options(options)
             .await
             .expect("database should connect");
+        let user = IdentityStore::new(pool.clone())
+            .bootstrap_admin(TelegramUserId(123456789), chrono_tz::UTC, timestamp())
+            .await
+            .expect("admin should bootstrap");
 
-        (directory, ReminderStore::new(pool))
+        (directory, ReminderStore::new(pool), user.id)
     }
 
     fn timestamp() -> chrono::DateTime<Utc> {

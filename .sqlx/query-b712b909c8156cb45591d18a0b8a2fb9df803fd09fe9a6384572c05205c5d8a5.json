@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            UPDATE users\n            SET status = ?, updated_at_unix = ?\n            WHERE id = ?\n                AND EXISTS (\n                    SELECT 1\n                    FROM users AS actor\n                    WHERE actor.id = ?\n                        AND actor.role = 'admin'\n                        AND actor.status = 'active'\n                )\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "b712b909c8156cb45591d18a0b8a2fb9df803fd09fe9a6384572c05205c5d8a5"
+}

@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            SELECT user_id AS \"user_id!\"\n            FROM user_identities\n            WHERE provider = ? AND external_id = ?\n            ",
+  "describe": {
+    "columns": [
+      {
+        "name": "user_id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "user_identities",
+            "name": "user_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "08d5c4bdcc6c6546c3abde390bef61bfa1d1d80ed06ac47392310360ea5ac498"
+}

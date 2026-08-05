@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "\n                UPDATE users\n                SET role = 'admin', status = 'active', updated_at_unix = ?\n                WHERE id = ?\n                ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "1d888b212e429fa80c840661360b03de004a8fe2f9bc2999144e0de9b6008cc9"
+}
