@@ -1,5 +1,6 @@
 use std::{env, fmt};
 
+use reqwest::Url;
 use teloxide::types::UserId;
 use thiserror::Error;
 
@@ -7,8 +8,8 @@ use thiserror::Error;
 pub struct Config {
     pub telegram_bot_token: String,
     pub telegram_owner_id: UserId,
-    pub llm_base_url: String,
-    pub llm_api_key: String,
+    pub llm_base_url: Url,
+    pub llm_api_key: Option<String>,
     pub llm_model: String,
 }
 
@@ -23,8 +24,8 @@ impl Config {
         Ok(Self {
             telegram_bot_token: required_value(&mut lookup, ConfigKey::TelegramBotToken)?,
             telegram_owner_id: required_user_id(&mut lookup, ConfigKey::TelegramOwnerId)?,
-            llm_base_url: required_value(&mut lookup, ConfigKey::LlmBaseUrl)?,
-            llm_api_key: required_value(&mut lookup, ConfigKey::LlmApiKey)?,
+            llm_base_url: required_http_url(&mut lookup, ConfigKey::LlmBaseUrl)?,
+            llm_api_key: optional_value(&mut lookup, ConfigKey::LlmApiKey),
             llm_model: required_value(&mut lookup, ConfigKey::LlmModel)?,
         })
     }
@@ -76,6 +77,33 @@ fn required_value(
         .ok_or(ConfigError::Missing(key))
 }
 
+fn optional_value(
+    lookup: &mut impl FnMut(&str) -> Option<String>,
+    key: ConfigKey,
+) -> Option<String> {
+    lookup(key.as_str())
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+fn required_http_url(
+    lookup: &mut impl FnMut(&str) -> Option<String>,
+    key: ConfigKey,
+) -> Result<Url, ConfigError> {
+    let value = required_value(lookup, key)?;
+    let url = Url::parse(&value).map_err(|_| ConfigError::Invalid(key))?;
+
+    if !matches!(url.scheme(), "http" | "https")
+        || url.cannot_be_a_base()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(ConfigError::Invalid(key));
+    }
+
+    Ok(url)
+}
+
 fn required_user_id(
     lookup: &mut impl FnMut(&str) -> Option<String>,
     key: ConfigKey,
@@ -114,8 +142,8 @@ mod tests {
 
         assert_eq!(config.telegram_bot_token, "telegram-token");
         assert_eq!(config.telegram_owner_id, teloxide::types::UserId(123456789));
-        assert_eq!(config.llm_base_url, "http://localhost:8080/v1");
-        assert_eq!(config.llm_api_key, "llm-key");
+        assert_eq!(config.llm_base_url.as_str(), "http://localhost:8080/v1");
+        assert_eq!(config.llm_api_key.as_deref(), Some("llm-key"));
         assert_eq!(config.llm_model, "local-model");
     }
 
@@ -170,5 +198,50 @@ mod tests {
             .expect_err("config should fail");
 
         assert_eq!(error, ConfigError::Invalid(ConfigKey::TelegramOwnerId));
+    }
+
+    #[test]
+    fn allows_missing_api_key() {
+        let values = HashMap::from([
+            ("TELEGRAM_BOT_TOKEN", "telegram-token"),
+            ("TELEGRAM_OWNER_ID", "123456789"),
+            ("LLM_BASE_URL", "http://localhost:8080/v1"),
+            ("LLM_MODEL", "local-model"),
+        ]);
+
+        let config = Config::from_lookup(|key| values.get(key).map(|value| value.to_string()))
+            .expect("config should load");
+
+        assert_eq!(config.llm_api_key, None);
+    }
+
+    #[test]
+    fn treats_blank_api_key_as_missing() {
+        let values = HashMap::from([
+            ("TELEGRAM_BOT_TOKEN", "telegram-token"),
+            ("TELEGRAM_OWNER_ID", "123456789"),
+            ("LLM_BASE_URL", "http://localhost:8080/v1"),
+            ("LLM_API_KEY", "   "),
+            ("LLM_MODEL", "local-model"),
+        ]);
+
+        let config = Config::from_lookup(|key| values.get(key).map(|value| value.to_string()))
+            .expect("config should load");
+
+        assert_eq!(config.llm_api_key, None);
+    }
+
+    #[test]
+    fn rejects_invalid_llm_base_url() {
+        let values = HashMap::from([
+            ("TELEGRAM_BOT_TOKEN", "telegram-token"),
+            ("TELEGRAM_OWNER_ID", "123456789"),
+            ("LLM_BASE_URL", "not-a-url"),
+        ]);
+
+        let error = Config::from_lookup(|key| values.get(key).map(|value| value.to_string()))
+            .expect_err("config should fail");
+
+        assert_eq!(error, ConfigError::Invalid(ConfigKey::LlmBaseUrl));
     }
 }

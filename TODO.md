@@ -6,8 +6,8 @@
 - [x] Add basic tool call parsing tests
 - [x] Connect to Telegram and receive messages
 - [x] Restrict the bot to its configured owner
-- [ ] Send chat requests to an OpenAI-compatible endpoint
-- [ ] Reply to Telegram messages with the model's response
+- [x] Send chat requests to an OpenAI-compatible endpoint
+- [x] Reply to Telegram messages with the model's response
 - [ ] Handle Telegram and LLM failures without stopping the bot
 - [ ] Add a configured timezone for reminders
 - [ ] Let the model schedule reminders from natural language
