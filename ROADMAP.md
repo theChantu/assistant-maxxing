@@ -372,6 +372,12 @@ Reassess PostgreSQL only for multiple application instances or sustained write c
 - Build multi-turn context with explicit token and history limits.
 - Add history deletion and export foundations.
 
+The initial implementation keeps one active resumable conversation per user and private Telegram
+chat. It uses required model limits, a conservative provider-neutral token estimate, a 40-message
+history cap, complete-turn selection, and explicit hard deletion and JSON export. Model selection is
+resolved and pinned per turn. Responses are persisted before delivery; durable delivery retries
+remain part of the later outbox phase.
+
 ### Phase 4: Native Tools And Approvals
 
 - Add native tool-call request and response support.

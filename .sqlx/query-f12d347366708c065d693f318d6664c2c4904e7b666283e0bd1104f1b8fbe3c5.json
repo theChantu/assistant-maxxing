@@ -1,0 +1,122 @@
+{
+  "db_name": "SQLite",
+  "query": "\n                SELECT id, status, selected_model_alias, finish_reason,\n                    prompt_tokens, completion_tokens, total_tokens,\n                    started_at_unix, completed_at_unix\n                FROM model_invocations\n                WHERE user_id = ? AND conversation_id = ?\n                ORDER BY started_at_unix, attempt_number\n                ",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "model_invocations",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "status",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "model_invocations",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "name": "selected_model_alias",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "model_invocations",
+            "name": "selected_model_alias"
+          }
+        }
+      },
+      {
+        "name": "finish_reason",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "model_invocations",
+            "name": "finish_reason"
+          }
+        }
+      },
+      {
+        "name": "prompt_tokens",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "model_invocations",
+            "name": "prompt_tokens"
+          }
+        }
+      },
+      {
+        "name": "completion_tokens",
+        "ordinal": 5,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "model_invocations",
+            "name": "completion_tokens"
+          }
+        }
+      },
+      {
+        "name": "total_tokens",
+        "ordinal": 6,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "model_invocations",
+            "name": "total_tokens"
+          }
+        }
+      },
+      {
+        "name": "started_at_unix",
+        "ordinal": 7,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "model_invocations",
+            "name": "started_at_unix"
+          }
+        }
+      },
+      {
+        "name": "completed_at_unix",
+        "ordinal": 8,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "model_invocations",
+            "name": "completed_at_unix"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      false,
+      true
+    ]
+  },
+  "hash": "f12d347366708c065d693f318d6664c2c4904e7b666283e0bd1104f1b8fbe3c5"
+}

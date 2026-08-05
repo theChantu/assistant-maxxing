@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "\n                DELETE FROM conversations\n                WHERE id = ? AND user_id = ? AND channel = 'telegram'\n                    AND external_thread_id = ?\n                    AND EXISTS (SELECT 1 FROM users WHERE id = ? AND status = 'active')\n                ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "7f41f3c866d572ada047f695409913e7c3e69cfefb1267ebaa14f0717b751745"
+}

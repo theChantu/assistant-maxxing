@@ -133,6 +133,19 @@ pub(crate) enum FinishReason {
     Other,
 }
 
+impl FinishReason {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stop => "stop",
+            Self::ToolCalls => "tool_calls",
+            Self::Length => "length",
+            Self::ContentFilter => "content_filter",
+            Self::Error => "error",
+            Self::Other => "other",
+        }
+    }
+}
+
 impl From<Option<&str>> for FinishReason {
     fn from(value: Option<&str>) -> Self {
         match value {
@@ -199,8 +212,8 @@ mod tests {
             },
             model_id: "model".to_owned(),
             capabilities: ModelCapabilities::default(),
-            context_window: None,
-            max_output_tokens: None,
+            context_window: 8_192,
+            max_output_tokens: 2_048,
             enabled: true,
         };
 

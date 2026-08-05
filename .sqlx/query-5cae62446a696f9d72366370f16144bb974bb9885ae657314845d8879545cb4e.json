@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            SELECT id\n            FROM conversations\n            WHERE user_id = ?\n                AND channel = 'telegram'\n                AND external_thread_id = ?\n                AND status = 'active'\n            ",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "conversations",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "5cae62446a696f9d72366370f16144bb974bb9885ae657314845d8879545cb4e"
+}

@@ -109,8 +109,8 @@ pub(crate) struct ModelProfile {
     pub(crate) provider: ModelProvider,
     pub(crate) model_id: String,
     pub(crate) capabilities: ModelCapabilities,
-    pub(crate) context_window: Option<u32>,
-    pub(crate) max_output_tokens: Option<u32>,
+    pub(crate) context_window: u32,
+    pub(crate) max_output_tokens: u32,
     pub(crate) enabled: bool,
 }
 
@@ -151,8 +151,8 @@ pub(crate) struct NewModelProfile {
     pub(crate) provider_name: String,
     pub(crate) model_id: String,
     pub(crate) capabilities: ModelCapabilities,
-    pub(crate) context_window: Option<u32>,
-    pub(crate) max_output_tokens: Option<u32>,
+    pub(crate) context_window: u32,
+    pub(crate) max_output_tokens: u32,
 }
 
 impl NewModelProfile {
@@ -161,15 +161,19 @@ impl NewModelProfile {
         provider_name: impl Into<String>,
         model_id: impl Into<String>,
         capabilities: ModelCapabilities,
-        context_window: Option<u32>,
-        max_output_tokens: Option<u32>,
+        context_window: u32,
+        max_output_tokens: u32,
     ) -> Result<Self, ModelConfigError> {
         let alias = alias.into();
         let provider_name = provider_name.into();
         let model_id = model_id.into();
         validate_name(&alias)?;
         validate_name(&provider_name)?;
-        if model_id.trim().is_empty() || context_window == Some(0) || max_output_tokens == Some(0) {
+        if model_id.trim().is_empty()
+            || context_window == 0
+            || max_output_tokens == 0
+            || max_output_tokens >= context_window
+        {
             return Err(ModelConfigError::Model);
         }
 
@@ -249,7 +253,7 @@ pub(crate) enum ModelConfigError {
 mod tests {
     use reqwest::Url;
 
-    use super::{ModelCapabilities, ModelConfigError, NewProvider, ProviderKind};
+    use super::{ModelCapabilities, ModelConfigError, NewModelProfile, NewProvider, ProviderKind};
 
     #[test]
     fn parses_and_validates_capabilities() {
@@ -283,5 +287,19 @@ mod tests {
 
         assert!(openrouter.is_ok());
         assert!(matches!(insecure, Err(ModelConfigError::BaseUrl)));
+    }
+
+    #[test]
+    fn requires_consistent_model_limits() {
+        let invalid = NewModelProfile::new(
+            "model",
+            "provider",
+            "model-id",
+            ModelCapabilities::default(),
+            2_048,
+            2_048,
+        );
+
+        assert!(matches!(invalid, Err(ModelConfigError::Model)));
     }
 }

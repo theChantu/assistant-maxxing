@@ -1,5 +1,26 @@
 # Assistant Maxxing
 
+## Configuration
+
+Copy the variable names from `.env.example` into `.env`. Every configured model must declare its
+real `LLM_CONTEXT_WINDOW` and `LLM_MAX_OUTPUT_TOKENS`; startup rejects missing or inconsistent
+limits. Administrator-created aliases require the same limits through `/model_add`.
+
+## Conversations
+
+Text messages are persisted and recent complete turns are included within the selected model's
+context window. Conversation commands are:
+
+- `/new` archives the current conversation and starts a new one.
+- `/history` lists the ten most recent conversations.
+- `/history_open <conversation-id>` resumes an owned conversation.
+- `/history_delete <conversation-id|current> confirm` permanently deletes history.
+- `/history_export <conversation-id|all>` sends a size-bounded JSON export.
+
+Model selection applies per turn, so changing `/model` affects subsequent messages without changing
+stored history. Responses are committed before Telegram delivery. Delivery retries remain deferred
+until the durable outbox milestone.
+
 ## Model Selection
 
 Users can manage their model choice with these Telegram commands:

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            UPDATE model_invocations\n            SET status = 'failed', failure_kind = 'interrupted', completed_at_unix = ?\n            WHERE status = 'running'\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "665213b13dbe2ea41082680b48758d35cf59db0a1475f075c0451c34ed9bf273"
+}

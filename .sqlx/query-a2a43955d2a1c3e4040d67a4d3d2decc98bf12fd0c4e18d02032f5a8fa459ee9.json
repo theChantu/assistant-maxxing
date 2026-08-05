@@ -1,0 +1,62 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            SELECT conversations.id, conversations.status,\n                conversations.created_at_unix, conversations.updated_at_unix\n            FROM conversations\n            JOIN users ON users.id = conversations.user_id AND users.status = 'active'\n            WHERE conversations.user_id = ?\n                AND conversations.channel = 'telegram'\n                AND conversations.external_thread_id = ?\n                AND (? IS NULL OR conversations.id = ?)\n            ORDER BY conversations.created_at_unix, conversations.id\n            ",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "conversations",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "status",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "conversations",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "name": "created_at_unix",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "conversations",
+            "name": "created_at_unix"
+          }
+        }
+      },
+      {
+        "name": "updated_at_unix",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "conversations",
+            "name": "updated_at_unix"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "a2a43955d2a1c3e4040d67a4d3d2decc98bf12fd0c4e18d02032f5a8fa459ee9"
+}

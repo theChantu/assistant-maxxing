@@ -22,8 +22,10 @@ CREATE TABLE model_profiles (
     supports_parallel_tools INTEGER NOT NULL DEFAULT 0
         CHECK (supports_parallel_tools IN (0, 1)),
     supports_tool_choice INTEGER NOT NULL DEFAULT 0 CHECK (supports_tool_choice IN (0, 1)),
-    context_window INTEGER CHECK (context_window > 0),
-    max_output_tokens INTEGER CHECK (max_output_tokens > 0),
+    context_window INTEGER NOT NULL CHECK (context_window > 0),
+    max_output_tokens INTEGER NOT NULL CHECK (
+        max_output_tokens > 0 AND max_output_tokens < context_window
+    ),
     enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
     created_at_unix INTEGER NOT NULL,
     updated_at_unix INTEGER NOT NULL,

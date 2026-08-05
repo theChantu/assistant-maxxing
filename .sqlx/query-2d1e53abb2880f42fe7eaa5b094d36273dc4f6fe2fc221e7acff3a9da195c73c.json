@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            SELECT EXISTS(\n                SELECT 1 FROM messages\n                WHERE id = ? AND user_id = ? AND conversation_id = ? AND role = 'user'\n            ) AS \"owns_input!\"\n            ",
+  "describe": {
+    "columns": [
+      {
+        "name": "owns_input!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "2d1e53abb2880f42fe7eaa5b094d36273dc4f6fe2fc221e7acff3a9da195c73c"
+}

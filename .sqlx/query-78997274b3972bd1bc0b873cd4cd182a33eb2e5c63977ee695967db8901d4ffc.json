@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "\n        SELECT COALESCE(MAX(sequence), 0) + 1 AS \"sequence!\"\n        FROM messages\n        WHERE conversation_id = ?\n        ",
+  "describe": {
+    "columns": [
+      {
+        "name": "sequence!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "78997274b3972bd1bc0b873cd4cd182a33eb2e5c63977ee695967db8901d4ffc"
+}

@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            SELECT EXISTS(\n                SELECT 1 FROM conversations\n                WHERE id = ? AND user_id = ? AND channel = 'telegram'\n                    AND external_thread_id = ?\n            ) AS \"owns_target!\"\n            ",
+  "describe": {
+    "columns": [
+      {
+        "name": "owns_target!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "c5d417ed323ad0f362fb6abbd1e0293c2e11e4b6e9f96312bdf795078bd13d1f"
+}

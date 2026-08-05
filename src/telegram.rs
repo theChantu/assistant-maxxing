@@ -8,27 +8,26 @@ use teloxide::{
 use thiserror::Error;
 use tracing::{error, info, warn};
 
+mod conversation_commands;
 mod model_commands;
 
 use crate::{
-    assistant::Assistant,
-    identity::{IdentityError, IdentityStore, User},
-    model::{
-        catalog::{CatalogError, ModelCatalogStore},
-        gateway::ModelFailureKind,
+    conversation::{
+        ConversationError,
+        service::{ConversationService, model_failure_message},
     },
+    identity::{IdentityError, IdentityStore, User},
+    model::catalog::{CatalogError, ModelCatalogStore},
 };
 
 const TELEGRAM_MESSAGE_LIMIT: usize = 4096;
 const ASSISTANT_FAILURE_MESSAGE: &str = "I couldn't reach the model just now. Please try again.";
-const MODEL_UNAVAILABLE_MESSAGE: &str =
-    "Your selected model is unavailable. Use /models to choose another, or /model_reset.";
 const ACCESS_REQUIRED_MESSAGE: &str = "This assistant is invitation-only.";
 const INVALID_INVITE_MESSAGE: &str = "That invitation is invalid or expired.";
 
 pub(crate) struct TelegramBot {
     bot: Bot,
-    assistant: Assistant,
+    conversations: ConversationService,
     identities: IdentityStore,
     model_catalog: ModelCatalogStore,
     default_timezone: chrono_tz::Tz,
@@ -37,14 +36,14 @@ pub(crate) struct TelegramBot {
 impl TelegramBot {
     pub(crate) fn new(
         bot_token: String,
-        assistant: Assistant,
+        conversations: ConversationService,
         identities: IdentityStore,
         model_catalog: ModelCatalogStore,
         default_timezone: chrono_tz::Tz,
     ) -> Self {
         Self {
             bot: Bot::new(bot_token),
-            assistant,
+            conversations,
             identities,
             model_catalog,
             default_timezone,
@@ -64,7 +63,7 @@ impl TelegramBot {
 
         Dispatcher::builder(bot, message_handler())
             .dependencies(dptree::deps![
-                self.assistant.clone(),
+                self.conversations.clone(),
                 self.identities.clone(),
                 self.model_catalog.clone(),
                 self.default_timezone,
@@ -103,7 +102,7 @@ fn reject_non_private_message(message: &Message) -> bool {
 async fn receive_message(
     bot: Bot,
     message: Message,
-    assistant: Assistant,
+    conversations: ConversationService,
     identities: IdentityStore,
     model_catalog: ModelCatalogStore,
     default_timezone: chrono_tz::Tz,
@@ -121,9 +120,21 @@ async fn receive_message(
         );
         return Ok(());
     };
+    if message.chat.id.0 != sender.id.0 as i64 {
+        warn!(
+            chat_id = message.chat.id.0,
+            telegram_user_id = sender.id.0,
+            message_id = message.id.0,
+            "ignored private Telegram message with mismatched sender and chat"
+        );
+        return Ok(());
+    }
     let Some(text) = message.text() else {
         return Ok(());
     };
+    if command_targets_other_bot(text, &bot_username) {
+        return Ok(());
+    }
     let command = parse_command(text);
 
     if let Some(Command::Start(Some(token))) = command.as_ref() {
@@ -174,6 +185,24 @@ async fn receive_message(
         Some(Command::Disable(target)) => {
             return disable_user(&bot, &message, &identities, &user, target).await;
         }
+        Some(Command::New) => {
+            return conversation_commands::new_conversation(&bot, &message, &conversations, &user)
+                .await;
+        }
+        Some(Command::History) => {
+            return conversation_commands::history(&bot, &message, &conversations, &user).await;
+        }
+        Some(Command::HistoryOpen(id)) => {
+            return conversation_commands::open(&bot, &message, &conversations, &user, id).await;
+        }
+        Some(Command::HistoryDelete(arguments)) => {
+            return conversation_commands::delete(&bot, &message, &conversations, &user, arguments)
+                .await;
+        }
+        Some(Command::HistoryExport(target)) => {
+            return conversation_commands::export(&bot, &message, &conversations, &user, target)
+                .await;
+        }
         Some(Command::Providers) => {
             return model_commands::list_providers(&bot, &message, &model_catalog, &user).await;
         }
@@ -214,6 +243,12 @@ async fn receive_message(
         None => {}
     }
 
+    if text.trim_start().starts_with('/') {
+        bot.send_message(message.chat.id, "Unknown command.")
+            .await?;
+        return Ok(());
+    }
+
     info!(
         user_id = user.id.as_i64(),
         chat_id = message.chat.id.0,
@@ -223,21 +258,42 @@ async fn receive_message(
         "received Telegram text message"
     );
 
-    let response = match assistant.respond(user.id, text).await {
-        Ok(response) => response,
+    let response = match conversations
+        .respond(
+            user.id,
+            message.chat.id.0,
+            i64::from(message.id.0),
+            text,
+            chrono::Utc::now(),
+        )
+        .await
+    {
+        Ok(response) => {
+            info!(
+                user_id = user.id.as_i64(),
+                reused_response = response.reused,
+                "completed conversation turn"
+            );
+            response.text
+        }
         Err(failure) => {
-            let failure_kind = failure.kind();
+            let failure_kind = failure.model_failure_kind();
             error!(
                 chat_id = message.chat.id.0,
                 message_id = message.id.0,
                 failure_kind = ?failure_kind,
-                http_status = ?failure.status().map(|status| status.as_u16()),
+                http_status = ?failure.http_status().map(|status| status.as_u16()),
                 "assistant response failed"
             );
-            let response = if failure_kind == ModelFailureKind::ModelUnavailable {
-                MODEL_UNAVAILABLE_MESSAGE
-            } else {
-                ASSISTANT_FAILURE_MESSAGE
+            let response = match &failure {
+                ConversationError::InputTooLarge => {
+                    "That message is too large for the selected model's context window."
+                }
+                ConversationError::TurnInProgress => "That message is already being processed.",
+                ConversationError::PreviousTurnFailed => {
+                    "That message already failed. Send it again as a new message to retry."
+                }
+                _ => model_failure_message(&failure).unwrap_or(ASSISTANT_FAILURE_MESSAGE),
             };
             bot.send_message(message.chat.id, response).await?;
             return Ok(());
@@ -369,6 +425,11 @@ enum Command<'a> {
     Start(Option<&'a str>),
     Invite,
     Disable(Option<&'a str>),
+    New,
+    History,
+    HistoryOpen(Option<&'a str>),
+    HistoryDelete(&'a str),
+    HistoryExport(Option<&'a str>),
     Providers,
     Models,
     Model(Option<&'a str>),
@@ -389,16 +450,22 @@ fn parse_command(text: &str) -> Option<Command<'_>> {
     let first_argument = (!arguments.is_empty())
         .then(|| arguments.split_whitespace().next())
         .flatten();
+    let argument_count = arguments.split_whitespace().count();
 
     match command {
         "/start" => Some(Command::Start(first_argument)),
-        "/invite" => Some(Command::Invite),
+        "/invite" if arguments.is_empty() => Some(Command::Invite),
         "/disable" => Some(Command::Disable(first_argument)),
-        "/providers" => Some(Command::Providers),
-        "/models" => Some(Command::Models),
+        "/new" if arguments.is_empty() => Some(Command::New),
+        "/history" if arguments.is_empty() => Some(Command::History),
+        "/history_open" if argument_count <= 1 => Some(Command::HistoryOpen(first_argument)),
+        "/history_delete" => Some(Command::HistoryDelete(arguments)),
+        "/history_export" if argument_count <= 1 => Some(Command::HistoryExport(first_argument)),
+        "/providers" if arguments.is_empty() => Some(Command::Providers),
+        "/models" if arguments.is_empty() => Some(Command::Models),
         "/model" => Some(Command::Model(first_argument)),
-        "/model_reset" => Some(Command::ModelReset),
-        "/model_catalog" => Some(Command::ModelCatalog),
+        "/model_reset" if arguments.is_empty() => Some(Command::ModelReset),
+        "/model_catalog" if arguments.is_empty() => Some(Command::ModelCatalog),
         "/provider_add" => Some(Command::ProviderAdd(arguments)),
         "/provider_disable" => Some(Command::ProviderDisable(first_argument)),
         "/model_add" => Some(Command::ModelAdd(arguments)),
@@ -406,6 +473,14 @@ fn parse_command(text: &str) -> Option<Command<'_>> {
         "/model_disable" => Some(Command::ModelDisable(first_argument)),
         _ => None,
     }
+}
+
+fn command_targets_other_bot(text: &str, bot_username: &str) -> bool {
+    text.split_whitespace()
+        .next()
+        .filter(|command| command.starts_with('/'))
+        .and_then(|command| command.split_once('@'))
+        .is_some_and(|(_, target)| !target.eq_ignore_ascii_case(bot_username))
 }
 
 fn split_message(message: &str, max_chars: usize) -> Vec<&str> {
@@ -452,11 +527,17 @@ pub(crate) enum TelegramError {
 
     #[error(transparent)]
     Catalog(#[from] CatalogError),
+
+    #[error(transparent)]
+    Conversation(#[from] ConversationError),
+
+    #[error("conversation export serialization failed")]
+    Serialization(#[from] serde_json::Error),
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Command, parse_command, split_message};
+    use super::{Command, command_targets_other_bot, parse_command, split_message};
 
     #[test]
     fn parses_identity_commands() {
@@ -498,6 +579,41 @@ mod tests {
             parse_command("/model_default companion"),
             Some(Command::ModelDefault(Some("companion")))
         );
+    }
+
+    #[test]
+    fn parses_conversation_commands() {
+        assert_eq!(parse_command("/new"), Some(Command::New));
+        assert_eq!(parse_command("/history"), Some(Command::History));
+        assert_eq!(
+            parse_command("/history_open 550e8400-e29b-41d4-a716-446655440000"),
+            Some(Command::HistoryOpen(Some(
+                "550e8400-e29b-41d4-a716-446655440000"
+            )))
+        );
+        assert_eq!(
+            parse_command("/history_delete current confirm"),
+            Some(Command::HistoryDelete("current confirm"))
+        );
+        assert_eq!(
+            parse_command("/history_export all"),
+            Some(Command::HistoryExport(Some("all")))
+        );
+        assert_eq!(parse_command("/new accidental"), None);
+        assert_eq!(parse_command("/history_export all extra"), None);
+        assert!(command_targets_other_bot("/new@other_bot", "assistant_bot"));
+        assert!(!command_targets_other_bot(
+            "/new@assistant_bot",
+            "assistant_bot"
+        ));
+        assert!(!command_targets_other_bot(
+            "alice@example.com is my email",
+            "assistant_bot"
+        ));
+        assert!(!command_targets_other_bot(
+            "@alice please summarize this",
+            "assistant_bot"
+        ));
     }
 
     #[test]

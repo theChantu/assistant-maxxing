@@ -1,0 +1,124 @@
+CREATE TABLE conversations (
+    id TEXT PRIMARY KEY NOT NULL CHECK (length(id) = 36),
+    user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    channel TEXT NOT NULL CHECK (channel IN ('telegram')),
+    external_thread_id INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('active', 'archived')),
+    created_at_unix INTEGER NOT NULL,
+    updated_at_unix INTEGER NOT NULL,
+    UNIQUE (id, user_id)
+) STRICT;
+
+CREATE UNIQUE INDEX conversations_active_scope_idx
+    ON conversations (user_id, channel, external_thread_id)
+    WHERE status = 'active';
+
+CREATE INDEX conversations_history_idx
+    ON conversations (user_id, updated_at_unix DESC, id);
+
+CREATE TABLE messages (
+    id TEXT PRIMARY KEY NOT NULL CHECK (length(id) = 36),
+    user_id INTEGER NOT NULL,
+    conversation_id TEXT NOT NULL,
+    sequence INTEGER NOT NULL CHECK (sequence > 0),
+    role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+    content TEXT NOT NULL CHECK (length(trim(content)) > 0),
+    source TEXT CHECK (source IN ('telegram')),
+    source_chat_id INTEGER,
+    source_message_id INTEGER,
+    created_at_unix INTEGER NOT NULL,
+    FOREIGN KEY (conversation_id, user_id)
+        REFERENCES conversations (id, user_id) ON DELETE CASCADE,
+    UNIQUE (id, user_id, conversation_id),
+    UNIQUE (conversation_id, sequence),
+    CHECK (
+        (role = 'user' AND source IS NOT NULL
+            AND source_chat_id IS NOT NULL AND source_message_id IS NOT NULL)
+        OR
+        (role = 'assistant' AND source IS NULL
+            AND source_chat_id IS NULL AND source_message_id IS NULL)
+    )
+) STRICT;
+
+CREATE UNIQUE INDEX messages_source_idx
+    ON messages (user_id, source, source_chat_id, source_message_id)
+    WHERE source_message_id IS NOT NULL;
+
+CREATE INDEX messages_context_idx
+    ON messages (user_id, conversation_id, sequence DESC);
+
+CREATE TABLE model_invocations (
+    id TEXT PRIMARY KEY NOT NULL CHECK (length(id) = 36),
+    user_id INTEGER NOT NULL,
+    conversation_id TEXT NOT NULL,
+    input_message_id TEXT NOT NULL,
+    output_message_id TEXT,
+    attempt_number INTEGER NOT NULL CHECK (attempt_number > 0),
+    status TEXT NOT NULL CHECK (status IN ('running', 'succeeded', 'failed')),
+    selected_model_alias TEXT NOT NULL CHECK (length(trim(selected_model_alias)) > 0),
+    requested_model_id TEXT NOT NULL CHECK (length(trim(requested_model_id)) > 0),
+    actual_provider_model_id TEXT,
+    provider_request_id TEXT,
+    context_window_tokens INTEGER NOT NULL CHECK (context_window_tokens > 0),
+    estimated_input_tokens INTEGER NOT NULL CHECK (estimated_input_tokens > 0),
+    requested_output_tokens INTEGER NOT NULL CHECK (requested_output_tokens > 0),
+    included_message_count INTEGER NOT NULL CHECK (included_message_count > 0),
+    finish_reason TEXT CHECK (
+        finish_reason IN ('stop', 'tool_calls', 'length', 'content_filter', 'error', 'other')
+    ),
+    prompt_tokens INTEGER CHECK (prompt_tokens >= 0),
+    completion_tokens INTEGER CHECK (completion_tokens >= 0),
+    total_tokens INTEGER CHECK (total_tokens >= 0),
+    provider_cost REAL CHECK (provider_cost >= 0),
+    failure_kind TEXT,
+    http_status INTEGER CHECK (http_status BETWEEN 100 AND 599),
+    started_at_unix INTEGER NOT NULL,
+    completed_at_unix INTEGER,
+    FOREIGN KEY (conversation_id, user_id)
+        REFERENCES conversations (id, user_id) ON DELETE CASCADE,
+    FOREIGN KEY (input_message_id, user_id, conversation_id)
+        REFERENCES messages (id, user_id, conversation_id) ON DELETE CASCADE,
+    FOREIGN KEY (output_message_id, user_id, conversation_id)
+        REFERENCES messages (id, user_id, conversation_id) ON DELETE CASCADE,
+    UNIQUE (input_message_id, attempt_number),
+    CHECK (
+        (status = 'running' AND output_message_id IS NULL AND failure_kind IS NULL AND completed_at_unix IS NULL)
+        OR
+        (status = 'succeeded' AND output_message_id IS NOT NULL AND failure_kind IS NULL AND completed_at_unix IS NOT NULL)
+        OR
+        (status = 'failed' AND output_message_id IS NULL AND failure_kind IS NOT NULL AND completed_at_unix IS NOT NULL)
+    )
+) STRICT;
+
+CREATE INDEX model_invocations_conversation_idx
+    ON model_invocations (user_id, conversation_id, started_at_unix DESC);
+
+CREATE UNIQUE INDEX model_invocations_running_input_idx
+    ON model_invocations (input_message_id)
+    WHERE status = 'running';
+
+CREATE TRIGGER model_invocations_validate_input
+BEFORE INSERT ON model_invocations
+WHEN NOT EXISTS (
+    SELECT 1 FROM messages
+    WHERE id = NEW.input_message_id
+        AND user_id = NEW.user_id
+        AND conversation_id = NEW.conversation_id
+        AND role = 'user'
+)
+BEGIN
+    SELECT RAISE(ABORT, 'model invocation input must be a user message');
+END;
+
+CREATE TRIGGER model_invocations_validate_output
+BEFORE UPDATE OF output_message_id ON model_invocations
+WHEN NEW.output_message_id IS NOT NULL AND NOT EXISTS (
+    SELECT 1 FROM messages
+    WHERE id = NEW.output_message_id
+        AND user_id = NEW.user_id
+        AND conversation_id = NEW.conversation_id
+        AND role = 'assistant'
+)
+BEGIN
+    SELECT RAISE(ABORT, 'model invocation output must be an assistant message');
+END;

@@ -27,6 +27,8 @@ pub(crate) struct InitialModelSettings {
     pub(crate) base_url: Url,
     pub(crate) api_key_env: Option<String>,
     pub(crate) model: String,
+    pub(crate) context_window: u32,
+    pub(crate) max_output_tokens: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,6 +96,8 @@ impl fmt::Debug for InitialModelSettings {
             .field("base_url", &self.base_url)
             .field("api_key_env", &self.api_key_env)
             .field("model", &self.model)
+            .field("context_window", &self.context_window)
+            .field("max_output_tokens", &self.max_output_tokens)
             .finish()
     }
 }
@@ -106,6 +110,8 @@ pub enum ConfigKey {
     LlmProvider,
     LlmApiKey,
     LlmModel,
+    LlmContextWindow,
+    LlmMaxOutputTokens,
     Timezone,
     DatabaseUrl,
 }
@@ -119,6 +125,8 @@ impl ConfigKey {
             Self::LlmProvider => "LLM_PROVIDER",
             Self::LlmApiKey => "LLM_API_KEY",
             Self::LlmModel => "LLM_MODEL",
+            Self::LlmContextWindow => "LLM_CONTEXT_WINDOW",
+            Self::LlmMaxOutputTokens => "LLM_MAX_OUTPUT_TOKENS",
             Self::Timezone => "TIMEZONE",
             Self::DatabaseUrl => "DATABASE_URL",
         }
@@ -166,8 +174,16 @@ fn optional_initial_model_settings(
     let base_url = optional_value(lookup, ConfigKey::LlmBaseUrl);
     let api_key = optional_value(lookup, ConfigKey::LlmApiKey);
     let model = optional_value(lookup, ConfigKey::LlmModel);
+    let context_window = optional_value(lookup, ConfigKey::LlmContextWindow);
+    let max_output_tokens = optional_value(lookup, ConfigKey::LlmMaxOutputTokens);
 
-    if provider.is_none() && base_url.is_none() && api_key.is_none() && model.is_none() {
+    if provider.is_none()
+        && base_url.is_none()
+        && api_key.is_none()
+        && model.is_none()
+        && context_window.is_none()
+        && max_output_tokens.is_none()
+    {
         return Ok(None);
     }
 
@@ -190,12 +206,29 @@ fn optional_initial_model_settings(
         return Err(ConfigError::Invalid(ConfigKey::LlmBaseUrl));
     }
 
+    let context_window = required_u32(context_window, ConfigKey::LlmContextWindow)?;
+    let max_output_tokens = required_u32(max_output_tokens, ConfigKey::LlmMaxOutputTokens)?;
+    if max_output_tokens >= context_window {
+        return Err(ConfigError::Invalid(ConfigKey::LlmMaxOutputTokens));
+    }
+
     Ok(Some(InitialModelSettings {
         provider_kind,
         base_url,
         api_key_env: api_key.map(|_| ConfigKey::LlmApiKey.as_str().to_owned()),
         model: model.ok_or(ConfigError::Missing(ConfigKey::LlmModel))?,
+        context_window,
+        max_output_tokens,
     }))
+}
+
+fn required_u32(value: Option<String>, key: ConfigKey) -> Result<u32, ConfigError> {
+    value
+        .ok_or(ConfigError::Missing(key))?
+        .parse()
+        .ok()
+        .filter(|value| *value > 0)
+        .ok_or(ConfigError::Invalid(key))
 }
 
 fn required_user_id(
@@ -240,6 +273,8 @@ mod tests {
             ("LLM_BASE_URL", "http://localhost:8080/v1"),
             ("LLM_API_KEY", "llm-key"),
             ("LLM_MODEL", "local-model"),
+            ("LLM_CONTEXT_WINDOW", "8192"),
+            ("LLM_MAX_OUTPUT_TOKENS", "2048"),
             ("TIMEZONE", "America/New_York"),
         ]);
 
@@ -254,6 +289,8 @@ mod tests {
         assert_eq!(llm.base_url.as_str(), "http://localhost:8080/v1");
         assert_eq!(llm.api_key_env.as_deref(), Some("LLM_API_KEY"));
         assert_eq!(llm.model, "local-model");
+        assert_eq!(llm.context_window, 8_192);
+        assert_eq!(llm.max_output_tokens, 2_048);
         assert_eq!(llm.provider_kind, ProviderKind::OpenAiCompatible);
         assert_eq!(config.user_defaults.timezone, chrono_tz::America::New_York);
         assert_eq!(config.storage.database_url, "sqlite://assistant.db");
@@ -319,6 +356,8 @@ mod tests {
             ("TELEGRAM_OWNER_ID", "123456789"),
             ("LLM_BASE_URL", "http://localhost:8080/v1"),
             ("LLM_MODEL", "local-model"),
+            ("LLM_CONTEXT_WINDOW", "8192"),
+            ("LLM_MAX_OUTPUT_TOKENS", "2048"),
             ("TIMEZONE", "UTC"),
         ]);
 
@@ -350,6 +389,8 @@ mod tests {
             ("LLM_BASE_URL", "http://localhost:8080/v1"),
             ("LLM_API_KEY", "   "),
             ("LLM_MODEL", "local-model"),
+            ("LLM_CONTEXT_WINDOW", "8192"),
+            ("LLM_MAX_OUTPUT_TOKENS", "2048"),
             ("TIMEZONE", "UTC"),
         ]);
 
@@ -381,6 +422,8 @@ mod tests {
             ("LLM_BASE_URL", "http://localhost:8080/v1"),
             ("LLM_API_KEY", "llm-secret"),
             ("LLM_MODEL", "local-model"),
+            ("LLM_CONTEXT_WINDOW", "8192"),
+            ("LLM_MAX_OUTPUT_TOKENS", "2048"),
             ("TIMEZONE", "UTC"),
         ]);
         let config = Config::from_lookup(|key| values.get(key).map(|value| value.to_string()))
@@ -400,6 +443,8 @@ mod tests {
             ("TELEGRAM_OWNER_ID", "123456789"),
             ("LLM_BASE_URL", "http://localhost:8080/v1"),
             ("LLM_MODEL", "local-model"),
+            ("LLM_CONTEXT_WINDOW", "8192"),
+            ("LLM_MAX_OUTPUT_TOKENS", "2048"),
         ]);
 
         let error = Config::from_lookup(|key| values.get(key).map(|value| value.to_string()))
@@ -415,6 +460,8 @@ mod tests {
             ("TELEGRAM_OWNER_ID", "123456789"),
             ("LLM_BASE_URL", "http://localhost:8080/v1"),
             ("LLM_MODEL", "local-model"),
+            ("LLM_CONTEXT_WINDOW", "8192"),
+            ("LLM_MAX_OUTPUT_TOKENS", "2048"),
             ("TIMEZONE", "Somewhere/Imaginary"),
         ]);
 
@@ -431,6 +478,8 @@ mod tests {
             ("TELEGRAM_OWNER_ID", "123456789"),
             ("LLM_BASE_URL", "http://localhost:8080/v1"),
             ("LLM_MODEL", "local-model"),
+            ("LLM_CONTEXT_WINDOW", "8192"),
+            ("LLM_MAX_OUTPUT_TOKENS", "2048"),
             ("TIMEZONE", "UTC"),
             ("DATABASE_URL", "sqlite://custom.db"),
         ]);
@@ -449,6 +498,8 @@ mod tests {
             ("LLM_PROVIDER", "openrouter"),
             ("LLM_BASE_URL", "https://openrouter.ai/api/v1"),
             ("LLM_MODEL", "anthropic/claude-sonnet"),
+            ("LLM_CONTEXT_WINDOW", "32768"),
+            ("LLM_MAX_OUTPUT_TOKENS", "4096"),
             ("TIMEZONE", "UTC"),
         ]);
 
@@ -469,6 +520,8 @@ mod tests {
             ("LLM_PROVIDER", "unknown"),
             ("LLM_BASE_URL", "http://localhost:8080/v1"),
             ("LLM_MODEL", "local-model"),
+            ("LLM_CONTEXT_WINDOW", "8192"),
+            ("LLM_MAX_OUTPUT_TOKENS", "2048"),
             ("TIMEZONE", "UTC"),
         ]);
 
@@ -476,5 +529,39 @@ mod tests {
             .expect_err("config should fail");
 
         assert_eq!(error, ConfigError::Invalid(ConfigKey::LlmProvider));
+    }
+
+    #[test]
+    fn requires_valid_model_limits() {
+        let missing = HashMap::from([
+            ("TELEGRAM_BOT_TOKEN", "telegram-token"),
+            ("TELEGRAM_OWNER_ID", "123456789"),
+            ("LLM_BASE_URL", "http://localhost:8080/v1"),
+            ("LLM_MODEL", "local-model"),
+            ("TIMEZONE", "UTC"),
+        ]);
+        let invalid = HashMap::from([
+            ("TELEGRAM_BOT_TOKEN", "telegram-token"),
+            ("TELEGRAM_OWNER_ID", "123456789"),
+            ("LLM_BASE_URL", "http://localhost:8080/v1"),
+            ("LLM_MODEL", "local-model"),
+            ("LLM_CONTEXT_WINDOW", "2048"),
+            ("LLM_MAX_OUTPUT_TOKENS", "2048"),
+            ("TIMEZONE", "UTC"),
+        ]);
+
+        let missing_error =
+            Config::from_lookup(|key| missing.get(key).map(|value| value.to_string())).unwrap_err();
+        let invalid_error =
+            Config::from_lookup(|key| invalid.get(key).map(|value| value.to_string())).unwrap_err();
+
+        assert_eq!(
+            missing_error,
+            ConfigError::Missing(ConfigKey::LlmContextWindow)
+        );
+        assert_eq!(
+            invalid_error,
+            ConfigError::Invalid(ConfigKey::LlmMaxOutputTokens)
+        );
     }
 }

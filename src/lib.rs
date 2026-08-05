@@ -1,6 +1,7 @@
 mod app;
 mod assistant;
 mod config;
+mod conversation;
 mod identity;
 mod model;
 #[allow(

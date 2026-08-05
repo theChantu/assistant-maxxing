@@ -292,14 +292,14 @@ pub(super) async fn add_model(
         return send_usage(
             bot,
             message,
-            "/model_add <alias> <provider> <model-id> <capabilities> <context|none> <max-output|none>",
+            "/model_add <alias> <provider> <model-id> <capabilities> <context> <max-output>",
         )
         .await;
     };
     let parsed = ModelCapabilities::parse(capabilities)
         .ok()
-        .zip(optional_u32(context_window))
-        .zip(optional_u32(max_output_tokens))
+        .zip(positive_u32(context_window))
+        .zip(positive_u32(max_output_tokens))
         .and_then(|((capabilities, context_window), max_output_tokens)| {
             NewModelProfile::new(
                 *alias,
@@ -412,12 +412,8 @@ async fn send_catalog_failure(
     Ok(())
 }
 
-fn optional_u32(value: &str) -> Option<Option<u32>> {
-    if value == "none" {
-        Some(None)
-    } else {
-        value.parse().ok().filter(|value| *value > 0).map(Some)
-    }
+fn positive_u32(value: &str) -> Option<u32> {
+    value.parse().ok().filter(|value| *value > 0)
 }
 
 #[cfg(test)]

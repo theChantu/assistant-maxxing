@@ -5,8 +5,8 @@ use reqwest::StatusCode;
 use crate::{
     identity::UserId,
     model::{
-        gateway::{ModelError, ModelFailureKind, ModelGateway},
-        types::{MessageRole, ModelMessage, ModelRequest},
+        gateway::{ModelError, ModelFailureKind, ModelGateway, PreparedModel},
+        types::{FinishReason, MessageRole, ModelMessage, ModelRequest, ModelUsage},
     },
 };
 
@@ -22,25 +22,72 @@ impl Assistant {
         Self { model_gateway }
     }
 
-    pub(crate) async fn respond(
+    pub(crate) async fn prepare(
         &self,
         user_id: UserId,
-        input: &str,
-    ) -> Result<String, AssistantError> {
-        let response = self
-            .model_gateway
-            .complete(user_id, completion_request(input))
-            .await?;
+    ) -> Result<PreparedAssistantTurn, AssistantError> {
+        Ok(PreparedAssistantTurn {
+            model: self.model_gateway.prepare(user_id).await?,
+        })
+    }
 
-        response.text.ok_or(AssistantError::MissingText)
+    pub(crate) const fn system_prompt(&self) -> &'static str {
+        SYSTEM_PROMPT
     }
 }
 
-fn completion_request(input: &str) -> ModelRequest {
-    ModelRequest::text(vec![
-        ModelMessage::text(MessageRole::System, SYSTEM_PROMPT),
-        ModelMessage::text(MessageRole::User, input),
-    ])
+#[derive(Clone)]
+pub(crate) struct PreparedAssistantTurn {
+    model: PreparedModel,
+}
+
+impl PreparedAssistantTurn {
+    pub(crate) fn model_alias(&self) -> &str {
+        self.model.alias()
+    }
+
+    pub(crate) fn requested_model_id(&self) -> &str {
+        self.model.requested_model_id()
+    }
+
+    pub(crate) const fn context_window(&self) -> u32 {
+        self.model.context_window()
+    }
+
+    pub(crate) const fn max_output_tokens(&self) -> u32 {
+        self.model.max_output_tokens()
+    }
+
+    pub(crate) async fn respond(
+        &self,
+        messages: Vec<ModelMessage>,
+        max_output_tokens: u32,
+    ) -> Result<AssistantReply, AssistantError> {
+        let mut request_messages = Vec::with_capacity(messages.len() + 1);
+        request_messages.push(ModelMessage::text(MessageRole::System, SYSTEM_PROMPT));
+        request_messages.extend(messages);
+        let mut request = ModelRequest::text(request_messages);
+        request.max_output_tokens = Some(max_output_tokens);
+        let response = self.model.complete(request).await?;
+        let text = response.text.ok_or(AssistantError::MissingText)?;
+
+        Ok(AssistantReply {
+            text,
+            finish_reason: response.finish_reason,
+            usage: response.usage,
+            provider_request_id: response.provider_request_id,
+            provider_model_id: response.provider_model_id,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct AssistantReply {
+    pub(crate) text: String,
+    pub(crate) finish_reason: FinishReason,
+    pub(crate) usage: Option<ModelUsage>,
+    pub(crate) provider_request_id: Option<String>,
+    pub(crate) provider_model_id: Option<String>,
 }
 
 #[derive(Debug, Error)]
@@ -65,25 +112,5 @@ impl AssistantError {
             Self::Model(error) => error.status(),
             Self::MissingText => None,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::model::types::{MessageRole, ModelMessage};
-
-    use super::{SYSTEM_PROMPT, completion_request};
-
-    #[test]
-    fn builds_system_and_user_messages() {
-        let request = completion_request("Hello");
-
-        assert_eq!(
-            request.messages,
-            vec![
-                ModelMessage::text(MessageRole::System, SYSTEM_PROMPT),
-                ModelMessage::text(MessageRole::User, "Hello"),
-            ]
-        );
     }
 }

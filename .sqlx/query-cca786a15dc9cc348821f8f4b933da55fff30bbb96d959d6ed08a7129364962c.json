@@ -1,0 +1,28 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            SELECT\n                COALESCE(SUM(length(CAST(messages.content AS BLOB))), 0)\n                    AS \"content_bytes!: i64\",\n                COUNT(messages.id) AS \"message_count!: i64\"\n            FROM conversations\n            LEFT JOIN messages ON messages.conversation_id = conversations.id\n                AND messages.user_id = conversations.user_id\n            WHERE conversations.user_id = ?\n                AND conversations.channel = 'telegram'\n                AND conversations.external_thread_id = ?\n                AND (? IS NULL OR conversations.id = ?)\n            ",
+  "describe": {
+    "columns": [
+      {
+        "name": "content_bytes!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "message_count!: i64",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "cca786a15dc9cc348821f8f4b933da55fff30bbb96d959d6ed08a7129364962c"
+}

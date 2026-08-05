@@ -4,6 +4,7 @@ use tokio::{sync::watch, task::JoinError};
 use crate::{
     assistant::Assistant,
     config::Config,
+    conversation::{ConversationError, service::ConversationService, store::ConversationStore},
     identity::{IdentityError, IdentityStore},
     model::{
         catalog::{CatalogError, ModelCatalogStore},
@@ -34,11 +35,16 @@ impl App {
         model_catalog
             .initialize(config.initial_model.as_ref(), chrono::Utc::now())
             .await?;
+        let conversation_store = ConversationStore::new(pool.clone());
+        conversation_store
+            .recover_interrupted(chrono::Utc::now())
+            .await?;
         let reminder_store = ReminderStore::new(pool);
         let assistant = Assistant::new(ModelGateway::new(model_catalog.clone()));
+        let conversations = ConversationService::new(conversation_store, assistant);
         let telegram_bot = TelegramBot::new(
             config.telegram.bot_token,
-            assistant,
+            conversations,
             identities,
             model_catalog,
             config.user_defaults.timezone,
@@ -81,6 +87,9 @@ enum AppErrorKind {
     Catalog(#[from] CatalogError),
 
     #[error(transparent)]
+    Conversation(#[from] ConversationError),
+
+    #[error(transparent)]
     Telegram(#[from] TelegramError),
 
     #[error("reminder worker task failed")]
@@ -102,6 +111,12 @@ impl From<IdentityError> for AppError {
 impl From<CatalogError> for AppError {
     fn from(error: CatalogError) -> Self {
         Self(AppErrorKind::Catalog(error))
+    }
+}
+
+impl From<ConversationError> for AppError {
+    fn from(error: ConversationError) -> Self {
+        Self(AppErrorKind::Conversation(error))
     }
 }
 

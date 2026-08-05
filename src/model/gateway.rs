@@ -42,13 +42,58 @@ impl ModelGateway {
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn complete(
         &self,
         user_id: UserId,
         request: ModelRequest,
     ) -> Result<ModelResponse, ModelError> {
+        self.prepare(user_id).await?.complete(request).await
+    }
+
+    pub(crate) async fn prepare(&self, user_id: UserId) -> Result<PreparedModel, ModelError> {
         let profile = self.catalog.model_for_user(user_id).await?;
-        if let Some(capability) = request.required_capability(&profile) {
+
+        Ok(PreparedModel {
+            profile,
+            user_id,
+            http_client: self.http_client.clone(),
+            secret_lookup: Arc::clone(&self.secret_lookup),
+        })
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct PreparedModel {
+    profile: super::ModelProfile,
+    user_id: UserId,
+    http_client: Client,
+    secret_lookup: SecretLookup,
+}
+
+impl PreparedModel {
+    pub(crate) fn alias(&self) -> &str {
+        &self.profile.alias
+    }
+
+    pub(crate) fn requested_model_id(&self) -> &str {
+        &self.profile.model_id
+    }
+
+    pub(crate) const fn context_window(&self) -> u32 {
+        self.profile.context_window
+    }
+
+    pub(crate) const fn max_output_tokens(&self) -> u32 {
+        self.profile.max_output_tokens
+    }
+
+    pub(crate) async fn complete(
+        &self,
+        request: ModelRequest,
+    ) -> Result<ModelResponse, ModelError> {
+        let profile = &self.profile;
+        if let Some(capability) = request.required_capability(profile) {
             return Err(ModelError::UnsupportedCapability(capability));
         }
         let api_key = profile
@@ -61,8 +106,12 @@ impl ModelGateway {
             })
             .transpose()?;
         let endpoint = completion_url(&profile.provider.base_url)?;
-        let payload =
-            WireRequest::new(&profile.model_id, &request, profile.provider.kind, user_id)?;
+        let payload = WireRequest::new(
+            &profile.model_id,
+            &request,
+            profile.provider.kind,
+            self.user_id,
+        )?;
         let mut request_builder = self
             .http_client
             .post(endpoint)
@@ -470,6 +519,22 @@ pub(crate) enum ModelFailureKind {
     Configuration,
 }
 
+impl ModelFailureKind {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Network => "network",
+            Self::Timeout => "timeout",
+            Self::Unavailable => "unavailable",
+            Self::Rejected => "rejected",
+            Self::InvalidResponse => "invalid_response",
+            Self::EmptyResponse => "empty_response",
+            Self::UnsupportedCapability => "unsupported_capability",
+            Self::ModelUnavailable => "model_unavailable",
+            Self::Configuration => "configuration",
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{
@@ -582,7 +647,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "choices": [{"finish_reason": "stop", "message": {"content": "Default"}}]
             })))
-            .expect(1)
+            .expect(2)
             .mount(&default_server)
             .await;
         Mock::given(method("POST"))
@@ -602,6 +667,7 @@ mod tests {
             .await;
         let (gateway, admin_id, pool) =
             gateway(&default_server, ProviderKind::OpenAiCompatible, false).await;
+        let prepared = gateway.prepare(admin_id).await.unwrap();
         let identities = IdentityStore::new(pool.clone());
         let invite = identities
             .create_invite(admin_id, timestamp())
@@ -633,8 +699,8 @@ mod tests {
             "alternate",
             "alternate-model",
             ModelCapabilities::default(),
-            None,
-            None,
+            8_192,
+            2_048,
         )
         .unwrap();
         catalog
@@ -646,6 +712,7 @@ mod tests {
             .await
             .unwrap();
 
+        let pinned = prepared.complete(text_request()).await.unwrap();
         let selected = gateway.complete(admin_id, text_request()).await.unwrap();
         let default = gateway.complete(member.id, text_request()).await.unwrap();
         catalog
@@ -657,13 +724,14 @@ mod tests {
             .await
             .expect_err("disabled explicit selection should not fall back");
 
+        assert_eq!(pinned.text.as_deref(), Some("Default"));
         assert_eq!(selected.text.as_deref(), Some("Alternate"));
         assert_eq!(default.text.as_deref(), Some("Default"));
         assert!(matches!(
             unavailable,
             ModelError::Catalog(CatalogError::ModelUnavailable)
         ));
-        assert_eq!(default_server.received_requests().await.unwrap().len(), 1);
+        assert_eq!(default_server.received_requests().await.unwrap().len(), 2);
         assert_eq!(alternate_server.received_requests().await.unwrap().len(), 1);
     }
 
@@ -826,6 +894,8 @@ mod tests {
             base_url: Url::parse(&format!("{}/v1", server.uri())).unwrap(),
             api_key_env: with_key.then(|| "LLM_API_KEY".to_owned()),
             model: "local-model".to_owned(),
+            context_window: 8_192,
+            max_output_tokens: 2_048,
         };
         let catalog = ModelCatalogStore::new(pool.clone());
         catalog

@@ -85,11 +85,13 @@ impl ModelCatalogStore {
                 created_at_unix,
                 updated_at_unix
             )
-            VALUES (?, ?, ?, 0, 0, 0, 0, 0, 0, NULL, NULL, 1, ?, ?)
+            VALUES (?, ?, ?, 0, 0, 0, 0, 0, 0, ?, ?, 1, ?, ?)
             "#,
             INITIAL_MODEL_ALIAS,
             provider_id,
             settings.model,
+            settings.context_window,
+            settings.max_output_tokens,
             now_unix,
             now_unix,
         )
@@ -388,8 +390,8 @@ impl ModelCatalogStore {
         .ok_or(CatalogError::NotFound)?;
         let capabilities = model.capabilities;
         let now_unix = now.timestamp();
-        let context_window = model.context_window.map(i64::from);
-        let max_output_tokens = model.max_output_tokens.map(i64::from);
+        let context_window = i64::from(model.context_window);
+        let max_output_tokens = i64::from(model.max_output_tokens);
         sqlx::query!(
             r#"
             INSERT INTO model_profiles (
@@ -650,8 +652,8 @@ struct ModelProfileRow {
     supports_streaming: i64,
     supports_parallel_tools: i64,
     supports_tool_choice: i64,
-    context_window: Option<i64>,
-    max_output_tokens: Option<i64>,
+    context_window: i64,
+    max_output_tokens: i64,
     model_enabled: i64,
     provider_name: String,
     provider_kind: String,
@@ -729,21 +731,17 @@ impl TryFrom<ModelProfileRow> for ModelProfile {
                 parallel_tools: row.supports_parallel_tools != 0,
                 tool_choice: row.supports_tool_choice != 0,
             },
-            context_window: optional_u32("context_window", row.context_window)?,
-            max_output_tokens: optional_u32("max_output_tokens", row.max_output_tokens)?,
+            context_window: required_u32("context_window", row.context_window)?,
+            max_output_tokens: required_u32("max_output_tokens", row.max_output_tokens)?,
             enabled: row.model_enabled != 0,
         })
     }
 }
 
-fn optional_u32(field: &'static str, value: Option<i64>) -> Result<Option<u32>, CatalogError> {
+fn required_u32(field: &'static str, value: i64) -> Result<u32, CatalogError> {
     value
-        .map(|value| {
-            value
-                .try_into()
-                .map_err(|_| CatalogError::InvalidStoredValue(field))
-        })
-        .transpose()
+        .try_into()
+        .map_err(|_| CatalogError::InvalidStoredValue(field))
 }
 
 #[derive(Debug, Error)]
@@ -858,8 +856,8 @@ mod tests {
             "openrouter",
             "anthropic/claude-sonnet",
             ModelCapabilities::parse("text,tools,vision").expect("capabilities should parse"),
-            Some(200_000),
-            Some(8_192),
+            200_000,
+            8_192,
         )
         .expect("model should be valid");
         catalog
@@ -1033,8 +1031,8 @@ mod tests {
             "other",
             "other-model",
             ModelCapabilities::default(),
-            None,
-            None,
+            8_192,
+            2_048,
         )
         .expect("model should be valid");
         catalog
@@ -1128,8 +1126,8 @@ mod tests {
             "default",
             model_id,
             ModelCapabilities::default(),
-            None,
-            None,
+            8_192,
+            2_048,
         )
         .expect("model should be valid");
         catalog
@@ -1144,6 +1142,8 @@ mod tests {
             base_url: Url::parse("http://localhost:8080/v1").expect("URL should parse"),
             api_key_env: Some("LLM_API_KEY".to_owned()),
             model: model.to_owned(),
+            context_window: 8_192,
+            max_output_tokens: 2_048,
         }
     }
 
