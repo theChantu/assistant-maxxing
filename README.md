@@ -27,9 +27,9 @@ until the durable outbox milestone.
 
 ## Tools And Approvals
 
-The initial `current_time` tool runs automatically in the user's configured timezone. Tool calls
-are persisted and bounded to four model rounds, eight calls per turn, and four calls per parallel
-batch. Write-capable tools require an immutable, user-owned approval before execution.
+The `current_time` and `list_reminders` tools run automatically. Scheduling and natural-language
+cancellation require immutable, user-owned approvals. Tool calls are persisted and bounded to four
+model rounds, eight calls per turn, and four calls per parallel batch.
 
 - `/approvals` lists actions waiting for approval.
 - `/approve <approval-id>` approves an action.
@@ -37,6 +37,24 @@ batch. Write-capable tools require an immutable, user-owned approval before exec
 
 Approval prompts also include inline Approve and Reject buttons. Approvals expire after 30 minutes;
 pending approvals block new messages and conversation lifecycle changes until decided or expired.
+
+## Reminders
+
+Reminder times use the user's configured IANA timezone. Ambiguous daylight-saving transitions must
+be clarified with an explicit UTC offset; nonexistent local times are never shifted automatically.
+If a reminder becomes due while awaiting approval, scheduling fails instead of sending it
+immediately.
+
+- `/reminders` lists active reminders.
+- `/reminders all` includes bounded delivered and cancelled history.
+- `/reminder_cancel <reminder-id> confirm` directly cancels a pending reminder.
+- `/timezone` displays the current timezone.
+- `/timezone <IANA-name>` updates the timezone used for future reminders.
+
+Reminders for disabled users remain stored but are paused until the account becomes active again.
+Delivery is at least once: a process failure after Telegram accepts a reminder but before the local
+delivery record is committed can cause a duplicate notification. An interrupted approved write is
+not retried automatically; use `/reminders` to verify whether the reminder was created.
 
 ## Model Selection
 

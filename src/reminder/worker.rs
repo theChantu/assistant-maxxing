@@ -1,4 +1,4 @@
-use std::{cmp, time::Duration};
+use std::{cmp, sync::Arc, time::Duration};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use teloxide::{Bot, RequestError, prelude::Requester, types::ChatId};
@@ -6,7 +6,10 @@ use thiserror::Error;
 use tokio::{sync::watch, time::sleep};
 use tracing::{error, info, warn};
 
-use super::store::{ReminderStore, StoreError};
+use super::{
+    ReminderOperationLocks,
+    store::{ReminderStore, StoreError},
+};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const CLAIM_LEASE: TimeDelta = TimeDelta::minutes(5);
@@ -17,6 +20,8 @@ const MAX_RETRY_DELAY: Duration = Duration::from_secs(60 * 60);
 pub(crate) struct ReminderWorker<S> {
     store: ReminderStore,
     sender: S,
+    clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
+    operation_locks: ReminderOperationLocks,
 }
 
 impl<S> ReminderWorker<S>
@@ -24,7 +29,39 @@ where
     S: ReminderSender,
 {
     pub(crate) fn new(store: ReminderStore, sender: S) -> Self {
-        Self { store, sender }
+        Self {
+            store,
+            sender,
+            clock: Arc::new(Utc::now),
+            operation_locks: ReminderOperationLocks::default(),
+        }
+    }
+
+    pub(crate) fn with_operation_locks(
+        store: ReminderStore,
+        sender: S,
+        operation_locks: ReminderOperationLocks,
+    ) -> Self {
+        Self {
+            store,
+            sender,
+            clock: Arc::new(Utc::now),
+            operation_locks,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_clock(
+        store: ReminderStore,
+        sender: S,
+        clock: impl Fn() -> DateTime<Utc> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            store,
+            sender,
+            clock: Arc::new(clock),
+            operation_locks: ReminderOperationLocks::default(),
+        }
     }
 
     pub(crate) async fn run(&self, mut shutdown: watch::Receiver<bool>) {
@@ -58,6 +95,10 @@ where
         let Some(reminder) = self.store.claim_due(now, now - CLAIM_LEASE).await? else {
             return Ok(false);
         };
+        let _guard = self.operation_locks.guard(reminder.user_id).await;
+        if !self.store.is_deliverable(&reminder).await? {
+            return Ok(true);
+        }
 
         info!(
             reminder_id = %reminder.id,
@@ -68,7 +109,7 @@ where
 
         match self.sender.send(reminder.chat_id, &reminder.content).await {
             Ok(()) => {
-                self.store.mark_delivered(&reminder, now).await?;
+                self.store.mark_delivered(&reminder, (self.clock)()).await?;
                 info!(
                     reminder_id = %reminder.id,
                     chat_id = reminder.chat_id,
@@ -77,8 +118,9 @@ where
                 );
             }
             Err(failure) => {
+                let failed_at = (self.clock)();
                 let delay = retry_delay(reminder.attempt_count, failure.retry_after);
-                let retry_at = now
+                let retry_at = failed_at
                     + TimeDelta::from_std(delay)
                         .expect("bounded reminder retry delay should fit in chrono duration");
                 self.store
@@ -221,6 +263,7 @@ mod tests {
             "Call Mom",
             now - TimeDelta::minutes(1),
             now - TimeDelta::hours(1),
+            "create-delivery-test",
         )
         .expect("reminder should be valid");
         store
@@ -228,7 +271,7 @@ mod tests {
             .await
             .expect("reminder should insert");
         let sender = FakeSender::default();
-        let worker = ReminderWorker::new(store.clone(), sender.clone());
+        let worker = ReminderWorker::with_clock(store.clone(), sender.clone(), move || now);
 
         assert!(
             worker
@@ -257,6 +300,7 @@ mod tests {
             "Call Mom",
             now - TimeDelta::minutes(1),
             now - TimeDelta::hours(1),
+            "create-retry-test",
         )
         .expect("reminder should be valid");
         store
@@ -265,7 +309,7 @@ mod tests {
             .expect("reminder should insert");
         let sender =
             FakeSender::with_outcome(Err(DeliveryFailure::new(DeliveryFailureKind::Network)));
-        let worker = ReminderWorker::new(store.clone(), sender);
+        let worker = ReminderWorker::with_clock(store.clone(), sender, move || now);
 
         assert!(
             worker

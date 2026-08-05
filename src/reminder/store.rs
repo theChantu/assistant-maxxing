@@ -1,11 +1,16 @@
 use chrono::{DateTime, Utc};
-use sqlx::SqlitePool;
+use sqlx::{FromRow, SqlitePool};
 use thiserror::Error;
 use uuid::Uuid;
 
 use crate::identity::UserId;
 
-use super::{NewReminder, Reminder, ReminderStatus, ReminderStatusError};
+use super::{
+    CancelReminderOutcome, CreateReminderOutcome, NewReminder, Reminder, ReminderListFilter,
+    ReminderStatus, ReminderStatusError, ReminderValidationError, validate_idempotency_key,
+};
+
+pub(crate) const MAX_LIST_LIMIT: u32 = 100;
 
 #[derive(Clone, Debug)]
 pub(crate) struct ReminderStore {
@@ -17,19 +22,57 @@ impl ReminderStore {
         Self { pool }
     }
 
-    pub(crate) async fn insert(&self, reminder: &NewReminder) -> Result<Reminder, StoreError> {
-        let id = reminder.id.to_string();
+    pub(crate) async fn create_idempotent(
+        &self,
+        reminder: &NewReminder,
+    ) -> Result<CreateReminderOutcome, StoreError> {
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let user_id = reminder.user_id.as_i64();
+        let existing = sqlx::query_as::<_, ReminderRow>(
+            r#"
+            SELECT
+                id, user_id, chat_id, content, creation_idempotency_key,
+                cancellation_idempotency_key, due_at_unix, status, attempt_count,
+                next_attempt_at_unix, claimed_at_unix, last_error, created_at_unix,
+                delivered_at_unix, cancelled_at_unix
+            FROM reminders
+            WHERE user_id = ?
+                AND (creation_idempotency_key = ? OR cancellation_idempotency_key = ?)
+            LIMIT 1
+            "#,
+        )
+        .bind(user_id)
+        .bind(&reminder.idempotency_key)
+        .bind(&reminder.idempotency_key)
+        .fetch_optional(&mut *transaction)
+        .await?;
+
+        if let Some(row) = existing {
+            let existing = Reminder::try_from(row)?;
+            let outcome = if existing.creation_idempotency_key == reminder.idempotency_key
+                && same_creation(&existing, reminder)
+            {
+                CreateReminderOutcome::Existing(existing)
+            } else {
+                CreateReminderOutcome::IdempotencyConflict
+            };
+            transaction.commit().await?;
+            return Ok(outcome);
+        }
+
+        let id = reminder.id.to_string();
         let due_at_unix = reminder.due_at.timestamp();
         let created_at_unix = reminder.created_at.timestamp();
 
-        sqlx::query!(
+        sqlx::query(
             r#"
             INSERT INTO reminders (
                 id,
                 user_id,
                 chat_id,
                 content,
+                creation_idempotency_key,
+                cancellation_idempotency_key,
                 due_at_unix,
                 status,
                 attempt_count,
@@ -40,22 +83,33 @@ impl ReminderStore {
                 delivered_at_unix,
                 cancelled_at_unix
             )
-            VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, NULL, NULL, ?, NULL, NULL)
+            VALUES (?, ?, ?, ?, ?, NULL, ?, 'pending', 0, ?, NULL, NULL, ?, NULL, NULL)
             "#,
-            id,
-            user_id,
-            reminder.chat_id,
-            reminder.content,
-            due_at_unix,
-            due_at_unix,
-            created_at_unix,
         )
-        .execute(&self.pool)
+        .bind(&id)
+        .bind(user_id)
+        .bind(reminder.chat_id)
+        .bind(&reminder.content)
+        .bind(&reminder.idempotency_key)
+        .bind(due_at_unix)
+        .bind(due_at_unix)
+        .bind(created_at_unix)
+        .execute(&mut *transaction)
         .await?;
 
-        self.find(reminder.user_id, reminder.id)
+        let inserted = fetch_reminder(&mut transaction, user_id, &id)
             .await?
-            .ok_or(StoreError::InsertedReminderMissing(reminder.id))
+            .ok_or(StoreError::InsertedReminderMissing(reminder.id))?;
+        transaction.commit().await?;
+        Ok(CreateReminderOutcome::Created(inserted))
+    }
+
+    pub(crate) async fn insert(&self, reminder: &NewReminder) -> Result<Reminder, StoreError> {
+        match self.create_idempotent(reminder).await? {
+            CreateReminderOutcome::Created(reminder)
+            | CreateReminderOutcome::Existing(reminder) => Ok(reminder),
+            CreateReminderOutcome::IdempotencyConflict => Err(StoreError::IdempotencyConflict),
+        }
     }
 
     pub(crate) async fn find(
@@ -65,33 +119,153 @@ impl ReminderStore {
     ) -> Result<Option<Reminder>, StoreError> {
         let id = id.to_string();
         let user_id = user_id.as_i64();
-        let row = sqlx::query_as!(
-            ReminderRow,
+        let row = sqlx::query_as::<_, ReminderRow>(
             r#"
             SELECT
-                id,
-                user_id,
-                chat_id,
-                content,
-                due_at_unix,
-                status,
-                attempt_count,
-                next_attempt_at_unix,
-                claimed_at_unix,
-                last_error,
-                created_at_unix,
-                delivered_at_unix,
-                cancelled_at_unix
+                id, user_id, chat_id, content, creation_idempotency_key,
+                cancellation_idempotency_key, due_at_unix, status, attempt_count,
+                next_attempt_at_unix, claimed_at_unix, last_error, created_at_unix,
+                delivered_at_unix, cancelled_at_unix
             FROM reminders
             WHERE id = ? AND user_id = ?
             "#,
-            id,
-            user_id,
         )
+        .bind(id)
+        .bind(user_id)
         .fetch_optional(&self.pool)
         .await?;
 
         row.map(Reminder::try_from).transpose()
+    }
+
+    pub(crate) async fn list(
+        &self,
+        user_id: UserId,
+        filter: ReminderListFilter,
+        limit: u32,
+    ) -> Result<Vec<Reminder>, StoreError> {
+        if limit == 0 || limit > MAX_LIST_LIMIT {
+            return Err(StoreError::InvalidListLimit(limit));
+        }
+
+        let active_only = i64::from(matches!(filter, ReminderListFilter::Active));
+        let rows = sqlx::query_as::<_, ReminderRow>(
+            r#"
+            SELECT
+                id, user_id, chat_id, content, creation_idempotency_key,
+                cancellation_idempotency_key, due_at_unix, status, attempt_count,
+                next_attempt_at_unix, claimed_at_unix, last_error, created_at_unix,
+                delivered_at_unix, cancelled_at_unix
+            FROM reminders
+            WHERE user_id = ?
+                AND (? = 0 OR status IN ('pending', 'processing'))
+            ORDER BY due_at_unix, created_at_unix, id
+            LIMIT ?
+            "#,
+        )
+        .bind(user_id.as_i64())
+        .bind(active_only)
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.into_iter().map(Reminder::try_from).collect()
+    }
+
+    pub(crate) async fn cancel(
+        &self,
+        user_id: UserId,
+        id: Uuid,
+        idempotency_key: &str,
+        cancelled_at: DateTime<Utc>,
+    ) -> Result<CancelReminderOutcome, StoreError> {
+        validate_idempotency_key(idempotency_key).map_err(StoreError::InvalidIdempotencyKey)?;
+
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let user_id_value = user_id.as_i64();
+        let id_value = id.to_string();
+        let existing_key = sqlx::query_as::<_, ReminderRow>(
+            r#"
+            SELECT
+                id, user_id, chat_id, content, creation_idempotency_key,
+                cancellation_idempotency_key, due_at_unix, status, attempt_count,
+                next_attempt_at_unix, claimed_at_unix, last_error, created_at_unix,
+                delivered_at_unix, cancelled_at_unix
+            FROM reminders
+            WHERE user_id = ?
+                AND (creation_idempotency_key = ? OR cancellation_idempotency_key = ?)
+            LIMIT 1
+            "#,
+        )
+        .bind(user_id_value)
+        .bind(idempotency_key)
+        .bind(idempotency_key)
+        .fetch_optional(&mut *transaction)
+        .await?;
+
+        if let Some(row) = existing_key {
+            let existing = Reminder::try_from(row)?;
+            let outcome = if existing.id == id
+                && existing.status == ReminderStatus::Cancelled
+                && existing.cancellation_idempotency_key.as_deref() == Some(idempotency_key)
+            {
+                CancelReminderOutcome::Cancelled
+            } else {
+                CancelReminderOutcome::IdempotencyConflict
+            };
+            transaction.commit().await?;
+            return Ok(outcome);
+        }
+
+        let cancelled = sqlx::query_as::<_, ReminderRow>(
+            r#"
+            UPDATE reminders
+            SET
+                status = 'cancelled',
+                cancellation_idempotency_key = ?,
+                cancelled_at_unix = ?,
+                last_error = NULL
+            WHERE id = ?
+                AND user_id = ?
+                AND status = 'pending'
+            RETURNING
+                id, user_id, chat_id, content, creation_idempotency_key,
+                cancellation_idempotency_key, due_at_unix, status, attempt_count,
+                next_attempt_at_unix, claimed_at_unix, last_error, created_at_unix,
+                delivered_at_unix, cancelled_at_unix
+            "#,
+        )
+        .bind(idempotency_key)
+        .bind(cancelled_at.timestamp())
+        .bind(&id_value)
+        .bind(user_id_value)
+        .fetch_optional(&mut *transaction)
+        .await?;
+
+        let outcome = if let Some(row) = cancelled {
+            Reminder::try_from(row)?;
+            CancelReminderOutcome::Cancelled
+        } else {
+            let status = sqlx::query_scalar::<_, String>(
+                "SELECT status FROM reminders WHERE id = ? AND user_id = ?",
+            )
+            .bind(&id_value)
+            .bind(user_id_value)
+            .fetch_optional(&mut *transaction)
+            .await?;
+            match status.as_deref() {
+                Some("processing") => CancelReminderOutcome::Processing,
+                Some("delivered") => CancelReminderOutcome::Delivered,
+                Some("cancelled" | "pending") => CancelReminderOutcome::IdempotencyConflict,
+                None => CancelReminderOutcome::NotFound,
+                Some(status) => {
+                    return Err(StoreError::InvalidStatus(ReminderStatusError::new(status)));
+                }
+            }
+        };
+
+        transaction.commit().await?;
+        Ok(outcome)
     }
 
     pub(crate) async fn claim_due(
@@ -102,7 +276,8 @@ impl ReminderStore {
         let now_unix = now.timestamp();
         let stale_before_unix = stale_before.timestamp();
 
-        sqlx::query!(
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query(
             r#"
             UPDATE reminders
             SET
@@ -113,51 +288,72 @@ impl ReminderStore {
             WHERE status = 'processing'
                 AND (claimed_at_unix IS NULL OR claimed_at_unix <= ?)
             "#,
-            now_unix,
-            stale_before_unix,
         )
-        .execute(&self.pool)
+        .bind(now_unix)
+        .bind(stale_before_unix)
+        .execute(&mut *transaction)
         .await?;
 
-        let row = sqlx::query_as!(
-            ReminderRow,
+        let row = sqlx::query_as::<_, ReminderRow>(
             r#"
+            WITH candidate AS (
+                SELECT reminders.id, reminders.user_id
+                FROM reminders
+                JOIN users ON users.id = reminders.user_id
+                WHERE reminders.status = 'pending'
+                    AND reminders.next_attempt_at_unix <= ?
+                    AND users.status = 'active'
+                ORDER BY reminders.next_attempt_at_unix, reminders.created_at_unix, reminders.id
+                LIMIT 1
+            )
             UPDATE reminders
             SET
                 status = 'processing',
                 attempt_count = attempt_count + 1,
                 claimed_at_unix = ?
-            WHERE id = (
-                SELECT id
-                FROM reminders
-                WHERE status = 'pending'
-                    AND next_attempt_at_unix <= ?
-                ORDER BY next_attempt_at_unix, created_at_unix, id
-                LIMIT 1
-            )
+            WHERE (id, user_id) = (SELECT id, user_id FROM candidate)
                 AND status = 'pending'
             RETURNING
-                id,
-                user_id,
-                chat_id,
-                content,
-                due_at_unix,
-                status,
-                attempt_count,
-                next_attempt_at_unix,
-                claimed_at_unix,
-                last_error,
-                created_at_unix,
-                delivered_at_unix,
-                cancelled_at_unix
+                id, user_id, chat_id, content, creation_idempotency_key,
+                cancellation_idempotency_key, due_at_unix, status, attempt_count,
+                next_attempt_at_unix, claimed_at_unix, last_error, created_at_unix,
+                delivered_at_unix, cancelled_at_unix
             "#,
-            now_unix,
-            now_unix,
         )
-        .fetch_optional(&self.pool)
+        .bind(now_unix)
+        .bind(now_unix)
+        .fetch_optional(&mut *transaction)
         .await?;
 
-        row.map(Reminder::try_from).transpose()
+        let reminder = row.map(Reminder::try_from).transpose()?;
+        transaction.commit().await?;
+        Ok(reminder)
+    }
+
+    pub(crate) async fn is_deliverable(&self, reminder: &Reminder) -> Result<bool, StoreError> {
+        let id = reminder.id.to_string();
+        let user_id = reminder.user_id.as_i64();
+        let claimed_at_unix = claim_timestamp(reminder)?.timestamp();
+        let deliverable = sqlx::query_scalar::<_, i64>(
+            r#"
+            SELECT EXISTS(
+                SELECT 1
+                FROM reminders
+                JOIN users ON users.id = reminders.user_id
+                WHERE reminders.id = ?
+                    AND reminders.user_id = ?
+                    AND reminders.status = 'processing'
+                    AND reminders.claimed_at_unix = ?
+                    AND users.status = 'active'
+            )
+            "#,
+        )
+        .bind(id)
+        .bind(user_id)
+        .bind(claimed_at_unix)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(deliverable != 0)
     }
 
     pub(crate) async fn mark_delivered(
@@ -166,9 +362,10 @@ impl ReminderStore {
         delivered_at: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         let id = reminder.id.to_string();
+        let user_id = reminder.user_id.as_i64();
         let claimed_at_unix = claim_timestamp(reminder)?.timestamp();
         let delivered_at_unix = delivered_at.timestamp();
-        let result = sqlx::query!(
+        let result = sqlx::query(
             r#"
             UPDATE reminders
             SET
@@ -177,13 +374,15 @@ impl ReminderStore {
                 last_error = NULL,
                 delivered_at_unix = ?
             WHERE id = ?
+                AND user_id = ?
                 AND status = 'processing'
                 AND claimed_at_unix = ?
             "#,
-            delivered_at_unix,
-            id,
-            claimed_at_unix,
         )
+        .bind(delivered_at_unix)
+        .bind(id)
+        .bind(user_id)
+        .bind(claimed_at_unix)
         .execute(&self.pool)
         .await?;
 
@@ -197,9 +396,10 @@ impl ReminderStore {
         failure: &str,
     ) -> Result<(), StoreError> {
         let id = reminder.id.to_string();
+        let user_id = reminder.user_id.as_i64();
         let claimed_at_unix = claim_timestamp(reminder)?.timestamp();
         let next_attempt_at_unix = next_attempt_at.timestamp();
-        let result = sqlx::query!(
+        let result = sqlx::query(
             r#"
             UPDATE reminders
             SET
@@ -208,14 +408,16 @@ impl ReminderStore {
                 claimed_at_unix = NULL,
                 last_error = ?
             WHERE id = ?
+                AND user_id = ?
                 AND status = 'processing'
                 AND claimed_at_unix = ?
             "#,
-            next_attempt_at_unix,
-            failure,
-            id,
-            claimed_at_unix,
         )
+        .bind(next_attempt_at_unix)
+        .bind(failure)
+        .bind(id)
+        .bind(user_id)
+        .bind(claimed_at_unix)
         .execute(&self.pool)
         .await?;
 
@@ -223,12 +425,14 @@ impl ReminderStore {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, FromRow)]
 struct ReminderRow {
     id: String,
     user_id: i64,
     chat_id: i64,
     content: String,
+    creation_idempotency_key: String,
+    cancellation_idempotency_key: Option<String>,
     due_at_unix: i64,
     status: String,
     attempt_count: i64,
@@ -249,6 +453,8 @@ impl TryFrom<ReminderRow> for Reminder {
             user_id: UserId::from_i64(row.user_id),
             chat_id: row.chat_id,
             content: row.content,
+            creation_idempotency_key: row.creation_idempotency_key,
+            cancellation_idempotency_key: row.cancellation_idempotency_key,
             due_at: timestamp("due_at_unix", row.due_at_unix)?,
             status: ReminderStatus::try_from(row.status.as_str())?,
             attempt_count: row
@@ -263,6 +469,36 @@ impl TryFrom<ReminderRow> for Reminder {
             cancelled_at: optional_timestamp("cancelled_at_unix", row.cancelled_at_unix)?,
         })
     }
+}
+
+async fn fetch_reminder(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    user_id: i64,
+    id: &str,
+) -> Result<Option<Reminder>, StoreError> {
+    let row = sqlx::query_as::<_, ReminderRow>(
+        r#"
+        SELECT
+            id, user_id, chat_id, content, creation_idempotency_key,
+            cancellation_idempotency_key, due_at_unix, status, attempt_count,
+            next_attempt_at_unix, claimed_at_unix, last_error, created_at_unix,
+            delivered_at_unix, cancelled_at_unix
+        FROM reminders
+        WHERE id = ? AND user_id = ?
+        "#,
+    )
+    .bind(id)
+    .bind(user_id)
+    .fetch_optional(&mut **transaction)
+    .await?;
+    row.map(Reminder::try_from).transpose()
+}
+
+fn same_creation(existing: &Reminder, requested: &NewReminder) -> bool {
+    existing.user_id == requested.user_id
+        && existing.chat_id == requested.chat_id
+        && existing.content == requested.content
+        && existing.due_at.timestamp() == requested.due_at.timestamp()
 }
 
 fn timestamp(field: &'static str, value: i64) -> Result<DateTime<Utc>, StoreError> {
@@ -307,6 +543,15 @@ pub(crate) enum StoreError {
     #[error("stored reminder attempt count {0} is invalid")]
     InvalidAttemptCount(i64),
 
+    #[error("reminder list limit must be between 1 and {MAX_LIST_LIMIT}")]
+    InvalidListLimit(u32),
+
+    #[error("invalid reminder idempotency key")]
+    InvalidIdempotencyKey(#[source] ReminderValidationError),
+
+    #[error("reminder idempotency key conflicts with an earlier action")]
+    IdempotencyConflict,
+
     #[error("inserted reminder {0} could not be read back")]
     InsertedReminderMissing(Uuid),
 
@@ -328,13 +573,17 @@ mod tests {
     };
     use teloxide::types::UserId as TelegramUserId;
     use tempfile::TempDir;
+    use uuid::Uuid;
 
     use crate::{
         identity::{IdentityStore, UserId},
+        reminder::{
+            CancelReminderOutcome, CreateReminderOutcome, ReminderListFilter, ReminderStatus,
+        },
         storage::connect_with_options,
     };
 
-    use super::{NewReminder, ReminderStatus, ReminderStore, StoreError};
+    use super::{MAX_LIST_LIMIT, NewReminder, ReminderStore, StoreError};
 
     #[tokio::test]
     async fn inserts_and_finds_reminder() {
@@ -357,6 +606,8 @@ mod tests {
         assert_eq!(found.user_id, user_id);
         assert_eq!(found.chat_id, reminder.chat_id);
         assert_eq!(found.content, reminder.content);
+        assert_eq!(found.creation_idempotency_key, reminder.idempotency_key);
+        assert_eq!(found.cancellation_idempotency_key, None);
         assert_eq!(found.due_at, reminder.due_at);
         assert_eq!(found.status, ReminderStatus::Pending);
         assert_eq!(found.attempt_count, 0);
@@ -386,21 +637,195 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_duplicate_id() {
+    async fn creates_idempotently_for_the_same_user_and_request() {
+        let (_directory, _options, pool, user_id) = test_database().await;
+        let store = ReminderStore::new(pool);
+        let first_request = new_reminder_with_key(user_id, "tool-call-1");
+        let mut retry = new_reminder_with_key(user_id, "tool-call-1");
+        retry.created_at += Duration::minutes(1);
+
+        let created = store
+            .create_idempotent(&first_request)
+            .await
+            .expect("first create should succeed");
+        let existing = store
+            .create_idempotent(&retry)
+            .await
+            .expect("retry should succeed");
+
+        let CreateReminderOutcome::Created(created) = created else {
+            panic!("first request should create");
+        };
+        let CreateReminderOutcome::Existing(existing) = existing else {
+            panic!("retry should return existing reminder");
+        };
+        assert_eq!(created, existing);
+        assert_eq!(existing.id, first_request.id);
+        assert_ne!(existing.id, retry.id);
+    }
+
+    #[tokio::test]
+    async fn rejects_conflicting_creation_key_and_cross_action_key() {
+        let (_directory, _options, pool, user_id) = test_database().await;
+        let store = ReminderStore::new(pool);
+        let first = new_reminder_with_key(user_id, "shared-key");
+        store.insert(&first).await.expect("reminder should insert");
+        let mut conflicting = new_reminder_with_key(user_id, "shared-key");
+        conflicting.content = "Different action".to_owned();
+
+        let outcome = store
+            .create_idempotent(&conflicting)
+            .await
+            .expect("conflict should be typed");
+        let cancellation = store
+            .cancel(user_id, first.id, "shared-key", first.created_at)
+            .await
+            .expect("conflict should be typed");
+
+        assert_eq!(outcome, CreateReminderOutcome::IdempotencyConflict);
+        assert_eq!(cancellation, CancelReminderOutcome::IdempotencyConflict);
+    }
+
+    #[tokio::test]
+    async fn lists_in_due_order_with_bounds_filters_and_user_isolation() {
+        let (_directory, _options, pool, user_id) = test_database().await;
+        let other_id = add_user(&pool).await;
+        let store = ReminderStore::new(pool);
+        let mut first = new_reminder(user_id);
+        first.due_at -= Duration::minutes(30);
+        let second = new_reminder(user_id);
+        let mut third = new_reminder(user_id);
+        third.due_at += Duration::minutes(30);
+        let other = new_reminder(other_id);
+        for reminder in [&third, &first, &second, &other] {
+            store
+                .insert(reminder)
+                .await
+                .expect("reminder should insert");
+        }
+        store
+            .cancel(user_id, second.id, "cancel-list-item", second.created_at)
+            .await
+            .expect("cancellation should succeed");
+
+        let active = store
+            .list(user_id, ReminderListFilter::Active, 10)
+            .await
+            .expect("active list should succeed");
+        let all = store
+            .list(user_id, ReminderListFilter::All, 2)
+            .await
+            .expect("bounded list should succeed");
+
+        assert_eq!(
+            active.iter().map(|item| item.id).collect::<Vec<_>>(),
+            [first.id, third.id]
+        );
+        assert_eq!(
+            all.iter().map(|item| item.id).collect::<Vec<_>>(),
+            [first.id, second.id]
+        );
+        assert!(active.iter().all(|item| item.user_id == user_id));
+        assert!(matches!(
+            store.list(user_id, ReminderListFilter::All, 0).await,
+            Err(StoreError::InvalidListLimit(0))
+        ));
+        assert!(matches!(
+            store
+                .list(user_id, ReminderListFilter::All, MAX_LIST_LIMIT + 1)
+                .await,
+            Err(StoreError::InvalidListLimit(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn cancels_pending_idempotently_and_rejects_key_conflicts() {
         let (_directory, _options, pool, user_id) = test_database().await;
         let store = ReminderStore::new(pool);
         let reminder = new_reminder(user_id);
+        let other = new_reminder(user_id);
         store
             .insert(&reminder)
             .await
-            .expect("first insert should succeed");
+            .expect("reminder should insert");
+        store.insert(&other).await.expect("reminder should insert");
+        let cancelled_at = reminder.created_at + Duration::minutes(1);
 
-        let error = store
+        let first = store
+            .cancel(user_id, reminder.id, "cancel-1", cancelled_at)
+            .await
+            .expect("cancellation should succeed");
+        let retry = store
+            .cancel(
+                user_id,
+                reminder.id,
+                "cancel-1",
+                cancelled_at + Duration::minutes(1),
+            )
+            .await
+            .expect("idempotent cancellation should succeed");
+        let changed_key = store
+            .cancel(user_id, reminder.id, "cancel-2", cancelled_at)
+            .await
+            .expect("conflict should be typed");
+        let reused_key = store
+            .cancel(user_id, other.id, "cancel-1", cancelled_at)
+            .await
+            .expect("conflict should be typed");
+
+        assert_eq!(first, CancelReminderOutcome::Cancelled);
+        assert_eq!(retry, CancelReminderOutcome::Cancelled);
+        let stored = store
+            .find(user_id, reminder.id)
+            .await
+            .expect("lookup should succeed")
+            .expect("reminder should exist");
+        assert_eq!(stored.status, ReminderStatus::Cancelled);
+        assert_eq!(stored.cancelled_at, Some(cancelled_at));
+        assert_eq!(
+            stored.cancellation_idempotency_key.as_deref(),
+            Some("cancel-1")
+        );
+        assert_eq!(changed_key, CancelReminderOutcome::IdempotencyConflict);
+        assert_eq!(reused_key, CancelReminderOutcome::IdempotencyConflict);
+    }
+
+    #[tokio::test]
+    async fn cancellation_is_user_scoped_and_hides_missing_ownership() {
+        let (_directory, _options, pool, owner_id) = test_database().await;
+        let other_id = add_user(&pool).await;
+        let store = ReminderStore::new(pool);
+        let reminder = new_reminder(owner_id);
+        store
             .insert(&reminder)
             .await
-            .expect_err("duplicate insert should fail");
+            .expect("reminder should insert");
 
-        assert!(matches!(error, StoreError::Database(_)));
+        let unowned = store
+            .cancel(other_id, reminder.id, "cancel-unowned", reminder.created_at)
+            .await
+            .expect("lookup should be safe");
+        let missing = store
+            .cancel(
+                other_id,
+                Uuid::new_v4(),
+                "cancel-missing",
+                reminder.created_at,
+            )
+            .await
+            .expect("lookup should be safe");
+
+        assert_eq!(unowned, CancelReminderOutcome::NotFound);
+        assert_eq!(missing, CancelReminderOutcome::NotFound);
+        assert_eq!(
+            store
+                .find(owner_id, reminder.id)
+                .await
+                .expect("lookup should succeed")
+                .expect("reminder should exist")
+                .status,
+            ReminderStatus::Pending
+        );
     }
 
     #[tokio::test]
@@ -459,6 +884,73 @@ mod tests {
 
         let claimed = store
             .claim_due(reminder.due_at - Duration::seconds(1), reminder.created_at)
+            .await
+            .expect("claim should succeed");
+
+        assert!(claimed.is_none());
+    }
+
+    #[tokio::test]
+    async fn claim_and_cancel_only_transition_pending_once() {
+        let (_directory, _options, pool, user_id) = test_database().await;
+        let store = ReminderStore::new(pool);
+        let claimed_reminder = new_reminder(user_id);
+        let cancelled_reminder = new_reminder(user_id);
+        store
+            .insert(&claimed_reminder)
+            .await
+            .expect("reminder should insert");
+        store
+            .insert(&cancelled_reminder)
+            .await
+            .expect("reminder should insert");
+        let now = claimed_reminder.due_at + Duration::hours(1);
+        let claimed = store
+            .claim_due(now, now - Duration::minutes(5))
+            .await
+            .expect("claim should succeed")
+            .expect("reminder should be claimed");
+        let processing_cancel = store
+            .cancel(user_id, claimed.id, "cancel-processing", now)
+            .await
+            .expect("processing result should be typed");
+
+        let remaining_id = if claimed.id == claimed_reminder.id {
+            cancelled_reminder.id
+        } else {
+            claimed_reminder.id
+        };
+        let cancelled = store
+            .cancel(user_id, remaining_id, "cancel-before-claim", now)
+            .await
+            .expect("cancellation should succeed");
+        let next_claim = store
+            .claim_due(now, now - Duration::minutes(5))
+            .await
+            .expect("claim should succeed");
+
+        assert_eq!(processing_cancel, CancelReminderOutcome::Processing);
+        assert_eq!(cancelled, CancelReminderOutcome::Cancelled);
+        assert!(next_claim.is_none());
+    }
+
+    #[tokio::test]
+    async fn does_not_claim_reminders_for_disabled_users() {
+        let (_directory, _options, pool, user_id) = test_database().await;
+        let store = ReminderStore::new(pool.clone());
+        let reminder = new_reminder(user_id);
+        store
+            .insert(&reminder)
+            .await
+            .expect("reminder should insert");
+        sqlx::query("UPDATE users SET status = 'disabled' WHERE id = ?")
+            .bind(user_id.as_i64())
+            .execute(&pool)
+            .await
+            .expect("user should disable");
+
+        let claimed = store
+            .claim_due(reminder.due_at + Duration::hours(1), reminder.created_at)
             .await
             .expect("claim should succeed");
 
@@ -550,16 +1042,18 @@ mod tests {
         assert_eq!(failed.next_attempt_at, retry_at);
         assert_eq!(failed.last_error.as_deref(), Some("network"));
         assert_eq!(failed.claimed_at, None);
+
+        let delivered_cancel = store
+            .cancel(user_id, delivered.id, "cancel-delivered", retry_at)
+            .await
+            .expect("delivered result should be typed");
+        assert_eq!(delivered_cancel, CancelReminderOutcome::Delivered);
     }
 
     #[tokio::test]
     async fn does_not_find_another_users_reminder() {
         let (_directory, _options, pool, owner_id) = test_database().await;
-        let identities = IdentityStore::new(pool.clone());
-        let other = identities
-            .bootstrap_admin(TelegramUserId(987654321), chrono_tz::UTC, Utc::now())
-            .await
-            .expect("other user should be created");
+        let other_id = add_user(&pool).await;
         let store = ReminderStore::new(pool);
         let reminder = new_reminder(owner_id);
         store
@@ -568,11 +1062,43 @@ mod tests {
             .expect("reminder should insert");
 
         let found = store
-            .find(other.id, reminder.id)
+            .find(other_id, reminder.id)
             .await
             .expect("lookup should succeed");
 
         assert!(found.is_none());
+    }
+
+    #[tokio::test]
+    async fn tenant_scoped_delivery_rejects_a_forged_owner() {
+        let (_directory, _options, pool, owner_id) = test_database().await;
+        let other_id = add_user(&pool).await;
+        let store = ReminderStore::new(pool);
+        let reminder = new_reminder(owner_id);
+        store
+            .insert(&reminder)
+            .await
+            .expect("reminder should insert");
+        let now = reminder.due_at + Duration::minutes(1);
+        let mut claim = store
+            .claim_due(now, reminder.created_at)
+            .await
+            .expect("claim should succeed")
+            .expect("reminder should claim");
+        claim.user_id = other_id;
+
+        let result = store.mark_delivered(&claim, now).await;
+
+        assert!(matches!(result, Err(StoreError::TransitionConflict { .. })));
+        assert_eq!(
+            store
+                .find(owner_id, reminder.id)
+                .await
+                .expect("lookup should succeed")
+                .expect("reminder should exist")
+                .status,
+            ReminderStatus::Processing
+        );
     }
 
     async fn test_database() -> (TempDir, SqliteConnectOptions, SqlitePool, UserId) {
@@ -596,6 +1122,10 @@ mod tests {
     }
 
     fn new_reminder(user_id: UserId) -> NewReminder {
+        new_reminder_with_key(user_id, format!("create-{}", Uuid::new_v4()))
+    }
+
+    fn new_reminder_with_key(user_id: UserId, idempotency_key: impl Into<String>) -> NewReminder {
         let created_at = Utc
             .with_ymd_and_hms(2026, 8, 5, 12, 0, 0)
             .single()
@@ -607,7 +1137,21 @@ mod tests {
             "Call Mom",
             created_at + Duration::hours(1),
             created_at,
+            idempotency_key,
         )
         .expect("reminder should be valid")
+    }
+
+    async fn add_user(pool: &SqlitePool) -> UserId {
+        let now = Utc::now().timestamp();
+        let result = sqlx::query(
+            "INSERT INTO users (role, status, created_at_unix, updated_at_unix) VALUES ('member', 'active', ?, ?)",
+        )
+        .bind(now)
+        .bind(now)
+        .execute(pool)
+        .await
+        .expect("user should insert");
+        UserId::from_i64(result.last_insert_rowid())
     }
 }

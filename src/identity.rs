@@ -137,9 +137,7 @@ impl IdentityStore {
                 r#"
                 INSERT INTO user_settings (user_id, timezone, created_at_unix, updated_at_unix)
                 VALUES (?, ?, ?, ?)
-                ON CONFLICT (user_id) DO UPDATE SET
-                    timezone = excluded.timezone,
-                    updated_at_unix = excluded.updated_at_unix
+                ON CONFLICT (user_id) DO NOTHING
                 "#,
                 user_id,
                 timezone,
@@ -386,6 +384,7 @@ impl IdentityStore {
         let target_id = target.as_i64();
         let now_unix = now.timestamp();
         let disabled = UserStatus::Disabled.as_str();
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let result = sqlx::query!(
             r#"
             UPDATE users
@@ -404,9 +403,53 @@ impl IdentityStore {
             target_id,
             actor_id,
         )
-        .execute(&self.pool)
+        .execute(&mut *transaction)
         .await?;
 
+        if result.rows_affected() == 1 {
+            sqlx::query!(
+                r#"
+                UPDATE reminders
+                SET status = 'pending', attempt_count = attempt_count - 1,
+                    claimed_at_unix = NULL, last_error = NULL
+                WHERE user_id = ? AND status = 'processing' AND attempt_count > 0
+                "#,
+                target_id,
+            )
+            .execute(&mut *transaction)
+            .await?;
+            transaction.commit().await?;
+            Ok(())
+        } else {
+            Err(IdentityError::Forbidden)
+        }
+    }
+
+    pub(crate) async fn update_timezone(
+        &self,
+        user_id: UserId,
+        timezone: Tz,
+        now: DateTime<Utc>,
+    ) -> Result<(), IdentityError> {
+        let user_id = user_id.as_i64();
+        let now_unix = now.timestamp();
+        let timezone = timezone.name();
+        let result = sqlx::query!(
+            r#"
+            UPDATE user_settings
+            SET timezone = ?, updated_at_unix = ?
+            WHERE user_id = ?
+                AND EXISTS (
+                    SELECT 1 FROM users
+                    WHERE users.id = user_settings.user_id AND users.status = 'active'
+                )
+            "#,
+            timezone,
+            now_unix,
+            user_id,
+        )
+        .execute(&self.pool)
+        .await?;
         if result.rows_affected() == 1 {
             Ok(())
         } else {
@@ -528,7 +571,10 @@ mod tests {
     use sqlx::sqlite::SqliteConnectOptions;
     use teloxide::types::UserId as TelegramUserId;
 
-    use crate::storage::connect_with_options;
+    use crate::{
+        reminder::{NewReminder, ReminderStatus, store::ReminderStore},
+        storage::connect_with_options,
+    };
 
     use super::{IdentityError, IdentityStore, UserRole, UserStatus};
 
@@ -551,6 +597,16 @@ mod tests {
         assert_eq!(resolved.role, UserRole::Admin);
         assert_eq!(resolved.status, UserStatus::Active);
         assert_eq!(resolved.timezone, chrono_tz::America::New_York);
+
+        store
+            .update_timezone(admin.id, chrono_tz::Europe::London, now)
+            .await
+            .expect("timezone should update");
+        let restarted = store
+            .bootstrap_admin(TelegramUserId(123456789), chrono_tz::UTC, now)
+            .await
+            .expect("admin should bootstrap again");
+        assert_eq!(restarted.timezone, chrono_tz::Europe::London);
     }
 
     #[tokio::test]
@@ -670,6 +726,22 @@ mod tests {
             .redeem_invite(TelegramUserId(2), &invite.token, chrono_tz::UTC, now)
             .await
             .expect("invite should redeem");
+        let reminder_store = ReminderStore::new(store.pool.clone());
+        let reminder = NewReminder::new(
+            member.id,
+            member.telegram_id.0 as i64,
+            "Private reminder",
+            now + TimeDelta::hours(1),
+            now,
+            "disable-test",
+        )
+        .unwrap();
+        reminder_store.insert(&reminder).await.unwrap();
+        let claim = reminder_store
+            .claim_due(now + TimeDelta::hours(1), now)
+            .await
+            .unwrap()
+            .unwrap();
 
         store
             .disable_user(admin.id, member.id, now)
@@ -686,6 +758,14 @@ mod tests {
             .expect_err("admin should not disable self");
 
         assert!(!disabled.is_active());
+        let paused = reminder_store
+            .find(member.id, reminder.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(paused.status, ReminderStatus::Pending);
+        assert_eq!(paused.attempt_count, 0);
+        assert!(!reminder_store.is_deliverable(&claim).await.unwrap());
         assert!(matches!(self_disable, IdentityError::Forbidden));
     }
 

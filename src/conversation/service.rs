@@ -14,7 +14,7 @@ use crate::{
         gateway::ModelFailureKind,
         types::{MessageRole, ModelMessage, ToolDefinition},
     },
-    tools::{PreparedToolCall, ToolContext, ToolRegistry},
+    tools::{PreparedToolCall, ToolContext, ToolRegistry, ToolRequestContext},
 };
 
 use super::{
@@ -30,6 +30,7 @@ type ScopeLocks = Arc<Mutex<HashMap<ScopeKey, Arc<Mutex<()>>>>>;
 
 struct InvocationExecution {
     user_id: UserId,
+    chat_id: i64,
     timezone: Tz,
     now: DateTime<Utc>,
     prepared: PreparedAssistantTurn,
@@ -166,6 +167,7 @@ impl ConversationService {
             .collect::<Vec<_>>();
         self.run_invocation(InvocationExecution {
             user_id,
+            chat_id: thread_id,
             timezone,
             now,
             prepared,
@@ -183,6 +185,7 @@ impl ConversationService {
     ) -> Result<TurnResult, ConversationError> {
         let InvocationExecution {
             user_id,
+            chat_id,
             timezone,
             now,
             prepared,
@@ -243,25 +246,38 @@ impl ConversationService {
                 .await?;
                 return Err(ConversationError::InvalidToolCall);
             }
-            let calls = match step
-                .tool_calls
-                .iter()
-                .cloned()
-                .map(|call| self.tools.prepare(call))
-                .collect::<Result<Vec<_>, _>>()
-            {
-                Ok(calls) => calls,
-                Err(error) => {
-                    let failure_kind = error.code();
-                    self.store
-                        .fail_round(user_id, &round_id, failure_kind, None, Utc::now())
-                        .await?;
-                    self.store
-                        .fail_invocation(user_id, &invocation_id, failure_kind, None, Utc::now())
-                        .await?;
-                    return Err(error.into());
+            let mut calls = Vec::with_capacity(step.tool_calls.len());
+            let mut preparation_error = None;
+            for call in step.tool_calls.iter().cloned() {
+                match self
+                    .tools
+                    .prepare(
+                        call,
+                        ToolRequestContext {
+                            user_id,
+                            timezone,
+                            now,
+                        },
+                    )
+                    .await
+                {
+                    Ok(call) => calls.push(call),
+                    Err(error) => {
+                        preparation_error = Some(error);
+                        break;
+                    }
                 }
-            };
+            }
+            if let Some(error) = preparation_error {
+                let failure_kind = error.code();
+                self.store
+                    .fail_round(user_id, &round_id, failure_kind, None, Utc::now())
+                    .await?;
+                self.store
+                    .fail_invocation(user_id, &invocation_id, failure_kind, None, Utc::now())
+                    .await?;
+                return Err(error.into());
+            }
             let usage = step.usage.as_ref();
             let stored_round = match self
                 .store
@@ -326,7 +342,14 @@ impl ConversationService {
                 .filter(|(call, _)| !call.risk.requires_approval())
                 .unzip();
             let outcomes = self
-                .execute_tools(user_id, timezone, now, automatic_calls, automatic_runs)
+                .execute_tools(
+                    user_id,
+                    chat_id,
+                    timezone,
+                    now,
+                    automatic_calls,
+                    automatic_runs,
+                )
                 .await;
             if !outcomes.is_empty() {
                 self.store
@@ -350,6 +373,7 @@ impl ConversationService {
     async fn execute_tools(
         &self,
         user_id: UserId,
+        chat_id: i64,
         timezone: Tz,
         now: DateTime<Utc>,
         calls: Vec<PreparedToolCall>,
@@ -365,6 +389,7 @@ impl ConversationService {
                         &call,
                         ToolContext {
                             user_id,
+                            chat_id,
                             timezone,
                             now,
                             idempotency_key: stored.idempotency_key.clone(),
@@ -466,10 +491,21 @@ impl ConversationService {
                 name: claim.tool_name.clone(),
                 arguments: claim.arguments,
             };
-            let (result_json, failure_kind) = match self.tools.prepare(call) {
+            let (result_json, failure_kind) = match self
+                .tools
+                .prepare(
+                    call,
+                    ToolRequestContext {
+                        user_id,
+                        timezone,
+                        now,
+                    },
+                )
+                .await
+            {
                 Ok(prepared)
                     if prepared.version == claim.tool_version
-                        && prepared.risk.as_str() == claim.risk
+                        && prepared.declared_risk.as_str() == claim.risk
                         && prepared.arguments_hash == claim.arguments_sha256 =>
                 {
                     match self
@@ -478,6 +514,7 @@ impl ConversationService {
                             &prepared,
                             ToolContext {
                                 user_id,
+                                chat_id: thread_id,
                                 timezone,
                                 now,
                                 idempotency_key: claim.idempotency_key.clone(),
@@ -580,6 +617,7 @@ impl ConversationService {
         let response = self
             .run_invocation(InvocationExecution {
                 user_id,
+                chat_id: thread_id,
                 timezone,
                 now,
                 prepared,
@@ -692,7 +730,13 @@ pub(crate) fn model_failure_message(error: &ConversationError) -> Option<&'stati
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::Duration};
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
 
     use chrono::{TimeDelta, TimeZone, Utc};
     use reqwest::Url;
@@ -700,7 +744,7 @@ mod tests {
     use sqlx::sqlite::SqliteConnectOptions;
     use teloxide::types::UserId as TelegramUserId;
     use wiremock::{
-        Mock, MockServer, ResponseTemplate,
+        Mock, MockServer, Request, Respond, ResponseTemplate,
         matchers::{body_json, method, path},
     };
 
@@ -710,6 +754,7 @@ mod tests {
         conversation::{ConversationError, ConversationRole, store::ConversationStore},
         identity::IdentityStore,
         model::{ProviderKind, catalog::ModelCatalogStore, gateway::ModelGateway},
+        reminder::{ReminderListFilter, store::ReminderStore},
         storage::connect_with_options,
         tools::{Tool, ToolContext, ToolError, ToolFuture, ToolRegistry, ToolRisk},
     };
@@ -1299,6 +1344,101 @@ mod tests {
         assert_eq!(result.response.unwrap().text, "Finished.");
     }
 
+    #[tokio::test]
+    async fn schedules_reminder_only_after_approval_and_resumes_model() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ReminderSequenceResponder::default())
+            .expect(2)
+            .mount(&server)
+            .await;
+        let (service, reminders, user_id) = service_with_reminders(&server).await;
+
+        let error = service
+            .respond(
+                user_id,
+                1,
+                10,
+                "Remind me tomorrow morning",
+                chrono_tz::UTC,
+                timestamp(),
+            )
+            .await
+            .expect_err("scheduling should wait for approval");
+        assert!(matches!(error, ConversationError::ApprovalRequired));
+        assert!(
+            reminders
+                .list(user_id, ReminderListFilter::Active, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let approval = service
+            .pending_approvals(user_id, 1, timestamp())
+            .await
+            .unwrap()
+            .remove(0);
+
+        let result = service
+            .decide_approval(ApprovalRequest {
+                user_id,
+                thread_id: 1,
+                approval_id: &approval.id,
+                decision: ApprovalDecision::Approve,
+                channel: ApprovalChannel::TelegramCommand,
+                timezone: chrono_tz::UTC,
+                now: timestamp(),
+            })
+            .await
+            .unwrap();
+        let stored = reminders
+            .list(user_id, ReminderListFilter::Active, 10)
+            .await
+            .unwrap();
+
+        assert_eq!(result.response.unwrap().text, "Reminder scheduled.");
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].content, "Call Mom");
+        assert_eq!(stored[0].chat_id, 1);
+        let requests = server.received_requests().await.unwrap();
+        let second: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+        assert_eq!(second["messages"][3]["role"], "tool");
+        assert_eq!(second["messages"][3]["tool_call_id"], "schedule-1");
+    }
+
+    #[derive(Default)]
+    struct ReminderSequenceResponder {
+        calls: AtomicUsize,
+    }
+
+    impl Respond for ReminderSequenceResponder {
+        fn respond(&self, _request: &Request) -> ResponseTemplate {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "choices": [{
+                        "finish_reason": "tool_calls",
+                        "message": {"tool_calls": [{
+                            "id": "schedule-1",
+                            "type": "function",
+                            "function": {
+                                "name": "schedule_reminder",
+                                "arguments": "{\"content\":\"Call Mom\",\"due_at_local\":\"2026-08-06T09:00:00\",\"timezone\":\"UTC\"}"
+                            }
+                        }]}
+                    }]
+                }))
+            } else {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "choices": [{
+                        "finish_reason": "stop",
+                        "message": {"content": "Reminder scheduled."}
+                    }]
+                }))
+            }
+        }
+    }
+
     struct TestWriteTool;
 
     struct TestReadTool;
@@ -1456,6 +1596,49 @@ mod tests {
         let assistant = Assistant::new(ModelGateway::new(catalog));
         (
             ConversationService::new(ConversationStore::new(pool), assistant, registry),
+            user.id,
+        )
+    }
+
+    async fn service_with_reminders(
+        server: &MockServer,
+    ) -> (ConversationService, ReminderStore, crate::identity::UserId) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.keep().join("assistant.db");
+        let options = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let pool = connect_with_options(options).await.unwrap();
+        let user = IdentityStore::new(pool.clone())
+            .bootstrap_admin(TelegramUserId(1), chrono_tz::UTC, timestamp())
+            .await
+            .unwrap();
+        let catalog = ModelCatalogStore::new(pool.clone());
+        catalog
+            .initialize(
+                Some(&InitialModelSettings {
+                    provider_kind: ProviderKind::OpenAiCompatible,
+                    base_url: Url::parse(&format!("{}/v1", server.uri())).unwrap(),
+                    api_key_env: None,
+                    model: "local-model".to_owned(),
+                    context_window: 8_192,
+                    max_output_tokens: 2_048,
+                    capabilities: crate::model::ModelCapabilities {
+                        tools: true,
+                        ..Default::default()
+                    },
+                }),
+                timestamp(),
+            )
+            .await
+            .unwrap();
+        let reminders = ReminderStore::new(pool.clone());
+        let registry = ToolRegistry::with_reminders(reminders.clone()).unwrap();
+        let assistant = Assistant::new(ModelGateway::new(catalog));
+        (
+            ConversationService::new(ConversationStore::new(pool), assistant, registry),
+            reminders,
             user.id,
         )
     }

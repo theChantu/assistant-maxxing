@@ -11,6 +11,7 @@ use tracing::{error, info, warn};
 
 mod conversation_commands;
 mod model_commands;
+mod reminder_commands;
 
 use crate::{
     conversation::{
@@ -19,6 +20,10 @@ use crate::{
     },
     identity::{IdentityError, IdentityStore, User},
     model::catalog::{CatalogError, ModelCatalogStore},
+    reminder::{
+        ReminderOperationLocks,
+        store::{ReminderStore, StoreError as ReminderStoreError},
+    },
 };
 
 const TELEGRAM_MESSAGE_LIMIT: usize = 4096;
@@ -26,11 +31,18 @@ const ASSISTANT_FAILURE_MESSAGE: &str = "I couldn't reach the model just now. Pl
 const ACCESS_REQUIRED_MESSAGE: &str = "This assistant is invitation-only.";
 const INVALID_INVITE_MESSAGE: &str = "That invitation is invalid or expired.";
 
-pub(crate) struct TelegramBot {
-    bot: Bot,
+#[derive(Clone)]
+struct TelegramServices {
     conversations: ConversationService,
     identities: IdentityStore,
     model_catalog: ModelCatalogStore,
+    reminders: ReminderStore,
+    reminder_operation_locks: ReminderOperationLocks,
+}
+
+pub(crate) struct TelegramBot {
+    bot: Bot,
+    services: TelegramServices,
     default_timezone: chrono_tz::Tz,
 }
 
@@ -40,13 +52,19 @@ impl TelegramBot {
         conversations: ConversationService,
         identities: IdentityStore,
         model_catalog: ModelCatalogStore,
+        reminders: ReminderStore,
+        reminder_operation_locks: ReminderOperationLocks,
         default_timezone: chrono_tz::Tz,
     ) -> Self {
         Self {
             bot: Bot::new(bot_token),
-            conversations,
-            identities,
-            model_catalog,
+            services: TelegramServices {
+                conversations,
+                identities,
+                model_catalog,
+                reminders,
+                reminder_operation_locks,
+            },
             default_timezone,
         }
     }
@@ -64,9 +82,7 @@ impl TelegramBot {
 
         Dispatcher::builder(bot, message_handler())
             .dependencies(dptree::deps![
-                self.conversations.clone(),
-                self.identities.clone(),
-                self.model_catalog.clone(),
+                self.services.clone(),
                 self.default_timezone,
                 bot_username
             ])
@@ -105,12 +121,17 @@ fn reject_non_private_message(message: &Message) -> bool {
 async fn receive_message(
     bot: Bot,
     message: Message,
-    conversations: ConversationService,
-    identities: IdentityStore,
-    model_catalog: ModelCatalogStore,
+    services: TelegramServices,
     default_timezone: chrono_tz::Tz,
     bot_username: String,
 ) -> Result<(), TelegramError> {
+    let TelegramServices {
+        conversations,
+        identities,
+        model_catalog,
+        reminders,
+        reminder_operation_locks,
+    } = services;
     if reject_non_private_message(&message) {
         return Ok(());
     }
@@ -186,7 +207,15 @@ async fn receive_message(
             return create_invite(&bot, &message, &identities, &user, &bot_username).await;
         }
         Some(Command::Disable(target)) => {
-            return disable_user(&bot, &message, &identities, &user, target).await;
+            return disable_user(
+                &bot,
+                &message,
+                &identities,
+                &reminder_operation_locks,
+                &user,
+                target,
+            )
+            .await;
         }
         Some(Command::New) => {
             return conversation_commands::new_conversation(&bot, &message, &conversations, &user)
@@ -270,6 +299,15 @@ async fn receive_message(
             )
             .await;
         }
+        Some(Command::Reminders(filter)) => {
+            return reminder_commands::list(&bot, &message, &reminders, &user, filter).await;
+        }
+        Some(Command::ReminderCancel(arguments)) => {
+            return reminder_commands::cancel(&bot, &message, &reminders, &user, arguments).await;
+        }
+        Some(Command::Timezone(value)) => {
+            return reminder_commands::timezone(&bot, &message, &identities, &user, value).await;
+        }
         None => {}
     }
 
@@ -348,9 +386,13 @@ async fn receive_message(
 async fn receive_callback(
     bot: Bot,
     query: CallbackQuery,
-    conversations: ConversationService,
-    identities: IdentityStore,
+    services: TelegramServices,
 ) -> Result<(), TelegramError> {
+    let TelegramServices {
+        conversations,
+        identities,
+        ..
+    } = services;
     bot.answer_callback_query(query.id.clone()).await?;
     let Some((decision, approval_id)) = query.data.as_deref().and_then(parse_approval_callback)
     else {
@@ -409,7 +451,7 @@ async fn send_pending_approvals(
         return Ok(());
     }
     for approval in approvals {
-        send_approval(bot, chat_id, approval).await?;
+        send_approval(bot, chat_id, approval, user.timezone).await?;
     }
     Ok(())
 }
@@ -418,6 +460,7 @@ async fn send_approval(
     bot: &Bot,
     chat_id: teloxide::types::ChatId,
     approval: ApprovalSummary,
+    timezone: chrono_tz::Tz,
 ) -> Result<(), TelegramError> {
     let keyboard = InlineKeyboardMarkup::new([[
         InlineKeyboardButton::callback("Approve", format!("approve:{}", approval.id)),
@@ -427,8 +470,10 @@ async fn send_approval(
         "Approval {}\n{}\nExpires: {}",
         approval.id,
         approval.summary,
-        chrono::DateTime::from_timestamp(approval.expires_at_unix, 0)
-            .map_or_else(|| "unknown".to_owned(), |value| value.to_rfc3339())
+        chrono::DateTime::from_timestamp(approval.expires_at_unix, 0).map_or_else(
+            || "unknown".to_owned(),
+            |value| value.with_timezone(&timezone).to_rfc3339(),
+        )
     );
     bot.send_message(chat_id, text)
         .reply_markup(keyboard)
@@ -558,6 +603,7 @@ async fn disable_user(
     bot: &Bot,
     message: &Message,
     identities: &IdentityStore,
+    reminder_operation_locks: &ReminderOperationLocks,
     user: &User,
     target: Option<&str>,
 ) -> Result<(), TelegramError> {
@@ -580,6 +626,7 @@ async fn disable_user(
             .await?;
         return Ok(());
     };
+    let _guard = reminder_operation_locks.guard(target_user.id).await;
 
     match identities
         .disable_user(user.id, target_user.id, chrono::Utc::now())
@@ -626,6 +673,9 @@ enum Command<'a> {
     Approvals,
     Approve(Option<&'a str>),
     Reject(Option<&'a str>),
+    Reminders(Option<&'a str>),
+    ReminderCancel(&'a str),
+    Timezone(Option<&'a str>),
 }
 
 fn parse_command(text: &str) -> Option<Command<'_>> {
@@ -660,6 +710,9 @@ fn parse_command(text: &str) -> Option<Command<'_>> {
         "/approvals" if arguments.is_empty() => Some(Command::Approvals),
         "/approve" if argument_count <= 1 => Some(Command::Approve(first_argument)),
         "/reject" if argument_count <= 1 => Some(Command::Reject(first_argument)),
+        "/reminders" if argument_count <= 1 => Some(Command::Reminders(first_argument)),
+        "/reminder_cancel" => Some(Command::ReminderCancel(arguments)),
+        "/timezone" if argument_count <= 1 => Some(Command::Timezone(first_argument)),
         _ => None,
     }
 }
@@ -716,6 +769,9 @@ pub(crate) enum TelegramError {
 
     #[error(transparent)]
     Catalog(#[from] CatalogError),
+
+    #[error(transparent)]
+    Reminder(#[from] ReminderStoreError),
 
     #[error(transparent)]
     Conversation(#[from] ConversationError),
@@ -825,6 +881,26 @@ mod tests {
             Some((ApprovalDecision::Approve, id))
         );
         assert_eq!(parse_approval_callback("approve:not-a-uuid"), None);
+    }
+
+    #[test]
+    fn parses_reminder_and_timezone_commands() {
+        assert_eq!(parse_command("/reminders"), Some(Command::Reminders(None)));
+        assert_eq!(
+            parse_command("/reminders all"),
+            Some(Command::Reminders(Some("all")))
+        );
+        assert_eq!(
+            parse_command("/reminder_cancel 550e8400-e29b-41d4-a716-446655440000 confirm"),
+            Some(Command::ReminderCancel(
+                "550e8400-e29b-41d4-a716-446655440000 confirm"
+            ))
+        );
+        assert_eq!(parse_command("/timezone"), Some(Command::Timezone(None)));
+        assert_eq!(
+            parse_command("/timezone America/New_York"),
+            Some(Command::Timezone(Some("America/New_York")))
+        );
     }
 
     #[test]

@@ -10,7 +10,7 @@ use crate::{
         catalog::{CatalogError, ModelCatalogStore},
         gateway::ModelGateway,
     },
-    reminder::{store::ReminderStore, worker::ReminderWorker},
+    reminder::{ReminderOperationLocks, store::ReminderStore, worker::ReminderWorker},
     storage::{self, StorageError},
     telegram::{TelegramBot, TelegramError},
     tools::{ToolError, ToolRegistry},
@@ -41,17 +41,27 @@ impl App {
             .recover_interrupted(chrono::Utc::now())
             .await?;
         let reminder_store = ReminderStore::new(pool);
+        let reminder_operation_locks = ReminderOperationLocks::default();
         let assistant = Assistant::new(ModelGateway::new(model_catalog.clone()));
-        let conversations =
-            ConversationService::new(conversation_store, assistant, ToolRegistry::standard()?);
+        let conversations = ConversationService::new(
+            conversation_store,
+            assistant,
+            ToolRegistry::with_reminders(reminder_store.clone())?,
+        );
         let telegram_bot = TelegramBot::new(
             config.telegram.bot_token,
             conversations,
             identities,
             model_catalog,
+            reminder_store.clone(),
+            reminder_operation_locks.clone(),
             config.user_defaults.timezone,
         );
-        let reminder_worker = ReminderWorker::new(reminder_store, telegram_bot.client());
+        let reminder_worker = ReminderWorker::with_operation_locks(
+            reminder_store,
+            telegram_bot.client(),
+            reminder_operation_locks,
+        );
 
         Ok(Self {
             telegram_bot,

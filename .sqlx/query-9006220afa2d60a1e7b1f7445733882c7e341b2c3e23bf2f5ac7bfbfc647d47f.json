@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "\n                INSERT INTO user_settings (user_id, timezone, created_at_unix, updated_at_unix)\n                VALUES (?, ?, ?, ?)\n                ON CONFLICT (user_id) DO NOTHING\n                ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "9006220afa2d60a1e7b1f7445733882c7e341b2c3e23bf2f5ac7bfbfc647d47f"
+}

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            UPDATE user_settings\n            SET timezone = ?, updated_at_unix = ?\n            WHERE user_id = ?\n                AND EXISTS (\n                    SELECT 1 FROM users\n                    WHERE users.id = user_settings.user_id AND users.status = 'active'\n                )\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "bc7bc6c63d5627fa84bdda2f7d40b91f4b60e47b9c9512085d2699c7176f2685"
+}
