@@ -1,0 +1,206 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            SELECT\n                model_profiles.alias,\n                model_profiles.model_id,\n                model_profiles.supports_tools,\n                model_profiles.supports_vision,\n                model_profiles.supports_structured_output,\n                model_profiles.supports_streaming,\n                model_profiles.supports_parallel_tools,\n                model_profiles.supports_tool_choice,\n                model_profiles.context_window,\n                model_profiles.max_output_tokens,\n                model_profiles.enabled AS model_enabled,\n                model_providers.name AS provider_name,\n                model_providers.kind AS provider_kind,\n                model_providers.base_url,\n                model_providers.api_key_env,\n                model_providers.enabled AS provider_enabled\n            FROM model_profiles\n            JOIN model_providers ON model_providers.id = model_profiles.provider_id\n            ORDER BY model_profiles.alias\n            ",
+  "describe": {
+    "columns": [
+      {
+        "name": "alias",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "model_profiles",
+            "name": "alias"
+          }
+        }
+      },
+      {
+        "name": "model_id",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "model_profiles",
+            "name": "model_id"
+          }
+        }
+      },
+      {
+        "name": "supports_tools",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "model_profiles",
+            "name": "supports_tools"
+          }
+        }
+      },
+      {
+        "name": "supports_vision",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "model_profiles",
+            "name": "supports_vision"
+          }
+        }
+      },
+      {
+        "name": "supports_structured_output",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "model_profiles",
+            "name": "supports_structured_output"
+          }
+        }
+      },
+      {
+        "name": "supports_streaming",
+        "ordinal": 5,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "model_profiles",
+            "name": "supports_streaming"
+          }
+        }
+      },
+      {
+        "name": "supports_parallel_tools",
+        "ordinal": 6,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "model_profiles",
+            "name": "supports_parallel_tools"
+          }
+        }
+      },
+      {
+        "name": "supports_tool_choice",
+        "ordinal": 7,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "model_profiles",
+            "name": "supports_tool_choice"
+          }
+        }
+      },
+      {
+        "name": "context_window",
+        "ordinal": 8,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "model_profiles",
+            "name": "context_window"
+          }
+        }
+      },
+      {
+        "name": "max_output_tokens",
+        "ordinal": 9,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "model_profiles",
+            "name": "max_output_tokens"
+          }
+        }
+      },
+      {
+        "name": "model_enabled",
+        "ordinal": 10,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "model_profiles",
+            "name": "enabled"
+          }
+        }
+      },
+      {
+        "name": "provider_name",
+        "ordinal": 11,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "model_providers",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "name": "provider_kind",
+        "ordinal": 12,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "model_providers",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "name": "base_url",
+        "ordinal": 13,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "model_providers",
+            "name": "base_url"
+          }
+        }
+      },
+      {
+        "name": "api_key_env",
+        "ordinal": 14,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "model_providers",
+            "name": "api_key_env"
+          }
+        }
+      },
+      {
+        "name": "provider_enabled",
+        "ordinal": 15,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "model_providers",
+            "name": "enabled"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "76d9522445702164f964a2bea6360516044f182704c73685e45c19a49a21f0b7"
+}

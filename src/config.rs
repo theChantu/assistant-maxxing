@@ -5,10 +5,12 @@ use reqwest::Url;
 use teloxide::types::UserId;
 use thiserror::Error;
 
+use crate::model::ProviderKind;
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct Config {
     pub(crate) telegram: TelegramSettings,
-    pub(crate) llm: LlmSettings,
+    pub(crate) initial_model: Option<InitialModelSettings>,
     pub(crate) user_defaults: UserDefaults,
     pub(crate) storage: StorageSettings,
 }
@@ -20,9 +22,10 @@ pub(crate) struct TelegramSettings {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) struct LlmSettings {
+pub(crate) struct InitialModelSettings {
+    pub(crate) provider_kind: ProviderKind,
     pub(crate) base_url: Url,
-    pub(crate) api_key: Option<String>,
+    pub(crate) api_key_env: Option<String>,
     pub(crate) model: String,
 }
 
@@ -49,11 +52,7 @@ impl Config {
                 bot_token: required_value(&mut lookup, ConfigKey::TelegramBotToken)?,
                 owner_id: required_user_id(&mut lookup, ConfigKey::TelegramOwnerId)?,
             },
-            llm: LlmSettings {
-                base_url: required_http_url(&mut lookup, ConfigKey::LlmBaseUrl)?,
-                api_key: optional_value(&mut lookup, ConfigKey::LlmApiKey),
-                model: required_value(&mut lookup, ConfigKey::LlmModel)?,
-            },
+            initial_model: optional_initial_model_settings(&mut lookup)?,
             user_defaults: UserDefaults {
                 timezone: required_timezone(&mut lookup, ConfigKey::Timezone)?,
             },
@@ -70,7 +69,7 @@ impl fmt::Debug for Config {
         formatter
             .debug_struct("Config")
             .field("telegram", &self.telegram)
-            .field("llm", &self.llm)
+            .field("initial_model", &self.initial_model)
             .field("user_defaults", &self.user_defaults)
             .field("storage", &self.storage)
             .finish()
@@ -87,12 +86,13 @@ impl fmt::Debug for TelegramSettings {
     }
 }
 
-impl fmt::Debug for LlmSettings {
+impl fmt::Debug for InitialModelSettings {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_struct("LlmSettings")
+            .debug_struct("InitialModelSettings")
+            .field("provider_kind", &self.provider_kind)
             .field("base_url", &self.base_url)
-            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("api_key_env", &self.api_key_env)
             .field("model", &self.model)
             .finish()
     }
@@ -103,6 +103,7 @@ pub enum ConfigKey {
     TelegramBotToken,
     TelegramOwnerId,
     LlmBaseUrl,
+    LlmProvider,
     LlmApiKey,
     LlmModel,
     Timezone,
@@ -115,6 +116,7 @@ impl ConfigKey {
             Self::TelegramBotToken => "TELEGRAM_BOT_TOKEN",
             Self::TelegramOwnerId => "TELEGRAM_OWNER_ID",
             Self::LlmBaseUrl => "LLM_BASE_URL",
+            Self::LlmProvider => "LLM_PROVIDER",
             Self::LlmApiKey => "LLM_API_KEY",
             Self::LlmModel => "LLM_MODEL",
             Self::Timezone => "TIMEZONE",
@@ -157,22 +159,43 @@ fn optional_value(
         .filter(|value| !value.is_empty())
 }
 
-fn required_http_url(
+fn optional_initial_model_settings(
     lookup: &mut impl FnMut(&str) -> Option<String>,
-    key: ConfigKey,
-) -> Result<Url, ConfigError> {
-    let value = required_value(lookup, key)?;
-    let url = Url::parse(&value).map_err(|_| ConfigError::Invalid(key))?;
+) -> Result<Option<InitialModelSettings>, ConfigError> {
+    let provider = optional_value(lookup, ConfigKey::LlmProvider);
+    let base_url = optional_value(lookup, ConfigKey::LlmBaseUrl);
+    let api_key = optional_value(lookup, ConfigKey::LlmApiKey);
+    let model = optional_value(lookup, ConfigKey::LlmModel);
 
-    if !matches!(url.scheme(), "http" | "https")
-        || url.cannot_be_a_base()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(ConfigError::Invalid(key));
+    if provider.is_none() && base_url.is_none() && api_key.is_none() && model.is_none() {
+        return Ok(None);
     }
 
-    Ok(url)
+    let provider_kind = provider
+        .map(|value| {
+            ProviderKind::try_from(value.as_str())
+                .map_err(|_| ConfigError::Invalid(ConfigKey::LlmProvider))
+        })
+        .transpose()?
+        .unwrap_or(ProviderKind::OpenAiCompatible);
+    let base_url = base_url
+        .ok_or(ConfigError::Missing(ConfigKey::LlmBaseUrl))?
+        .parse::<Url>()
+        .map_err(|_| ConfigError::Invalid(ConfigKey::LlmBaseUrl))?;
+    if !matches!(base_url.scheme(), "http" | "https")
+        || base_url.cannot_be_a_base()
+        || base_url.query().is_some()
+        || base_url.fragment().is_some()
+    {
+        return Err(ConfigError::Invalid(ConfigKey::LlmBaseUrl));
+    }
+
+    Ok(Some(InitialModelSettings {
+        provider_kind,
+        base_url,
+        api_key_env: api_key.map(|_| ConfigKey::LlmApiKey.as_str().to_owned()),
+        model: model.ok_or(ConfigError::Missing(ConfigKey::LlmModel))?,
+    }))
 }
 
 fn required_user_id(
@@ -205,6 +228,8 @@ fn required_timezone(
 mod tests {
     use std::collections::HashMap;
 
+    use crate::model::ProviderKind;
+
     use super::{Config, ConfigError, ConfigKey};
 
     #[test]
@@ -223,9 +248,13 @@ mod tests {
 
         assert_eq!(config.telegram.bot_token, "telegram-token");
         assert_eq!(config.telegram.owner_id, teloxide::types::UserId(123456789));
-        assert_eq!(config.llm.base_url.as_str(), "http://localhost:8080/v1");
-        assert_eq!(config.llm.api_key.as_deref(), Some("llm-key"));
-        assert_eq!(config.llm.model, "local-model");
+        let llm = config
+            .initial_model
+            .expect("initial model settings should load");
+        assert_eq!(llm.base_url.as_str(), "http://localhost:8080/v1");
+        assert_eq!(llm.api_key_env.as_deref(), Some("LLM_API_KEY"));
+        assert_eq!(llm.model, "local-model");
+        assert_eq!(llm.provider_kind, ProviderKind::OpenAiCompatible);
         assert_eq!(config.user_defaults.timezone, chrono_tz::America::New_York);
         assert_eq!(config.storage.database_url, "sqlite://assistant.db");
     }
@@ -296,7 +325,21 @@ mod tests {
         let config = Config::from_lookup(|key| values.get(key).map(|value| value.to_string()))
             .expect("config should load");
 
-        assert_eq!(config.llm.api_key, None);
+        assert_eq!(config.initial_model.unwrap().api_key_env, None);
+    }
+
+    #[test]
+    fn allows_missing_initial_model_settings() {
+        let values = HashMap::from([
+            ("TELEGRAM_BOT_TOKEN", "telegram-token"),
+            ("TELEGRAM_OWNER_ID", "123456789"),
+            ("TIMEZONE", "UTC"),
+        ]);
+
+        let config = Config::from_lookup(|key| values.get(key).map(|value| value.to_string()))
+            .expect("config should load");
+
+        assert_eq!(config.initial_model, None);
     }
 
     #[test]
@@ -313,7 +356,7 @@ mod tests {
         let config = Config::from_lookup(|key| values.get(key).map(|value| value.to_string()))
             .expect("config should load");
 
-        assert_eq!(config.llm.api_key, None);
+        assert_eq!(config.initial_model.unwrap().api_key_env, None);
     }
 
     #[test]
@@ -396,5 +439,42 @@ mod tests {
             .expect("config should load");
 
         assert_eq!(config.storage.database_url, "sqlite://custom.db");
+    }
+
+    #[test]
+    fn loads_openrouter_provider_kind() {
+        let values = HashMap::from([
+            ("TELEGRAM_BOT_TOKEN", "telegram-token"),
+            ("TELEGRAM_OWNER_ID", "123456789"),
+            ("LLM_PROVIDER", "openrouter"),
+            ("LLM_BASE_URL", "https://openrouter.ai/api/v1"),
+            ("LLM_MODEL", "anthropic/claude-sonnet"),
+            ("TIMEZONE", "UTC"),
+        ]);
+
+        let config = Config::from_lookup(|key| values.get(key).map(|value| value.to_string()))
+            .expect("config should load");
+
+        assert_eq!(
+            config.initial_model.unwrap().provider_kind,
+            ProviderKind::OpenRouter
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_provider_kind() {
+        let values = HashMap::from([
+            ("TELEGRAM_BOT_TOKEN", "telegram-token"),
+            ("TELEGRAM_OWNER_ID", "123456789"),
+            ("LLM_PROVIDER", "unknown"),
+            ("LLM_BASE_URL", "http://localhost:8080/v1"),
+            ("LLM_MODEL", "local-model"),
+            ("TIMEZONE", "UTC"),
+        ]);
+
+        let error = Config::from_lookup(|key| values.get(key).map(|value| value.to_string()))
+            .expect_err("config should fail");
+
+        assert_eq!(error, ConfigError::Invalid(ConfigKey::LlmProvider));
     }
 }

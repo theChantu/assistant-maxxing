@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.102"
+base64 = "0.22.1"
 chrono = "0.4.44"
 chrono-tz = "0.10.4"
 dotenvy = "0.15.7"

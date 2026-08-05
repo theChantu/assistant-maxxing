@@ -1,0 +1,753 @@
+use std::{env, sync::Arc, time::Duration};
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use reqwest::{Client, StatusCode, Url};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use thiserror::Error;
+
+use crate::identity::UserId;
+
+use super::{
+    ProviderKind,
+    catalog::{CatalogError, ModelCatalogStore},
+    types::{
+        ContentPart, FinishReason, MessageRole, ModelCapability, ModelMessage, ModelRequest,
+        ModelResponse, ModelUsage, StructuredOutput, ToolCall, ToolDefinition,
+    },
+};
+
+type SecretLookup = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+#[derive(Clone)]
+pub(crate) struct ModelGateway {
+    catalog: ModelCatalogStore,
+    http_client: Client,
+    secret_lookup: SecretLookup,
+}
+
+impl ModelGateway {
+    pub(crate) fn new(catalog: ModelCatalogStore) -> Self {
+        Self::with_secret_lookup(catalog, |key| env::var(key).ok())
+    }
+
+    fn with_secret_lookup(
+        catalog: ModelCatalogStore,
+        lookup: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            catalog,
+            http_client: Client::new(),
+            secret_lookup: Arc::new(lookup),
+        }
+    }
+
+    pub(crate) async fn complete(
+        &self,
+        user_id: UserId,
+        request: ModelRequest,
+    ) -> Result<ModelResponse, ModelError> {
+        let profile = self.catalog.default_model().await?;
+        if let Some(capability) = request.required_capability(&profile) {
+            return Err(ModelError::UnsupportedCapability(capability));
+        }
+        let api_key = profile
+            .provider
+            .api_key_env
+            .as_deref()
+            .map(|key| {
+                (self.secret_lookup)(key)
+                    .ok_or_else(|| ModelError::MissingCredential(key.to_owned()))
+            })
+            .transpose()?;
+        let endpoint = completion_url(&profile.provider.base_url)?;
+        let payload =
+            WireRequest::new(&profile.model_id, &request, profile.provider.kind, user_id)?;
+        let mut request_builder = self
+            .http_client
+            .post(endpoint)
+            .timeout(Duration::from_secs(120))
+            .json(&payload);
+
+        if let Some(api_key) = api_key {
+            request_builder = request_builder.bearer_auth(api_key);
+        }
+        if profile.provider.kind == ProviderKind::OpenRouter {
+            request_builder = request_builder.header("X-OpenRouter-Title", "Assistant Maxxing");
+        }
+
+        let response = request_builder.send().await?;
+        let status = response.status();
+        let body = response.bytes().await?;
+        if !status.is_success() {
+            return Err(ModelError::Api { status });
+        }
+
+        parse_response(&body)
+    }
+}
+
+fn completion_url(base_url: &Url) -> Result<Url, ModelError> {
+    let mut url = base_url.clone();
+    let mut segments = url
+        .path_segments_mut()
+        .map_err(|_| ModelError::InvalidBaseUrl)?;
+    segments.pop_if_empty().push("chat").push("completions");
+    drop(segments);
+    Ok(url)
+}
+
+#[derive(Debug, Serialize)]
+struct WireRequest<'a> {
+    model: &'a str,
+    messages: Vec<WireMessage<'a>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tools: Vec<WireToolDefinition<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_format: Option<WireResponseFormat<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider: Option<OpenRouterPolicy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user: Option<String>,
+}
+
+impl<'a> WireRequest<'a> {
+    fn new(
+        model: &'a str,
+        request: &'a ModelRequest,
+        kind: ProviderKind,
+        user_id: UserId,
+    ) -> Result<Self, ModelError> {
+        let require_parameters = !request.tools.is_empty() || request.structured_output.is_some();
+
+        Ok(Self {
+            model,
+            messages: request
+                .messages
+                .iter()
+                .map(WireMessage::try_from)
+                .collect::<Result<_, _>>()?,
+            tools: request.tools.iter().map(WireToolDefinition::from).collect(),
+            response_format: request
+                .structured_output
+                .as_ref()
+                .map(WireResponseFormat::from),
+            max_tokens: request.max_output_tokens,
+            temperature: request.temperature,
+            provider: (kind == ProviderKind::OpenRouter).then_some(OpenRouterPolicy {
+                allow_fallbacks: true,
+                require_parameters,
+                data_collection: "deny",
+            }),
+            user: (kind == ProviderKind::OpenRouter)
+                .then(|| format!("assistant-user-{}", user_id.as_i64())),
+        })
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct OpenRouterPolicy {
+    allow_fallbacks: bool,
+    require_parameters: bool,
+    data_collection: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+struct WireMessage<'a> {
+    role: MessageRole,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content: Option<WireContent>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tool_calls: Vec<WireToolCall<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_call_id: Option<&'a str>,
+}
+
+impl<'a> TryFrom<&'a ModelMessage> for WireMessage<'a> {
+    type Error = ModelError;
+
+    fn try_from(message: &'a ModelMessage) -> Result<Self, Self::Error> {
+        let content = match message.content.as_slice() {
+            [] => None,
+            [ContentPart::Text(text)] => Some(WireContent::Text(text.clone())),
+            parts => Some(WireContent::Parts(
+                parts
+                    .iter()
+                    .map(WireContentPart::try_from)
+                    .collect::<Result<_, _>>()?,
+            )),
+        };
+
+        Ok(Self {
+            role: message.role,
+            content,
+            tool_calls: message.tool_calls.iter().map(WireToolCall::from).collect(),
+            tool_call_id: message.tool_call_id.as_deref(),
+        })
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum WireContent {
+    Text(String),
+    Parts(Vec<WireContentPart>),
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum WireContentPart {
+    Text { text: String },
+    ImageUrl { image_url: WireImageUrl },
+}
+
+impl TryFrom<&ContentPart> for WireContentPart {
+    type Error = ModelError;
+
+    fn try_from(part: &ContentPart) -> Result<Self, Self::Error> {
+        match part {
+            ContentPart::Text(text) => Ok(Self::Text { text: text.clone() }),
+            ContentPart::Image(image) => {
+                if !matches!(
+                    image.media_type.as_str(),
+                    "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+                ) {
+                    return Err(ModelError::InvalidImage);
+                }
+                let encoded = STANDARD.encode(&image.data);
+                Ok(Self::ImageUrl {
+                    image_url: WireImageUrl {
+                        url: format!("data:{};base64,{encoded}", image.media_type),
+                    },
+                })
+            }
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct WireImageUrl {
+    url: String,
+}
+
+#[derive(Debug, Serialize)]
+struct WireToolDefinition<'a> {
+    r#type: &'static str,
+    function: WireFunctionDefinition<'a>,
+}
+
+impl<'a> From<&'a ToolDefinition> for WireToolDefinition<'a> {
+    fn from(tool: &'a ToolDefinition) -> Self {
+        Self {
+            r#type: "function",
+            function: WireFunctionDefinition {
+                name: &tool.name,
+                description: &tool.description,
+                parameters: &tool.parameters,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct WireFunctionDefinition<'a> {
+    name: &'a str,
+    description: &'a str,
+    parameters: &'a Value,
+}
+
+#[derive(Debug, Serialize)]
+struct WireToolCall<'a> {
+    id: &'a str,
+    r#type: &'static str,
+    function: WireFunctionCall<'a>,
+}
+
+impl<'a> From<&'a ToolCall> for WireToolCall<'a> {
+    fn from(call: &'a ToolCall) -> Self {
+        Self {
+            id: &call.id,
+            r#type: "function",
+            function: WireFunctionCall {
+                name: &call.name,
+                arguments: call.arguments.to_string(),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct WireFunctionCall<'a> {
+    name: &'a str,
+    arguments: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum WireResponseFormat<'a> {
+    JsonSchema { json_schema: WireJsonSchema<'a> },
+}
+
+impl<'a> From<&'a StructuredOutput> for WireResponseFormat<'a> {
+    fn from(output: &'a StructuredOutput) -> Self {
+        Self::JsonSchema {
+            json_schema: WireJsonSchema {
+                name: &output.name,
+                strict: output.strict,
+                schema: &output.schema,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct WireJsonSchema<'a> {
+    name: &'a str,
+    strict: bool,
+    schema: &'a Value,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireResponse {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    choices: Vec<WireChoice>,
+    #[serde(default)]
+    usage: Option<ModelUsage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireChoice {
+    #[serde(default)]
+    finish_reason: Option<String>,
+    message: WireAssistantMessage,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireAssistantMessage {
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    tool_calls: Vec<WireResponseToolCall>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireResponseToolCall {
+    id: String,
+    function: WireResponseFunctionCall,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireResponseFunctionCall {
+    name: String,
+    arguments: String,
+}
+
+fn parse_response(body: &[u8]) -> Result<ModelResponse, ModelError> {
+    let response: WireResponse =
+        serde_json::from_slice(body).map_err(ModelError::InvalidResponse)?;
+    let choice = response
+        .choices
+        .into_iter()
+        .next()
+        .ok_or(ModelError::MissingChoice)?;
+    let text = choice
+        .message
+        .content
+        .filter(|content| !content.trim().is_empty());
+    let tool_calls = choice
+        .message
+        .tool_calls
+        .into_iter()
+        .map(|call| {
+            Ok(ToolCall {
+                id: call.id,
+                name: call.function.name,
+                arguments: serde_json::from_str(&call.function.arguments)
+                    .map_err(ModelError::InvalidToolArguments)?,
+            })
+        })
+        .collect::<Result<Vec<_>, ModelError>>()?;
+
+    if text.is_none() && tool_calls.is_empty() {
+        return Err(ModelError::EmptyResponse);
+    }
+
+    Ok(ModelResponse {
+        text,
+        tool_calls,
+        finish_reason: FinishReason::from(choice.finish_reason.as_deref()),
+        usage: response.usage,
+        provider_request_id: response.id,
+        provider_model_id: response.model,
+    })
+}
+
+#[derive(Debug, Error)]
+pub(crate) enum ModelError {
+    #[error("model catalog failed")]
+    Catalog(#[from] CatalogError),
+
+    #[error("model request failed")]
+    Request(#[from] reqwest::Error),
+
+    #[error("model API returned HTTP {status}")]
+    Api { status: StatusCode },
+
+    #[error("model API returned invalid JSON")]
+    InvalidResponse(#[source] serde_json::Error),
+
+    #[error("model API returned invalid tool arguments")]
+    InvalidToolArguments(#[source] serde_json::Error),
+
+    #[error("model API response contained no choices")]
+    MissingChoice,
+
+    #[error("model API response contained no content or tool calls")]
+    EmptyResponse,
+
+    #[error("selected model does not support {0:?}")]
+    UnsupportedCapability(ModelCapability),
+
+    #[error("model provider credential environment variable {0} is missing")]
+    MissingCredential(String),
+
+    #[error("model provider base URL is invalid")]
+    InvalidBaseUrl,
+
+    #[error("image content is invalid or unsupported")]
+    InvalidImage,
+}
+
+impl ModelError {
+    pub(crate) fn kind(&self) -> ModelFailureKind {
+        match self {
+            Self::Request(error) if error.is_timeout() => ModelFailureKind::Timeout,
+            Self::Request(_) => ModelFailureKind::Network,
+            Self::Api { status }
+                if *status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() =>
+            {
+                ModelFailureKind::Unavailable
+            }
+            Self::Api { .. } => ModelFailureKind::Rejected,
+            Self::InvalidResponse(_) | Self::InvalidToolArguments(_) => {
+                ModelFailureKind::InvalidResponse
+            }
+            Self::MissingChoice | Self::EmptyResponse => ModelFailureKind::EmptyResponse,
+            Self::UnsupportedCapability(_) => ModelFailureKind::UnsupportedCapability,
+            Self::Catalog(_)
+            | Self::MissingCredential(_)
+            | Self::InvalidBaseUrl
+            | Self::InvalidImage => ModelFailureKind::Configuration,
+        }
+    }
+
+    pub(crate) fn status(&self) -> Option<StatusCode> {
+        match self {
+            Self::Api { status } => Some(*status),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ModelFailureKind {
+    Network,
+    Timeout,
+    Unavailable,
+    Rejected,
+    InvalidResponse,
+    EmptyResponse,
+    UnsupportedCapability,
+    Configuration,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use chrono::{TimeZone, Utc};
+    use reqwest::Url;
+    use serde_json::json;
+    use sqlx::sqlite::SqliteConnectOptions;
+    use teloxide::types::UserId as TelegramUserId;
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{body_json, header, method, path},
+    };
+
+    use crate::{
+        config::InitialModelSettings, identity::IdentityStore, model::ProviderKind,
+        storage::connect_with_options,
+    };
+
+    use super::{ContentPart, MessageRole, ModelError, ModelGateway, ModelMessage, ModelRequest};
+    use crate::model::{
+        catalog::ModelCatalogStore,
+        types::{ImageContent, ToolDefinition},
+    };
+
+    #[tokio::test]
+    async fn sends_local_text_request_and_parses_usage() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_json(json!({
+                "model": "local-model",
+                "messages": [
+                    {"role": "system", "content": "Be helpful."},
+                    {"role": "user", "content": "Hello"}
+                ]
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "request-1",
+                "model": "local-model",
+                "choices": [{"finish_reason": "stop", "message": {"content": "Hello back"}}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (gateway, user_id, _pool) =
+            gateway(&server, ProviderKind::OpenAiCompatible, false).await;
+
+        let response = gateway
+            .complete(user_id, text_request())
+            .await
+            .expect("completion should succeed");
+
+        assert_eq!(response.text.as_deref(), Some("Hello back"));
+        assert_eq!(response.usage.expect("usage should exist").total_tokens, 7);
+    }
+
+    #[tokio::test]
+    async fn applies_openrouter_privacy_and_identity_policy() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(header("authorization", "Bearer router-key"))
+            .and(body_json(json!({
+                "model": "local-model",
+                "messages": [
+                    {"role": "system", "content": "Be helpful."},
+                    {"role": "user", "content": "Hello"}
+                ],
+                "provider": {
+                    "allow_fallbacks": true,
+                    "require_parameters": false,
+                    "data_collection": "deny"
+                },
+                "user": "assistant-user-1"
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{"finish_reason": "stop", "message": {"content": "Hi"}}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (gateway, user_id, _pool) = gateway(&server, ProviderKind::OpenRouter, true).await;
+
+        gateway
+            .complete(user_id, text_request())
+            .await
+            .expect("completion should succeed");
+    }
+
+    #[tokio::test]
+    async fn rejects_unsupported_image_without_request() {
+        let server = MockServer::start().await;
+        let (gateway, user_id, _pool) =
+            gateway(&server, ProviderKind::OpenAiCompatible, false).await;
+        let request = ModelRequest::text(vec![ModelMessage {
+            role: MessageRole::User,
+            content: vec![ContentPart::Image(ImageContent {
+                media_type: "image/png".to_owned(),
+                data: vec![1, 2, 3],
+            })],
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }]);
+
+        let error = gateway
+            .complete(user_id, request)
+            .await
+            .expect_err("vision should be rejected");
+
+        assert!(matches!(error, ModelError::UnsupportedCapability(_)));
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn normalizes_tool_calls() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "content": null,
+                        "tool_calls": [{
+                            "id": "call-1",
+                            "type": "function",
+                            "function": {
+                                "name": "search_web",
+                                "arguments": "{\"query\":\"rust\"}"
+                            }
+                        }]
+                    }
+                }]
+            })))
+            .mount(&server)
+            .await;
+        let (gateway, user_id, pool) =
+            gateway(&server, ProviderKind::OpenAiCompatible, false).await;
+        sqlx::query("UPDATE model_profiles SET supports_tools = 1")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut request = text_request();
+        request.tools.push(ToolDefinition {
+            name: "search_web".to_owned(),
+            description: "Search the web".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"]
+            }),
+        });
+
+        let response = gateway.complete(user_id, request).await.unwrap();
+
+        assert_eq!(response.tool_calls.len(), 1);
+        assert_eq!(response.tool_calls[0].name, "search_web");
+        assert_eq!(response.tool_calls[0].arguments, json!({"query": "rust"}));
+    }
+
+    #[tokio::test]
+    async fn encodes_image_as_data_url() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{"finish_reason": "stop", "message": {"content": "An image"}}]
+            })))
+            .mount(&server)
+            .await;
+        let (gateway, user_id, pool) =
+            gateway(&server, ProviderKind::OpenAiCompatible, false).await;
+        sqlx::query("UPDATE model_profiles SET supports_vision = 1")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let request = ModelRequest::text(vec![ModelMessage {
+            role: MessageRole::User,
+            content: vec![
+                ContentPart::Text("Describe this".to_owned()),
+                ContentPart::Image(ImageContent {
+                    media_type: "image/png".to_owned(),
+                    data: vec![1, 2, 3],
+                }),
+            ],
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }]);
+
+        gateway.complete(user_id, request).await.unwrap();
+        let requests = server.received_requests().await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+
+        assert_eq!(
+            body.pointer("/messages/0/content/1/image_url/url")
+                .and_then(serde_json::Value::as_str),
+            Some("data:image/png;base64,AQID")
+        );
+    }
+
+    #[tokio::test]
+    async fn does_not_expose_provider_error_body_or_retry() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("sensitive provider body"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_lookup = Arc::clone(&calls);
+        let (mut gateway, user_id, _pool) =
+            gateway(&server, ProviderKind::OpenAiCompatible, false).await;
+        gateway.secret_lookup = Arc::new(move |_| {
+            calls_for_lookup.fetch_add(1, Ordering::Relaxed);
+            None
+        });
+
+        let error = gateway
+            .complete(user_id, text_request())
+            .await
+            .expect_err("request should fail");
+        let display = error.to_string();
+
+        assert!(!display.contains("sensitive provider body"));
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
+
+    async fn gateway(
+        server: &MockServer,
+        kind: ProviderKind,
+        with_key: bool,
+    ) -> (ModelGateway, crate::identity::UserId, sqlx::SqlitePool) {
+        let directory = tempfile::tempdir().expect("temp directory should be created");
+        let path = directory.keep().join("assistant.db");
+        let options = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let pool = connect_with_options(options).await.unwrap();
+        let user = IdentityStore::new(pool.clone())
+            .bootstrap_admin(TelegramUserId(1), chrono_tz::UTC, timestamp())
+            .await
+            .unwrap();
+        let settings = InitialModelSettings {
+            provider_kind: ProviderKind::OpenAiCompatible,
+            base_url: Url::parse(&format!("{}/v1", server.uri())).unwrap(),
+            api_key_env: with_key.then(|| "LLM_API_KEY".to_owned()),
+            model: "local-model".to_owned(),
+        };
+        let catalog = ModelCatalogStore::new(pool.clone());
+        catalog
+            .initialize(Some(&settings), timestamp())
+            .await
+            .unwrap();
+        if kind == ProviderKind::OpenRouter {
+            sqlx::query("UPDATE model_providers SET kind = 'openrouter'")
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let gateway = ModelGateway::with_secret_lookup(catalog, move |key| {
+            (with_key && key == "LLM_API_KEY").then(|| "router-key".to_owned())
+        });
+
+        (gateway, user.id, pool)
+    }
+
+    fn text_request() -> ModelRequest {
+        ModelRequest::text(vec![
+            ModelMessage::text(MessageRole::System, "Be helpful."),
+            ModelMessage::text(MessageRole::User, "Hello"),
+        ])
+    }
+
+    fn timestamp() -> chrono::DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 8, 5, 12, 0, 0).single().unwrap()
+    }
+}

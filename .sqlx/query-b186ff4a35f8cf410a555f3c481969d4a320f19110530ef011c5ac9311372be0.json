@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            UPDATE model_profiles\n            SET enabled = 0, updated_at_unix = ?\n            WHERE alias = ?\n                AND id != (\n                    SELECT default_model_profile_id\n                    FROM model_catalog_settings\n                    WHERE id = 1\n                )\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "b186ff4a35f8cf410a555f3c481969d4a320f19110530ef011c5ac9311372be0"
+}

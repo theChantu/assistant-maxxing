@@ -1,0 +1,212 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::{ModelCapabilities, ModelProfile};
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ModelRequest {
+    pub(crate) messages: Vec<ModelMessage>,
+    pub(crate) tools: Vec<ToolDefinition>,
+    pub(crate) structured_output: Option<StructuredOutput>,
+    pub(crate) max_output_tokens: Option<u32>,
+    pub(crate) temperature: Option<f32>,
+}
+
+impl ModelRequest {
+    pub(crate) fn text(messages: Vec<ModelMessage>) -> Self {
+        Self {
+            messages,
+            tools: Vec::new(),
+            structured_output: None,
+            max_output_tokens: None,
+            temperature: None,
+        }
+    }
+
+    pub(crate) fn required_capability(&self, profile: &ModelProfile) -> Option<ModelCapability> {
+        let has_image = self
+            .messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .any(|part| matches!(part, ContentPart::Image(_)));
+
+        if has_image && !profile.capabilities.vision {
+            return Some(ModelCapability::Vision);
+        }
+        if !self.tools.is_empty() && !profile.capabilities.tools {
+            return Some(ModelCapability::Tools);
+        }
+        if self.structured_output.is_some() && !profile.capabilities.structured_output {
+            return Some(ModelCapability::StructuredOutput);
+        }
+        None
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ModelMessage {
+    pub(crate) role: MessageRole,
+    pub(crate) content: Vec<ContentPart>,
+    pub(crate) tool_calls: Vec<ToolCall>,
+    pub(crate) tool_call_id: Option<String>,
+}
+
+impl ModelMessage {
+    pub(crate) fn text(role: MessageRole, content: impl Into<String>) -> Self {
+        Self {
+            role,
+            content: vec![ContentPart::Text(content.into())],
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ContentPart {
+    Text(String),
+    #[allow(dead_code, reason = "Telegram image ingestion is a later milestone")]
+    Image(ImageContent),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ImageContent {
+    pub(crate) media_type: String,
+    pub(crate) data: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum MessageRole {
+    System,
+    User,
+    #[allow(
+        dead_code,
+        reason = "native tool orchestration is the next model milestone"
+    )]
+    Assistant,
+    #[allow(
+        dead_code,
+        reason = "native tool orchestration is the next model milestone"
+    )]
+    Tool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ToolDefinition {
+    pub(crate) name: String,
+    pub(crate) description: String,
+    pub(crate) parameters: Value,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ToolCall {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) arguments: Value,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct StructuredOutput {
+    pub(crate) name: String,
+    pub(crate) schema: Value,
+    pub(crate) strict: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ModelResponse {
+    pub(crate) text: Option<String>,
+    pub(crate) tool_calls: Vec<ToolCall>,
+    pub(crate) finish_reason: FinishReason,
+    pub(crate) usage: Option<ModelUsage>,
+    pub(crate) provider_request_id: Option<String>,
+    pub(crate) provider_model_id: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FinishReason {
+    Stop,
+    ToolCalls,
+    Length,
+    ContentFilter,
+    Error,
+    Other,
+}
+
+impl From<Option<&str>> for FinishReason {
+    fn from(value: Option<&str>) -> Self {
+        match value {
+            Some("stop") => Self::Stop,
+            Some("tool_calls") => Self::ToolCalls,
+            Some("length") => Self::Length,
+            Some("content_filter") => Self::ContentFilter,
+            Some("error") => Self::Error,
+            _ => Self::Other,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub(crate) struct ModelUsage {
+    pub(crate) prompt_tokens: u64,
+    pub(crate) completion_tokens: u64,
+    pub(crate) total_tokens: u64,
+    #[serde(default)]
+    pub(crate) cost: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ModelCapability {
+    Tools,
+    Vision,
+    StructuredOutput,
+}
+
+impl From<ModelCapabilities> for Vec<&'static str> {
+    fn from(capabilities: ModelCapabilities) -> Self {
+        capabilities.names()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use reqwest::Url;
+
+    use super::{
+        ContentPart, ImageContent, MessageRole, ModelCapability, ModelMessage, ModelRequest,
+    };
+    use crate::model::{ModelCapabilities, ModelProfile, ModelProvider, ProviderKind};
+
+    #[test]
+    fn identifies_missing_request_capability() {
+        let request = ModelRequest::text(vec![ModelMessage {
+            role: MessageRole::User,
+            content: vec![ContentPart::Image(ImageContent {
+                media_type: "image/png".to_owned(),
+                data: vec![1, 2, 3],
+            })],
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }]);
+        let profile = ModelProfile {
+            alias: "text".to_owned(),
+            provider: ModelProvider {
+                name: "local".to_owned(),
+                kind: ProviderKind::OpenAiCompatible,
+                base_url: Url::parse("http://localhost:11434/v1").unwrap(),
+                api_key_env: None,
+                enabled: true,
+            },
+            model_id: "model".to_owned(),
+            capabilities: ModelCapabilities::default(),
+            context_window: None,
+            max_output_tokens: None,
+            enabled: true,
+        };
+
+        assert_eq!(
+            request.required_capability(&profile),
+            Some(ModelCapability::Vision)
+        );
+    }
+}

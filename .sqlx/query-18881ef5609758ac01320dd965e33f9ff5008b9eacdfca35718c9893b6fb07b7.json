@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            INSERT INTO model_providers (\n                name, kind, base_url, api_key_env, enabled, created_at_unix, updated_at_unix\n            )\n            VALUES (?, ?, ?, ?, 1, ?, ?)\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 6
+    },
+    "nullable": []
+  },
+  "hash": "18881ef5609758ac01320dd965e33f9ff5008b9eacdfca35718c9893b6fb07b7"
+}

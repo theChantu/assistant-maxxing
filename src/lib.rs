@@ -2,7 +2,7 @@ mod app;
 mod assistant;
 mod config;
 mod identity;
-mod llm;
+mod model;
 #[allow(
     dead_code,
     reason = "reminder creation is staged for the natural-language scheduling milestone"

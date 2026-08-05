@@ -5,7 +5,10 @@ use crate::{
     assistant::Assistant,
     config::Config,
     identity::{IdentityError, IdentityStore},
-    llm::LlmClient,
+    model::{
+        catalog::{CatalogError, ModelCatalogStore},
+        gateway::ModelGateway,
+    },
     reminder::{store::ReminderStore, worker::ReminderWorker},
     storage::{self, StorageError},
     telegram::{TelegramBot, TelegramError},
@@ -27,13 +30,17 @@ impl App {
                 chrono::Utc::now(),
             )
             .await?;
+        let model_catalog = ModelCatalogStore::new(pool.clone());
+        model_catalog
+            .initialize(config.initial_model.as_ref(), chrono::Utc::now())
+            .await?;
         let reminder_store = ReminderStore::new(pool);
-        let llm_client = LlmClient::new(config.llm);
-        let assistant = Assistant::new(llm_client);
+        let assistant = Assistant::new(ModelGateway::new(model_catalog.clone()));
         let telegram_bot = TelegramBot::new(
             config.telegram.bot_token,
             assistant,
             identities,
+            model_catalog,
             config.user_defaults.timezone,
         );
         let reminder_worker = ReminderWorker::new(reminder_store, telegram_bot.client());
@@ -71,6 +78,9 @@ enum AppErrorKind {
     Identity(#[from] IdentityError),
 
     #[error(transparent)]
+    Catalog(#[from] CatalogError),
+
+    #[error(transparent)]
     Telegram(#[from] TelegramError),
 
     #[error("reminder worker task failed")]
@@ -86,6 +96,12 @@ impl From<StorageError> for AppError {
 impl From<IdentityError> for AppError {
     fn from(error: IdentityError) -> Self {
         Self(AppErrorKind::Identity(error))
+    }
+}
+
+impl From<CatalogError> for AppError {
+    fn from(error: CatalogError) -> Self {
+        Self(AppErrorKind::Catalog(error))
     }
 }
 

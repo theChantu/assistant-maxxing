@@ -8,9 +8,12 @@ use teloxide::{
 use thiserror::Error;
 use tracing::{error, info, warn};
 
+mod model_commands;
+
 use crate::{
     assistant::Assistant,
     identity::{IdentityError, IdentityStore, User},
+    model::catalog::{CatalogError, ModelCatalogStore},
 };
 
 const TELEGRAM_MESSAGE_LIMIT: usize = 4096;
@@ -22,6 +25,7 @@ pub(crate) struct TelegramBot {
     bot: Bot,
     assistant: Assistant,
     identities: IdentityStore,
+    model_catalog: ModelCatalogStore,
     default_timezone: chrono_tz::Tz,
 }
 
@@ -30,12 +34,14 @@ impl TelegramBot {
         bot_token: String,
         assistant: Assistant,
         identities: IdentityStore,
+        model_catalog: ModelCatalogStore,
         default_timezone: chrono_tz::Tz,
     ) -> Self {
         Self {
             bot: Bot::new(bot_token),
             assistant,
             identities,
+            model_catalog,
             default_timezone,
         }
     }
@@ -55,6 +61,7 @@ impl TelegramBot {
             .dependencies(dptree::deps![
                 self.assistant.clone(),
                 self.identities.clone(),
+                self.model_catalog.clone(),
                 self.default_timezone,
                 bot_username
             ])
@@ -93,6 +100,7 @@ async fn receive_message(
     message: Message,
     assistant: Assistant,
     identities: IdentityStore,
+    model_catalog: ModelCatalogStore,
     default_timezone: chrono_tz::Tz,
     bot_username: String,
 ) -> Result<(), TelegramError> {
@@ -113,7 +121,7 @@ async fn receive_message(
     };
     let command = parse_command(text);
 
-    if let Some(Command::Start(Some(token))) = command {
+    if let Some(Command::Start(Some(token))) = command.as_ref() {
         return redeem_invite(
             &bot,
             &message,
@@ -161,6 +169,32 @@ async fn receive_message(
         Some(Command::Disable(target)) => {
             return disable_user(&bot, &message, &identities, &user, target).await;
         }
+        Some(Command::Providers) => {
+            return model_commands::list_providers(&bot, &message, &model_catalog, &user).await;
+        }
+        Some(Command::Models) => {
+            return model_commands::list_models(&bot, &message, &model_catalog, &user).await;
+        }
+        Some(Command::ProviderAdd(arguments)) => {
+            return model_commands::add_provider(&bot, &message, &model_catalog, &user, arguments)
+                .await;
+        }
+        Some(Command::ProviderDisable(name)) => {
+            return model_commands::disable_provider(&bot, &message, &model_catalog, &user, name)
+                .await;
+        }
+        Some(Command::ModelAdd(arguments)) => {
+            return model_commands::add_model(&bot, &message, &model_catalog, &user, arguments)
+                .await;
+        }
+        Some(Command::ModelDefault(alias)) => {
+            return model_commands::set_default_model(&bot, &message, &model_catalog, &user, alias)
+                .await;
+        }
+        Some(Command::ModelDisable(alias)) => {
+            return model_commands::disable_model(&bot, &message, &model_catalog, &user, alias)
+                .await;
+        }
         None => {}
     }
 
@@ -173,7 +207,7 @@ async fn receive_message(
         "received Telegram text message"
     );
 
-    let response = match assistant.respond(text).await {
+    let response = match assistant.respond(user.id, text).await {
         Ok(response) => response,
         Err(failure) => {
             error!(
@@ -309,21 +343,40 @@ async fn disable_user(
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Command<'a> {
     Start(Option<&'a str>),
     Invite,
     Disable(Option<&'a str>),
+    Providers,
+    Models,
+    ProviderAdd(&'a str),
+    ProviderDisable(Option<&'a str>),
+    ModelAdd(&'a str),
+    ModelDefault(Option<&'a str>),
+    ModelDisable(Option<&'a str>),
 }
 
 fn parse_command(text: &str) -> Option<Command<'_>> {
-    let mut parts = text.split_whitespace();
-    let command = parts.next()?.split('@').next()?;
+    let text = text.trim();
+    let split_at = text.find(char::is_whitespace).unwrap_or(text.len());
+    let command = text[..split_at].split('@').next()?;
+    let arguments = text[split_at..].trim();
+    let first_argument = (!arguments.is_empty())
+        .then(|| arguments.split_whitespace().next())
+        .flatten();
 
     match command {
-        "/start" => Some(Command::Start(parts.next())),
+        "/start" => Some(Command::Start(first_argument)),
         "/invite" => Some(Command::Invite),
-        "/disable" => Some(Command::Disable(parts.next())),
+        "/disable" => Some(Command::Disable(first_argument)),
+        "/providers" => Some(Command::Providers),
+        "/models" => Some(Command::Models),
+        "/provider_add" => Some(Command::ProviderAdd(arguments)),
+        "/provider_disable" => Some(Command::ProviderDisable(first_argument)),
+        "/model_add" => Some(Command::ModelAdd(arguments)),
+        "/model_default" => Some(Command::ModelDefault(first_argument)),
+        "/model_disable" => Some(Command::ModelDisable(first_argument)),
         _ => None,
     }
 }
@@ -369,6 +422,9 @@ pub(crate) enum TelegramError {
 
     #[error(transparent)]
     Identity(#[from] IdentityError),
+
+    #[error(transparent)]
+    Catalog(#[from] CatalogError),
 }
 
 #[cfg(test)]
@@ -390,6 +446,24 @@ mod tests {
             Some(Command::Disable(Some("123456789")))
         );
         assert_eq!(parse_command("hello"), None);
+    }
+
+    #[test]
+    fn parses_model_catalog_commands() {
+        assert_eq!(parse_command("/providers"), Some(Command::Providers));
+        assert_eq!(parse_command("/models"), Some(Command::Models));
+        assert_eq!(
+            parse_command(
+                "/provider_add router openrouter https://openrouter.ai/api/v1 OPENROUTER_API_KEY"
+            ),
+            Some(Command::ProviderAdd(
+                "router openrouter https://openrouter.ai/api/v1 OPENROUTER_API_KEY"
+            ))
+        );
+        assert_eq!(
+            parse_command("/model_default companion"),
+            Some(Command::ModelDefault(Some("companion")))
+        );
     }
 
     #[test]

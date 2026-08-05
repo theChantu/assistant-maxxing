@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            INSERT INTO model_catalog_settings (id, default_model_profile_id, updated_at_unix)\n            VALUES (1, ?, ?)\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "0ec5caad8f69a0a383a3329bb730564616436a837e458aa362ff62d948baf910"
+}

@@ -1,0 +1,287 @@
+pub(crate) mod catalog;
+pub(crate) mod gateway;
+pub(crate) mod types;
+
+use reqwest::Url;
+use thiserror::Error;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProviderKind {
+    OpenRouter,
+    OpenAiCompatible,
+}
+
+impl ProviderKind {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenRouter => "openrouter",
+            Self::OpenAiCompatible => "openai_compatible",
+        }
+    }
+}
+
+impl TryFrom<&str> for ProviderKind {
+    type Error = ModelConfigError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "openrouter" => Ok(Self::OpenRouter),
+            "openai_compatible" => Ok(Self::OpenAiCompatible),
+            _ => Err(ModelConfigError::ProviderKind),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ModelCapabilities {
+    pub(crate) tools: bool,
+    pub(crate) vision: bool,
+    pub(crate) structured_output: bool,
+    pub(crate) streaming: bool,
+    pub(crate) parallel_tools: bool,
+    pub(crate) tool_choice: bool,
+}
+
+impl ModelCapabilities {
+    pub(crate) fn parse(value: &str) -> Result<Self, ModelConfigError> {
+        let mut capabilities = Self::default();
+
+        for capability in value
+            .split(',')
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            match capability {
+                "text" => {}
+                "tools" => capabilities.tools = true,
+                "vision" => capabilities.vision = true,
+                "structured_output" => capabilities.structured_output = true,
+                "streaming" => capabilities.streaming = true,
+                "parallel_tools" => capabilities.parallel_tools = true,
+                "tool_choice" => capabilities.tool_choice = true,
+                _ => return Err(ModelConfigError::Capability),
+            }
+        }
+
+        if (capabilities.parallel_tools || capabilities.tool_choice) && !capabilities.tools {
+            return Err(ModelConfigError::CapabilityCombination);
+        }
+
+        Ok(capabilities)
+    }
+
+    pub(crate) fn names(self) -> Vec<&'static str> {
+        let mut names = vec!["text"];
+        if self.tools {
+            names.push("tools");
+        }
+        if self.vision {
+            names.push("vision");
+        }
+        if self.structured_output {
+            names.push("structured_output");
+        }
+        if self.streaming {
+            names.push("streaming");
+        }
+        if self.parallel_tools {
+            names.push("parallel_tools");
+        }
+        if self.tool_choice {
+            names.push("tool_choice");
+        }
+        names
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ModelProvider {
+    pub(crate) name: String,
+    pub(crate) kind: ProviderKind,
+    pub(crate) base_url: Url,
+    pub(crate) api_key_env: Option<String>,
+    pub(crate) enabled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ModelProfile {
+    pub(crate) alias: String,
+    pub(crate) provider: ModelProvider,
+    pub(crate) model_id: String,
+    pub(crate) capabilities: ModelCapabilities,
+    pub(crate) context_window: Option<u32>,
+    pub(crate) max_output_tokens: Option<u32>,
+    pub(crate) enabled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NewProvider {
+    pub(crate) name: String,
+    pub(crate) kind: ProviderKind,
+    pub(crate) base_url: Url,
+    pub(crate) api_key_env: Option<String>,
+}
+
+impl NewProvider {
+    pub(crate) fn new(
+        name: impl Into<String>,
+        kind: ProviderKind,
+        base_url: Url,
+        api_key_env: Option<String>,
+    ) -> Result<Self, ModelConfigError> {
+        let name = name.into();
+        validate_name(&name)?;
+        validate_base_url(kind, &base_url)?;
+        if let Some(api_key_env) = &api_key_env {
+            validate_environment_key(api_key_env)?;
+        }
+
+        Ok(Self {
+            name,
+            kind,
+            base_url,
+            api_key_env,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NewModelProfile {
+    pub(crate) alias: String,
+    pub(crate) provider_name: String,
+    pub(crate) model_id: String,
+    pub(crate) capabilities: ModelCapabilities,
+    pub(crate) context_window: Option<u32>,
+    pub(crate) max_output_tokens: Option<u32>,
+}
+
+impl NewModelProfile {
+    pub(crate) fn new(
+        alias: impl Into<String>,
+        provider_name: impl Into<String>,
+        model_id: impl Into<String>,
+        capabilities: ModelCapabilities,
+        context_window: Option<u32>,
+        max_output_tokens: Option<u32>,
+    ) -> Result<Self, ModelConfigError> {
+        let alias = alias.into();
+        let provider_name = provider_name.into();
+        let model_id = model_id.into();
+        validate_name(&alias)?;
+        validate_name(&provider_name)?;
+        if model_id.trim().is_empty() || context_window == Some(0) || max_output_tokens == Some(0) {
+            return Err(ModelConfigError::Model);
+        }
+
+        Ok(Self {
+            alias,
+            provider_name,
+            model_id,
+            capabilities,
+            context_window,
+            max_output_tokens,
+        })
+    }
+}
+
+fn validate_name(value: &str) -> Result<(), ModelConfigError> {
+    if value.is_empty()
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+    {
+        return Err(ModelConfigError::Name);
+    }
+    Ok(())
+}
+
+fn validate_environment_key(value: &str) -> Result<(), ModelConfigError> {
+    let mut bytes = value.bytes();
+    if !bytes
+        .next()
+        .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+        || !bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        return Err(ModelConfigError::EnvironmentKey);
+    }
+    Ok(())
+}
+
+fn validate_base_url(kind: ProviderKind, url: &Url) -> Result<(), ModelConfigError> {
+    if !matches!(url.scheme(), "http" | "https")
+        || url.cannot_be_a_base()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || kind == ProviderKind::OpenRouter && url.scheme() != "https"
+    {
+        return Err(ModelConfigError::BaseUrl);
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+pub(crate) enum ModelConfigError {
+    #[error("model provider kind is invalid")]
+    ProviderKind,
+
+    #[error("model catalog name is invalid")]
+    Name,
+
+    #[error("model provider URL is invalid")]
+    BaseUrl,
+
+    #[error("model provider API-key environment variable is invalid")]
+    EnvironmentKey,
+
+    #[error("model profile is invalid")]
+    Model,
+
+    #[error("model capability is invalid")]
+    Capability,
+
+    #[error("model capability combination is invalid")]
+    CapabilityCombination,
+}
+
+#[cfg(test)]
+mod tests {
+    use reqwest::Url;
+
+    use super::{ModelCapabilities, ModelConfigError, NewProvider, ProviderKind};
+
+    #[test]
+    fn parses_and_validates_capabilities() {
+        let capabilities = ModelCapabilities::parse("text,tools,vision,tool_choice")
+            .expect("capabilities should parse");
+
+        assert!(capabilities.tools);
+        assert!(capabilities.vision);
+        assert!(capabilities.tool_choice);
+        assert!(matches!(
+            ModelCapabilities::parse("parallel_tools"),
+            Err(ModelConfigError::CapabilityCombination)
+        ));
+        assert!(ModelCapabilities::parse("magic").is_err());
+    }
+
+    #[test]
+    fn validates_provider_configuration() {
+        let openrouter = NewProvider::new(
+            "openrouter",
+            ProviderKind::OpenRouter,
+            Url::parse("https://openrouter.ai/api/v1").expect("URL should parse"),
+            Some("OPENROUTER_API_KEY".to_owned()),
+        );
+        let insecure = NewProvider::new(
+            "openrouter",
+            ProviderKind::OpenRouter,
+            Url::parse("http://openrouter.ai/api/v1").expect("URL should parse"),
+            None,
+        );
+
+        assert!(openrouter.is_ok());
+        assert!(matches!(insecure, Err(ModelConfigError::BaseUrl)));
+    }
+}

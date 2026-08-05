@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            UPDATE model_catalog_settings\n            SET\n                default_model_profile_id = (\n                    SELECT model_profiles.id\n                    FROM model_profiles\n                    JOIN model_providers ON model_providers.id = model_profiles.provider_id\n                    WHERE model_profiles.alias = ?\n                        AND model_profiles.enabled = 1\n                        AND model_providers.enabled = 1\n                ),\n                updated_at_unix = ?\n            WHERE id = 1\n                AND EXISTS (\n                    SELECT 1\n                    FROM model_profiles\n                    JOIN model_providers ON model_providers.id = model_profiles.provider_id\n                    WHERE model_profiles.alias = ?\n                        AND model_profiles.enabled = 1\n                        AND model_providers.enabled = 1\n                )\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "7a006ab0f934e34fe31f7780647ef82dd7a5af143a233b69d539470e2c5bfc43"
+}

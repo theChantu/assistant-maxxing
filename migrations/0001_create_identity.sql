@@ -1,0 +1,34 @@
+CREATE TABLE users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    role TEXT NOT NULL CHECK (role IN ('admin', 'member')),
+    status TEXT NOT NULL CHECK (status IN ('active', 'disabled')),
+    created_at_unix INTEGER NOT NULL,
+    updated_at_unix INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE user_identities (
+    user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    provider TEXT NOT NULL CHECK (provider IN ('telegram')),
+    external_id TEXT NOT NULL,
+    created_at_unix INTEGER NOT NULL,
+    PRIMARY KEY (provider, external_id),
+    UNIQUE (user_id, provider)
+) STRICT;
+
+CREATE TABLE user_settings (
+    user_id INTEGER PRIMARY KEY REFERENCES users (id) ON DELETE CASCADE,
+    timezone TEXT NOT NULL,
+    created_at_unix INTEGER NOT NULL,
+    updated_at_unix INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE invite_codes (
+    id TEXT PRIMARY KEY NOT NULL,
+    token_hash BLOB NOT NULL UNIQUE CHECK (length(token_hash) = 32),
+    created_by_user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE RESTRICT,
+    expires_at_unix INTEGER NOT NULL,
+    redeemed_by_user_id INTEGER REFERENCES users (id) ON DELETE RESTRICT,
+    redeemed_at_unix INTEGER,
+    created_at_unix INTEGER NOT NULL,
+    CHECK (expires_at_unix > created_at_unix)
+) STRICT;

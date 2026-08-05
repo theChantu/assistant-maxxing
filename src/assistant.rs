@@ -2,65 +2,75 @@ use thiserror::Error;
 
 use reqwest::StatusCode;
 
-use crate::llm::{ChatMessage, ChatRole, CompletionRequest, LlmClient, LlmError, LlmFailureKind};
+use crate::{
+    identity::UserId,
+    model::{
+        gateway::{ModelError, ModelFailureKind, ModelGateway},
+        types::{MessageRole, ModelMessage, ModelRequest},
+    },
+};
 
 const SYSTEM_PROMPT: &str = "You are a helpful personal assistant. Respond clearly and concisely.";
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct Assistant {
-    llm_client: LlmClient,
+    model_gateway: ModelGateway,
 }
 
 impl Assistant {
-    pub(crate) fn new(llm_client: LlmClient) -> Self {
-        Self { llm_client }
+    pub(crate) fn new(model_gateway: ModelGateway) -> Self {
+        Self { model_gateway }
     }
 
-    pub(crate) async fn respond(&self, input: &str) -> Result<String, AssistantError> {
-        let response = self.llm_client.complete(completion_request(input)).await?;
+    pub(crate) async fn respond(
+        &self,
+        user_id: UserId,
+        input: &str,
+    ) -> Result<String, AssistantError> {
+        let response = self
+            .model_gateway
+            .complete(user_id, completion_request(input))
+            .await?;
 
-        Ok(response.message)
+        response.text.ok_or(AssistantError::MissingText)
     }
 }
 
-fn completion_request(input: &str) -> CompletionRequest {
-    CompletionRequest {
-        messages: vec![
-            ChatMessage {
-                role: ChatRole::System,
-                content: SYSTEM_PROMPT.to_owned(),
-            },
-            ChatMessage {
-                role: ChatRole::User,
-                content: input.to_owned(),
-            },
-        ],
-    }
+fn completion_request(input: &str) -> ModelRequest {
+    ModelRequest::text(vec![
+        ModelMessage::text(MessageRole::System, SYSTEM_PROMPT),
+        ModelMessage::text(MessageRole::User, input),
+    ])
 }
 
 #[derive(Debug, Error)]
 pub(crate) enum AssistantError {
     #[error(transparent)]
-    Llm(#[from] LlmError),
+    Model(#[from] ModelError),
+
+    #[error("model response did not contain text")]
+    MissingText,
 }
 
 impl AssistantError {
-    pub(crate) fn kind(&self) -> LlmFailureKind {
+    pub(crate) fn kind(&self) -> ModelFailureKind {
         match self {
-            Self::Llm(error) => error.kind(),
+            Self::Model(error) => error.kind(),
+            Self::MissingText => ModelFailureKind::EmptyResponse,
         }
     }
 
     pub(crate) fn status(&self) -> Option<StatusCode> {
         match self {
-            Self::Llm(error) => error.status(),
+            Self::Model(error) => error.status(),
+            Self::MissingText => None,
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::llm::{ChatMessage, ChatRole};
+    use crate::model::types::{MessageRole, ModelMessage};
 
     use super::{SYSTEM_PROMPT, completion_request};
 
@@ -71,14 +81,8 @@ mod tests {
         assert_eq!(
             request.messages,
             vec![
-                ChatMessage {
-                    role: ChatRole::System,
-                    content: SYSTEM_PROMPT.to_owned(),
-                },
-                ChatMessage {
-                    role: ChatRole::User,
-                    content: "Hello".to_owned(),
-                },
+                ModelMessage::text(MessageRole::System, SYSTEM_PROMPT),
+                ModelMessage::text(MessageRole::User, "Hello"),
             ]
         );
     }

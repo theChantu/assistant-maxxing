@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            SELECT EXISTS(\n                SELECT 1 FROM users\n                WHERE id = ? AND role = 'admin' AND status = 'active'\n            ) AS \"authorized!\"\n            ",
+  "describe": {
+    "columns": [
+      {
+        "name": "authorized!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "04cffa669a78eb7d69e122b60150d75885120a857c122fdf6e859401f823f51e"
+}

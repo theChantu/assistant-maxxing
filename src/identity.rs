@@ -525,11 +525,10 @@ pub(crate) enum IdentityError {
 #[cfg(test)]
 mod tests {
     use chrono::{TimeDelta, TimeZone, Utc};
-    use sqlx::{Executor, SqlitePool, sqlite::SqliteConnectOptions};
+    use sqlx::sqlite::SqliteConnectOptions;
     use teloxide::types::UserId as TelegramUserId;
-    use uuid::Uuid;
 
-    use crate::{reminder::store::ReminderStore, storage::connect_with_options};
+    use crate::storage::connect_with_options;
 
     use super::{IdentityError, IdentityStore, UserRole, UserStatus};
 
@@ -688,62 +687,6 @@ mod tests {
 
         assert!(!disabled.is_active());
         assert!(matches!(self_disable, IdentityError::Forbidden));
-    }
-
-    #[tokio::test]
-    async fn migrates_existing_reminder_to_bootstrapped_admin() {
-        let directory = tempfile::tempdir().expect("temp directory should be created");
-        let options = SqliteConnectOptions::new()
-            .filename(directory.path().join("assistant.db"))
-            .create_if_missing(true)
-            .foreign_keys(true);
-        let pool = SqlitePool::connect_with(options)
-            .await
-            .expect("database should connect");
-        pool.execute(sqlx::raw_sql(include_str!(
-            "../migrations/0001_create_reminders.sql"
-        )))
-        .await
-        .expect("first migration should run");
-        let reminder_id = Uuid::new_v4();
-        sqlx::query(
-            r#"
-            INSERT INTO reminders (
-                id, chat_id, content, due_at_unix, status, attempt_count,
-                next_attempt_at_unix, claimed_at_unix, last_error, created_at_unix,
-                delivered_at_unix, cancelled_at_unix
-            )
-            VALUES (?, 123456789, 'Legacy reminder', 100, 'pending', 0, 100, NULL, NULL, 50, NULL, NULL)
-            "#,
-        )
-        .bind(reminder_id.to_string())
-        .execute(&pool)
-        .await
-        .expect("legacy reminder should insert");
-        pool.execute(sqlx::raw_sql(include_str!(
-            "../migrations/0002_add_users.sql"
-        )))
-        .await
-        .expect("identity migration should run");
-        let identities = IdentityStore::new(pool.clone());
-
-        let admin = identities
-            .bootstrap_admin(
-                TelegramUserId(123456789),
-                chrono_tz::America::New_York,
-                timestamp(),
-            )
-            .await
-            .expect("admin should bootstrap");
-        let reminder = ReminderStore::new(pool)
-            .find(admin.id, reminder_id)
-            .await
-            .expect("reminder lookup should succeed")
-            .expect("legacy reminder should belong to admin");
-
-        assert_eq!(reminder.user_id, admin.id);
-        assert_eq!(reminder.content, "Legacy reminder");
-        assert_eq!(admin.timezone, chrono_tz::America::New_York);
     }
 
     #[test]
