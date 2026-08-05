@@ -1,0 +1,26 @@
+# TODO
+
+- [x] Set up the Rust project and Tokio runtime
+- [x] Load Telegram and LLM settings from the environment
+- [x] Add the initial bot, LLM, scheduler, and tool modules
+- [x] Add basic tool call parsing tests
+- [x] Connect to Telegram and receive messages
+- [ ] Restrict the bot to its configured owner
+- [ ] Send chat requests to an OpenAI-compatible endpoint
+- [ ] Reply to Telegram messages with the model's response
+- [ ] Handle Telegram and LLM failures without stopping the bot
+- [ ] Add a configured timezone for reminders
+- [ ] Let the model schedule reminders from natural language
+- [ ] Store reminders in SQLite with SQLx migrations
+- [ ] Run a background worker that sends due reminders
+- [ ] Keep failed reminders pending so they can be retried
+- [ ] Add tests for LLM responses, reminder storage, and delivery
+- [ ] Add commands to list and cancel reminders
+- [ ] Document local setup and provide an example environment file
+- [ ] Add graceful shutdown and useful runtime logging
+- [ ] Add a simple deployment option for an always-on server
+- [ ] Persist conversation history and long-term memory
+- [ ] Add recurring proactive check-ins
+- [ ] Add web search and other useful tools
+- [ ] Support configurable personalities
+- [ ] Add a TUI for viewing reminders and conversation history
