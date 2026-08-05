@@ -1,6 +1,8 @@
 use thiserror::Error;
 
-use crate::llm::{ChatMessage, ChatRole, CompletionRequest, LlmClient, LlmError};
+use reqwest::StatusCode;
+
+use crate::llm::{ChatMessage, ChatRole, CompletionRequest, LlmClient, LlmError, LlmFailureKind};
 
 const SYSTEM_PROMPT: &str = "You are a helpful personal assistant. Respond clearly and concisely.";
 
@@ -40,6 +42,20 @@ fn completion_request(input: &str) -> CompletionRequest {
 pub(crate) enum AssistantError {
     #[error(transparent)]
     Llm(#[from] LlmError),
+}
+
+impl AssistantError {
+    pub(crate) fn kind(&self) -> LlmFailureKind {
+        match self {
+            Self::Llm(error) => error.kind(),
+        }
+    }
+
+    pub(crate) fn status(&self) -> Option<StatusCode> {
+        match self {
+            Self::Llm(error) => error.status(),
+        }
+    }
 }
 
 #[cfg(test)]

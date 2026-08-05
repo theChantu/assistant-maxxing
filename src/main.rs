@@ -7,7 +7,12 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
 
     let config = Config::from_env().context("failed to load configuration")?;
-    App::new(config).run().await.context("bot runtime failed")?;
+    App::new(config)
+        .await
+        .context("failed to initialize application")?
+        .run()
+        .await
+        .context("bot runtime failed")?;
 
     Ok(())
 }

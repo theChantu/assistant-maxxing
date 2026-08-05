@@ -6,9 +6,9 @@
 - [x] Restrict the bot to its configured owner
 - [x] Send chat requests to an OpenAI-compatible endpoint
 - [x] Reply to Telegram messages with the model's response
-- [ ] Handle Telegram and LLM failures without stopping the bot
-- [ ] Add a configured timezone for reminders
-- [ ] Store reminders in SQLite with SQLx migrations
+- [x] Handle Telegram and LLM failures without stopping the bot
+- [x] Add a configured timezone for reminders
+- [x] Store reminders in SQLite with SQLx migrations
 - [ ] Run a background worker with graceful shutdown that sends due reminders
 - [ ] Keep failed reminders pending so they can be retried
 - [ ] Let the model schedule reminders from natural language

@@ -1,18 +1,17 @@
 use teloxide::{
     dispatching::{UpdateFilterExt, UpdateHandler},
     dptree,
+    error_handlers::LoggingErrorHandler,
     prelude::{Bot, Dispatcher, Message, Requester, Update},
     types::UserId,
 };
 use thiserror::Error;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
-use crate::{
-    assistant::{Assistant, AssistantError},
-    config::TelegramSettings,
-};
+use crate::{assistant::Assistant, config::TelegramSettings};
 
 const TELEGRAM_MESSAGE_LIMIT: usize = 4096;
+const ASSISTANT_FAILURE_MESSAGE: &str = "I couldn't reach the model just now. Please try again.";
 
 #[derive(Debug)]
 pub(crate) struct TelegramBot {
@@ -36,6 +35,9 @@ impl TelegramBot {
 
         Dispatcher::builder(bot, message_handler(self.settings.owner_id))
             .dependencies(dptree::deps![self.assistant.clone()])
+            .error_handler(LoggingErrorHandler::with_custom_text(
+                "Telegram update handler failed",
+            ))
             .enable_ctrlc_handler()
             .build()
             .dispatch()
@@ -89,7 +91,21 @@ async fn receive_message(
         "received Telegram text message"
     );
 
-    let response = assistant.respond(text).await?;
+    let response = match assistant.respond(text).await {
+        Ok(response) => response,
+        Err(failure) => {
+            error!(
+                chat_id = message.chat.id.0,
+                message_id = message.id.0,
+                failure_kind = ?failure.kind(),
+                http_status = ?failure.status().map(|status| status.as_u16()),
+                "assistant response failed"
+            );
+            bot.send_message(message.chat.id, ASSISTANT_FAILURE_MESSAGE)
+                .await?;
+            return Ok(());
+        }
+    };
 
     for chunk in split_message(&response, TELEGRAM_MESSAGE_LIMIT) {
         bot.send_message(message.chat.id, chunk).await?;
@@ -136,9 +152,6 @@ fn split_message(message: &str, max_chars: usize) -> Vec<&str> {
 pub(crate) enum TelegramError {
     #[error("Telegram request failed")]
     Request(#[from] teloxide::RequestError),
-
-    #[error(transparent)]
-    Assistant(#[from] AssistantError),
 }
 
 #[cfg(test)]

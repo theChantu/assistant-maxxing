@@ -168,6 +168,42 @@ pub enum LlmError {
     InvalidBaseUrl,
 }
 
+impl LlmError {
+    pub(crate) fn kind(&self) -> LlmFailureKind {
+        match self {
+            Self::Request(error) if error.is_timeout() => LlmFailureKind::Timeout,
+            Self::Request(_) => LlmFailureKind::Network,
+            Self::Api { status, .. }
+                if *status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() =>
+            {
+                LlmFailureKind::Unavailable
+            }
+            Self::Api { .. } => LlmFailureKind::Rejected,
+            Self::InvalidResponse(_) => LlmFailureKind::InvalidResponse,
+            Self::MissingChoice | Self::EmptyMessage => LlmFailureKind::EmptyResponse,
+            Self::InvalidBaseUrl => LlmFailureKind::Configuration,
+        }
+    }
+
+    pub(crate) fn status(&self) -> Option<StatusCode> {
+        match self {
+            Self::Api { status, .. } => Some(*status),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LlmFailureKind {
+    Network,
+    Timeout,
+    Unavailable,
+    Rejected,
+    InvalidResponse,
+    EmptyResponse,
+    Configuration,
+}
+
 #[cfg(test)]
 mod tests {
     use reqwest::{StatusCode, Url};
@@ -309,6 +345,23 @@ mod tests {
             .expect_err("completion should fail");
 
         assert!(matches!(error, LlmError::EmptyMessage));
+    }
+
+    #[test]
+    fn classifies_api_failures_without_exposing_provider_messages() {
+        let unavailable = LlmError::Api {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: "sensitive provider details".to_owned(),
+        };
+        let rejected = LlmError::Api {
+            status: StatusCode::UNAUTHORIZED,
+            message: "invalid key".to_owned(),
+        };
+
+        assert_eq!(unavailable.kind(), super::LlmFailureKind::Unavailable);
+        assert_eq!(unavailable.status(), Some(StatusCode::SERVICE_UNAVAILABLE));
+        assert_eq!(rejected.kind(), super::LlmFailureKind::Rejected);
+        assert_eq!(rejected.status(), Some(StatusCode::UNAUTHORIZED));
     }
 
     fn client(base_url: &str, api_key: Option<&str>) -> LlmClient {
