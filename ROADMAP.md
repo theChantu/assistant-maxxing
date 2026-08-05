@@ -145,10 +145,11 @@ Non-secret providers and aliases belong in an administrator-managed configuratio
 remain in environment variables referenced by that file. Startup rejects duplicate aliases,
 unknown providers, invalid URLs, and impossible capability combinations.
 
-Each user setting stores a default model alias. Conversations and model invocation records retain
-both the selected alias and the actual provider model identifier. Background purposes such as
-summarization, memory extraction, and proactive generation use explicit deployment-configured
-aliases rather than an automatic router.
+Each user setting may store an explicit model selection; without one, the user follows the
+administrator default. Conversations and model invocation records retain both the selected alias
+and the actual provider model identifier. Background purposes such as summarization, memory
+extraction, and proactive generation use explicit deployment-configured aliases rather than an
+automatic router.
 
 ### Routing Policy
 

@@ -47,7 +47,7 @@ impl ModelGateway {
         user_id: UserId,
         request: ModelRequest,
     ) -> Result<ModelResponse, ModelError> {
-        let profile = self.catalog.default_model().await?;
+        let profile = self.catalog.model_for_user(user_id).await?;
         if let Some(capability) = request.required_capability(&profile) {
             return Err(ModelError::UnsupportedCapability(capability));
         }
@@ -441,6 +441,7 @@ impl ModelError {
             }
             Self::MissingChoice | Self::EmptyResponse => ModelFailureKind::EmptyResponse,
             Self::UnsupportedCapability(_) => ModelFailureKind::UnsupportedCapability,
+            Self::Catalog(CatalogError::ModelUnavailable) => ModelFailureKind::ModelUnavailable,
             Self::Catalog(_)
             | Self::MissingCredential(_)
             | Self::InvalidBaseUrl
@@ -465,6 +466,7 @@ pub(crate) enum ModelFailureKind {
     InvalidResponse,
     EmptyResponse,
     UnsupportedCapability,
+    ModelUnavailable,
     Configuration,
 }
 
@@ -486,13 +488,15 @@ mod tests {
     };
 
     use crate::{
-        config::InitialModelSettings, identity::IdentityStore, model::ProviderKind,
+        config::InitialModelSettings,
+        identity::IdentityStore,
+        model::{ModelCapabilities, NewModelProfile, NewProvider, ProviderKind},
         storage::connect_with_options,
     };
 
     use super::{ContentPart, MessageRole, ModelError, ModelGateway, ModelMessage, ModelRequest};
     use crate::model::{
-        catalog::ModelCatalogStore,
+        catalog::{CatalogError, ModelCatalogStore},
         types::{ImageContent, ToolDefinition},
     };
 
@@ -560,6 +564,107 @@ mod tests {
             .complete(user_id, text_request())
             .await
             .expect("completion should succeed");
+    }
+
+    #[tokio::test]
+    async fn routes_each_user_to_their_selected_model_without_fallback() {
+        let default_server = MockServer::start().await;
+        let alternate_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_json(json!({
+                "model": "local-model",
+                "messages": [
+                    {"role": "system", "content": "Be helpful."},
+                    {"role": "user", "content": "Hello"}
+                ]
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{"finish_reason": "stop", "message": {"content": "Default"}}]
+            })))
+            .expect(1)
+            .mount(&default_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_json(json!({
+                "model": "alternate-model",
+                "messages": [
+                    {"role": "system", "content": "Be helpful."},
+                    {"role": "user", "content": "Hello"}
+                ]
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{"finish_reason": "stop", "message": {"content": "Alternate"}}]
+            })))
+            .expect(1)
+            .mount(&alternate_server)
+            .await;
+        let (gateway, admin_id, pool) =
+            gateway(&default_server, ProviderKind::OpenAiCompatible, false).await;
+        let identities = IdentityStore::new(pool.clone());
+        let invite = identities
+            .create_invite(admin_id, timestamp())
+            .await
+            .unwrap();
+        let member = identities
+            .redeem_invite(
+                TelegramUserId(2),
+                &invite.token,
+                chrono_tz::UTC,
+                timestamp(),
+            )
+            .await
+            .unwrap();
+        let catalog = ModelCatalogStore::new(pool);
+        let provider = NewProvider::new(
+            "alternate",
+            ProviderKind::OpenAiCompatible,
+            Url::parse(&format!("{}/v1", alternate_server.uri())).unwrap(),
+            None,
+        )
+        .unwrap();
+        catalog
+            .add_provider(admin_id, &provider, timestamp())
+            .await
+            .unwrap();
+        let model = NewModelProfile::new(
+            "alternate",
+            "alternate",
+            "alternate-model",
+            ModelCapabilities::default(),
+            None,
+            None,
+        )
+        .unwrap();
+        catalog
+            .add_model(admin_id, &model, timestamp())
+            .await
+            .unwrap();
+        catalog
+            .select_model(admin_id, "alternate", timestamp())
+            .await
+            .unwrap();
+
+        let selected = gateway.complete(admin_id, text_request()).await.unwrap();
+        let default = gateway.complete(member.id, text_request()).await.unwrap();
+        catalog
+            .disable_model(admin_id, "alternate", timestamp())
+            .await
+            .unwrap();
+        let unavailable = gateway
+            .complete(admin_id, text_request())
+            .await
+            .expect_err("disabled explicit selection should not fall back");
+
+        assert_eq!(selected.text.as_deref(), Some("Alternate"));
+        assert_eq!(default.text.as_deref(), Some("Default"));
+        assert!(matches!(
+            unavailable,
+            ModelError::Catalog(CatalogError::ModelUnavailable)
+        ));
+        assert_eq!(default_server.received_requests().await.unwrap().len(), 1);
+        assert_eq!(alternate_server.received_requests().await.unwrap().len(), 1);
     }
 
     #[tokio::test]

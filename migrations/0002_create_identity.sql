@@ -18,9 +18,14 @@ CREATE TABLE user_identities (
 CREATE TABLE user_settings (
     user_id INTEGER PRIMARY KEY REFERENCES users (id) ON DELETE CASCADE,
     timezone TEXT NOT NULL,
+    selected_model_profile_id INTEGER
+        REFERENCES model_profiles (id) ON DELETE RESTRICT,
     created_at_unix INTEGER NOT NULL,
     updated_at_unix INTEGER NOT NULL
 ) STRICT;
+
+CREATE INDEX user_settings_selected_model_idx
+    ON user_settings (selected_model_profile_id);
 
 CREATE TABLE invite_codes (
     id TEXT PRIMARY KEY NOT NULL,

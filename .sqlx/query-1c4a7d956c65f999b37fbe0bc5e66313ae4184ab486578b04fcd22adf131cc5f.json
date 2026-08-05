@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            UPDATE user_settings\n            SET selected_model_profile_id = NULL, updated_at_unix = ?\n            WHERE user_id = ?\n                AND EXISTS (\n                    SELECT 1\n                    FROM users\n                    WHERE users.id = user_settings.user_id\n                        AND users.status = 'active'\n                )\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "1c4a7d956c65f999b37fbe0bc5e66313ae4184ab486578b04fcd22adf131cc5f"
+}

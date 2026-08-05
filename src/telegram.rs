@@ -13,11 +13,16 @@ mod model_commands;
 use crate::{
     assistant::Assistant,
     identity::{IdentityError, IdentityStore, User},
-    model::catalog::{CatalogError, ModelCatalogStore},
+    model::{
+        catalog::{CatalogError, ModelCatalogStore},
+        gateway::ModelFailureKind,
+    },
 };
 
 const TELEGRAM_MESSAGE_LIMIT: usize = 4096;
 const ASSISTANT_FAILURE_MESSAGE: &str = "I couldn't reach the model just now. Please try again.";
+const MODEL_UNAVAILABLE_MESSAGE: &str =
+    "Your selected model is unavailable. Use /models to choose another, or /model_reset.";
 const ACCESS_REQUIRED_MESSAGE: &str = "This assistant is invitation-only.";
 const INVALID_INVITE_MESSAGE: &str = "That invitation is invalid or expired.";
 
@@ -175,6 +180,17 @@ async fn receive_message(
         Some(Command::Models) => {
             return model_commands::list_models(&bot, &message, &model_catalog, &user).await;
         }
+        Some(Command::Model(alias)) => {
+            return model_commands::select_model(&bot, &message, &model_catalog, &user, alias)
+                .await;
+        }
+        Some(Command::ModelReset) => {
+            return model_commands::reset_model_selection(&bot, &message, &model_catalog, &user)
+                .await;
+        }
+        Some(Command::ModelCatalog) => {
+            return model_commands::list_model_catalog(&bot, &message, &model_catalog, &user).await;
+        }
         Some(Command::ProviderAdd(arguments)) => {
             return model_commands::add_provider(&bot, &message, &model_catalog, &user, arguments)
                 .await;
@@ -210,15 +226,20 @@ async fn receive_message(
     let response = match assistant.respond(user.id, text).await {
         Ok(response) => response,
         Err(failure) => {
+            let failure_kind = failure.kind();
             error!(
                 chat_id = message.chat.id.0,
                 message_id = message.id.0,
-                failure_kind = ?failure.kind(),
+                failure_kind = ?failure_kind,
                 http_status = ?failure.status().map(|status| status.as_u16()),
                 "assistant response failed"
             );
-            bot.send_message(message.chat.id, ASSISTANT_FAILURE_MESSAGE)
-                .await?;
+            let response = if failure_kind == ModelFailureKind::ModelUnavailable {
+                MODEL_UNAVAILABLE_MESSAGE
+            } else {
+                ASSISTANT_FAILURE_MESSAGE
+            };
+            bot.send_message(message.chat.id, response).await?;
             return Ok(());
         }
     };
@@ -350,6 +371,9 @@ enum Command<'a> {
     Disable(Option<&'a str>),
     Providers,
     Models,
+    Model(Option<&'a str>),
+    ModelReset,
+    ModelCatalog,
     ProviderAdd(&'a str),
     ProviderDisable(Option<&'a str>),
     ModelAdd(&'a str),
@@ -372,6 +396,9 @@ fn parse_command(text: &str) -> Option<Command<'_>> {
         "/disable" => Some(Command::Disable(first_argument)),
         "/providers" => Some(Command::Providers),
         "/models" => Some(Command::Models),
+        "/model" => Some(Command::Model(first_argument)),
+        "/model_reset" => Some(Command::ModelReset),
+        "/model_catalog" => Some(Command::ModelCatalog),
         "/provider_add" => Some(Command::ProviderAdd(arguments)),
         "/provider_disable" => Some(Command::ProviderDisable(first_argument)),
         "/model_add" => Some(Command::ModelAdd(arguments)),
@@ -452,6 +479,13 @@ mod tests {
     fn parses_model_catalog_commands() {
         assert_eq!(parse_command("/providers"), Some(Command::Providers));
         assert_eq!(parse_command("/models"), Some(Command::Models));
+        assert_eq!(
+            parse_command("/model@assistant_bot companion"),
+            Some(Command::Model(Some("companion")))
+        );
+        assert_eq!(parse_command("/model"), Some(Command::Model(None)));
+        assert_eq!(parse_command("/model_reset"), Some(Command::ModelReset));
+        assert_eq!(parse_command("/model_catalog"), Some(Command::ModelCatalog));
         assert_eq!(
             parse_command(
                 "/provider_add router openrouter https://openrouter.ai/api/v1 OPENROUTER_API_KEY"

@@ -1,0 +1,119 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            SELECT\n                model_profiles.alias,\n                model_profiles.supports_tools,\n                model_profiles.supports_vision,\n                model_profiles.supports_structured_output,\n                model_profiles.supports_streaming,\n                model_profiles.supports_parallel_tools,\n                model_profiles.supports_tool_choice,\n                model_profiles.id = model_catalog_settings.default_model_profile_id\n                    AS \"is_default!\",\n                model_profiles.id = COALESCE(\n                    user_settings.selected_model_profile_id,\n                    model_catalog_settings.default_model_profile_id\n                ) AS \"is_current!\",\n                user_settings.selected_model_profile_id IS NULL AS \"follows_default!\"\n            FROM users\n            JOIN user_settings ON user_settings.user_id = users.id\n            JOIN model_catalog_settings ON model_catalog_settings.id = 1\n            CROSS JOIN model_profiles\n            JOIN model_providers ON model_providers.id = model_profiles.provider_id\n            WHERE users.id = ?\n                AND users.status = 'active'\n                AND model_profiles.enabled = 1\n                AND model_providers.enabled = 1\n            ORDER BY model_profiles.alias\n            ",
+  "describe": {
+    "columns": [
+      {
+        "name": "alias",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "model_profiles",
+            "name": "alias"
+          }
+        }
+      },
+      {
+        "name": "supports_tools",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "model_profiles",
+            "name": "supports_tools"
+          }
+        }
+      },
+      {
+        "name": "supports_vision",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "model_profiles",
+            "name": "supports_vision"
+          }
+        }
+      },
+      {
+        "name": "supports_structured_output",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "model_profiles",
+            "name": "supports_structured_output"
+          }
+        }
+      },
+      {
+        "name": "supports_streaming",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "model_profiles",
+            "name": "supports_streaming"
+          }
+        }
+      },
+      {
+        "name": "supports_parallel_tools",
+        "ordinal": 5,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "model_profiles",
+            "name": "supports_parallel_tools"
+          }
+        }
+      },
+      {
+        "name": "supports_tool_choice",
+        "ordinal": 6,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "model_profiles",
+            "name": "supports_tool_choice"
+          }
+        }
+      },
+      {
+        "name": "is_default!",
+        "ordinal": 7,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "is_current!",
+        "ordinal": 8,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "follows_default!",
+        "ordinal": 9,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "61e46e25d3a9b13d2f1b8fb2bcfe78695ee96dd22c0a8bbbb7ddca76633f1206"
+}

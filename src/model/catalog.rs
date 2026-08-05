@@ -151,6 +151,194 @@ impl ModelCatalogStore {
         Ok(profile)
     }
 
+    pub(crate) async fn model_for_user(
+        &self,
+        user_id: UserId,
+    ) -> Result<ModelProfile, CatalogError> {
+        let user_id = user_id.as_i64();
+        let row = sqlx::query_as!(
+            ModelProfileRow,
+            r#"
+            SELECT
+                model_profiles.alias,
+                model_profiles.model_id,
+                model_profiles.supports_tools,
+                model_profiles.supports_vision,
+                model_profiles.supports_structured_output,
+                model_profiles.supports_streaming,
+                model_profiles.supports_parallel_tools,
+                model_profiles.supports_tool_choice,
+                model_profiles.context_window,
+                model_profiles.max_output_tokens,
+                model_profiles.enabled AS model_enabled,
+                model_providers.name AS provider_name,
+                model_providers.kind AS provider_kind,
+                model_providers.base_url,
+                model_providers.api_key_env,
+                model_providers.enabled AS provider_enabled
+            FROM users
+            JOIN user_settings ON user_settings.user_id = users.id
+            JOIN model_catalog_settings ON model_catalog_settings.id = 1
+            JOIN model_profiles ON model_profiles.id = COALESCE(
+                user_settings.selected_model_profile_id,
+                model_catalog_settings.default_model_profile_id
+            )
+            JOIN model_providers ON model_providers.id = model_profiles.provider_id
+            WHERE users.id = ?
+                AND users.status = 'active'
+                AND model_profiles.enabled = 1
+                AND model_providers.enabled = 1
+            "#,
+            user_id,
+        )
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(CatalogError::ModelUnavailable)?;
+
+        ModelProfile::try_from(row)
+    }
+
+    pub(crate) async fn select_model(
+        &self,
+        user_id: UserId,
+        alias: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), CatalogError> {
+        let user_id = user_id.as_i64();
+        let now_unix = now.timestamp();
+        let result = sqlx::query!(
+            r#"
+            UPDATE user_settings
+            SET
+                selected_model_profile_id = (
+                    SELECT model_profiles.id
+                    FROM model_profiles
+                    JOIN model_providers ON model_providers.id = model_profiles.provider_id
+                    WHERE model_profiles.alias = ?
+                        AND model_profiles.enabled = 1
+                        AND model_providers.enabled = 1
+                ),
+                updated_at_unix = ?
+            WHERE user_id = ?
+                AND EXISTS (
+                    SELECT 1
+                    FROM users
+                    WHERE users.id = user_settings.user_id
+                        AND users.status = 'active'
+                )
+                AND EXISTS (
+                    SELECT 1
+                    FROM model_profiles
+                    JOIN model_providers ON model_providers.id = model_profiles.provider_id
+                    WHERE model_profiles.alias = ?
+                        AND model_profiles.enabled = 1
+                        AND model_providers.enabled = 1
+                )
+            "#,
+            alias,
+            now_unix,
+            user_id,
+            alias,
+        )
+        .execute(&self.pool)
+        .await?;
+
+        if result.rows_affected() == 1 {
+            Ok(())
+        } else {
+            Err(CatalogError::ModelUnavailable)
+        }
+    }
+
+    pub(crate) async fn reset_model_selection(
+        &self,
+        user_id: UserId,
+        now: DateTime<Utc>,
+    ) -> Result<(), CatalogError> {
+        let user_id = user_id.as_i64();
+        let now_unix = now.timestamp();
+        let result = sqlx::query!(
+            r#"
+            UPDATE user_settings
+            SET selected_model_profile_id = NULL, updated_at_unix = ?
+            WHERE user_id = ?
+                AND EXISTS (
+                    SELECT 1
+                    FROM users
+                    WHERE users.id = user_settings.user_id
+                        AND users.status = 'active'
+                )
+            "#,
+            now_unix,
+            user_id,
+        )
+        .execute(&self.pool)
+        .await?;
+
+        if result.rows_affected() == 1 {
+            Ok(())
+        } else {
+            Err(CatalogError::ModelUnavailable)
+        }
+    }
+
+    pub(crate) async fn selectable_models(
+        &self,
+        user_id: UserId,
+    ) -> Result<SelectableModels, CatalogError> {
+        let user_id = user_id.as_i64();
+        let rows = sqlx::query_as!(
+            SelectableModelRow,
+            r#"
+            SELECT
+                model_profiles.alias,
+                model_profiles.supports_tools,
+                model_profiles.supports_vision,
+                model_profiles.supports_structured_output,
+                model_profiles.supports_streaming,
+                model_profiles.supports_parallel_tools,
+                model_profiles.supports_tool_choice,
+                model_profiles.id = model_catalog_settings.default_model_profile_id
+                    AS "is_default!",
+                model_profiles.id = COALESCE(
+                    user_settings.selected_model_profile_id,
+                    model_catalog_settings.default_model_profile_id
+                ) AS "is_current!",
+                user_settings.selected_model_profile_id IS NULL AS "follows_default!"
+            FROM users
+            JOIN user_settings ON user_settings.user_id = users.id
+            JOIN model_catalog_settings ON model_catalog_settings.id = 1
+            CROSS JOIN model_profiles
+            JOIN model_providers ON model_providers.id = model_profiles.provider_id
+            WHERE users.id = ?
+                AND users.status = 'active'
+                AND model_profiles.enabled = 1
+                AND model_providers.enabled = 1
+            ORDER BY model_profiles.alias
+            "#,
+            user_id,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let follows_default = rows
+            .first()
+            .ok_or(CatalogError::ModelUnavailable)?
+            .follows_default
+            != 0;
+        let models = rows
+            .into_iter()
+            .map(SelectableModel::from)
+            .collect::<Vec<_>>();
+        let selection_unavailable =
+            !follows_default && !models.iter().any(|model| model.is_current);
+
+        Ok(SelectableModels {
+            models,
+            follows_default,
+            selection_unavailable,
+        })
+    }
+
     pub(crate) async fn add_provider(
         &self,
         actor: UserId,
@@ -472,6 +660,53 @@ struct ModelProfileRow {
     provider_enabled: i64,
 }
 
+#[derive(Debug)]
+struct SelectableModelRow {
+    alias: String,
+    supports_tools: i64,
+    supports_vision: i64,
+    supports_structured_output: i64,
+    supports_streaming: i64,
+    supports_parallel_tools: i64,
+    supports_tool_choice: i64,
+    is_default: i64,
+    is_current: i64,
+    follows_default: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SelectableModel {
+    pub(crate) alias: String,
+    pub(crate) capabilities: ModelCapabilities,
+    pub(crate) is_default: bool,
+    pub(crate) is_current: bool,
+}
+
+impl From<SelectableModelRow> for SelectableModel {
+    fn from(row: SelectableModelRow) -> Self {
+        Self {
+            alias: row.alias,
+            capabilities: ModelCapabilities {
+                tools: row.supports_tools != 0,
+                vision: row.supports_vision != 0,
+                structured_output: row.supports_structured_output != 0,
+                streaming: row.supports_streaming != 0,
+                parallel_tools: row.supports_parallel_tools != 0,
+                tool_choice: row.supports_tool_choice != 0,
+            },
+            is_default: row.is_default != 0,
+            is_current: row.is_current != 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SelectableModels {
+    pub(crate) models: Vec<SelectableModel>,
+    pub(crate) follows_default: bool,
+    pub(crate) selection_unavailable: bool,
+}
+
 impl TryFrom<ModelProfileRow> for ModelProfile {
     type Error = CatalogError;
 
@@ -527,6 +762,9 @@ pub(crate) enum CatalogError {
 
     #[error("model catalog entry was not found")]
     NotFound,
+
+    #[error("selected model is unavailable")]
+    ModelUnavailable,
 
     #[error("model catalog operation requires an active administrator")]
     Forbidden,
@@ -689,6 +927,152 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn user_follows_default_until_selection_is_pinned_or_reset() {
+        let (_directory, catalog, admin, member) = test_catalog().await;
+        add_model(&catalog, admin.id, "alternate", "alternate-model").await;
+
+        assert_eq!(
+            catalog.model_for_user(member.id).await.unwrap().alias,
+            "default"
+        );
+        catalog
+            .select_model(member.id, "default", timestamp())
+            .await
+            .expect("member should pin current default");
+        catalog
+            .set_default_model(admin.id, "alternate", timestamp())
+            .await
+            .expect("administrator should change default");
+
+        assert_eq!(
+            catalog.model_for_user(admin.id).await.unwrap().alias,
+            "alternate"
+        );
+        assert_eq!(
+            catalog.model_for_user(member.id).await.unwrap().alias,
+            "default"
+        );
+        let pinned = catalog.selectable_models(member.id).await.unwrap();
+        assert!(!pinned.follows_default);
+        assert!(!pinned.selection_unavailable);
+        assert!(
+            pinned
+                .models
+                .iter()
+                .any(|model| model.alias == "default" && model.is_current && !model.is_default)
+        );
+
+        catalog
+            .reset_model_selection(member.id, timestamp())
+            .await
+            .expect("member should reset selection");
+        let reset = catalog.selectable_models(member.id).await.unwrap();
+
+        assert_eq!(
+            catalog.model_for_user(member.id).await.unwrap().alias,
+            "alternate"
+        );
+        assert!(reset.follows_default);
+        assert!(
+            reset
+                .models
+                .iter()
+                .any(|model| model.alias == "alternate" && model.is_current && model.is_default)
+        );
+    }
+
+    #[tokio::test]
+    async fn unavailable_explicit_selection_never_falls_back() {
+        let (_directory, catalog, admin, member) = test_catalog().await;
+        add_model(&catalog, admin.id, "alternate", "alternate-model").await;
+        catalog
+            .select_model(member.id, "alternate", timestamp())
+            .await
+            .expect("member should select model");
+        catalog
+            .disable_model(admin.id, "alternate", timestamp())
+            .await
+            .expect("administrator should disable non-default model");
+
+        let error = catalog
+            .model_for_user(member.id)
+            .await
+            .expect_err("disabled selection should not fall back");
+        let available = catalog.selectable_models(member.id).await.unwrap();
+        let unknown = catalog
+            .select_model(member.id, "missing", timestamp())
+            .await
+            .expect_err("unknown alias should not be selected");
+
+        assert!(matches!(error, CatalogError::ModelUnavailable));
+        assert!(matches!(unknown, CatalogError::ModelUnavailable));
+        assert!(available.selection_unavailable);
+        assert!(!available.follows_default);
+        assert_eq!(available.models.len(), 1);
+        assert_eq!(available.models[0].alias, "default");
+        assert!(!available.models[0].is_current);
+    }
+
+    #[tokio::test]
+    async fn disabled_provider_and_user_cannot_be_selected_or_resolved() {
+        let (_directory, catalog, admin, member) = test_catalog().await;
+        let provider = NewProvider::new(
+            "other",
+            ProviderKind::OpenAiCompatible,
+            Url::parse("http://localhost:1234/v1").expect("URL should parse"),
+            None,
+        )
+        .expect("provider should be valid");
+        catalog
+            .add_provider(admin.id, &provider, timestamp())
+            .await
+            .expect("provider should be added");
+        let model = NewModelProfile::new(
+            "other",
+            "other",
+            "other-model",
+            ModelCapabilities::default(),
+            None,
+            None,
+        )
+        .expect("model should be valid");
+        catalog
+            .add_model(admin.id, &model, timestamp())
+            .await
+            .expect("model should be added");
+        catalog
+            .disable_provider(admin.id, "other", timestamp())
+            .await
+            .expect("unused provider should disable");
+
+        let unavailable = catalog
+            .select_model(member.id, "other", timestamp())
+            .await
+            .expect_err("disabled provider model should not be selected");
+        let available = catalog.selectable_models(member.id).await.unwrap();
+        IdentityStore::new(catalog.pool.clone())
+            .disable_user(admin.id, member.id, timestamp())
+            .await
+            .expect("member should disable");
+        let disabled_selection = catalog
+            .select_model(member.id, "default", timestamp())
+            .await
+            .expect_err("disabled user should not select a model");
+        let disabled_resolution = catalog
+            .model_for_user(member.id)
+            .await
+            .expect_err("disabled user should not resolve a model");
+
+        assert!(matches!(unavailable, CatalogError::ModelUnavailable));
+        assert!(available.models.iter().all(|model| model.alias != "other"));
+        assert!(matches!(disabled_selection, CatalogError::ModelUnavailable));
+        assert!(matches!(
+            disabled_resolution,
+            CatalogError::ModelUnavailable
+        ));
+    }
+
     async fn test_catalog() -> (
         tempfile::TempDir,
         ModelCatalogStore,
@@ -731,6 +1115,27 @@ mod tests {
             .expect("catalog should initialize");
 
         (directory, catalog, admin, member)
+    }
+
+    async fn add_model(
+        catalog: &ModelCatalogStore,
+        actor: crate::identity::UserId,
+        alias: &str,
+        model_id: &str,
+    ) {
+        let model = NewModelProfile::new(
+            alias,
+            "default",
+            model_id,
+            ModelCapabilities::default(),
+            None,
+            None,
+        )
+        .expect("model should be valid");
+        catalog
+            .add_model(actor, &model, timestamp())
+            .await
+            .expect("model should be added");
     }
 
     fn settings(model: &str, provider_kind: ProviderKind) -> InitialModelSettings {

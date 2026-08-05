@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            UPDATE user_settings\n            SET\n                selected_model_profile_id = (\n                    SELECT model_profiles.id\n                    FROM model_profiles\n                    JOIN model_providers ON model_providers.id = model_profiles.provider_id\n                    WHERE model_profiles.alias = ?\n                        AND model_profiles.enabled = 1\n                        AND model_providers.enabled = 1\n                ),\n                updated_at_unix = ?\n            WHERE user_id = ?\n                AND EXISTS (\n                    SELECT 1\n                    FROM users\n                    WHERE users.id = user_settings.user_id\n                        AND users.status = 'active'\n                )\n                AND EXISTS (\n                    SELECT 1\n                    FROM model_profiles\n                    JOIN model_providers ON model_providers.id = model_profiles.provider_id\n                    WHERE model_profiles.alias = ?\n                        AND model_profiles.enabled = 1\n                        AND model_providers.enabled = 1\n                )\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "d31b925ad8666fefef797d86448d0604f659f600f53228314858cd4c85888d5d"
+}
