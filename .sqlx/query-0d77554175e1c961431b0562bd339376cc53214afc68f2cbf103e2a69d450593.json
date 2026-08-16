@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            SELECT delivery_transport, delivery_address\n            FROM reminders\n            WHERE user_id = ?\n            ORDER BY created_at_unix, id\n            ",
+  "describe": {
+    "columns": [
+      {
+        "name": "delivery_transport",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "reminders",
+            "name": "delivery_transport"
+          }
+        }
+      },
+      {
+        "name": "delivery_address",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "reminders",
+            "name": "delivery_address"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "0d77554175e1c961431b0562bd339376cc53214afc68f2cbf103e2a69d450593"
+}

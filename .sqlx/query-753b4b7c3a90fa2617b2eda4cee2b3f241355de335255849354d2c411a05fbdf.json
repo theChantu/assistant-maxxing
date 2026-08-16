@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            SELECT decision_transport\n            FROM approval_decisions\n            WHERE user_id = ?\n            ORDER BY decided_at_unix, approval_id\n            ",
+  "describe": {
+    "columns": [
+      {
+        "name": "decision_transport",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "approval_decisions",
+            "name": "decision_transport"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "753b4b7c3a90fa2617b2eda4cee2b3f241355de335255849354d2c411a05fbdf"
+}

@@ -1,0 +1,121 @@
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+pub const API_VERSION: &str = "v1";
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HealthResponse {
+    pub api_version: String,
+    pub request_id: String,
+    pub status: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MeResponse {
+    pub api_version: String,
+    pub request_id: String,
+    pub identity: Identity,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Identity {
+    pub id: String,
+    pub role: String,
+    pub timezone: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CommandsResponse {
+    pub api_version: String,
+    pub request_id: String,
+    pub commands: Vec<Command>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Command {
+    pub name: String,
+    pub usage: String,
+    pub argument_policy: String,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ExecuteRequest {
+    pub input: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_transport: Option<String>,
+}
+
+impl fmt::Debug for ExecuteRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ExecuteRequest")
+            .field("input", &"[REDACTED]")
+            .field("delivery_transport", &self.delivery_transport)
+            .finish()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExecuteResponse {
+    pub api_version: String,
+    pub request_id: String,
+    pub outcome: String,
+    pub approvals: Vec<Approval>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<Artifact>,
+}
+
+impl fmt::Debug for ExecuteResponse {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ExecuteResponse")
+            .field("api_version", &self.api_version)
+            .field("request_id", &self.request_id)
+            .field("outcome", &"[REDACTED]")
+            .field("approvals", &"[REDACTED]")
+            .field("artifact", &self.artifact)
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Approval {
+    pub id: String,
+    pub display: String,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Artifact {
+    pub file_name: String,
+    pub media_type: String,
+    pub size_bytes: usize,
+    pub data_base64: String,
+}
+
+impl fmt::Debug for Artifact {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Artifact")
+            .field("file_name", &self.file_name)
+            .field("media_type", &self.media_type)
+            .field("size_bytes", &self.size_bytes)
+            .field("data_base64", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ErrorResponse {
+    pub api_version: String,
+    pub request_id: String,
+    pub error: Error,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Error {
+    pub code: String,
+    pub class: String,
+    pub message: String,
+}

@@ -1,0 +1,74 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            SELECT\n                api_tokens.id,\n                api_tokens.label,\n                api_tokens.created_at_unix,\n                api_tokens.expires_at_unix,\n                api_tokens.revoked_at_unix\n            FROM api_tokens\n            JOIN users ON users.id = api_tokens.user_id\n            WHERE api_tokens.user_id = ? AND users.status = 'active'\n            ORDER BY api_tokens.created_at_unix DESC, api_tokens.id\n            ",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "api_tokens",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "label",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "api_tokens",
+            "name": "label"
+          }
+        }
+      },
+      {
+        "name": "created_at_unix",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "api_tokens",
+            "name": "created_at_unix"
+          }
+        }
+      },
+      {
+        "name": "expires_at_unix",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "api_tokens",
+            "name": "expires_at_unix"
+          }
+        }
+      },
+      {
+        "name": "revoked_at_unix",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "api_tokens",
+            "name": "revoked_at_unix"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "cf2da4298e6d227a99f393a869821e5af0000e0ea48eebfa2ed7d3bca93b97db"
+}

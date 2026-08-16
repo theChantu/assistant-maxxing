@@ -7,7 +7,7 @@ use sqlx::SqlitePool;
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::transport::{ExternalId, Principal, Transport};
+use crate::transport::{DeliveryTarget, ExternalId, Principal, Transport};
 
 const INVITE_LIFETIME: TimeDelta = TimeDelta::hours(24);
 
@@ -66,6 +66,13 @@ impl TryFrom<&str> for UserRole {
 pub(crate) enum UserStatus {
     Active,
     Disabled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExecutionClaim {
+    Claimed,
+    Replay,
+    Conflict,
 }
 
 impl UserStatus {
@@ -228,6 +235,207 @@ impl IdentityStore {
         .await?;
 
         row.map(User::try_from).transpose()
+    }
+
+    pub(crate) async fn owned_delivery_target(
+        &self,
+        user_id: UserId,
+        transport: &Transport,
+    ) -> Result<Option<DeliveryTarget>, IdentityError> {
+        let user_id = user_id.as_i64();
+        let transport_value = transport.as_str();
+        let external_id = sqlx::query_scalar!(
+            r#"
+            SELECT user_identities.external_id
+            FROM user_identities
+            JOIN users ON users.id = user_identities.user_id
+            WHERE user_identities.user_id = ?
+                AND user_identities.transport = ?
+                AND users.status = 'active'
+            "#,
+            user_id,
+            transport_value,
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+
+        external_id
+            .map(ExternalId::new)
+            .transpose()
+            .map(|address| address.map(|address| DeliveryTarget::new(transport.clone(), address)))
+            .map_err(IdentityError::from)
+    }
+
+    pub(crate) async fn owns_delivery_target(
+        &self,
+        user_id: UserId,
+        target: &DeliveryTarget,
+    ) -> Result<bool, IdentityError> {
+        let user_id = user_id.as_i64();
+        let transport = target.transport.as_str();
+        let external_id = target.address.as_str();
+        sqlx::query_scalar!(
+            r#"
+            SELECT EXISTS(
+                SELECT 1
+                FROM user_identities
+                JOIN users ON users.id = user_identities.user_id
+                WHERE user_identities.user_id = ?
+                    AND user_identities.transport = ?
+                    AND user_identities.external_id = ?
+                    AND users.status = 'active'
+            ) AS "owned!: bool"
+            "#,
+            user_id,
+            transport,
+            external_id,
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(IdentityError::from)
+    }
+
+    pub(crate) async fn claim_http_execution(
+        &self,
+        user: &User,
+        idempotency_key: &str,
+        payload_sha256: &str,
+        command_class: &str,
+        now: DateTime<Utc>,
+    ) -> Result<ExecutionClaim, IdentityError> {
+        let user_id = user.id.as_i64();
+        let identity_id = &user.identity_id;
+        let idempotency_key_sha256 = hash_idempotency_key(idempotency_key);
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let existing = sqlx::query!(
+            r#"
+            SELECT payload_sha256, command_class
+            FROM http_execute_receipts
+            WHERE identity_id = ? AND idempotency_key_sha256 = ?
+            "#,
+            identity_id,
+            idempotency_key_sha256,
+        )
+        .fetch_optional(&mut *transaction)
+        .await?;
+
+        let claim = if let Some(existing) = existing {
+            if existing.payload_sha256 == payload_sha256 && existing.command_class == command_class
+            {
+                ExecutionClaim::Replay
+            } else {
+                ExecutionClaim::Conflict
+            }
+        } else {
+            let inserted = sqlx::query!(
+                r#"
+                INSERT INTO http_execute_receipts (
+                    identity_id, identity_transport, idempotency_key_sha256,
+                    payload_sha256, command_class, status, started_at_unix, terminal_at_unix
+                )
+                SELECT ?, 'http', ?, ?, ?, 'running', ?, NULL
+                FROM user_identities
+                JOIN users ON users.id = user_identities.user_id
+                WHERE user_identities.id = ?
+                    AND user_identities.user_id = ?
+                    AND user_identities.transport = 'http'
+                    AND users.status = 'active'
+                "#,
+                identity_id,
+                idempotency_key_sha256,
+                payload_sha256,
+                command_class,
+                now.timestamp(),
+                identity_id,
+                user_id,
+            )
+            .execute(&mut *transaction)
+            .await?;
+            if inserted.rows_affected() != 1 {
+                return Err(IdentityError::Forbidden);
+            }
+            ExecutionClaim::Claimed
+        };
+        transaction.commit().await?;
+        Ok(claim)
+    }
+
+    pub(crate) async fn complete_http_execution(
+        &self,
+        user: &User,
+        idempotency_key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), IdentityError> {
+        self.finish_http_execution(user, idempotency_key, "completed", now)
+            .await
+    }
+
+    pub(crate) async fn fail_http_execution(
+        &self,
+        user: &User,
+        idempotency_key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), IdentityError> {
+        self.finish_http_execution(user, idempotency_key, "failed", now)
+            .await
+    }
+
+    async fn finish_http_execution(
+        &self,
+        user: &User,
+        idempotency_key: &str,
+        status: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), IdentityError> {
+        match status {
+            "completed" | "failed" => {}
+            _ => return Err(IdentityError::InvalidReceiptState),
+        }
+        let idempotency_key_sha256 = hash_idempotency_key(idempotency_key);
+        let result = sqlx::query!(
+            r#"
+            UPDATE http_execute_receipts
+            SET status = ?, terminal_at_unix = MAX(started_at_unix, ?)
+            WHERE identity_id = ? AND idempotency_key_sha256 = ?
+            "#,
+            status,
+            now.timestamp(),
+            user.identity_id,
+            idempotency_key_sha256,
+        )
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() == 1 {
+            Ok(())
+        } else {
+            Err(IdentityError::InvalidReceiptState)
+        }
+    }
+
+    pub(crate) async fn release_http_execution(
+        &self,
+        user: &User,
+        idempotency_key: &str,
+    ) -> Result<(), IdentityError> {
+        let idempotency_key_sha256 = hash_idempotency_key(idempotency_key);
+        sqlx::query!(
+            r#"
+            DELETE FROM http_execute_receipts
+            WHERE identity_id = ? AND idempotency_key_sha256 = ? AND status = 'running'
+            "#,
+            user.identity_id,
+            idempotency_key_sha256,
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn is_ready(&self) -> Result<(), IdentityError> {
+        sqlx::query_scalar::<_, i64>("SELECT 1")
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(())
     }
 
     pub(crate) async fn create_invite(
@@ -582,6 +790,10 @@ fn hash_token(token: &str) -> Vec<u8> {
     Sha256::digest(token.as_bytes()).to_vec()
 }
 
+fn hash_idempotency_key(key: &str) -> String {
+    format!("{:x}", Sha256::digest(key.as_bytes()))
+}
+
 #[derive(Debug, Error)]
 pub(crate) enum IdentityError {
     #[error("identity database operation failed")]
@@ -610,6 +822,9 @@ pub(crate) enum IdentityError {
 
     #[error("external identity is already registered")]
     AlreadyRegistered,
+
+    #[error("HTTP execution receipt is invalid")]
+    InvalidReceiptState,
 }
 
 #[cfg(test)]
@@ -622,7 +837,7 @@ mod tests {
     use chrono::{TimeDelta, TimeZone, Utc};
     use sqlx::sqlite::SqliteConnectOptions;
 
-    use super::{IdentityError, IdentityStore, UserRole, UserStatus};
+    use super::{ExecutionClaim, IdentityError, IdentityStore, UserRole, UserStatus};
 
     #[tokio::test]
     async fn bootstraps_and_resolves_admin() {
@@ -716,6 +931,208 @@ mod tests {
         assert_eq!(linked.id, admin.id);
         assert_eq!(resolved.id, admin.id);
         assert_ne!(resolved.identity_id, admin.identity_id);
+        let delivery = store
+            .owned_delivery_target(resolved.id, &Transport::telegram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(delivery.address.as_str(), "1");
+        assert!(
+            store
+                .owns_delivery_target(resolved.id, &delivery)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn execution_receipts_are_atomic_cross_class_and_secret_free() {
+        let store = test_store().await;
+        let now = timestamp();
+        let admin = store
+            .bootstrap_admin(&principal("1"), chrono_tz::UTC, now)
+            .await
+            .unwrap();
+        let http_principal = Principal::new(
+            Transport::new("http").unwrap(),
+            ExternalId::new("http-account").unwrap(),
+        );
+        let http_user = store
+            .link_principal(admin.id, &http_principal, now)
+            .await
+            .unwrap();
+        let hash = "a".repeat(64);
+
+        let (first, second) = tokio::join!(
+            store.claim_http_execution(&http_user, "concurrent-key", &hash, "mutation", now),
+            store.claim_http_execution(&http_user, "concurrent-key", &hash, "mutation", now),
+        );
+        let concurrent = [first.unwrap(), second.unwrap()];
+        assert_eq!(
+            concurrent
+                .iter()
+                .filter(|claim| **claim == ExecutionClaim::Claimed)
+                .count(),
+            1
+        );
+        assert_eq!(
+            concurrent
+                .iter()
+                .filter(|claim| **claim == ExecutionClaim::Replay)
+                .count(),
+            1
+        );
+
+        assert_eq!(
+            store
+                .claim_http_execution(&http_user, "same-key", &hash, "read", now)
+                .await
+                .unwrap(),
+            ExecutionClaim::Claimed
+        );
+        store
+            .complete_http_execution(&http_user, "same-key", now)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .claim_http_execution(&http_user, "same-key", &hash, "read", now)
+                .await
+                .unwrap(),
+            ExecutionClaim::Replay
+        );
+        assert_eq!(
+            store
+                .claim_http_execution(&http_user, "same-key", &"b".repeat(64), "read", now)
+                .await
+                .unwrap(),
+            ExecutionClaim::Conflict
+        );
+        assert_eq!(
+            store
+                .claim_http_execution(&http_user, "same-key", &hash, "turn", now)
+                .await
+                .unwrap(),
+            ExecutionClaim::Conflict
+        );
+
+        assert_eq!(
+            store
+                .claim_http_execution(&http_user, "released-key", &hash, "mutation", now)
+                .await
+                .unwrap(),
+            ExecutionClaim::Claimed
+        );
+        store
+            .release_http_execution(&http_user, "released-key")
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .claim_http_execution(&http_user, "released-key", &hash, "mutation", now)
+                .await
+                .unwrap(),
+            ExecutionClaim::Claimed
+        );
+        store
+            .fail_http_execution(&http_user, "released-key", now)
+            .await
+            .unwrap();
+
+        let rows = sqlx::query("PRAGMA table_info(http_execute_receipts)")
+            .fetch_all(&store.pool)
+            .await
+            .unwrap();
+        use sqlx::Row as _;
+        let columns = rows
+            .iter()
+            .map(|row| row.get::<String, _>("name"))
+            .collect::<Vec<_>>();
+        assert!(!columns.iter().any(|name| {
+            name.contains("input")
+                || name.contains("output")
+                || name.contains("secret")
+                || name.contains("result")
+        }));
+        let persisted = sqlx::query_scalar::<_, String>(
+            "SELECT group_concat(identity_id || idempotency_key_sha256 || payload_sha256 || command_class || status) FROM http_execute_receipts",
+        )
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert!(!persisted.contains("same-key"));
+        assert!(!persisted.contains("released-key"));
+    }
+
+    #[tokio::test]
+    async fn execution_receipt_constraints_reject_invalid_hashes_identity_and_state() {
+        let store = test_store().await;
+        let now = timestamp();
+        let telegram_user = store
+            .bootstrap_admin(&principal("1"), chrono_tz::UTC, now)
+            .await
+            .unwrap();
+        let http_user = store
+            .link_principal(
+                telegram_user.id,
+                &Principal::new(
+                    Transport::new("http").unwrap(),
+                    ExternalId::new("http-account").unwrap(),
+                ),
+                now,
+            )
+            .await
+            .unwrap();
+        let valid = "a".repeat(64);
+
+        for (identity_id, key_hash, payload_hash, class, status, terminal) in [
+            (
+                http_user.identity_id.as_str(),
+                "A".repeat(64),
+                valid.clone(),
+                "read",
+                "running",
+                None,
+            ),
+            (
+                telegram_user.identity_id.as_str(),
+                valid.clone(),
+                valid.clone(),
+                "read",
+                "running",
+                None,
+            ),
+            (
+                http_user.identity_id.as_str(),
+                "b".repeat(64),
+                valid.clone(),
+                "invalid",
+                "running",
+                None,
+            ),
+            (
+                http_user.identity_id.as_str(),
+                "c".repeat(64),
+                valid.clone(),
+                "mutation",
+                "completed",
+                Some(now.timestamp() - 1),
+            ),
+        ] {
+            let result = sqlx::query(
+                "INSERT INTO http_execute_receipts (identity_id, identity_transport, idempotency_key_sha256, payload_sha256, command_class, status, started_at_unix, terminal_at_unix) VALUES (?, 'http', ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(identity_id)
+            .bind(key_hash)
+            .bind(payload_hash)
+            .bind(class)
+            .bind(status)
+            .bind(now.timestamp())
+            .bind(terminal)
+            .execute(&store.pool)
+            .await;
+            assert!(result.is_err());
+        }
     }
 
     #[tokio::test]

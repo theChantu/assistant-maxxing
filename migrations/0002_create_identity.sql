@@ -14,7 +14,52 @@ CREATE TABLE user_identities (
     created_at_unix INTEGER NOT NULL,
     UNIQUE (transport, external_id),
     UNIQUE (user_id, transport),
+    UNIQUE (id, transport),
     UNIQUE (id, user_id, transport)
+) STRICT;
+
+CREATE TABLE api_tokens (
+    id TEXT PRIMARY KEY NOT NULL CHECK (length(id) = 36),
+    user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    user_identity_id TEXT NOT NULL,
+    transport TEXT NOT NULL DEFAULT 'http' CHECK (transport = 'http'),
+    label TEXT NOT NULL CHECK (length(trim(label)) BETWEEN 1 AND 100),
+    secret_hash BLOB NOT NULL CHECK (length(secret_hash) = 32),
+    created_at_unix INTEGER NOT NULL,
+    expires_at_unix INTEGER NOT NULL,
+    revoked_at_unix INTEGER,
+    FOREIGN KEY (user_identity_id, user_id, transport)
+        REFERENCES user_identities (id, user_id, transport) ON DELETE CASCADE,
+    CHECK (expires_at_unix > created_at_unix),
+    CHECK (revoked_at_unix IS NULL OR revoked_at_unix >= created_at_unix)
+) STRICT;
+
+CREATE INDEX api_tokens_user_active_idx
+    ON api_tokens (user_id, revoked_at_unix, expires_at_unix);
+
+CREATE TABLE http_execute_receipts (
+    identity_id TEXT NOT NULL,
+    identity_transport TEXT NOT NULL DEFAULT 'http' CHECK (identity_transport = 'http'),
+    idempotency_key_sha256 TEXT NOT NULL CHECK (
+        length(idempotency_key_sha256) = 64
+        AND idempotency_key_sha256 NOT GLOB '*[^0-9a-f]*'
+    ),
+    payload_sha256 TEXT NOT NULL CHECK (
+        length(payload_sha256) = 64
+        AND payload_sha256 NOT GLOB '*[^0-9a-f]*'
+    ),
+    command_class TEXT NOT NULL CHECK (command_class IN ('read', 'turn', 'mutation')),
+    status TEXT NOT NULL CHECK (status IN ('running', 'completed', 'failed')),
+    started_at_unix INTEGER NOT NULL,
+    terminal_at_unix INTEGER,
+    PRIMARY KEY (identity_id, idempotency_key_sha256),
+    FOREIGN KEY (identity_id, identity_transport)
+        REFERENCES user_identities (id, transport) ON DELETE CASCADE,
+    CHECK (terminal_at_unix IS NULL OR terminal_at_unix >= started_at_unix),
+    CHECK (
+        (status = 'running' AND terminal_at_unix IS NULL)
+        OR (status IN ('completed', 'failed') AND terminal_at_unix IS NOT NULL)
+    )
 ) STRICT;
 
 CREATE TABLE user_settings (

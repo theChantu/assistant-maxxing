@@ -8,4 +8,16 @@ The full product and technical plan is in [ROADMAP.md](ROADMAP.md).
 - [x] Persist multi-turn conversations with bounded context
 - [x] Add native tool calling with approval-gated writes
 - [x] Expose reminder scheduling, listing, and cancellation as tools
+- [x] Refactor Telegram-specific orchestration into a transport-agnostic assistant core, with Telegram, HTTP API, and CLI adapters sharing the same application services
 - [ ] Add hybrid long-term memory with review and deletion controls
+
+## Optional features
+- [ ] Add proactive check-ins with quiet hours, frequency limits, and adaptive backoff
+- [ ] Add rolling conversation summaries and explicit per-user state
+- [ ] Add memory provenance, confidence, contradiction handling, and expiration
+- [ ] Add scheduled autonomous agent runs beyond simple reminders
+- [ ] Add resumable tool approvals, idempotency, and execution audit logs
+- [ ] Add configurable companion behavior profiles and low-energy reply flows
+- [ ] Add usage, cost, and reliability observability
+- [ ] Add user data export, backup, restore, and deletion
+- [ ] Add an evaluation harness for memory, tool use, proactivity, and tone

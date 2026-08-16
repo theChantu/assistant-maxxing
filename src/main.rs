@@ -12,7 +12,7 @@ async fn main() -> Result<()> {
         .context("failed to initialize application")?
         .run()
         .await
-        .context("bot runtime failed")?;
+        .context("application runtime failed")?;
 
     Ok(())
 }

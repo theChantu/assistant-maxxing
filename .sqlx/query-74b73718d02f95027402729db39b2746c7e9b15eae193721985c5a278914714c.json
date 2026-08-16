@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            SELECT EXISTS(\n                SELECT 1\n                FROM user_identities\n                JOIN users ON users.id = user_identities.user_id\n                WHERE user_identities.user_id = ?\n                    AND user_identities.transport = ?\n                    AND user_identities.external_id = ?\n                    AND users.status = 'active'\n            ) AS \"owned!: bool\"\n            ",
+  "describe": {
+    "columns": [
+      {
+        "name": "owned!: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "74b73718d02f95027402729db39b2746c7e9b15eae193721985c5a278914714c"
+}

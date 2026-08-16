@@ -1,8 +1,12 @@
+mod api_token;
 mod app;
 mod application;
 mod assistant;
+pub mod cli;
+mod command;
 mod config;
 mod conversation;
+pub mod http;
 mod identity;
 mod model;
 #[allow(

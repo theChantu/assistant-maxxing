@@ -258,6 +258,9 @@ pub(crate) enum ConversationError {
     #[error("the invocation origin does not belong to the authenticated principal")]
     InvalidOrigin,
 
+    #[error(transparent)]
+    Identity(#[from] crate::identity::IdentityError),
+
     #[error("the model exceeded the tool execution limits")]
     ToolLimitExceeded,
 
@@ -278,13 +281,6 @@ impl ConversationError {
     pub(crate) fn model_failure_kind(&self) -> Option<crate::model::gateway::ModelFailureKind> {
         match self {
             Self::Assistant(error) => Some(error.kind()),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn http_status(&self) -> Option<reqwest::StatusCode> {
-        match self {
-            Self::Assistant(error) => error.status(),
             _ => None,
         }
     }

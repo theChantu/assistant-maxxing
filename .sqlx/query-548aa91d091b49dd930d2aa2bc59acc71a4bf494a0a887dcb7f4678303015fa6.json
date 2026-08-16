@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT secret_hash FROM api_tokens WHERE id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "secret_hash",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "api_tokens",
+            "name": "secret_hash"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "548aa91d091b49dd930d2aa2bc59acc71a4bf494a0a887dcb7f4678303015fa6"
+}

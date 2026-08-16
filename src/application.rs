@@ -3,12 +3,15 @@ use chrono_tz::Tz;
 use uuid::Uuid;
 
 use crate::{
+    api_token::{
+        ApiTokenError, ApiTokenId, ApiTokenMetadata, ApiTokenStore, CreatedApiToken, authenticate,
+    },
     conversation::{
         ApprovalDecision, ApprovalProvenance, ApprovalResult, ApprovalSummary, ConversationError,
         ConversationExport, ConversationSummary, InvocationOrigin, TurnOutcome,
         service::{ApprovalRequest, ConversationService},
     },
-    identity::{IdentityError, IdentityStore, InviteCode, User},
+    identity::{ExecutionClaim, IdentityError, IdentityStore, InviteCode, User},
     model::{
         ModelProfile, ModelProvider, NewModelProfile, NewProvider,
         catalog::{CatalogError, ModelCatalogStore, SelectableModels},
@@ -17,11 +20,12 @@ use crate::{
         CancelReminderOutcome, Reminder, ReminderListFilter, ReminderOperationLocks,
         store::{ReminderStore, StoreError as ReminderStoreError},
     },
-    transport::Principal,
+    transport::{DeliveryTarget, Principal, Transport},
 };
 
 #[derive(Clone)]
 pub(crate) struct ApplicationServices {
+    api_tokens: ApiTokenStore,
     conversations: ConversationService,
     identities: IdentityStore,
     model_catalog: ModelCatalogStore,
@@ -31,6 +35,7 @@ pub(crate) struct ApplicationServices {
 
 impl ApplicationServices {
     pub(crate) fn new(
+        api_tokens: ApiTokenStore,
         conversations: ConversationService,
         identities: IdentityStore,
         model_catalog: ModelCatalogStore,
@@ -38,6 +43,7 @@ impl ApplicationServices {
         reminder_operation_locks: ReminderOperationLocks,
     ) -> Self {
         Self {
+            api_tokens,
             conversations,
             identities,
             model_catalog,
@@ -46,11 +52,107 @@ impl ApplicationServices {
         }
     }
 
+    #[allow(
+        dead_code,
+        reason = "the HTTP adapter will authenticate bearer credentials through this boundary"
+    )]
+    pub(crate) async fn authenticate_api_token(
+        &self,
+        credential: &str,
+        now: DateTime<Utc>,
+    ) -> Result<User, ApiTokenError> {
+        authenticate(&self.api_tokens, &self.identities, credential, now).await
+    }
+
+    pub(crate) async fn create_api_token(
+        &self,
+        user: &User,
+        label: &str,
+        now: DateTime<Utc>,
+    ) -> Result<CreatedApiToken, ApiTokenError> {
+        self.api_tokens.create(user.id, label, now).await
+    }
+
+    pub(crate) async fn list_api_tokens(
+        &self,
+        user: &User,
+    ) -> Result<Vec<ApiTokenMetadata>, ApiTokenError> {
+        self.api_tokens.list(user.id).await
+    }
+
+    pub(crate) async fn revoke_api_token(
+        &self,
+        user: &User,
+        token_id: ApiTokenId,
+        now: DateTime<Utc>,
+    ) -> Result<(), ApiTokenError> {
+        self.api_tokens.revoke(user.id, token_id, now).await
+    }
+
     pub(crate) async fn resolve_principal(
         &self,
         principal: &Principal,
     ) -> Result<Option<User>, IdentityError> {
         self.identities.resolve_principal(principal).await
+    }
+
+    pub(crate) async fn resolve_delivery_target(
+        &self,
+        user: &User,
+        transport: &Transport,
+    ) -> Result<Option<DeliveryTarget>, IdentityError> {
+        self.identities
+            .owned_delivery_target(user.id, transport)
+            .await
+    }
+
+    pub(crate) async fn claim_http_execution(
+        &self,
+        user: &User,
+        idempotency_key: &str,
+        payload_sha256: &str,
+        command_class: &str,
+        now: DateTime<Utc>,
+    ) -> Result<ExecutionClaim, IdentityError> {
+        self.identities
+            .claim_http_execution(user, idempotency_key, payload_sha256, command_class, now)
+            .await
+    }
+
+    pub(crate) async fn complete_http_execution(
+        &self,
+        user: &User,
+        idempotency_key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), IdentityError> {
+        self.identities
+            .complete_http_execution(user, idempotency_key, now)
+            .await
+    }
+
+    pub(crate) async fn fail_http_execution(
+        &self,
+        user: &User,
+        idempotency_key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), IdentityError> {
+        self.identities
+            .fail_http_execution(user, idempotency_key, now)
+            .await
+    }
+
+    pub(crate) async fn release_http_execution(
+        &self,
+        user: &User,
+        idempotency_key: &str,
+    ) -> Result<(), IdentityError> {
+        self.identities
+            .release_http_execution(user, idempotency_key)
+            .await
+    }
+
+    pub(crate) async fn is_ready(&self) -> Result<(), IdentityError> {
+        self.identities.is_ready().await
     }
 
     pub(crate) async fn redeem_invite(
@@ -116,7 +218,12 @@ impl ApplicationServices {
         content: &str,
         now: DateTime<Utc>,
     ) -> Result<TurnOutcome, ConversationError> {
-        if !origin_belongs_to_principal(user, &origin) {
+        if !source_belongs_to_principal(user, &origin)
+            || !self
+                .identities
+                .owns_delivery_target(user.id, &origin.delivery_target)
+                .await?
+        {
             return Err(ConversationError::InvalidOrigin);
         }
         self.conversations
@@ -311,10 +418,9 @@ impl ApplicationServices {
     }
 }
 
-fn origin_belongs_to_principal(user: &User, origin: &InvocationOrigin) -> bool {
+fn source_belongs_to_principal(user: &User, origin: &InvocationOrigin) -> bool {
     origin.source.transport == user.principal.transport
-        && origin.delivery_target.transport == user.principal.transport
-        && origin.delivery_target.address == user.principal.external_id
+        && origin.source.scope == user.principal.external_id
 }
 
 #[cfg(test)]
@@ -325,10 +431,10 @@ mod tests {
         transport::{DeliveryTarget, ExternalId, OperationId, Principal, SourceEvent, Transport},
     };
 
-    use super::origin_belongs_to_principal;
+    use super::source_belongs_to_principal;
 
     #[test]
-    fn accepts_only_delivery_targets_owned_by_the_authenticated_principal() {
+    fn validates_source_scope_independently_from_delivery_target() {
         let transport = Transport::new("http").unwrap();
         let address = ExternalId::new("user-1").unwrap();
         let user = User {
@@ -341,7 +447,7 @@ mod tests {
         };
         let source = SourceEvent::new(
             transport.clone(),
-            ExternalId::new("session").unwrap(),
+            ExternalId::new("user-1").unwrap(),
             OperationId::new("event").unwrap(),
             b"payload",
         );
@@ -356,7 +462,7 @@ mod tests {
             timezone: chrono_tz::UTC,
         };
 
-        assert!(origin_belongs_to_principal(&user, &valid));
-        assert!(!origin_belongs_to_principal(&user, &redirected));
+        assert!(source_belongs_to_principal(&user, &valid));
+        assert!(source_belongs_to_principal(&user, &redirected));
     }
 }

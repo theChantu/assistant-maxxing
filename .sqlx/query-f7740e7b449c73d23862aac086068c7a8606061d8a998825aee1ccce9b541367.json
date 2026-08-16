@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            SELECT user_identities.external_id\n            FROM user_identities\n            JOIN users ON users.id = user_identities.user_id\n            WHERE user_identities.user_id = ?\n                AND user_identities.transport = ?\n                AND users.status = 'active'\n            ",
+  "describe": {
+    "columns": [
+      {
+        "name": "external_id",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "user_identities",
+            "name": "external_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "f7740e7b449c73d23862aac086068c7a8606061d8a998825aee1ccce9b541367"
+}

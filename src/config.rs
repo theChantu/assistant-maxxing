@@ -1,4 +1,4 @@
-use std::{env, fmt};
+use std::{env, fmt, net::SocketAddr};
 
 use chrono_tz::Tz;
 use reqwest::Url;
@@ -14,6 +14,7 @@ pub struct Config {
     pub(crate) initial_model: Option<InitialModelSettings>,
     pub(crate) user_defaults: UserDefaults,
     pub(crate) storage: StorageSettings,
+    pub(crate) http: HttpSettings,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -43,6 +44,11 @@ pub(crate) struct StorageSettings {
     pub(crate) database_url: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HttpSettings {
+    pub(crate) bind_address: SocketAddr,
+}
+
 impl Config {
     pub fn from_env() -> Result<Self, ConfigError> {
         Self::from_lookup(|key| env::var(key).ok())
@@ -64,6 +70,9 @@ impl Config {
                 database_url: optional_value(&mut lookup, ConfigKey::DatabaseUrl)
                     .unwrap_or_else(|| "sqlite://assistant.db".to_owned()),
             },
+            http: HttpSettings {
+                bind_address: optional_bind_address(&mut lookup)?,
+            },
         })
     }
 }
@@ -76,6 +85,7 @@ impl fmt::Debug for Config {
             .field("initial_model", &self.initial_model)
             .field("user_defaults", &self.user_defaults)
             .field("storage", &self.storage)
+            .field("http", &self.http)
             .finish()
     }
 }
@@ -118,6 +128,7 @@ pub enum ConfigKey {
     LlmCapabilities,
     Timezone,
     DatabaseUrl,
+    HttpBindAddress,
 }
 
 impl ConfigKey {
@@ -134,6 +145,7 @@ impl ConfigKey {
             Self::LlmCapabilities => "LLM_CAPABILITIES",
             Self::Timezone => "TIMEZONE",
             Self::DatabaseUrl => "DATABASE_URL",
+            Self::HttpBindAddress => "HTTP_BIND_ADDRESS",
         }
     }
 }
@@ -271,6 +283,15 @@ fn required_timezone(
         .map_err(|_| ConfigError::Invalid(key))
 }
 
+fn optional_bind_address(
+    lookup: &mut impl FnMut(&str) -> Option<String>,
+) -> Result<SocketAddr, ConfigError> {
+    optional_value(lookup, ConfigKey::HttpBindAddress)
+        .unwrap_or_else(|| "127.0.0.1:3000".to_owned())
+        .parse()
+        .map_err(|_| ConfigError::Invalid(ConfigKey::HttpBindAddress))
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -308,6 +329,7 @@ mod tests {
         assert_eq!(llm.provider_kind, ProviderKind::OpenAiCompatible);
         assert_eq!(config.user_defaults.timezone, chrono_tz::America::New_York);
         assert_eq!(config.storage.database_url, "sqlite://assistant.db");
+        assert_eq!(config.http.bind_address, "127.0.0.1:3000".parse().unwrap());
     }
 
     #[test]
@@ -510,6 +532,29 @@ mod tests {
             .expect("config should load");
 
         assert_eq!(config.storage.database_url, "sqlite://custom.db");
+    }
+
+    #[test]
+    fn loads_and_validates_http_bind_address() {
+        let values = HashMap::from([
+            ("TELEGRAM_BOT_TOKEN", "telegram-token"),
+            ("TELEGRAM_OWNER_ID", "123456789"),
+            ("TIMEZONE", "UTC"),
+            ("HTTP_BIND_ADDRESS", "0.0.0.0:8080"),
+        ]);
+        let config = Config::from_lookup(|key| values.get(key).map(|value| value.to_string()))
+            .expect("config should load");
+        assert_eq!(config.http.bind_address, "0.0.0.0:8080".parse().unwrap());
+
+        let invalid = HashMap::from([
+            ("TELEGRAM_BOT_TOKEN", "telegram-token"),
+            ("TELEGRAM_OWNER_ID", "123456789"),
+            ("TIMEZONE", "UTC"),
+            ("HTTP_BIND_ADDRESS", "localhost:8080"),
+        ]);
+        let error = Config::from_lookup(|key| invalid.get(key).map(|value| value.to_string()))
+            .expect_err("hostnames are not bind socket addresses");
+        assert_eq!(error, ConfigError::Invalid(ConfigKey::HttpBindAddress));
     }
 
     #[test]

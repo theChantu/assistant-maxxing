@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE users SET status = 'disabled' WHERE id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "156f985eb21788887edc17b094f1dfb2ea3813e5bcc2a5a49e069a1ca0c9685c"
+}

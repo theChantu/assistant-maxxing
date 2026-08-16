@@ -1,0 +1,393 @@
+use crate::conversation::ApprovalDecision;
+
+use super::catalog::{CommandKind, find};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ParsedInput {
+    Command(Command),
+    Text(Command),
+    UnknownCommand,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Command {
+    CreateInvite,
+    CreateApiToken {
+        label: String,
+    },
+    ListApiTokens,
+    RevokeApiToken {
+        arguments: String,
+    },
+    DisableUser {
+        external_id: Option<String>,
+    },
+    NewConversation,
+    ListHistory,
+    OpenHistory {
+        conversation_id: Option<String>,
+    },
+    DeleteHistory {
+        arguments: String,
+    },
+    ExportHistory {
+        target: Option<String>,
+    },
+    ListProviders,
+    ListModels,
+    SelectModel {
+        alias: Option<String>,
+    },
+    ResetModelSelection,
+    ListModelCatalog,
+    AddProvider {
+        arguments: String,
+    },
+    DisableProvider {
+        name: Option<String>,
+    },
+    AddModel {
+        arguments: String,
+    },
+    SetDefaultModel {
+        alias: Option<String>,
+    },
+    DisableModel {
+        alias: Option<String>,
+    },
+    ListApprovals,
+    DecideApproval {
+        approval_id: Option<String>,
+        decision: ApprovalDecision,
+    },
+    ListReminders {
+        filter: Option<String>,
+    },
+    CancelReminder {
+        arguments: String,
+    },
+    Timezone {
+        value: Option<String>,
+    },
+    SubmitText {
+        content: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CommandClass {
+    Read,
+    Turn,
+    Mutation,
+}
+
+impl CommandClass {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Turn => "turn",
+            Self::Mutation => "mutation",
+        }
+    }
+}
+
+impl Command {
+    pub(crate) const fn class(&self) -> CommandClass {
+        match self {
+            Self::SubmitText { .. } => CommandClass::Turn,
+            Self::ListApiTokens
+            | Self::ListHistory
+            | Self::ExportHistory { .. }
+            | Self::ListProviders
+            | Self::ListModels
+            | Self::ListModelCatalog
+            | Self::ListApprovals
+            | Self::ListReminders { .. }
+            | Self::Timezone { value: None } => CommandClass::Read,
+            _ => CommandClass::Mutation,
+        }
+    }
+}
+
+pub(crate) fn parse(input: &str) -> ParsedInput {
+    let trimmed = input.trim();
+    if !trimmed.starts_with('/') {
+        return ParsedInput::Text(Command::SubmitText {
+            content: input.to_owned(),
+        });
+    }
+
+    let split_at = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+    let token = &trimmed[1..split_at];
+    if token.contains('@') {
+        return ParsedInput::UnknownCommand;
+    }
+    let name = token;
+    let arguments = trimmed[split_at..].trim();
+    let fields = arguments.split_whitespace().collect::<Vec<_>>();
+    let Some(spec) = find(name).filter(|spec| spec.arguments.accepts(fields.len())) else {
+        return ParsedInput::UnknownCommand;
+    };
+    let first = fields.first().map(|value| (*value).to_owned());
+
+    let command = match spec.kind {
+        CommandKind::Invite => Command::CreateInvite,
+        CommandKind::ApiTokenCreate => Command::CreateApiToken {
+            label: arguments.to_owned(),
+        },
+        CommandKind::ApiTokens => Command::ListApiTokens,
+        CommandKind::ApiTokenRevoke => Command::RevokeApiToken {
+            arguments: arguments.to_owned(),
+        },
+        CommandKind::DisableUser => Command::DisableUser { external_id: first },
+        CommandKind::NewConversation => Command::NewConversation,
+        CommandKind::History => Command::ListHistory,
+        CommandKind::HistoryOpen => Command::OpenHistory {
+            conversation_id: first,
+        },
+        CommandKind::HistoryDelete => Command::DeleteHistory {
+            arguments: arguments.to_owned(),
+        },
+        CommandKind::HistoryExport => Command::ExportHistory { target: first },
+        CommandKind::Providers => Command::ListProviders,
+        CommandKind::Models => Command::ListModels,
+        CommandKind::Model => Command::SelectModel { alias: first },
+        CommandKind::ModelReset => Command::ResetModelSelection,
+        CommandKind::ModelCatalog => Command::ListModelCatalog,
+        CommandKind::ProviderAdd => Command::AddProvider {
+            arguments: arguments.to_owned(),
+        },
+        CommandKind::ProviderDisable => Command::DisableProvider { name: first },
+        CommandKind::ModelAdd => Command::AddModel {
+            arguments: arguments.to_owned(),
+        },
+        CommandKind::ModelDefault => Command::SetDefaultModel { alias: first },
+        CommandKind::ModelDisable => Command::DisableModel { alias: first },
+        CommandKind::Approvals => Command::ListApprovals,
+        CommandKind::Approve => Command::DecideApproval {
+            approval_id: first,
+            decision: ApprovalDecision::Approve,
+        },
+        CommandKind::Reject => Command::DecideApproval {
+            approval_id: first,
+            decision: ApprovalDecision::Reject,
+        },
+        CommandKind::Reminders => Command::ListReminders { filter: first },
+        CommandKind::ReminderCancel => Command::CancelReminder {
+            arguments: arguments.to_owned(),
+        },
+        CommandKind::Timezone => Command::Timezone { value: first },
+    };
+    ParsedInput::Command(command)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::conversation::ApprovalDecision;
+
+    use super::{Command, CommandClass, ParsedInput, parse};
+
+    #[test]
+    fn classifies_turns_reads_and_mutations() {
+        assert_eq!(
+            Command::SubmitText {
+                content: "hello".into()
+            }
+            .class(),
+            CommandClass::Turn
+        );
+        assert_eq!(Command::ListHistory.class(), CommandClass::Read);
+        assert_eq!(
+            Command::Timezone { value: None }.class(),
+            CommandClass::Read
+        );
+        assert_eq!(Command::NewConversation.class(), CommandClass::Mutation);
+        assert_eq!(
+            Command::Timezone {
+                value: Some("UTC".into())
+            }
+            .class(),
+            CommandClass::Mutation
+        );
+    }
+
+    #[test]
+    fn parses_every_owned_command_family() {
+        let cases = [
+            ("/invite", Command::CreateInvite),
+            (
+                "/api_token_create work laptop",
+                Command::CreateApiToken {
+                    label: "work laptop".into(),
+                },
+            ),
+            ("/api_tokens", Command::ListApiTokens),
+            (
+                "/api_token_revoke 550e8400-e29b-41d4-a716-446655440000 confirm",
+                Command::RevokeApiToken {
+                    arguments: "550e8400-e29b-41d4-a716-446655440000 confirm".into(),
+                },
+            ),
+            (
+                "/disable 123",
+                Command::DisableUser {
+                    external_id: Some("123".into()),
+                },
+            ),
+            ("/new", Command::NewConversation),
+            ("/history", Command::ListHistory),
+            (
+                "/history_open id",
+                Command::OpenHistory {
+                    conversation_id: Some("id".into()),
+                },
+            ),
+            (
+                "/history_delete current confirm",
+                Command::DeleteHistory {
+                    arguments: "current confirm".into(),
+                },
+            ),
+            (
+                "/history_export all",
+                Command::ExportHistory {
+                    target: Some("all".into()),
+                },
+            ),
+            ("/providers", Command::ListProviders),
+            ("/models", Command::ListModels),
+            (
+                "/model companion",
+                Command::SelectModel {
+                    alias: Some("companion".into()),
+                },
+            ),
+            ("/model_reset", Command::ResetModelSelection),
+            ("/model_catalog", Command::ListModelCatalog),
+            (
+                "/provider_add args",
+                Command::AddProvider {
+                    arguments: "args".into(),
+                },
+            ),
+            (
+                "/provider_disable local",
+                Command::DisableProvider {
+                    name: Some("local".into()),
+                },
+            ),
+            (
+                "/model_add args",
+                Command::AddModel {
+                    arguments: "args".into(),
+                },
+            ),
+            (
+                "/model_default fast",
+                Command::SetDefaultModel {
+                    alias: Some("fast".into()),
+                },
+            ),
+            (
+                "/model_disable old",
+                Command::DisableModel {
+                    alias: Some("old".into()),
+                },
+            ),
+            ("/approvals", Command::ListApprovals),
+            (
+                "/reminders all",
+                Command::ListReminders {
+                    filter: Some("all".into()),
+                },
+            ),
+            (
+                "/reminder_cancel id confirm",
+                Command::CancelReminder {
+                    arguments: "id confirm".into(),
+                },
+            ),
+            (
+                "/timezone UTC",
+                Command::Timezone {
+                    value: Some("UTC".into()),
+                },
+            ),
+        ];
+
+        for (input, expected) in cases {
+            assert_eq!(parse(input), ParsedInput::Command(expected), "{input}");
+        }
+    }
+
+    #[test]
+    fn creates_the_same_owned_approval_command_for_text_input() {
+        assert_eq!(
+            parse("/approve 550e8400-e29b-41d4-a716-446655440000"),
+            ParsedInput::Command(Command::DecideApproval {
+                approval_id: Some("550e8400-e29b-41d4-a716-446655440000".into()),
+                decision: ApprovalDecision::Approve,
+            })
+        );
+        assert_eq!(
+            parse("/reject"),
+            ParsedInput::Command(Command::DecideApproval {
+                approval_id: None,
+                decision: ApprovalDecision::Reject,
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_transport_specific_command_targets() {
+        assert_eq!(
+            parse("/model@any_transport_target companion"),
+            ParsedInput::UnknownCommand
+        );
+    }
+
+    #[test]
+    fn preserves_normal_text_exactly() {
+        let input = "  hello, assistant  \n";
+        assert_eq!(
+            parse(input),
+            ParsedInput::Text(Command::SubmitText {
+                content: input.to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn preserves_blank_text_for_shared_validation() {
+        assert_eq!(
+            parse("  \n"),
+            ParsedInput::Text(Command::SubmitText {
+                content: "  \n".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_commands_and_invalid_catalog_arity() {
+        assert_eq!(parse("/start token"), ParsedInput::UnknownCommand);
+        assert_eq!(parse("/new accidental"), ParsedInput::UnknownCommand);
+        for input in [
+            "/disable one extra",
+            "/history_delete current confirm extra",
+            "/provider_add one two three four five",
+            "/provider_disable one extra",
+            "/model_add one two three four five six seven",
+            "/model one extra",
+            "/model_default one extra",
+            "/model_disable one extra",
+            "/api_token_revoke one confirm extra",
+            "/reminder_cancel one confirm extra",
+        ] {
+            assert_eq!(parse(input), ParsedInput::UnknownCommand, "{input}");
+        }
+        assert_eq!(
+            parse("/history_export all extra"),
+            ParsedInput::UnknownCommand
+        );
+    }
+}

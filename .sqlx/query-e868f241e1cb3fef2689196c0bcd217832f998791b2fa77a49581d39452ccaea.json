@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "\n                SELECT\n                    api_tokens.secret_hash,\n                    user_identities.external_id\n                FROM api_tokens\n                JOIN user_identities ON user_identities.id = api_tokens.user_identity_id\n                JOIN users ON users.id = api_tokens.user_id\n                WHERE api_tokens.id = ?\n                    AND api_tokens.revoked_at_unix IS NULL\n                    AND api_tokens.expires_at_unix > ?\n                    AND users.status = 'active'\n                    AND user_identities.transport = 'http'\n                ",
+  "describe": {
+    "columns": [
+      {
+        "name": "secret_hash",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "api_tokens",
+            "name": "secret_hash"
+          }
+        }
+      },
+      {
+        "name": "external_id",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "user_identities",
+            "name": "external_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "e868f241e1cb3fef2689196c0bcd217832f998791b2fa77a49581d39452ccaea"
+}

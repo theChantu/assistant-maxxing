@@ -5,32 +5,27 @@ use teloxide::{
     error_handlers::LoggingErrorHandler,
     payloads::SendMessageSetters,
     prelude::{Bot, Dispatcher, Message, Requester, Update},
-    types::{CallbackQuery, ChatId, InlineKeyboardButton, InlineKeyboardMarkup, UserId},
+    types::{CallbackQuery, ChatId, InlineKeyboardButton, InlineKeyboardMarkup, InputFile, UserId},
+    update_listeners,
 };
 use thiserror::Error;
+use tokio::sync::watch;
 use tracing::{error, info, warn};
-
-mod conversation_commands;
-mod model_commands;
-mod reminder_commands;
 
 use crate::{
     application::ApplicationServices,
-    conversation::{
-        ApprovalDecision, ApprovalProvenance, ApprovalSummary, ConversationError, InvocationOrigin,
-        TurnOutcome,
+    command::{
+        Command, CommandContext, CommandOutcome, ParsedInput, execute,
+        outcome::{PlainDisplay, PresentedApproval},
+        parse,
     },
+    conversation::{ApprovalDecision, InvocationOrigin},
     identity::{IdentityError, User},
-    model::{catalog::CatalogError, gateway::ModelFailureKind},
-    reminder::{
-        store::StoreError as ReminderStoreError,
-        worker::{DeliveryFailure, DeliveryFailureKind, ReminderSender},
-    },
+    reminder::worker::{DeliveryFailure, DeliveryFailureKind, ReminderSender},
     transport::{DeliveryTarget, ExternalId, OperationId, Principal, SourceEvent, Transport},
 };
 
 const TELEGRAM_MESSAGE_LIMIT: usize = 4096;
-const ASSISTANT_FAILURE_MESSAGE: &str = "I couldn't reach the model just now. Please try again.";
 const ACCESS_REQUIRED_MESSAGE: &str = "This assistant is invitation-only.";
 const INVALID_INVITE_MESSAGE: &str = "That invitation is invalid or expired.";
 
@@ -57,28 +52,54 @@ impl TelegramBot {
         self.bot.clone()
     }
 
-    pub(crate) async fn run(&self) -> Result<(), TelegramError> {
-        let bot = self.bot.clone();
-        let bot_info = bot.get_me().await?;
+    pub(crate) async fn run(
+        self,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> Result<(), TelegramError> {
+        let bot = self.bot;
+        let bot_info = tokio::select! {
+            result = bot.get_me() => result?,
+            () = shutdown_requested(&mut shutdown) => return Ok(()),
+        };
         let bot_username = bot_info.username().to_owned();
-
         info!(bot_username, "connected to Telegram");
 
-        Dispatcher::builder(bot, message_handler())
+        let mut dispatcher = Dispatcher::builder(bot.clone(), message_handler())
             .dependencies(dptree::deps![
-                self.services.clone(),
+                self.services,
                 self.default_timezone,
                 bot_username
             ])
             .error_handler(LoggingErrorHandler::with_custom_text(
                 "Telegram update handler failed",
             ))
-            .enable_ctrlc_handler()
-            .build()
-            .dispatch()
-            .await;
+            .build();
+        let shutdown_token = dispatcher.shutdown_token();
+        let listener = tokio::select! {
+            listener = update_listeners::polling_default(bot) => listener,
+            () = shutdown_requested(&mut shutdown) => return Ok(()),
+        };
+        let dispatch = dispatcher.try_dispatch_with_listener(
+            listener,
+            LoggingErrorHandler::with_custom_text("Telegram update listener failed"),
+        );
+        tokio::pin!(dispatch);
 
+        tokio::select! {
+            result = &mut dispatch => result?,
+            () = shutdown_requested(&mut shutdown) => {
+                if shutdown_token.shutdown().is_ok() {
+                    dispatch.await?;
+                }
+            }
+        }
         Ok(())
+    }
+}
+
+async fn shutdown_requested(shutdown: &mut watch::Receiver<bool>) {
+    if !*shutdown.borrow() {
+        let _ = shutdown.changed().await;
     }
 }
 
@@ -98,7 +119,6 @@ fn reject_non_private_message(message: &Message) -> bool {
         );
         return true;
     }
-
     false
 }
 
@@ -112,7 +132,6 @@ async fn receive_message(
     if reject_non_private_message(&message) {
         return Ok(());
     }
-
     let Some(sender) = message.from.as_ref() else {
         warn!(
             chat_id = message.chat.id.0,
@@ -136,9 +155,10 @@ async fn receive_message(
     if command_targets_other_bot(text, &bot_username) {
         return Ok(());
     }
-    let command = parse_command(text);
 
-    if let Some(Command::Start(Some(token))) = command.as_ref() {
+    if let Some(token) = parse_start_token(text)
+        && !token.is_empty()
+    {
         return redeem_invite(
             &bot,
             &message,
@@ -162,7 +182,6 @@ async fn receive_message(
             .await?;
         return Ok(());
     };
-
     if !user.is_active() {
         warn!(
             user_id = user.id.as_i64(),
@@ -174,200 +193,58 @@ async fn receive_message(
             .await?;
         return Ok(());
     }
-
-    match command {
-        Some(Command::Start(_)) => {
-            bot.send_message(message.chat.id, "Your account is already active.")
-                .await?;
-            return Ok(());
-        }
-        Some(Command::Invite) => {
-            return create_invite(&bot, &message, &services, &user, &bot_username).await;
-        }
-        Some(Command::Disable(target)) => {
-            return disable_user(&bot, &message, &services, &user, target).await;
-        }
-        Some(Command::New) => {
-            return conversation_commands::new_conversation(&bot, &message, &services, &user).await;
-        }
-        Some(Command::History) => {
-            return conversation_commands::history(&bot, &message, &services, &user).await;
-        }
-        Some(Command::HistoryOpen(id)) => {
-            return conversation_commands::open(&bot, &message, &services, &user, id).await;
-        }
-        Some(Command::HistoryDelete(arguments)) => {
-            return conversation_commands::delete(&bot, &message, &services, &user, arguments)
-                .await;
-        }
-        Some(Command::HistoryExport(target)) => {
-            return conversation_commands::export(&bot, &message, &services, &user, target).await;
-        }
-        Some(Command::Providers) => {
-            return model_commands::list_providers(&bot, &message, &services, &user).await;
-        }
-        Some(Command::Models) => {
-            return model_commands::list_models(&bot, &message, &services, &user).await;
-        }
-        Some(Command::Model(alias)) => {
-            return model_commands::select_model(&bot, &message, &services, &user, alias).await;
-        }
-        Some(Command::ModelReset) => {
-            return model_commands::reset_model_selection(&bot, &message, &services, &user).await;
-        }
-        Some(Command::ModelCatalog) => {
-            return model_commands::list_model_catalog(&bot, &message, &services, &user).await;
-        }
-        Some(Command::ProviderAdd(arguments)) => {
-            return model_commands::add_provider(&bot, &message, &services, &user, arguments).await;
-        }
-        Some(Command::ProviderDisable(name)) => {
-            return model_commands::disable_provider(&bot, &message, &services, &user, name).await;
-        }
-        Some(Command::ModelAdd(arguments)) => {
-            return model_commands::add_model(&bot, &message, &services, &user, arguments).await;
-        }
-        Some(Command::ModelDefault(alias)) => {
-            return model_commands::set_default_model(&bot, &message, &services, &user, alias)
-                .await;
-        }
-        Some(Command::ModelDisable(alias)) => {
-            return model_commands::disable_model(&bot, &message, &services, &user, alias).await;
-        }
-        Some(Command::Approvals) => {
-            return send_pending_approvals(&bot, message.chat.id, &services, &user).await;
-        }
-        Some(Command::Approve(id)) => {
-            return handle_approval_decision(
-                &bot,
-                message.chat.id,
-                &services,
-                &user,
-                id,
-                ApprovalDecision::Approve,
-                "command",
-            )
-            .await;
-        }
-        Some(Command::Reject(id)) => {
-            return handle_approval_decision(
-                &bot,
-                message.chat.id,
-                &services,
-                &user,
-                id,
-                ApprovalDecision::Reject,
-                "command",
-            )
-            .await;
-        }
-        Some(Command::Reminders(filter)) => {
-            return reminder_commands::list(&bot, &message, &services, &user, filter).await;
-        }
-        Some(Command::ReminderCancel(arguments)) => {
-            return reminder_commands::cancel(&bot, &message, &services, &user, arguments).await;
-        }
-        Some(Command::Timezone(value)) => {
-            return reminder_commands::timezone(&bot, &message, &services, &user, value).await;
-        }
-        None => {}
-    }
-
-    if text.trim_start().starts_with('/') {
-        bot.send_message(message.chat.id, "Unknown command.")
+    if parse_start_token(text).is_some() {
+        bot.send_message(message.chat.id, "Your account is already active.")
             .await?;
         return Ok(());
     }
 
-    info!(
-        user_id = user.id.as_i64(),
-        chat_id = message.chat.id.0,
-        telegram_user_id = sender.id.0,
-        message_id = message.id.0,
-        text_length = text.chars().count(),
-        "received Telegram text message"
-    );
-
-    let transport = Transport::telegram();
-    let origin = InvocationOrigin {
-        source: SourceEvent::new(
-            transport.clone(),
-            ExternalId::new(message.chat.id.0.to_string()).expect("Telegram chat ID is valid"),
-            OperationId::new(message.id.0.to_string()).expect("Telegram message ID is valid"),
-            text.as_bytes(),
-        ),
-        delivery_target: DeliveryTarget::new(
-            transport,
-            ExternalId::new(message.chat.id.0.to_string()).expect("Telegram chat ID is valid"),
-        ),
-        timezone: user.timezone,
-    };
-    let response = match services
-        .submit_turn(&user, origin, text, chrono::Utc::now())
-        .await
-    {
-        Ok(TurnOutcome::Completed(response)) => {
+    let adapter_text = strip_matching_command_target(text, &bot_username);
+    let command = match parse(adapter_text.as_deref().unwrap_or(text)) {
+        ParsedInput::Command(command) => command,
+        ParsedInput::Text(command) => {
             info!(
                 user_id = user.id.as_i64(),
-                reused_response = response.reused,
-                "completed conversation turn"
-            );
-            response.text
-        }
-        Ok(TurnOutcome::AwaitingApproval(approvals)) => {
-            return send_approvals(&bot, message.chat.id, approvals, user.timezone).await;
-        }
-        Err(failure) => {
-            let failure_kind = failure.model_failure_kind();
-            error!(
                 chat_id = message.chat.id.0,
+                telegram_user_id = sender.id.0,
                 message_id = message.id.0,
-                failure_kind = ?failure_kind,
-                http_status = ?failure.http_status().map(|status| status.as_u16()),
-                "assistant response failed"
+                text_length = text.chars().count(),
+                "received Telegram text message"
             );
-            let response = match &failure {
-                ConversationError::InputTooLarge => {
-                    "That message is too large for the selected model's context window."
-                }
-                ConversationError::TurnInProgress => "That message is already being processed.",
-                ConversationError::PreviousTurnFailed => {
-                    "That message already failed. Send it again as a new message to retry."
-                }
-                ConversationError::ToolLimitExceeded => {
-                    "The model requested too many tool calls. Please try again."
-                }
-                ConversationError::IdempotencyConflict => {
-                    "That message identifier conflicts with an earlier request."
-                }
-                _ => match failure.model_failure_kind() {
-                    Some(ModelFailureKind::ModelUnavailable) => {
-                        "Your selected model is unavailable. Use /models to choose another, or /model_reset."
-                    }
-                    Some(_) => ASSISTANT_FAILURE_MESSAGE,
-                    None => ASSISTANT_FAILURE_MESSAGE,
-                },
-            };
-            bot.send_message(message.chat.id, response).await?;
+            command
+        }
+        ParsedInput::UnknownCommand => {
+            bot.send_message(message.chat.id, "Unknown command.")
+                .await?;
             return Ok(());
         }
     };
-
-    for chunk in split_message(&response, TELEGRAM_MESSAGE_LIMIT) {
-        bot.send_message(message.chat.id, chunk).await?;
-    }
-
-    Ok(())
+    let context = telegram_context(
+        &user,
+        message.chat.id,
+        message.id.0.to_string(),
+        text.as_bytes(),
+        "command",
+    );
+    execute_and_send(
+        &bot,
+        message.chat.id,
+        &services,
+        command,
+        context,
+        &bot_username,
+    )
+    .await
 }
 
 async fn receive_callback(
     bot: Bot,
     query: CallbackQuery,
     services: ApplicationServices,
+    bot_username: String,
 ) -> Result<(), TelegramError> {
     bot.answer_callback_query(query.id.clone()).await?;
-    let Some((decision, approval_id)) = query.data.as_deref().and_then(parse_approval_callback)
-    else {
+    let Some(command) = query.data.as_deref().and_then(parse_approval_callback) else {
         return Ok(());
     };
     let Some(message) = query.message.as_ref() else {
@@ -384,144 +261,172 @@ async fn receive_callback(
     if !user.is_active() {
         return Ok(());
     }
-
-    handle_approval_decision(
-        &bot,
-        chat.id,
-        &services,
+    let payload = query.data.as_deref().unwrap_or_default();
+    let context = telegram_context(
         &user,
-        Some(approval_id),
-        decision,
+        chat.id,
+        query.id.to_string(),
+        payload.as_bytes(),
         "callback",
-    )
-    .await
+    );
+    execute_and_send(&bot, chat.id, &services, command, context, &bot_username).await
 }
 
-fn parse_approval_callback(value: &str) -> Option<(ApprovalDecision, &str)> {
-    let (action, approval_id) = value.split_once(':')?;
-    if uuid::Uuid::parse_str(approval_id).is_err() {
-        return None;
-    }
-    match action {
-        "approve" => Some((ApprovalDecision::Approve, approval_id)),
-        "reject" => Some((ApprovalDecision::Reject, approval_id)),
-        _ => None,
+fn telegram_context<'a>(
+    user: &'a User,
+    chat_id: ChatId,
+    operation_id: String,
+    payload: &[u8],
+    approval_method: &str,
+) -> CommandContext<'a> {
+    let transport = Transport::telegram();
+    CommandContext {
+        user,
+        origin: InvocationOrigin {
+            source: SourceEvent::new(
+                transport.clone(),
+                ExternalId::new(chat_id.0.to_string()).expect("Telegram chat ID is valid"),
+                OperationId::new(operation_id).expect("Telegram operation ID is valid"),
+                payload,
+            ),
+            delivery_target: DeliveryTarget::new(
+                transport,
+                ExternalId::new(chat_id.0.to_string()).expect("Telegram chat ID is valid"),
+            ),
+            timezone: user.timezone,
+        },
+        approval_method: ExternalId::new(approval_method)
+            .expect("Telegram approval method is valid"),
+        now: chrono::Utc::now(),
     }
 }
 
-async fn send_pending_approvals(
+async fn execute_and_send(
     bot: &Bot,
-    chat_id: teloxide::types::ChatId,
+    chat_id: ChatId,
     services: &ApplicationServices,
-    user: &User,
+    command: Command,
+    context: CommandContext<'_>,
+    bot_username: &str,
 ) -> Result<(), TelegramError> {
-    let approvals = services.pending_approvals(user, chrono::Utc::now()).await?;
-    if approvals.is_empty() {
-        bot.send_message(chat_id, "No actions are waiting for approval.")
-            .await?;
-        return Ok(());
-    }
-    send_approvals(bot, chat_id, approvals, user.timezone).await
+    let outcome = match execute(services, command, context).await {
+        Ok(outcome) => outcome,
+        Err(failure) => {
+            error!(
+                error_code = failure.code().as_str(),
+                error_class = ?failure.class(),
+                error = ?failure,
+                "command execution failed"
+            );
+            bot.send_message(chat_id, failure.safe_message()).await?;
+            return Ok(());
+        }
+    };
+    send_outcome(bot, chat_id, outcome, bot_username).await
 }
 
-async fn send_approvals(
+async fn send_outcome(
     bot: &Bot,
-    chat_id: teloxide::types::ChatId,
-    approvals: Vec<ApprovalSummary>,
-    timezone: chrono_tz::Tz,
+    chat_id: ChatId,
+    outcome: CommandOutcome,
+    bot_username: &str,
 ) -> Result<(), TelegramError> {
-    for approval in approvals {
-        send_approval(bot, chat_id, approval, timezone).await?;
+    send_display(bot, chat_id, outcome.display, bot_username).await?;
+    for approval in outcome.approvals {
+        send_approval(bot, chat_id, approval).await?;
+    }
+    if let Some(artifact) = outcome.artifact {
+        bot.send_document(
+            chat_id,
+            InputFile::memory(artifact.bytes).file_name(artifact.file_name),
+        )
+        .await?;
     }
     Ok(())
 }
 
+async fn send_display(
+    bot: &Bot,
+    chat_id: ChatId,
+    display: PlainDisplay,
+    bot_username: &str,
+) -> Result<(), TelegramError> {
+    for message in render_telegram_display(display, bot_username) {
+        for chunk in split_message(&message, TELEGRAM_MESSAGE_LIMIT) {
+            bot.send_message(chat_id, chunk).await?;
+        }
+    }
+    Ok(())
+}
+
+fn render_telegram_display(display: PlainDisplay, bot_username: &str) -> Vec<String> {
+    let mut messages = display.messages;
+    let mut append = |value: String| {
+        if let Some(message) = messages.last_mut() {
+            message.push('\n');
+            message.push_str(&value);
+        } else {
+            messages.push(value);
+        }
+    };
+    if let Some(link) = display.onboarding_link {
+        append(format!("https://t.me/{bot_username}?start={}", link.token));
+    }
+    if let Some(api_token) = display.api_token {
+        append(format!("API token: {}", api_token.token.expose()));
+    }
+    messages
+}
+
 async fn send_approval(
     bot: &Bot,
-    chat_id: teloxide::types::ChatId,
-    approval: ApprovalSummary,
-    timezone: chrono_tz::Tz,
+    chat_id: ChatId,
+    approval: PresentedApproval,
 ) -> Result<(), TelegramError> {
     let keyboard = InlineKeyboardMarkup::new([[
         InlineKeyboardButton::callback("Approve", format!("approve:{}", approval.id)),
         InlineKeyboardButton::callback("Reject", format!("reject:{}", approval.id)),
     ]]);
-    let text = format!(
-        "Approval {}\n{}\nExpires: {}",
-        approval.id,
-        approval.summary,
-        chrono::DateTime::from_timestamp(approval.expires_at_unix, 0).map_or_else(
-            || "unknown".to_owned(),
-            |value| value.with_timezone(&timezone).to_rfc3339(),
-        )
-    );
-    bot.send_message(chat_id, text)
-        .reply_markup(keyboard)
-        .await?;
-    Ok(())
-}
-
-async fn handle_approval_decision(
-    bot: &Bot,
-    chat_id: teloxide::types::ChatId,
-    services: &ApplicationServices,
-    user: &User,
-    approval_id: Option<&str>,
-    decision: ApprovalDecision,
-    method: &str,
-) -> Result<(), TelegramError> {
-    let Some(approval_id) = approval_id.filter(|id| uuid::Uuid::parse_str(id).is_ok()) else {
-        bot.send_message(
-            chat_id,
-            "Usage: /approve <approval-id> or /reject <approval-id>",
-        )
-        .await?;
-        return Ok(());
-    };
-    let result = match services
-        .decide_approval(
-            user,
-            approval_id,
-            decision,
-            ApprovalProvenance {
-                identity_id: user.identity_id.clone(),
-                transport: Transport::telegram(),
-                method: ExternalId::new(method).expect("Telegram approval method is valid"),
-            },
-            chrono::Utc::now(),
-        )
-        .await
-    {
-        Ok(result) => result,
-        Err(ConversationError::ApprovalUnavailable) => {
-            bot.send_message(
-                chat_id,
-                "That approval is unavailable or was already decided.",
-            )
-            .await?;
-            return Ok(());
-        }
-        Err(error) => return Err(error.into()),
-    };
-    let status = if result.approved {
-        "Action approved."
-    } else {
-        "Action rejected or expired."
-    };
-    bot.send_message(chat_id, status).await?;
-    if let Some(outcome) = result.outcome {
-        match outcome {
-            TurnOutcome::Completed(response) => {
-                for chunk in split_message(&response.text, TELEGRAM_MESSAGE_LIMIT) {
-                    bot.send_message(chat_id, chunk).await?;
-                }
-            }
-            TurnOutcome::AwaitingApproval(approvals) => {
-                send_approvals(bot, chat_id, approvals, user.timezone).await?;
-            }
+    let text = approval.display.render();
+    let chunks = split_message(&text, TELEGRAM_MESSAGE_LIMIT);
+    let chunk_count = chunks.len();
+    for (index, chunk) in chunks.into_iter().enumerate() {
+        let request = bot.send_message(chat_id, chunk);
+        if index + 1 == chunk_count {
+            request.reply_markup(keyboard.clone()).await?;
+        } else {
+            request.await?;
         }
     }
     Ok(())
+}
+
+fn parse_approval_callback(value: &str) -> Option<Command> {
+    let (action, approval_id) = value.split_once(':')?;
+    if uuid::Uuid::parse_str(approval_id).is_err() {
+        return None;
+    }
+    let decision = match action {
+        "approve" => ApprovalDecision::Approve,
+        "reject" => ApprovalDecision::Reject,
+        _ => return None,
+    };
+    Some(Command::DecideApproval {
+        approval_id: Some(approval_id.to_owned()),
+        decision,
+    })
+}
+
+fn parse_start_token(text: &str) -> Option<&str> {
+    let text = text.trim();
+    let split_at = text.find(char::is_whitespace).unwrap_or(text.len());
+    let command = text[..split_at].split('@').next()?;
+    (command == "/start").then(|| {
+        text[split_at..]
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+    })
 }
 
 async fn redeem_invite(
@@ -560,153 +465,7 @@ async fn redeem_invite(
         }
         Err(error) => return Err(error.into()),
     }
-
     Ok(())
-}
-
-async fn create_invite(
-    bot: &Bot,
-    message: &Message,
-    services: &ApplicationServices,
-    user: &User,
-    bot_username: &str,
-) -> Result<(), TelegramError> {
-    if !user.is_admin() {
-        bot.send_message(
-            message.chat.id,
-            "Only administrators can create invitations.",
-        )
-        .await?;
-        return Ok(());
-    }
-
-    let invite = services.create_invite(user, chrono::Utc::now()).await?;
-    let link = format!("https://t.me/{bot_username}?start={}", invite.token);
-    let response = format!(
-        "One-time invitation (expires {}):\n{link}",
-        invite.expires_at.to_rfc3339()
-    );
-    bot.send_message(message.chat.id, response).await?;
-
-    Ok(())
-}
-
-async fn disable_user(
-    bot: &Bot,
-    message: &Message,
-    services: &ApplicationServices,
-    user: &User,
-    target: Option<&str>,
-) -> Result<(), TelegramError> {
-    if !user.is_admin() {
-        bot.send_message(message.chat.id, "Only administrators can disable users.")
-            .await?;
-        return Ok(());
-    }
-
-    let Some(target) = target
-        .and_then(|value| value.parse::<u64>().ok())
-        .map(UserId)
-    else {
-        bot.send_message(message.chat.id, "Usage: /disable <telegram-user-id>")
-            .await?;
-        return Ok(());
-    };
-    let Some(target_user) = services
-        .resolve_principal(&telegram_principal(target))
-        .await?
-    else {
-        bot.send_message(message.chat.id, "No registered user has that Telegram ID.")
-            .await?;
-        return Ok(());
-    };
-    match services
-        .disable_user(user, &target_user, chrono::Utc::now())
-        .await
-    {
-        Ok(()) => {
-            info!(
-                actor_user_id = user.id.as_i64(),
-                disabled_user_id = target_user.id.as_i64(),
-                "disabled assistant user"
-            );
-            bot.send_message(message.chat.id, "User disabled.").await?;
-        }
-        Err(IdentityError::Forbidden) => {
-            bot.send_message(message.chat.id, "That user cannot be disabled.")
-                .await?;
-        }
-        Err(error) => return Err(error.into()),
-    }
-
-    Ok(())
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Command<'a> {
-    Start(Option<&'a str>),
-    Invite,
-    Disable(Option<&'a str>),
-    New,
-    History,
-    HistoryOpen(Option<&'a str>),
-    HistoryDelete(&'a str),
-    HistoryExport(Option<&'a str>),
-    Providers,
-    Models,
-    Model(Option<&'a str>),
-    ModelReset,
-    ModelCatalog,
-    ProviderAdd(&'a str),
-    ProviderDisable(Option<&'a str>),
-    ModelAdd(&'a str),
-    ModelDefault(Option<&'a str>),
-    ModelDisable(Option<&'a str>),
-    Approvals,
-    Approve(Option<&'a str>),
-    Reject(Option<&'a str>),
-    Reminders(Option<&'a str>),
-    ReminderCancel(&'a str),
-    Timezone(Option<&'a str>),
-}
-
-fn parse_command(text: &str) -> Option<Command<'_>> {
-    let text = text.trim();
-    let split_at = text.find(char::is_whitespace).unwrap_or(text.len());
-    let command = text[..split_at].split('@').next()?;
-    let arguments = text[split_at..].trim();
-    let first_argument = (!arguments.is_empty())
-        .then(|| arguments.split_whitespace().next())
-        .flatten();
-    let argument_count = arguments.split_whitespace().count();
-
-    match command {
-        "/start" => Some(Command::Start(first_argument)),
-        "/invite" if arguments.is_empty() => Some(Command::Invite),
-        "/disable" => Some(Command::Disable(first_argument)),
-        "/new" if arguments.is_empty() => Some(Command::New),
-        "/history" if arguments.is_empty() => Some(Command::History),
-        "/history_open" if argument_count <= 1 => Some(Command::HistoryOpen(first_argument)),
-        "/history_delete" => Some(Command::HistoryDelete(arguments)),
-        "/history_export" if argument_count <= 1 => Some(Command::HistoryExport(first_argument)),
-        "/providers" if arguments.is_empty() => Some(Command::Providers),
-        "/models" if arguments.is_empty() => Some(Command::Models),
-        "/model" => Some(Command::Model(first_argument)),
-        "/model_reset" if arguments.is_empty() => Some(Command::ModelReset),
-        "/model_catalog" if arguments.is_empty() => Some(Command::ModelCatalog),
-        "/provider_add" => Some(Command::ProviderAdd(arguments)),
-        "/provider_disable" => Some(Command::ProviderDisable(first_argument)),
-        "/model_add" => Some(Command::ModelAdd(arguments)),
-        "/model_default" => Some(Command::ModelDefault(first_argument)),
-        "/model_disable" => Some(Command::ModelDisable(first_argument)),
-        "/approvals" if arguments.is_empty() => Some(Command::Approvals),
-        "/approve" if argument_count <= 1 => Some(Command::Approve(first_argument)),
-        "/reject" if argument_count <= 1 => Some(Command::Reject(first_argument)),
-        "/reminders" if argument_count <= 1 => Some(Command::Reminders(first_argument)),
-        "/reminder_cancel" => Some(Command::ReminderCancel(arguments)),
-        "/timezone" if argument_count <= 1 => Some(Command::Timezone(first_argument)),
-        _ => None,
-    }
 }
 
 fn command_targets_other_bot(text: &str, bot_username: &str) -> bool {
@@ -717,37 +476,41 @@ fn command_targets_other_bot(text: &str, bot_username: &str) -> bool {
         .is_some_and(|(_, target)| !target.eq_ignore_ascii_case(bot_username))
 }
 
+fn strip_matching_command_target(text: &str, bot_username: &str) -> Option<String> {
+    let trimmed = text.trim_start();
+    let split_at = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+    let command = &trimmed[..split_at];
+    let (name, target) = command.split_once('@')?;
+    if !name.starts_with('/') || !target.eq_ignore_ascii_case(bot_username) {
+        return None;
+    }
+    Some(format!("{name}{}", &trimmed[split_at..]))
+}
+
 fn split_message(message: &str, max_chars: usize) -> Vec<&str> {
     assert!(max_chars > 0, "message chunk size must be positive");
-
     let mut chunks = Vec::new();
     let mut remaining = message;
-
     while !remaining.is_empty() {
         let mut hard_split = None;
         let mut preferred_split = None;
-
         for (char_index, (byte_index, character)) in remaining.char_indices().enumerate() {
             if char_index == max_chars {
                 hard_split = Some(byte_index);
                 break;
             }
-
             if character.is_whitespace() && char_index + 1 >= max_chars / 2 {
                 preferred_split = Some(byte_index + character.len_utf8());
             }
         }
-
         let Some(hard_split) = hard_split else {
             chunks.push(remaining);
             break;
         };
         let split_at = preferred_split.unwrap_or(hard_split);
-
         chunks.push(&remaining[..split_at]);
         remaining = &remaining[split_at..];
     }
-
     chunks
 }
 
@@ -802,168 +565,100 @@ pub(crate) enum TelegramError {
 
     #[error(transparent)]
     Identity(#[from] IdentityError),
-
-    #[error(transparent)]
-    Catalog(#[from] CatalogError),
-
-    #[error(transparent)]
-    Reminder(#[from] ReminderStoreError),
-
-    #[error(transparent)]
-    Conversation(#[from] ConversationError),
-
-    #[error("conversation export serialization failed")]
-    Serialization(#[from] serde_json::Error),
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::{
+        api_token::ApiTokenSecret,
+        command::{
+            Command, ParsedInput,
+            outcome::{OnboardingLink, PlainDisplay, PresentedApiToken},
+            parse,
+        },
+        conversation::ApprovalDecision,
+    };
+
     use super::{
-        ApprovalDecision, Command, command_targets_other_bot, parse_approval_callback,
-        parse_command, split_message,
+        command_targets_other_bot, parse_approval_callback, parse_start_token,
+        render_telegram_display, split_message, strip_matching_command_target,
     };
 
     #[test]
-    fn parses_identity_commands() {
-        assert_eq!(
-            parse_command("/start abc123"),
-            Some(Command::Start(Some("abc123")))
-        );
-        assert_eq!(
-            parse_command("/invite@assistant_bot"),
-            Some(Command::Invite)
-        );
-        assert_eq!(
-            parse_command("/disable 123456789"),
-            Some(Command::Disable(Some("123456789")))
-        );
-        assert_eq!(parse_command("hello"), None);
+    fn keeps_start_onboarding_in_the_telegram_adapter() {
+        assert_eq!(parse_start_token("/start abc123"), Some("abc123"));
+        assert_eq!(parse_start_token("/start@assistant_bot"), Some(""));
+        assert_eq!(parse_start_token("/new"), None);
     }
 
     #[test]
-    fn parses_model_catalog_commands() {
-        assert_eq!(parse_command("/providers"), Some(Command::Providers));
-        assert_eq!(parse_command("/models"), Some(Command::Models));
+    fn callback_builds_the_neutral_approval_command() {
+        let id = "550e8400-e29b-41d4-a716-446655440000";
         assert_eq!(
-            parse_command("/model@assistant_bot companion"),
-            Some(Command::Model(Some("companion")))
+            parse_approval_callback(&format!("approve:{id}")),
+            Some(Command::DecideApproval {
+                approval_id: Some(id.into()),
+                decision: ApprovalDecision::Approve,
+            })
         );
-        assert_eq!(parse_command("/model"), Some(Command::Model(None)));
-        assert_eq!(parse_command("/model_reset"), Some(Command::ModelReset));
-        assert_eq!(parse_command("/model_catalog"), Some(Command::ModelCatalog));
-        assert_eq!(
-            parse_command(
-                "/provider_add router openrouter https://openrouter.ai/api/v1 OPENROUTER_API_KEY"
-            ),
-            Some(Command::ProviderAdd(
-                "router openrouter https://openrouter.ai/api/v1 OPENROUTER_API_KEY"
-            ))
-        );
-        assert_eq!(
-            parse_command("/model_default companion"),
-            Some(Command::ModelDefault(Some("companion")))
-        );
+        assert_eq!(parse_approval_callback("approve:not-a-uuid"), None);
     }
 
     #[test]
-    fn parses_conversation_commands() {
-        assert_eq!(parse_command("/new"), Some(Command::New));
-        assert_eq!(parse_command("/history"), Some(Command::History));
-        assert_eq!(
-            parse_command("/history_open 550e8400-e29b-41d4-a716-446655440000"),
-            Some(Command::HistoryOpen(Some(
-                "550e8400-e29b-41d4-a716-446655440000"
-            )))
-        );
-        assert_eq!(
-            parse_command("/history_delete current confirm"),
-            Some(Command::HistoryDelete("current confirm"))
-        );
-        assert_eq!(
-            parse_command("/history_export all"),
-            Some(Command::HistoryExport(Some("all")))
-        );
-        assert_eq!(parse_command("/new accidental"), None);
-        assert_eq!(parse_command("/history_export all extra"), None);
+    fn filters_only_commands_targeting_another_bot() {
         assert!(command_targets_other_bot("/new@other_bot", "assistant_bot"));
         assert!(!command_targets_other_bot(
             "/new@assistant_bot",
             "assistant_bot"
         ));
         assert!(!command_targets_other_bot(
-            "alice@example.com is my email",
-            "assistant_bot"
-        ));
-        assert!(!command_targets_other_bot(
-            "@alice please summarize this",
+            "alice@example.com",
             "assistant_bot"
         ));
     }
 
     #[test]
-    fn parses_approval_commands_and_callbacks() {
-        let id = "550e8400-e29b-41d4-a716-446655440000";
-        assert_eq!(parse_command("/approvals"), Some(Command::Approvals));
+    fn strips_only_the_matching_target_before_shared_parsing() {
+        let stripped =
+            strip_matching_command_target(" /model@Assistant_Bot companion", "assistant_bot")
+                .unwrap();
+        assert!(matches!(
+            parse(&stripped),
+            ParsedInput::Command(Command::SelectModel { .. })
+        ));
+        assert!(strip_matching_command_target("/model@other companion", "assistant_bot").is_none());
         assert_eq!(
-            parse_command(&format!("/approve {id}")),
-            Some(Command::Approve(Some(id)))
-        );
-        assert_eq!(
-            parse_command(&format!("/reject {id}")),
-            Some(Command::Reject(Some(id)))
-        );
-        assert_eq!(
-            parse_approval_callback(&format!("approve:{id}")),
-            Some((ApprovalDecision::Approve, id))
-        );
-        assert_eq!(parse_approval_callback("approve:not-a-uuid"), None);
-    }
-
-    #[test]
-    fn parses_reminder_and_timezone_commands() {
-        assert_eq!(parse_command("/reminders"), Some(Command::Reminders(None)));
-        assert_eq!(
-            parse_command("/reminders all"),
-            Some(Command::Reminders(Some("all")))
-        );
-        assert_eq!(
-            parse_command("/reminder_cancel 550e8400-e29b-41d4-a716-446655440000 confirm"),
-            Some(Command::ReminderCancel(
-                "550e8400-e29b-41d4-a716-446655440000 confirm"
-            ))
-        );
-        assert_eq!(parse_command("/timezone"), Some(Command::Timezone(None)));
-        assert_eq!(
-            parse_command("/timezone America/New_York"),
-            Some(Command::Timezone(Some("America/New_York")))
+            parse("/model@assistant_bot companion"),
+            ParsedInput::UnknownCommand
         );
     }
 
     #[test]
-    fn keeps_short_message_in_one_chunk() {
+    fn renders_invites_and_api_tokens_once_without_network() {
+        let token = ApiTokenSecret::from_test_value("secret-api-token");
+        let messages = render_telegram_display(
+            PlainDisplay {
+                messages: vec!["API token created. This secret is shown only once.".into()],
+                onboarding_link: Some(OnboardingLink {
+                    token: "invite-token".into(),
+                }),
+                api_token: Some(PresentedApiToken { token }),
+            },
+            "assistant_bot",
+        );
+        let rendered = messages.join("\n");
+        assert_eq!(rendered.matches("secret-api-token").count(), 1);
+        assert!(rendered.contains("API token created."));
+        assert!(rendered.contains("https://t.me/assistant_bot?start=invite-token"));
+    }
+
+    #[test]
+    fn chunks_at_natural_and_unicode_safe_boundaries() {
         assert_eq!(split_message("hello", 10), vec!["hello"]);
-    }
-
-    #[test]
-    fn keeps_message_at_exact_limit_in_one_chunk() {
-        assert_eq!(split_message("12345", 5), vec!["12345"]);
-    }
-
-    #[test]
-    fn splits_at_natural_boundary() {
         assert_eq!(split_message("abcd efgh", 6), vec!["abcd ", "efgh"]);
-    }
-
-    #[test]
-    fn splits_long_word_at_hard_limit() {
         assert_eq!(split_message("abcdefgh", 3), vec!["abc", "def", "gh"]);
-    }
-
-    #[test]
-    fn preserves_unicode_and_complete_response() {
         let message = "🙂🙂🙂 hello 世界世界";
         let chunks = split_message(message, 4);
-
         assert_eq!(chunks.concat(), message);
         assert!(chunks.iter().all(|chunk| chunk.chars().count() <= 4));
     }

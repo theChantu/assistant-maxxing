@@ -1,0 +1,280 @@
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CommandKind {
+    Invite,
+    ApiTokenCreate,
+    ApiTokens,
+    ApiTokenRevoke,
+    DisableUser,
+    NewConversation,
+    History,
+    HistoryOpen,
+    HistoryDelete,
+    HistoryExport,
+    Providers,
+    Models,
+    Model,
+    ModelReset,
+    ModelCatalog,
+    ProviderAdd,
+    ProviderDisable,
+    ModelAdd,
+    ModelDefault,
+    ModelDisable,
+    Approvals,
+    Approve,
+    Reject,
+    Reminders,
+    ReminderCancel,
+    Timezone,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ArgumentCount {
+    Exactly(usize),
+    AtMost(usize),
+    Any,
+}
+
+impl ArgumentCount {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Exactly(0) => "exactly_0",
+            Self::Exactly(_) => "exactly_n",
+            Self::AtMost(1) => "at_most_1",
+            Self::AtMost(_) => "at_most_n",
+            Self::Any => "any",
+        }
+    }
+}
+
+impl ArgumentCount {
+    pub(crate) const fn accepts(self, count: usize) -> bool {
+        match self {
+            Self::Exactly(expected) => count == expected,
+            Self::AtMost(maximum) => count <= maximum,
+            Self::Any => true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CommandSpec {
+    pub(crate) name: &'static str,
+    pub(crate) usage: &'static str,
+    pub(crate) kind: CommandKind,
+    pub(crate) arguments: ArgumentCount,
+}
+
+pub(crate) const COMMANDS: &[CommandSpec] = &[
+    spec(
+        "invite",
+        "/invite",
+        CommandKind::Invite,
+        ArgumentCount::Exactly(0),
+    ),
+    spec(
+        "api_token_create",
+        "/api_token_create <label>",
+        CommandKind::ApiTokenCreate,
+        ArgumentCount::Any,
+    ),
+    spec(
+        "api_tokens",
+        "/api_tokens",
+        CommandKind::ApiTokens,
+        ArgumentCount::Exactly(0),
+    ),
+    spec(
+        "api_token_revoke",
+        "/api_token_revoke <id> confirm",
+        CommandKind::ApiTokenRevoke,
+        ArgumentCount::AtMost(2),
+    ),
+    spec(
+        "disable",
+        "/disable <telegram-user-id>",
+        CommandKind::DisableUser,
+        ArgumentCount::AtMost(1),
+    ),
+    spec(
+        "new",
+        "/new",
+        CommandKind::NewConversation,
+        ArgumentCount::Exactly(0),
+    ),
+    spec(
+        "history",
+        "/history",
+        CommandKind::History,
+        ArgumentCount::Exactly(0),
+    ),
+    spec(
+        "history_open",
+        "/history_open [conversation-id]",
+        CommandKind::HistoryOpen,
+        ArgumentCount::AtMost(1),
+    ),
+    spec(
+        "history_delete",
+        "/history_delete <conversation-id|current> confirm",
+        CommandKind::HistoryDelete,
+        ArgumentCount::AtMost(2),
+    ),
+    spec(
+        "history_export",
+        "/history_export [conversation-id|all]",
+        CommandKind::HistoryExport,
+        ArgumentCount::AtMost(1),
+    ),
+    spec(
+        "providers",
+        "/providers",
+        CommandKind::Providers,
+        ArgumentCount::Exactly(0),
+    ),
+    spec(
+        "models",
+        "/models",
+        CommandKind::Models,
+        ArgumentCount::Exactly(0),
+    ),
+    spec(
+        "model",
+        "/model <alias>",
+        CommandKind::Model,
+        ArgumentCount::AtMost(1),
+    ),
+    spec(
+        "model_reset",
+        "/model_reset",
+        CommandKind::ModelReset,
+        ArgumentCount::Exactly(0),
+    ),
+    spec(
+        "model_catalog",
+        "/model_catalog",
+        CommandKind::ModelCatalog,
+        ArgumentCount::Exactly(0),
+    ),
+    spec(
+        "provider_add",
+        "/provider_add <name> <kind> <base-url> <api-key-env|none>",
+        CommandKind::ProviderAdd,
+        ArgumentCount::AtMost(4),
+    ),
+    spec(
+        "provider_disable",
+        "/provider_disable <name>",
+        CommandKind::ProviderDisable,
+        ArgumentCount::AtMost(1),
+    ),
+    spec(
+        "model_add",
+        "/model_add <alias> <provider> <model-id> <capabilities> <context> <max-output>",
+        CommandKind::ModelAdd,
+        ArgumentCount::AtMost(6),
+    ),
+    spec(
+        "model_default",
+        "/model_default <alias>",
+        CommandKind::ModelDefault,
+        ArgumentCount::AtMost(1),
+    ),
+    spec(
+        "model_disable",
+        "/model_disable <alias>",
+        CommandKind::ModelDisable,
+        ArgumentCount::AtMost(1),
+    ),
+    spec(
+        "approvals",
+        "/approvals",
+        CommandKind::Approvals,
+        ArgumentCount::Exactly(0),
+    ),
+    spec(
+        "approve",
+        "/approve [approval-id]",
+        CommandKind::Approve,
+        ArgumentCount::AtMost(1),
+    ),
+    spec(
+        "reject",
+        "/reject [approval-id]",
+        CommandKind::Reject,
+        ArgumentCount::AtMost(1),
+    ),
+    spec(
+        "reminders",
+        "/reminders [active|all]",
+        CommandKind::Reminders,
+        ArgumentCount::AtMost(1),
+    ),
+    spec(
+        "reminder_cancel",
+        "/reminder_cancel <reminder-id> confirm",
+        CommandKind::ReminderCancel,
+        ArgumentCount::AtMost(2),
+    ),
+    spec(
+        "timezone",
+        "/timezone [iana-timezone]",
+        CommandKind::Timezone,
+        ArgumentCount::AtMost(1),
+    ),
+];
+
+const fn spec(
+    name: &'static str,
+    usage: &'static str,
+    kind: CommandKind,
+    arguments: ArgumentCount,
+) -> CommandSpec {
+    CommandSpec {
+        name,
+        usage,
+        kind,
+        arguments,
+    }
+}
+
+pub(crate) fn find(name: &str) -> Option<&'static CommandSpec> {
+    COMMANDS.iter().find(|spec| spec.name == name)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::{ArgumentCount, COMMANDS, CommandKind, find};
+
+    #[test]
+    fn catalog_names_are_unique_and_transport_neutral() {
+        let mut names = HashSet::new();
+
+        for command in COMMANDS {
+            assert!(names.insert(command.name), "duplicate command name");
+            assert!(!command.name.starts_with('/'));
+            assert!(!command.name.contains('@'));
+        }
+    }
+
+    #[test]
+    fn finds_command_metadata() {
+        let command = find("history_export").expect("command should be cataloged");
+
+        assert_eq!(command.kind, CommandKind::HistoryExport);
+        assert_eq!(command.arguments, ArgumentCount::AtMost(1));
+        assert!(command.arguments.accepts(0));
+        assert!(command.arguments.accepts(1));
+        assert!(!command.arguments.accepts(2));
+        assert!(find("start").is_none());
+    }
+
+    #[test]
+    fn argument_policies_cover_exact_and_unbounded_commands() {
+        assert!(ArgumentCount::Exactly(0).accepts(0));
+        assert!(!ArgumentCount::Exactly(0).accepts(1));
+        assert!(ArgumentCount::Any.accepts(usize::MAX));
+    }
+}

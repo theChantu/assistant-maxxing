@@ -2,7 +2,7 @@
 
 ## Product Direction
 
-Build an invitation-only, multi-user Telegram companion with:
+Build an invitation-only, multi-user companion with Telegram, HTTP, and CLI access, plus:
 
 - Strict isolation between users
 - Administrator-approved OpenRouter and local model choices
@@ -58,6 +58,8 @@ Recommended module boundaries:
 | Module | Responsibility |
 | --- | --- |
 | `identity` | Users, external transport identities, invitations, roles, and account status |
+| `application` | Authorized transport-neutral operations over domain services |
+| `command` | Shared command catalog, parsing, execution outcomes, and presentation data |
 | `conversation` | Threads, messages, summaries, and context selection |
 | `assistant` | Bounded model and tool orchestration |
 | `model` | Provider-neutral gateway, model catalog, capabilities, and adapters |
@@ -71,6 +73,8 @@ Recommended module boundaries:
 | `delivery` | Transport-neutral outbox and retryable outbound messages |
 | `integrations` | Web, Markdown vault, and calendar adapters |
 | `telegram` | Transport-specific updates and callbacks |
+| `http` | Versioned bearer-authenticated JSON API and health endpoints |
+| `cli` | Standalone HTTP client, terminal presentation, and local artifact writes |
 | `storage` | Database setup and migrations |
 | `app` | Worker supervision and coordinated shutdown |
 
@@ -225,14 +229,14 @@ Integration tables:
 - `documents`
 
 `TELEGRAM_OWNER_ID` becomes the initial administrator identity. The administrator creates
-hashed, expiring, one-time invitation codes for additional users. Private Telegram chats remain
-the only supported ingress initially.
+hashed, expiring, one-time invitation codes for additional users. Private Telegram chats provide
+onboarding and token bootstrap; linked users may then use personal expiring HTTP bearer tokens.
 
 ## Assistant Turn
 
-Each inbound message follows this flow:
+Each inbound assistant turn follows this flow:
 
-1. Resolve the Telegram identity to an active user.
+1. Authenticate the transport identity and resolve it to an active user.
 2. Reject unknown, disabled, group, or mismatched users.
 3. Persist the inbound message before invoking the model.
 4. Load recent messages, a conversation summary, relevant memories, and available tool schemas.
@@ -323,9 +327,11 @@ reason. The model cannot create unrestricted high-frequency schedules.
 
 ## Runtime
 
-As workers are added, `App` should become a central supervisor for:
+`App` is the central supervisor for Telegram, HTTP, reminders, and coordinated shutdown. As workers
+are added, it should also supervise:
 
 - Telegram dispatch
+- HTTP ingress
 - Scheduled jobs
 - Outbox delivery
 - Memory summarization and extraction
@@ -390,6 +396,15 @@ remain part of the later outbox phase.
 - Make natural-language reminder scheduling the first approval-gated write tool.
 - Add list and cancel commands and tools.
 - Preserve per-user ownership and DST clarification.
+
+### Phase 5.5: Shared Commands And Operational API
+
+- Extract one command catalog, parser, executor, typed outcomes, and neutral presentation data.
+- Keep Telegram as a thin adapter over the shared application services.
+- Add personal expiring bearer tokens and a versioned authenticated HTTP API.
+- Add an HTTP-only standalone CLI with safe artifact handling and stable exit classes.
+- Enforce identity-scoped request idempotency and preserve originating reminder destinations across
+  transport-independent approval decisions.
 
 ### Phase 6: Companion Memory
 
