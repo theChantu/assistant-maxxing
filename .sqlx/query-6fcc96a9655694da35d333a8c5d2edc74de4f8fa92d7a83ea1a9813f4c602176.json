@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            INSERT INTO user_identities (id, user_id, transport, external_id, created_at_unix)\n            VALUES (?, ?, ?, ?, ?)\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 5
+    },
+    "nullable": []
+  },
+  "hash": "6fcc96a9655694da35d333a8c5d2edc74de4f8fa92d7a83ea1a9813f4c602176"
+}

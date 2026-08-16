@@ -10,6 +10,7 @@ use crate::{
     identity::UserId,
     model::types::{ToolCall, ToolDefinition},
     reminder::store::ReminderStore,
+    transport::DeliveryTarget,
 };
 
 mod reminders;
@@ -57,7 +58,7 @@ impl ToolRisk {
 pub(crate) struct ToolContext {
     #[allow(dead_code, reason = "user-scoped tools use this ownership boundary")]
     pub(crate) user_id: UserId,
-    pub(crate) chat_id: i64,
+    pub(crate) delivery_target: DeliveryTarget,
     pub(crate) timezone: Tz,
     pub(crate) now: DateTime<Utc>,
     #[allow(
@@ -369,7 +370,7 @@ mod tests {
     use serde_json::json;
 
     use super::{ToolContext, ToolError, ToolRegistry, ToolRequestContext};
-    use crate::{identity::UserId, model::types::ToolCall};
+    use crate::{identity::UserId, model::types::ToolCall, transport::test_delivery_target};
 
     #[tokio::test]
     async fn validates_and_executes_current_time_without_exposing_arguments() {
@@ -390,7 +391,7 @@ mod tests {
                 &prepared,
                 ToolContext {
                     user_id: UserId::from_i64(1),
-                    chat_id: 1,
+                    delivery_target: test_delivery_target("1"),
                     timezone: chrono_tz::America::New_York,
                     now: Utc.with_ymd_and_hms(2026, 8, 5, 16, 0, 0).single().unwrap(),
                     idempotency_key: "test-call".to_owned(),

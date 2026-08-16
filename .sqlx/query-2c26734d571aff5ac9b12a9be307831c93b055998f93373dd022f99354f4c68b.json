@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            INSERT INTO user_identities (id, user_id, transport, external_id, created_at_unix)\n            SELECT ?, id, ?, ?, ?\n            FROM users\n            WHERE id = ? AND status = 'active'\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 5
+    },
+    "nullable": []
+  },
+  "hash": "2c26734d571aff5ac9b12a9be307831c93b055998f93373dd022f99354f4c68b"
+}

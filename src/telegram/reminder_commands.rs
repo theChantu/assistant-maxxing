@@ -3,10 +3,9 @@ use teloxide::prelude::{Bot, Message, Requester};
 use uuid::Uuid;
 
 use crate::{
-    identity::{IdentityStore, User},
-    reminder::{
-        CancelReminderOutcome, Reminder, ReminderListFilter, ReminderStatus, store::ReminderStore,
-    },
+    application::ApplicationServices,
+    identity::User,
+    reminder::{CancelReminderOutcome, Reminder, ReminderListFilter, ReminderStatus},
 };
 
 use super::TelegramError;
@@ -17,7 +16,7 @@ const PREVIEW_CHARS: usize = 80;
 pub(super) async fn list(
     bot: &Bot,
     message: &Message,
-    reminders: &ReminderStore,
+    services: &ApplicationServices,
     user: &User,
     filter: Option<&str>,
 ) -> Result<(), TelegramError> {
@@ -26,7 +25,7 @@ pub(super) async fn list(
         Some("all") => ReminderListFilter::All,
         Some(_) => return send_usage(bot, message, "/reminders [active|all]").await,
     };
-    let reminders = reminders.list(user.id, filter, LIST_LIMIT).await?;
+    let reminders = services.list_reminders(user, filter, LIST_LIMIT).await?;
     bot.send_message(message.chat.id, format_reminders(&reminders, user.timezone))
         .await?;
     Ok(())
@@ -35,7 +34,7 @@ pub(super) async fn list(
 pub(super) async fn cancel(
     bot: &Bot,
     message: &Message,
-    reminders: &ReminderStore,
+    services: &ApplicationServices,
     user: &User,
     arguments: &str,
 ) -> Result<(), TelegramError> {
@@ -50,8 +49,8 @@ pub(super) async fn cancel(
         "telegram:{}:{}:cancel:{id}",
         message.chat.id.0, message.id.0
     );
-    let response = match reminders
-        .cancel(user.id, id, &idempotency_key, chrono::Utc::now())
+    let response = match services
+        .cancel_reminder(user, id, &idempotency_key, chrono::Utc::now())
         .await?
     {
         CancelReminderOutcome::Cancelled => "Reminder cancelled.",
@@ -71,7 +70,7 @@ pub(super) async fn cancel(
 pub(super) async fn timezone(
     bot: &Bot,
     message: &Message,
-    identities: &IdentityStore,
+    services: &ApplicationServices,
     user: &User,
     value: Option<&str>,
 ) -> Result<(), TelegramError> {
@@ -91,8 +90,8 @@ pub(super) async fn timezone(
         .await?;
         return Ok(());
     };
-    identities
-        .update_timezone(user.id, timezone, chrono::Utc::now())
+    services
+        .update_timezone(user, timezone, chrono::Utc::now())
         .await?;
     bot.send_message(
         message.chat.id,
@@ -151,6 +150,7 @@ mod tests {
     use crate::{
         identity::UserId,
         reminder::{Reminder, ReminderStatus},
+        transport::test_delivery_target,
     };
 
     #[test]
@@ -159,7 +159,7 @@ mod tests {
         let reminder = Reminder {
             id: uuid::Uuid::nil(),
             user_id: UserId::from_i64(1),
-            chat_id: 1,
+            delivery_target: test_delivery_target("1"),
             content: "Call Mom".to_owned(),
             creation_idempotency_key: "create".to_owned(),
             cancellation_idempotency_key: None,

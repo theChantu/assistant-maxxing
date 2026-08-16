@@ -2,7 +2,10 @@ pub(crate) mod context;
 pub(crate) mod service;
 pub(crate) mod store;
 
-use crate::model::types::ToolCall;
+use crate::{
+    model::types::ToolCall,
+    transport::{DeliveryTarget, ExternalId, SourceEvent, Transport},
+};
 use serde::Serialize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -46,6 +49,19 @@ pub(crate) struct StoredInbound {
 pub(crate) struct TurnResult {
     pub(crate) text: String,
     pub(crate) reused: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TurnOutcome {
+    Completed(TurnResult),
+    AwaitingApproval(Vec<ApprovalSummary>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct InvocationOrigin {
+    pub(crate) source: SourceEvent,
+    pub(crate) delivery_target: DeliveryTarget,
+    pub(crate) timezone: chrono_tz::Tz,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -134,19 +150,11 @@ pub(crate) enum ApprovalDecision {
     Reject,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ApprovalChannel {
-    TelegramCallback,
-    TelegramCommand,
-}
-
-impl ApprovalChannel {
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::TelegramCallback => "telegram_callback",
-            Self::TelegramCommand => "telegram_command",
-        }
-    }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ApprovalProvenance {
+    pub(crate) identity_id: String,
+    pub(crate) transport: Transport,
+    pub(crate) method: ExternalId,
 }
 
 #[derive(Clone, Debug)]
@@ -160,6 +168,7 @@ pub(crate) struct ClaimedApproval {
     pub(crate) arguments: serde_json::Value,
     pub(crate) arguments_sha256: String,
     pub(crate) idempotency_key: String,
+    pub(crate) origin: InvocationOrigin,
     pub(crate) approved: bool,
 }
 
@@ -174,7 +183,7 @@ pub(crate) struct InvocationResume {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ApprovalResult {
     pub(crate) approved: bool,
-    pub(crate) response: Option<TurnResult>,
+    pub(crate) outcome: Option<TurnOutcome>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -222,6 +231,9 @@ pub(crate) enum ConversationError {
     #[error("stored conversation field is invalid: {0}")]
     InvalidStoredValue(&'static str),
 
+    #[error(transparent)]
+    InvalidTransport(#[from] crate::transport::TransportValueError),
+
     #[error("the current message is too large for the selected model")]
     InputTooLarge,
 
@@ -237,14 +249,20 @@ pub(crate) enum ConversationError {
     #[error("this message was already processed unsuccessfully")]
     PreviousTurnFailed,
 
+    #[error("the operation identifier was reused with a different payload")]
+    IdempotencyConflict,
+
+    #[error("a pending approval blocks this conversation operation")]
+    PendingApproval,
+
+    #[error("the invocation origin does not belong to the authenticated principal")]
+    InvalidOrigin,
+
     #[error("the model exceeded the tool execution limits")]
     ToolLimitExceeded,
 
     #[error("the model returned an invalid tool call sequence")]
     InvalidToolCall,
-
-    #[error("one or more tool calls require approval")]
-    ApprovalRequired,
 
     #[error("the approval is unavailable or was already decided")]
     ApprovalUnavailable,

@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            SELECT COUNT(model_invocations.id) AS \"count!: i64\"\n            FROM conversations\n            LEFT JOIN model_invocations\n                ON model_invocations.conversation_id = conversations.id\n                AND model_invocations.user_id = conversations.user_id\n            WHERE conversations.user_id = ?\n                AND (? IS NULL OR conversations.id = ?)\n            ",
+  "describe": {
+    "columns": [
+      {
+        "name": "count!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "3c3360463bf62d725ec8970f564fa06ab55e6d213ef1a13716a94d65ea9dbee7"
+}

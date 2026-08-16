@@ -568,7 +568,6 @@ mod tests {
     use reqwest::Url;
     use serde_json::json;
     use sqlx::sqlite::SqliteConnectOptions;
-    use teloxide::types::UserId as TelegramUserId;
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
         matchers::{body_json, header, method, path},
@@ -579,6 +578,7 @@ mod tests {
         identity::IdentityStore,
         model::{ModelCapabilities, NewModelProfile, NewProvider, ProviderKind},
         storage::connect_with_options,
+        transport::test_principal,
     };
 
     use super::{ContentPart, MessageRole, ModelError, ModelGateway, ModelMessage, ModelRequest};
@@ -697,7 +697,7 @@ mod tests {
             .unwrap();
         let member = identities
             .redeem_invite(
-                TelegramUserId(2),
+                &test_principal("2"),
                 &invite.token,
                 chrono_tz::UTC,
                 timestamp(),
@@ -908,7 +908,7 @@ mod tests {
             .foreign_keys(true);
         let pool = connect_with_options(options).await.unwrap();
         let user = IdentityStore::new(pool.clone())
-            .bootstrap_admin(TelegramUserId(1), chrono_tz::UTC, timestamp())
+            .bootstrap_admin(&test_principal("1"), chrono_tz::UTC, timestamp())
             .await
             .unwrap();
         let settings = InitialModelSettings {

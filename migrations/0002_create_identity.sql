@@ -7,12 +7,14 @@ CREATE TABLE users (
 ) STRICT;
 
 CREATE TABLE user_identities (
+    id TEXT PRIMARY KEY NOT NULL CHECK (length(id) = 36),
     user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
-    provider TEXT NOT NULL CHECK (provider IN ('telegram')),
-    external_id TEXT NOT NULL,
+    transport TEXT NOT NULL CHECK (length(trim(transport)) > 0),
+    external_id TEXT NOT NULL CHECK (length(trim(external_id)) > 0),
     created_at_unix INTEGER NOT NULL,
-    PRIMARY KEY (provider, external_id),
-    UNIQUE (user_id, provider)
+    UNIQUE (transport, external_id),
+    UNIQUE (user_id, transport),
+    UNIQUE (id, user_id, transport)
 ) STRICT;
 
 CREATE TABLE user_settings (

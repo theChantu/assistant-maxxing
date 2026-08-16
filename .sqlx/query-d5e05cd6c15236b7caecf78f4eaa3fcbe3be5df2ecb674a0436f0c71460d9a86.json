@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            SELECT COUNT(id) AS \"count!: i64\"\n            FROM conversations\n            WHERE user_id = ?\n                AND (? IS NULL OR id = ?)\n            ",
+  "describe": {
+    "columns": [
+      {
+        "name": "count!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "d5e05cd6c15236b7caecf78f4eaa3fcbe3be5df2ecb674a0436f0c71460d9a86"
+}

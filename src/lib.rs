@@ -1,4 +1,5 @@
 mod app;
+mod application;
 mod assistant;
 mod config;
 mod conversation;
@@ -12,6 +13,7 @@ mod reminder;
 mod storage;
 mod telegram;
 mod tools;
+mod transport;
 
 pub use app::{App, AppError};
 pub use config::{Config, ConfigError, ConfigKey};

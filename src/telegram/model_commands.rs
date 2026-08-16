@@ -1,10 +1,11 @@
 use teloxide::prelude::{Bot, Message, Requester};
 
 use crate::{
+    application::ApplicationServices,
     identity::User,
     model::{
         ModelCapabilities, NewModelProfile, NewProvider, ProviderKind,
-        catalog::{CatalogError, ModelCatalogStore, SelectableModels},
+        catalog::{CatalogError, SelectableModels},
     },
 };
 
@@ -13,14 +14,14 @@ use super::TelegramError;
 pub(super) async fn list_providers(
     bot: &Bot,
     message: &Message,
-    catalog: &ModelCatalogStore,
+    services: &ApplicationServices,
     user: &User,
 ) -> Result<(), TelegramError> {
     if !require_admin(bot, message, user).await? {
         return Ok(());
     }
 
-    let providers = catalog.list_providers(user.id).await?;
+    let providers = services.list_providers(user).await?;
     let response = providers
         .into_iter()
         .map(|provider| {
@@ -54,10 +55,10 @@ pub(super) async fn list_providers(
 pub(super) async fn list_models(
     bot: &Bot,
     message: &Message,
-    catalog: &ModelCatalogStore,
+    services: &ApplicationServices,
     user: &User,
 ) -> Result<(), TelegramError> {
-    let models = catalog.selectable_models(user.id).await?;
+    let models = services.selectable_models(user).await?;
     bot.send_message(message.chat.id, format_selectable_models(&models))
         .await?;
 
@@ -67,7 +68,7 @@ pub(super) async fn list_models(
 pub(super) async fn select_model(
     bot: &Bot,
     message: &Message,
-    catalog: &ModelCatalogStore,
+    services: &ApplicationServices,
     user: &User,
     alias: Option<&str>,
 ) -> Result<(), TelegramError> {
@@ -75,10 +76,7 @@ pub(super) async fn select_model(
         return send_usage(bot, message, "/model <alias>").await;
     };
 
-    match catalog
-        .select_model(user.id, alias, chrono::Utc::now())
-        .await
-    {
+    match services.select_model(user, alias, chrono::Utc::now()).await {
         Ok(()) => {
             bot.send_message(message.chat.id, format!("Model selected: {alias}"))
                 .await?;
@@ -99,11 +97,11 @@ pub(super) async fn select_model(
 pub(super) async fn reset_model_selection(
     bot: &Bot,
     message: &Message,
-    catalog: &ModelCatalogStore,
+    services: &ApplicationServices,
     user: &User,
 ) -> Result<(), TelegramError> {
-    catalog
-        .reset_model_selection(user.id, chrono::Utc::now())
+    services
+        .reset_model_selection(user, chrono::Utc::now())
         .await?;
     bot.send_message(
         message.chat.id,
@@ -117,15 +115,14 @@ pub(super) async fn reset_model_selection(
 pub(super) async fn list_model_catalog(
     bot: &Bot,
     message: &Message,
-    catalog: &ModelCatalogStore,
+    services: &ApplicationServices,
     user: &User,
 ) -> Result<(), TelegramError> {
     if !require_admin(bot, message, user).await? {
         return Ok(());
     }
 
-    let default = catalog.default_model().await?;
-    let models = catalog.list_models(user.id).await?;
+    let (default, models) = services.model_catalog(user).await?;
     let response = models
         .into_iter()
         .map(|model| {
@@ -190,7 +187,7 @@ fn format_selectable_models(models: &SelectableModels) -> String {
 pub(super) async fn add_provider(
     bot: &Bot,
     message: &Message,
-    catalog: &ModelCatalogStore,
+    services: &ApplicationServices,
     user: &User,
     arguments: &str,
 ) -> Result<(), TelegramError> {
@@ -231,8 +228,8 @@ pub(super) async fn add_provider(
         None => return send_usage(bot, message, "Provider configuration is invalid.").await,
     };
 
-    match catalog
-        .add_provider(user.id, &provider, chrono::Utc::now())
+    match services
+        .add_provider(user, &provider, chrono::Utc::now())
         .await
     {
         Ok(()) => bot.send_message(message.chat.id, "Provider added.").await?,
@@ -244,7 +241,7 @@ pub(super) async fn add_provider(
 pub(super) async fn disable_provider(
     bot: &Bot,
     message: &Message,
-    catalog: &ModelCatalogStore,
+    services: &ApplicationServices,
     user: &User,
     name: Option<&str>,
 ) -> Result<(), TelegramError> {
@@ -255,8 +252,8 @@ pub(super) async fn disable_provider(
         return send_usage(bot, message, "/provider_disable <name>").await;
     };
 
-    match catalog
-        .disable_provider(user.id, name, chrono::Utc::now())
+    match services
+        .disable_provider(user, name, chrono::Utc::now())
         .await
     {
         Ok(()) => {
@@ -271,7 +268,7 @@ pub(super) async fn disable_provider(
 pub(super) async fn add_model(
     bot: &Bot,
     message: &Message,
-    catalog: &ModelCatalogStore,
+    services: &ApplicationServices,
     user: &User,
     arguments: &str,
 ) -> Result<(), TelegramError> {
@@ -315,7 +312,7 @@ pub(super) async fn add_model(
         return send_usage(bot, message, "Model configuration is invalid.").await;
     };
 
-    match catalog.add_model(user.id, &model, chrono::Utc::now()).await {
+    match services.add_model(user, &model, chrono::Utc::now()).await {
         Ok(()) => {
             bot.send_message(message.chat.id, "Model alias added.")
                 .await?
@@ -328,7 +325,7 @@ pub(super) async fn add_model(
 pub(super) async fn set_default_model(
     bot: &Bot,
     message: &Message,
-    catalog: &ModelCatalogStore,
+    services: &ApplicationServices,
     user: &User,
     alias: Option<&str>,
 ) -> Result<(), TelegramError> {
@@ -339,8 +336,8 @@ pub(super) async fn set_default_model(
         return send_usage(bot, message, "/model_default <alias>").await;
     };
 
-    match catalog
-        .set_default_model(user.id, alias, chrono::Utc::now())
+    match services
+        .set_default_model(user, alias, chrono::Utc::now())
         .await
     {
         Ok(()) => {
@@ -355,7 +352,7 @@ pub(super) async fn set_default_model(
 pub(super) async fn disable_model(
     bot: &Bot,
     message: &Message,
-    catalog: &ModelCatalogStore,
+    services: &ApplicationServices,
     user: &User,
     alias: Option<&str>,
 ) -> Result<(), TelegramError> {
@@ -366,8 +363,8 @@ pub(super) async fn disable_model(
         return send_usage(bot, message, "/model_disable <alias>").await;
     };
 
-    match catalog
-        .disable_model(user.id, alias, chrono::Utc::now())
+    match services
+        .disable_model(user, alias, chrono::Utc::now())
         .await
     {
         Ok(()) => {

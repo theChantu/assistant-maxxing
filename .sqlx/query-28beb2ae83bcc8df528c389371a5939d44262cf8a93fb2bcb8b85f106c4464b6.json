@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "\n        INSERT OR IGNORE INTO approval_decisions (\n            approval_id, user_id, decision, decided_by_identity_id,\n            decision_transport, decision_method, decided_at_unix\n        )\n        SELECT approvals.id, approvals.user_id, 'expired', NULL, 'system', 'expiration', ?\n        FROM approvals\n        WHERE approvals.user_id = ?\n            AND approvals.model_invocation_id IN (\n                SELECT invocations.id\n                FROM model_invocations AS invocations\n                WHERE invocations.user_id = ? AND invocations.status = 'awaiting_approval'\n                    AND EXISTS (\n                        SELECT 1\n                        FROM approvals AS expired\n                        LEFT JOIN approval_decisions AS decisions\n                            ON decisions.approval_id = expired.id\n                        WHERE expired.model_invocation_id = invocations.id\n                            AND expired.expires_at_unix <= ?\n                            AND decisions.approval_id IS NULL\n                    )\n            )\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "28beb2ae83bcc8df528c389371a5939d44262cf8a93fb2bcb8b85f106c4464b6"
+}

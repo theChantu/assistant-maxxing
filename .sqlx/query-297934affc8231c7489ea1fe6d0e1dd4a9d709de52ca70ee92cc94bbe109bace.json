@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "\n            SELECT conversations.id, conversations.status,\n                conversations.created_at_unix, conversations.updated_at_unix\n            FROM conversations\n            JOIN users ON users.id = conversations.user_id AND users.status = 'active'\n            WHERE conversations.user_id = ?\n                AND conversations.channel = 'telegram'\n                AND conversations.external_thread_id = ?\n                AND (? IS NULL OR conversations.id = ?)\n            ORDER BY conversations.created_at_unix, conversations.id\n            ",
+  "query": "\n            SELECT conversations.id, conversations.status,\n                conversations.created_at_unix, conversations.updated_at_unix\n            FROM conversations\n            JOIN users ON users.id = conversations.user_id AND users.status = 'active'\n            WHERE conversations.user_id = ?\n                AND (? IS NULL OR conversations.id = ?)\n            ORDER BY conversations.created_at_unix, conversations.id\n            ",
   "describe": {
     "columns": [
       {
@@ -49,7 +49,7 @@
       }
     ],
     "parameters": {
-      "Right": 4
+      "Right": 3
     },
     "nullable": [
       false,
@@ -58,5 +58,5 @@
       false
     ]
   },
-  "hash": "a2a43955d2a1c3e4040d67a4d3d2decc98bf12fd0c4e18d02032f5a8fa459ee9"
+  "hash": "297934affc8231c7489ea1fe6d0e1dd4a9d709de52ca70ee92cc94bbe109bace"
 }

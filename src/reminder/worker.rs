@@ -1,7 +1,6 @@
 use std::{cmp, sync::Arc, time::Duration};
 
 use chrono::{DateTime, TimeDelta, Utc};
-use teloxide::{Bot, RequestError, prelude::Requester, types::ChatId};
 use thiserror::Error;
 use tokio::{sync::watch, time::sleep};
 use tracing::{error, info, warn};
@@ -10,6 +9,7 @@ use super::{
     ReminderOperationLocks,
     store::{ReminderStore, StoreError},
 };
+use crate::transport::DeliveryTarget;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const CLAIM_LEASE: TimeDelta = TimeDelta::minutes(5);
@@ -102,17 +102,21 @@ where
 
         info!(
             reminder_id = %reminder.id,
-            chat_id = reminder.chat_id,
+            delivery_transport = %reminder.delivery_target.transport,
             attempt = reminder.attempt_count,
             "sending due reminder"
         );
 
-        match self.sender.send(reminder.chat_id, &reminder.content).await {
+        match self
+            .sender
+            .send(&reminder.delivery_target, &reminder.content)
+            .await
+        {
             Ok(()) => {
                 self.store.mark_delivered(&reminder, (self.clock)()).await?;
                 info!(
                     reminder_id = %reminder.id,
-                    chat_id = reminder.chat_id,
+                    delivery_transport = %reminder.delivery_target.transport,
                     attempt = reminder.attempt_count,
                     "reminder delivered"
                 );
@@ -128,7 +132,7 @@ where
                     .await?;
                 warn!(
                     reminder_id = %reminder.id,
-                    chat_id = reminder.chat_id,
+                    delivery_transport = %reminder.delivery_target.transport,
                     attempt = reminder.attempt_count,
                     failure_kind = failure.kind.as_str(),
                     retry_delay_seconds = delay.as_secs(),
@@ -142,16 +146,7 @@ where
 }
 
 pub(crate) trait ReminderSender: Clone + Send + Sync + 'static {
-    async fn send(&self, chat_id: i64, content: &str) -> Result<(), DeliveryFailure>;
-}
-
-impl ReminderSender for Bot {
-    async fn send(&self, chat_id: i64, content: &str) -> Result<(), DeliveryFailure> {
-        self.send_message(ChatId(chat_id), content)
-            .await
-            .map(|_| ())
-            .map_err(DeliveryFailure::from)
-    }
+    async fn send(&self, target: &DeliveryTarget, content: &str) -> Result<(), DeliveryFailure>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,41 +155,29 @@ pub(crate) struct DeliveryFailure {
     retry_after: Option<Duration>,
 }
 
-impl From<RequestError> for DeliveryFailure {
-    fn from(error: RequestError) -> Self {
-        match error {
-            RequestError::RetryAfter(seconds) => Self {
-                kind: DeliveryFailureKind::RateLimited,
-                retry_after: Some(seconds.duration()),
-            },
-            RequestError::Network(error) if error.is_timeout() => {
-                Self::new(DeliveryFailureKind::Timeout)
-            }
-            RequestError::Network(_) => Self::new(DeliveryFailureKind::Network),
-            RequestError::Api(_) => Self::new(DeliveryFailureKind::Api),
-            RequestError::MigrateToChatId(_) => Self::new(DeliveryFailureKind::ChatMigrated),
-            RequestError::InvalidJson { .. } => Self::new(DeliveryFailureKind::InvalidResponse),
-            RequestError::Io(_) => Self::new(DeliveryFailureKind::Io),
-        }
-    }
-}
-
 impl DeliveryFailure {
-    const fn new(kind: DeliveryFailureKind) -> Self {
+    pub(crate) const fn new(kind: DeliveryFailureKind) -> Self {
         Self {
             kind,
             retry_after: None,
         }
     }
+
+    pub(crate) const fn retry_after(kind: DeliveryFailureKind, retry_after: Duration) -> Self {
+        Self {
+            kind,
+            retry_after: Some(retry_after),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DeliveryFailureKind {
+pub(crate) enum DeliveryFailureKind {
     Network,
     Timeout,
     RateLimited,
-    Api,
-    ChatMigrated,
+    Provider,
+    AddressChanged,
     InvalidResponse,
     Io,
 }
@@ -205,8 +188,8 @@ impl DeliveryFailureKind {
             Self::Network => "network",
             Self::Timeout => "timeout",
             Self::RateLimited => "rate_limited",
-            Self::Api => "telegram_api",
-            Self::ChatMigrated => "chat_migrated",
+            Self::Provider => "provider",
+            Self::AddressChanged => "address_changed",
             Self::InvalidResponse => "invalid_response",
             Self::Io => "io",
         }
@@ -238,7 +221,6 @@ mod tests {
 
     use chrono::{TimeDelta, TimeZone, Utc};
     use sqlx::sqlite::SqliteConnectOptions;
-    use teloxide::types::UserId as TelegramUserId;
     use tempfile::TempDir;
     use tokio::sync::watch;
 
@@ -246,6 +228,7 @@ mod tests {
         identity::{IdentityStore, UserId},
         reminder::{NewReminder, ReminderStatus, store::ReminderStore},
         storage::connect_with_options,
+        transport::{DeliveryTarget, test_delivery_target, test_principal},
     };
 
     use super::{
@@ -259,7 +242,7 @@ mod tests {
         let now = timestamp();
         let reminder = NewReminder::new(
             user_id,
-            123456789,
+            test_delivery_target("123456789"),
             "Call Mom",
             now - TimeDelta::minutes(1),
             now - TimeDelta::hours(1),
@@ -287,7 +270,10 @@ mod tests {
             .expect("reminder should exist");
         assert_eq!(stored.status, ReminderStatus::Delivered);
         assert_eq!(stored.delivered_at, Some(now));
-        assert_eq!(sender.sent(), vec![(123456789, "Call Mom".to_owned())]);
+        assert_eq!(
+            sender.sent(),
+            vec![(test_delivery_target("123456789"), "Call Mom".to_owned())]
+        );
     }
 
     #[tokio::test]
@@ -296,7 +282,7 @@ mod tests {
         let now = timestamp();
         let reminder = NewReminder::new(
             user_id,
-            123456789,
+            test_delivery_target("123456789"),
             "Call Mom",
             now - TimeDelta::minutes(1),
             now - TimeDelta::hours(1),
@@ -361,7 +347,7 @@ mod tests {
     #[derive(Clone, Default)]
     struct FakeSender {
         outcomes: Arc<Mutex<VecDeque<Result<(), DeliveryFailure>>>>,
-        sent: Arc<Mutex<Vec<(i64, String)>>>,
+        sent: Arc<Mutex<Vec<(DeliveryTarget, String)>>>,
     }
 
     impl FakeSender {
@@ -372,17 +358,21 @@ mod tests {
             }
         }
 
-        fn sent(&self) -> Vec<(i64, String)> {
+        fn sent(&self) -> Vec<(DeliveryTarget, String)> {
             self.sent.lock().expect("sent lock should not fail").clone()
         }
     }
 
     impl ReminderSender for FakeSender {
-        async fn send(&self, chat_id: i64, content: &str) -> Result<(), DeliveryFailure> {
+        async fn send(
+            &self,
+            target: &DeliveryTarget,
+            content: &str,
+        ) -> Result<(), DeliveryFailure> {
             self.sent
                 .lock()
                 .expect("sent lock should not fail")
-                .push((chat_id, content.to_owned()));
+                .push((target.clone(), content.to_owned()));
             self.outcomes
                 .lock()
                 .expect("outcomes lock should not fail")
@@ -401,7 +391,7 @@ mod tests {
             .await
             .expect("database should connect");
         let user = IdentityStore::new(pool.clone())
-            .bootstrap_admin(TelegramUserId(123456789), chrono_tz::UTC, timestamp())
+            .bootstrap_admin(&test_principal("123456789"), chrono_tz::UTC, timestamp())
             .await
             .expect("admin should bootstrap");
 

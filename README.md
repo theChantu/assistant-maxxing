@@ -13,7 +13,9 @@ supports multiple calls in one assistant response.
 ## Conversations
 
 Text messages are persisted and recent complete turns are included within the selected model's
-context window. Conversation commands are:
+context window. A user has one active conversation shared across every linked transport. Telegram
+is currently the only production adapter; HTTP and CLI adapters remain follow-up work.
+Conversation commands are:
 
 - `/new` archives the current conversation and starts a new one.
 - `/history` lists the ten most recent conversations.
@@ -37,6 +39,10 @@ model rounds, eight calls per turn, and four calls per parallel batch.
 
 Approval prompts also include inline Approve and Reject buttons. Approvals expire after 30 minutes;
 pending approvals block new messages and conversation lifecycle changes until decided or expired.
+An approval may be decided through any linked identity. Tool execution always uses the originating
+turn's persisted timezone and delivery target; the deciding transport cannot redirect reminders.
+Until a durable response outbox exists, continuation replies are returned synchronously to the
+adapter that decided the approval.
 
 ## Reminders
 
@@ -55,6 +61,15 @@ Reminders for disabled users remain stored but are paused until the account beco
 Delivery is at least once: a process failure after Telegram accepts a reminder but before the local
 delivery record is committed can cause a duplicate notification. An interrupted approved write is
 not retried automatically; use `/reminders` to verify whether the reminder was created.
+Reminder destinations are stored as neutral transport/address pairs and remain bound to the
+transport where the creating turn originated.
+
+## Architecture
+
+Transport adapters authenticate principals and map requests into `ApplicationServices`. The core
+owns authorization, shared conversation locking, approvals, models, and reminders; Telegram-only
+parsing, formatting, keyboards, and delivery errors remain in the Telegram adapter. Inbound event
+IDs are namespaced by transport and scope, and replaying an ID with a different payload is rejected.
 
 ## Model Selection
 

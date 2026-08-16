@@ -2,6 +2,7 @@ use thiserror::Error;
 use tokio::{sync::watch, task::JoinError};
 
 use crate::{
+    application::ApplicationServices,
     assistant::Assistant,
     config::Config,
     conversation::{ConversationError, service::ConversationService, store::ConversationStore},
@@ -14,6 +15,7 @@ use crate::{
     storage::{self, StorageError},
     telegram::{TelegramBot, TelegramError},
     tools::{ToolError, ToolRegistry},
+    transport::{ExternalId, Principal, Transport},
 };
 
 pub struct App {
@@ -25,12 +27,13 @@ impl App {
     pub async fn new(config: Config) -> Result<Self, AppError> {
         let pool = storage::connect(&config.storage).await?;
         let identities = IdentityStore::new(pool.clone());
+        let owner = Principal::new(
+            Transport::telegram(),
+            ExternalId::new(config.telegram.owner_id.to_string())
+                .expect("configured Telegram owner ID is valid"),
+        );
         identities
-            .bootstrap_admin(
-                config.telegram.owner_id,
-                config.user_defaults.timezone,
-                chrono::Utc::now(),
-            )
+            .bootstrap_admin(&owner, config.user_defaults.timezone, chrono::Utc::now())
             .await?;
         let model_catalog = ModelCatalogStore::new(pool.clone());
         model_catalog
@@ -48,13 +51,16 @@ impl App {
             assistant,
             ToolRegistry::with_reminders(reminder_store.clone())?,
         );
-        let telegram_bot = TelegramBot::new(
-            config.telegram.bot_token,
+        let services = ApplicationServices::new(
             conversations,
             identities,
             model_catalog,
             reminder_store.clone(),
             reminder_operation_locks.clone(),
+        );
+        let telegram_bot = TelegramBot::new(
+            config.telegram.bot_token,
+            services,
             config.user_defaults.timezone,
         );
         let reminder_worker = ReminderWorker::with_operation_locks(

@@ -1,0 +1,74 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            SELECT\n                input.id AS message_id,\n                input.conversation_id,\n                input.source_payload_sha256 AS \"source_payload_sha256!\",\n                output.content AS existing_response,\n                model_invocations.status AS existing_attempt_status\n            FROM messages AS input\n            LEFT JOIN model_invocations ON model_invocations.id = (\n                SELECT latest.id\n                FROM model_invocations AS latest\n                WHERE latest.input_message_id = input.id\n                ORDER BY latest.attempt_number DESC\n                LIMIT 1\n            )\n            LEFT JOIN messages AS output ON output.id = model_invocations.output_message_id\n            WHERE input.user_id = ?\n                AND input.role = 'user'\n                AND input.source_transport = ?\n                AND input.source_scope = ?\n                AND input.source_operation_id = ?\n            ",
+  "describe": {
+    "columns": [
+      {
+        "name": "message_id",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "conversation_id",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "conversation_id"
+          }
+        }
+      },
+      {
+        "name": "source_payload_sha256!",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "source_payload_sha256"
+          }
+        }
+      },
+      {
+        "name": "existing_response",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "content"
+          }
+        }
+      },
+      {
+        "name": "existing_attempt_status",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "model_invocations",
+            "name": "status"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "92d111d064a470039a4f88d460447a9a1cf62525da030b3b074e1b73d6c05697"
+}

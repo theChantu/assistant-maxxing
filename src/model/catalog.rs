@@ -830,10 +830,10 @@ mod tests {
     use chrono::{TimeZone, Utc};
     use reqwest::Url;
     use sqlx::sqlite::SqliteConnectOptions;
-    use teloxide::types::UserId as TelegramUserId;
 
     use crate::{
         config::InitialModelSettings, identity::IdentityStore, storage::connect_with_options,
+        transport::test_principal,
     };
 
     use super::{
@@ -1138,7 +1138,7 @@ mod tests {
             .expect("database should connect");
         let identities = IdentityStore::new(pool.clone());
         let admin = identities
-            .bootstrap_admin(TelegramUserId(1), chrono_tz::UTC, timestamp())
+            .bootstrap_admin(&test_principal("1"), chrono_tz::UTC, timestamp())
             .await
             .expect("admin should bootstrap");
         let invite = identities
@@ -1147,7 +1147,7 @@ mod tests {
             .expect("invite should be created");
         let member = identities
             .redeem_invite(
-                TelegramUserId(2),
+                &test_principal("2"),
                 &invite.token,
                 chrono_tz::UTC,
                 timestamp(),

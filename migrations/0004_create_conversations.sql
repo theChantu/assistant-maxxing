@@ -1,8 +1,6 @@
 CREATE TABLE conversations (
     id TEXT PRIMARY KEY NOT NULL CHECK (length(id) = 36),
     user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
-    channel TEXT NOT NULL CHECK (channel IN ('telegram')),
-    external_thread_id INTEGER NOT NULL,
     status TEXT NOT NULL CHECK (status IN ('active', 'archived')),
     created_at_unix INTEGER NOT NULL,
     updated_at_unix INTEGER NOT NULL,
@@ -10,7 +8,7 @@ CREATE TABLE conversations (
 ) STRICT;
 
 CREATE UNIQUE INDEX conversations_active_scope_idx
-    ON conversations (user_id, channel, external_thread_id)
+    ON conversations (user_id)
     WHERE status = 'active';
 
 CREATE INDEX conversations_history_idx
@@ -25,9 +23,12 @@ CREATE TABLE messages (
     role TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'tool')),
     content TEXT,
     tool_call_id TEXT,
-    source TEXT CHECK (source IN ('telegram')),
-    source_chat_id INTEGER,
-    source_message_id INTEGER,
+    source_transport TEXT,
+    source_scope TEXT,
+    source_operation_id TEXT,
+    source_payload_sha256 TEXT CHECK (
+        source_payload_sha256 IS NULL OR length(source_payload_sha256) = 64
+    ),
     created_at_unix INTEGER NOT NULL,
     FOREIGN KEY (conversation_id, user_id)
         REFERENCES conversations (id, user_id) ON DELETE CASCADE,
@@ -39,24 +40,27 @@ CREATE TABLE messages (
     CHECK (
         (role = 'user' AND model_invocation_id IS NULL
             AND content IS NOT NULL AND length(trim(content)) > 0
-            AND tool_call_id IS NULL AND source IS NOT NULL
-            AND source_chat_id IS NOT NULL AND source_message_id IS NOT NULL)
+            AND tool_call_id IS NULL AND source_transport IS NOT NULL
+            AND source_scope IS NOT NULL AND source_operation_id IS NOT NULL
+            AND source_payload_sha256 IS NOT NULL)
         OR
         (role = 'assistant' AND model_invocation_id IS NOT NULL
             AND (content IS NULL OR length(trim(content)) > 0)
-            AND tool_call_id IS NULL AND source IS NULL
-            AND source_chat_id IS NULL AND source_message_id IS NULL)
+            AND tool_call_id IS NULL AND source_transport IS NULL
+            AND source_scope IS NULL AND source_operation_id IS NULL
+            AND source_payload_sha256 IS NULL)
         OR
         (role = 'tool' AND model_invocation_id IS NOT NULL
             AND content IS NOT NULL AND length(trim(content)) > 0
             AND tool_call_id IS NOT NULL AND length(trim(tool_call_id)) > 0
-            AND source IS NULL AND source_chat_id IS NULL AND source_message_id IS NULL)
+            AND source_transport IS NULL AND source_scope IS NULL
+            AND source_operation_id IS NULL AND source_payload_sha256 IS NULL)
     )
 ) STRICT;
 
 CREATE UNIQUE INDEX messages_source_idx
-    ON messages (user_id, source, source_chat_id, source_message_id)
-    WHERE source_message_id IS NOT NULL;
+    ON messages (user_id, source_transport, source_scope, source_operation_id)
+    WHERE source_operation_id IS NOT NULL;
 
 CREATE INDEX messages_context_idx
     ON messages (user_id, conversation_id, sequence DESC);
@@ -77,6 +81,13 @@ CREATE TABLE model_invocations (
     estimated_input_tokens INTEGER NOT NULL CHECK (estimated_input_tokens > 0),
     requested_output_tokens INTEGER NOT NULL CHECK (requested_output_tokens > 0),
     included_message_count INTEGER NOT NULL CHECK (included_message_count > 0),
+    origin_transport TEXT NOT NULL CHECK (length(trim(origin_transport)) > 0),
+    origin_scope TEXT NOT NULL CHECK (length(trim(origin_scope)) > 0),
+    origin_operation_id TEXT NOT NULL CHECK (length(trim(origin_operation_id)) > 0),
+    origin_payload_sha256 TEXT NOT NULL CHECK (length(origin_payload_sha256) = 64),
+    delivery_transport TEXT NOT NULL CHECK (length(trim(delivery_transport)) > 0),
+    delivery_address TEXT NOT NULL CHECK (length(trim(delivery_address)) > 0),
+    timezone TEXT NOT NULL CHECK (length(trim(timezone)) > 0),
     total_rounds INTEGER NOT NULL DEFAULT 0 CHECK (total_rounds BETWEEN 0 AND 4),
     total_tool_calls INTEGER NOT NULL DEFAULT 0 CHECK (total_tool_calls BETWEEN 0 AND 8),
     failure_kind TEXT,

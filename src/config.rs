@@ -2,10 +2,11 @@ use std::{env, fmt};
 
 use chrono_tz::Tz;
 use reqwest::Url;
-use teloxide::types::UserId;
 use thiserror::Error;
 
 use crate::model::{ModelCapabilities, ProviderKind};
+
+const TELEGRAM_USER_ID_MAX: u64 = (1_u64 << 40) - 1;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Config {
@@ -18,7 +19,7 @@ pub struct Config {
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct TelegramSettings {
     pub(crate) bot_token: String,
-    pub(crate) owner_id: UserId,
+    pub(crate) owner_id: u64,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -248,14 +249,13 @@ fn required_u32(value: Option<String>, key: ConfigKey) -> Result<u32, ConfigErro
 fn required_user_id(
     lookup: &mut impl FnMut(&str) -> Option<String>,
     key: ConfigKey,
-) -> Result<UserId, ConfigError> {
+) -> Result<u64, ConfigError> {
     let value = required_value(lookup, key)?;
     let user_id = value
         .parse::<u64>()
-        .map(UserId)
         .map_err(|_| ConfigError::Invalid(key))?;
 
-    if user_id.0 == 0 || !(UserId::MIN..=UserId::MAX).contains(&user_id) {
+    if user_id == 0 || user_id > TELEGRAM_USER_ID_MAX {
         return Err(ConfigError::Invalid(key));
     }
 
@@ -296,7 +296,7 @@ mod tests {
             .expect("config should load");
 
         assert_eq!(config.telegram.bot_token, "telegram-token");
-        assert_eq!(config.telegram.owner_id, teloxide::types::UserId(123456789));
+        assert_eq!(config.telegram.owner_id, 123456789);
         let llm = config
             .initial_model
             .expect("initial model settings should load");
@@ -360,6 +360,14 @@ mod tests {
         let error = Config::from_lookup(|key| values.get(key).map(|value| value.to_string()))
             .expect_err("config should fail");
 
+        assert_eq!(error, ConfigError::Invalid(ConfigKey::TelegramOwnerId));
+
+        let values = HashMap::from([
+            ("TELEGRAM_BOT_TOKEN", "telegram-token"),
+            ("TELEGRAM_OWNER_ID", "1099511627776"),
+        ]);
+        let error = Config::from_lookup(|key| values.get(key).map(|value| value.to_string()))
+            .expect_err("out-of-range owner should fail");
         assert_eq!(error, ConfigError::Invalid(ConfigKey::TelegramOwnerId));
     }
 

@@ -5,7 +5,7 @@ use thiserror::Error;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use uuid::Uuid;
 
-use crate::identity::UserId;
+use crate::{identity::UserId, transport::DeliveryTarget};
 
 pub(crate) mod store;
 pub(crate) mod worker;
@@ -36,7 +36,7 @@ impl ReminderOperationLocks {
 pub(crate) struct Reminder {
     pub(crate) id: Uuid,
     pub(crate) user_id: UserId,
-    pub(crate) chat_id: i64,
+    pub(crate) delivery_target: DeliveryTarget,
     pub(crate) content: String,
     pub(crate) creation_idempotency_key: String,
     pub(crate) cancellation_idempotency_key: Option<String>,
@@ -55,7 +55,7 @@ pub(crate) struct Reminder {
 pub(crate) struct NewReminder {
     pub(crate) id: Uuid,
     pub(crate) user_id: UserId,
-    pub(crate) chat_id: i64,
+    pub(crate) delivery_target: DeliveryTarget,
     pub(crate) content: String,
     pub(crate) idempotency_key: String,
     pub(crate) due_at: DateTime<Utc>,
@@ -65,7 +65,7 @@ pub(crate) struct NewReminder {
 impl NewReminder {
     pub(crate) fn new(
         user_id: UserId,
-        chat_id: i64,
+        delivery_target: DeliveryTarget,
         content: impl Into<String>,
         due_at: DateTime<Utc>,
         created_at: DateTime<Utc>,
@@ -87,7 +87,7 @@ impl NewReminder {
         Ok(Self {
             id: Uuid::new_v4(),
             user_id,
-            chat_id,
+            delivery_target,
             content,
             idempotency_key,
             due_at,
@@ -201,7 +201,7 @@ mod tests {
 
     use chrono::Utc;
 
-    use crate::identity::UserId;
+    use crate::{identity::UserId, transport::test_delivery_target};
 
     use super::{
         MAX_REMINDER_CONTENT_BYTES, NewReminder, ReminderOperationLocks, ReminderStatus,
@@ -212,8 +212,15 @@ mod tests {
     fn rejects_blank_content() {
         let now = Utc::now();
 
-        let error = NewReminder::new(UserId::from_i64(1), 1, "   ", now, now, "create-1")
-            .expect_err("reminder should fail");
+        let error = NewReminder::new(
+            UserId::from_i64(1),
+            test_delivery_target("1"),
+            "   ",
+            now,
+            now,
+            "create-1",
+        )
+        .expect_err("reminder should fail");
 
         assert_eq!(error, ReminderValidationError::EmptyContent);
     }
@@ -225,7 +232,7 @@ mod tests {
         assert!(
             NewReminder::new(
                 UserId::from_i64(1),
-                1,
+                test_delivery_target("1"),
                 valid,
                 now + chrono::TimeDelta::seconds(1),
                 now,
@@ -237,7 +244,7 @@ mod tests {
         let too_long = "é".repeat(MAX_REMINDER_CONTENT_BYTES / 2 + 1);
         let error = NewReminder::new(
             UserId::from_i64(1),
-            1,
+            test_delivery_target("1"),
             too_long,
             now + chrono::TimeDelta::seconds(1),
             now,
@@ -251,8 +258,15 @@ mod tests {
     #[test]
     fn rejects_blank_idempotency_key() {
         let now = Utc::now();
-        let error = NewReminder::new(UserId::from_i64(1), 1, "content", now, now, "\n\t")
-            .expect_err("blank key should fail");
+        let error = NewReminder::new(
+            UserId::from_i64(1),
+            test_delivery_target("1"),
+            "content",
+            now,
+            now,
+            "\n\t",
+        )
+        .expect_err("blank key should fail");
 
         assert_eq!(error, ReminderValidationError::EmptyIdempotencyKey);
     }
@@ -260,8 +274,15 @@ mod tests {
     #[test]
     fn rejects_due_time_at_or_before_creation() {
         let now = Utc::now();
-        let error = NewReminder::new(UserId::from_i64(1), 1, "content", now, now, "create-1")
-            .expect_err("due time should be in the future");
+        let error = NewReminder::new(
+            UserId::from_i64(1),
+            test_delivery_target("1"),
+            "content",
+            now,
+            now,
+            "create-1",
+        )
+        .expect_err("due time should be in the future");
 
         assert_eq!(error, ReminderValidationError::DueTimeNotFuture);
     }

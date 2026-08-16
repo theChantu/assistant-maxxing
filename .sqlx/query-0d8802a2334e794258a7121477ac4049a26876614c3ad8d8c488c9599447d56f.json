@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "\n            SELECT id\n            FROM conversations\n            WHERE user_id = ?\n                AND channel = 'telegram'\n                AND external_thread_id = ?\n                AND status = 'active'\n            ",
+  "query": "\n            SELECT id\n            FROM conversations\n            WHERE user_id = ?\n                AND status = 'active'\n            ",
   "describe": {
     "columns": [
       {
@@ -16,11 +16,11 @@
       }
     ],
     "parameters": {
-      "Right": 2
+      "Right": 1
     },
     "nullable": [
       false
     ]
   },
-  "hash": "5cae62446a696f9d72366370f16144bb974bb9885ae657314845d8879545cb4e"
+  "hash": "0d8802a2334e794258a7121477ac4049a26876614c3ad8d8c488c9599447d56f"
 }

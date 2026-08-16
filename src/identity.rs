@@ -4,11 +4,11 @@ use chrono::{DateTime, TimeDelta, Utc};
 use chrono_tz::Tz;
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
-use teloxide::types::UserId as TelegramUserId;
 use thiserror::Error;
 use uuid::Uuid;
 
-const TELEGRAM_PROVIDER: &str = "telegram";
+use crate::transport::{ExternalId, Principal, Transport};
+
 const INVITE_LIFETIME: TimeDelta = TimeDelta::hours(24);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,7 +27,8 @@ impl UserId {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct User {
     pub(crate) id: UserId,
-    pub(crate) telegram_id: TelegramUserId,
+    pub(crate) identity_id: String,
+    pub(crate) principal: Principal,
     pub(crate) role: UserRole,
     pub(crate) status: UserStatus,
     pub(crate) timezone: Tz,
@@ -100,11 +101,12 @@ impl IdentityStore {
 
     pub(crate) async fn bootstrap_admin(
         &self,
-        telegram_id: TelegramUserId,
+        principal: &Principal,
         timezone: Tz,
         now: DateTime<Utc>,
     ) -> Result<User, IdentityError> {
-        let external_id = telegram_id.0.to_string();
+        let transport = principal.transport.as_str();
+        let external_id = principal.external_id.as_str();
         let now_unix = now.timestamp();
         let timezone = timezone.name();
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -112,9 +114,9 @@ impl IdentityStore {
             r#"
             SELECT user_id AS "user_id!"
             FROM user_identities
-            WHERE provider = ? AND external_id = ?
+            WHERE transport = ? AND external_id = ?
             "#,
-            TELEGRAM_PROVIDER,
+            transport,
             external_id,
         )
         .fetch_optional(&mut *transaction)
@@ -163,11 +165,12 @@ impl IdentityStore {
 
             sqlx::query!(
                 r#"
-                INSERT INTO user_identities (user_id, provider, external_id, created_at_unix)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO user_identities (id, user_id, transport, external_id, created_at_unix)
+                VALUES (?, ?, ?, ?, ?)
                 "#,
+                Uuid::new_v4().to_string(),
                 user_id,
-                TELEGRAM_PROVIDER,
+                transport,
                 external_id,
                 now_unix,
             )
@@ -190,21 +193,24 @@ impl IdentityStore {
         };
 
         transaction.commit().await?;
-        self.find(UserId(user_id))
+        self.resolve_principal(principal)
             .await?
             .ok_or(IdentityError::UserMissing(UserId(user_id)))
     }
 
-    pub(crate) async fn resolve_telegram_user(
+    pub(crate) async fn resolve_principal(
         &self,
-        telegram_id: TelegramUserId,
+        principal: &Principal,
     ) -> Result<Option<User>, IdentityError> {
-        let external_id = telegram_id.0.to_string();
+        let transport = principal.transport.as_str();
+        let external_id = principal.external_id.as_str();
         let row = sqlx::query_as!(
             UserRow,
             r#"
             SELECT
                 users.id,
+                user_identities.id AS identity_id,
+                user_identities.transport,
                 user_identities.external_id,
                 users.role,
                 users.status,
@@ -212,10 +218,10 @@ impl IdentityStore {
             FROM users
             JOIN user_identities ON user_identities.user_id = users.id
             JOIN user_settings ON user_settings.user_id = users.id
-            WHERE user_identities.provider = ?
+            WHERE user_identities.transport = ?
                 AND user_identities.external_id = ?
             "#,
-            TELEGRAM_PROVIDER,
+            transport,
             external_id,
         )
         .fetch_optional(&self.pool)
@@ -268,14 +274,78 @@ impl IdentityStore {
         Ok(InviteCode { token, expires_at })
     }
 
+    pub(crate) async fn link_principal(
+        &self,
+        user_id: UserId,
+        principal: &Principal,
+        now: DateTime<Utc>,
+    ) -> Result<User, IdentityError> {
+        let user_id_value = user_id.as_i64();
+        let transport = principal.transport.as_str();
+        let external_id = principal.external_id.as_str();
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let existing = sqlx::query!(
+            r#"
+            SELECT user_id, transport, external_id
+            FROM user_identities
+            WHERE (transport = ? AND external_id = ?)
+                OR (user_id = ? AND transport = ?)
+            "#,
+            transport,
+            external_id,
+            user_id_value,
+            transport,
+        )
+        .fetch_optional(&mut *transaction)
+        .await?;
+        if let Some(existing) = existing {
+            if existing.user_id != user_id_value
+                || existing.transport != transport
+                || existing.external_id != external_id
+            {
+                return Err(IdentityError::AlreadyRegistered);
+            }
+            transaction.commit().await?;
+            return self
+                .resolve_principal(principal)
+                .await?
+                .ok_or(IdentityError::UserMissing(user_id));
+        }
+
+        let identity_id = Uuid::new_v4().to_string();
+        let result = sqlx::query!(
+            r#"
+            INSERT INTO user_identities (id, user_id, transport, external_id, created_at_unix)
+            SELECT ?, id, ?, ?, ?
+            FROM users
+            WHERE id = ? AND status = 'active'
+            "#,
+            identity_id,
+            transport,
+            external_id,
+            now.timestamp(),
+            user_id_value,
+        )
+        .execute(&mut *transaction)
+        .await?;
+        if result.rows_affected() != 1 {
+            return Err(IdentityError::Forbidden);
+        }
+        transaction.commit().await?;
+        self.resolve_principal(principal)
+            .await?
+            .ok_or(IdentityError::UserMissing(user_id))
+    }
+
     pub(crate) async fn redeem_invite(
         &self,
-        telegram_id: TelegramUserId,
+        principal: &Principal,
         token: &str,
         timezone: Tz,
         now: DateTime<Utc>,
     ) -> Result<User, IdentityError> {
-        let external_id = telegram_id.0.to_string();
+        let transport = principal.transport.as_str();
+        let external_id = principal.external_id.as_str();
         let token_hash = hash_token(token);
         let now_unix = now.timestamp();
         let timezone = timezone.name();
@@ -284,9 +354,9 @@ impl IdentityStore {
             r#"
             SELECT user_id AS "user_id!"
             FROM user_identities
-            WHERE provider = ? AND external_id = ?
+            WHERE transport = ? AND external_id = ?
             "#,
-            TELEGRAM_PROVIDER,
+            transport,
             external_id,
         )
         .fetch_optional(&mut *transaction)
@@ -329,11 +399,12 @@ impl IdentityStore {
         let user_id = result.last_insert_rowid();
         sqlx::query!(
             r#"
-            INSERT INTO user_identities (user_id, provider, external_id, created_at_unix)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO user_identities (id, user_id, transport, external_id, created_at_unix)
+            VALUES (?, ?, ?, ?, ?)
             "#,
+            Uuid::new_v4().to_string(),
             user_id,
-            TELEGRAM_PROVIDER,
+            transport,
             external_id,
             now_unix,
         )
@@ -365,7 +436,7 @@ impl IdentityStore {
         .await?;
 
         transaction.commit().await?;
-        self.find(UserId(user_id))
+        self.resolve_principal(principal)
             .await?
             .ok_or(IdentityError::UserMissing(UserId(user_id)))
     }
@@ -456,31 +527,6 @@ impl IdentityStore {
             Err(IdentityError::Forbidden)
         }
     }
-
-    async fn find(&self, id: UserId) -> Result<Option<User>, IdentityError> {
-        let user_id = id.as_i64();
-        let row = sqlx::query_as!(
-            UserRow,
-            r#"
-            SELECT
-                users.id,
-                user_identities.external_id,
-                users.role,
-                users.status,
-                user_settings.timezone
-            FROM users
-            JOIN user_identities ON user_identities.user_id = users.id
-            JOIN user_settings ON user_settings.user_id = users.id
-            WHERE users.id = ? AND user_identities.provider = ?
-            "#,
-            user_id,
-            TELEGRAM_PROVIDER,
-        )
-        .fetch_optional(&self.pool)
-        .await?;
-
-        row.map(User::try_from).transpose()
-    }
 }
 
 pub(crate) struct InviteCode {
@@ -501,6 +547,8 @@ impl fmt::Debug for InviteCode {
 #[derive(Debug)]
 struct UserRow {
     id: i64,
+    identity_id: String,
+    transport: String,
     external_id: String,
     role: String,
     status: String,
@@ -511,11 +559,6 @@ impl TryFrom<UserRow> for User {
     type Error = IdentityError;
 
     fn try_from(row: UserRow) -> Result<Self, Self::Error> {
-        let telegram_id = row
-            .external_id
-            .parse::<u64>()
-            .map(TelegramUserId)
-            .map_err(|_| IdentityError::InvalidExternalId)?;
         let timezone = row
             .timezone
             .parse()
@@ -523,7 +566,11 @@ impl TryFrom<UserRow> for User {
 
         Ok(Self {
             id: UserId(row.id),
-            telegram_id,
+            identity_id: row.identity_id,
+            principal: Principal::new(
+                Transport::new(row.transport)?,
+                ExternalId::new(row.external_id)?,
+            ),
             role: UserRole::try_from(row.role.as_str())?,
             status: UserStatus::try_from(row.status.as_str())?,
             timezone,
@@ -546,11 +593,11 @@ pub(crate) enum IdentityError {
     #[error("stored identity status is invalid")]
     InvalidStatus(String),
 
-    #[error("stored Telegram identity is invalid")]
-    InvalidExternalId,
-
     #[error("stored user timezone is invalid")]
     InvalidTimezone(String),
+
+    #[error(transparent)]
+    InvalidPrincipal(#[from] crate::transport::TransportValueError),
 
     #[error("user {0:?} could not be read back")]
     UserMissing(UserId),
@@ -561,20 +608,19 @@ pub(crate) enum IdentityError {
     #[error("invitation is invalid or expired")]
     InvalidInvite,
 
-    #[error("Telegram identity is already registered")]
+    #[error("external identity is already registered")]
     AlreadyRegistered,
 }
 
 #[cfg(test)]
 mod tests {
-    use chrono::{TimeDelta, TimeZone, Utc};
-    use sqlx::sqlite::SqliteConnectOptions;
-    use teloxide::types::UserId as TelegramUserId;
-
     use crate::{
         reminder::{NewReminder, ReminderStatus, store::ReminderStore},
         storage::connect_with_options,
+        transport::{DeliveryTarget, ExternalId, Principal, Transport},
     };
+    use chrono::{TimeDelta, TimeZone, Utc};
+    use sqlx::sqlite::SqliteConnectOptions;
 
     use super::{IdentityError, IdentityStore, UserRole, UserStatus};
 
@@ -582,13 +628,14 @@ mod tests {
     async fn bootstraps_and_resolves_admin() {
         let store = test_store().await;
         let now = timestamp();
+        let owner = principal("123456789");
 
         let admin = store
-            .bootstrap_admin(TelegramUserId(123456789), chrono_tz::America::New_York, now)
+            .bootstrap_admin(&owner, chrono_tz::America::New_York, now)
             .await
             .expect("admin should bootstrap");
         let resolved = store
-            .resolve_telegram_user(TelegramUserId(123456789))
+            .resolve_principal(&owner)
             .await
             .expect("identity lookup should succeed")
             .expect("admin should exist");
@@ -603,7 +650,7 @@ mod tests {
             .await
             .expect("timezone should update");
         let restarted = store
-            .bootstrap_admin(TelegramUserId(123456789), chrono_tz::UTC, now)
+            .bootstrap_admin(&owner, chrono_tz::UTC, now)
             .await
             .expect("admin should bootstrap again");
         assert_eq!(restarted.timezone, chrono_tz::Europe::London);
@@ -613,8 +660,9 @@ mod tests {
     async fn redeems_single_use_invite() {
         let store = test_store().await;
         let now = timestamp();
+        let owner = principal("1");
         let admin = store
-            .bootstrap_admin(TelegramUserId(1), chrono_tz::UTC, now)
+            .bootstrap_admin(&owner, chrono_tz::UTC, now)
             .await
             .expect("admin should bootstrap");
         let invite = store
@@ -624,7 +672,7 @@ mod tests {
 
         let member = store
             .redeem_invite(
-                TelegramUserId(2),
+                &principal("2"),
                 &invite.token,
                 chrono_tz::Europe::London,
                 now,
@@ -632,7 +680,7 @@ mod tests {
             .await
             .expect("invite should redeem");
         let reused = store
-            .redeem_invite(TelegramUserId(3), &invite.token, chrono_tz::UTC, now)
+            .redeem_invite(&principal("3"), &invite.token, chrono_tz::UTC, now)
             .await
             .expect_err("invite should be single use");
 
@@ -643,11 +691,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn links_and_resolves_a_second_owned_transport() {
+        let store = test_store().await;
+        let now = timestamp();
+        let admin = store
+            .bootstrap_admin(&principal("1"), chrono_tz::UTC, now)
+            .await
+            .unwrap();
+        let http_principal = Principal::new(
+            Transport::new("http").unwrap(),
+            ExternalId::new("account-token").unwrap(),
+        );
+
+        let linked = store
+            .link_principal(admin.id, &http_principal, now)
+            .await
+            .unwrap();
+        let resolved = store
+            .resolve_principal(&http_principal)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(linked.id, admin.id);
+        assert_eq!(resolved.id, admin.id);
+        assert_ne!(resolved.identity_id, admin.identity_id);
+    }
+
+    #[tokio::test]
     async fn allows_only_one_concurrent_invite_redemption() {
         let store = test_store().await;
         let now = timestamp();
         let admin = store
-            .bootstrap_admin(TelegramUserId(1), chrono_tz::UTC, now)
+            .bootstrap_admin(&principal("1"), chrono_tz::UTC, now)
             .await
             .expect("admin should bootstrap");
         let invite = store
@@ -655,9 +731,11 @@ mod tests {
             .await
             .expect("invite should be created");
 
+        let first_principal = principal("2");
+        let second_principal = principal("3");
         let (first, second) = tokio::join!(
-            store.redeem_invite(TelegramUserId(2), &invite.token, chrono_tz::UTC, now,),
-            store.redeem_invite(TelegramUserId(3), &invite.token, chrono_tz::UTC, now,),
+            store.redeem_invite(&first_principal, &invite.token, chrono_tz::UTC, now,),
+            store.redeem_invite(&second_principal, &invite.token, chrono_tz::UTC, now,),
         );
         let results = [first, second];
 
@@ -676,7 +754,7 @@ mod tests {
         let store = test_store().await;
         let now = timestamp();
         let admin = store
-            .bootstrap_admin(TelegramUserId(1), chrono_tz::UTC, now)
+            .bootstrap_admin(&principal("1"), chrono_tz::UTC, now)
             .await
             .expect("admin should bootstrap");
         let invite = store
@@ -684,7 +762,7 @@ mod tests {
             .await
             .expect("invite should be created");
         let member = store
-            .redeem_invite(TelegramUserId(2), &invite.token, chrono_tz::UTC, now)
+            .redeem_invite(&principal("2"), &invite.token, chrono_tz::UTC, now)
             .await
             .expect("invite should redeem");
 
@@ -698,7 +776,7 @@ mod tests {
             .expect("invite should be created");
         let expired = store
             .redeem_invite(
-                TelegramUserId(3),
+                &principal("3"),
                 &expired_invite.token,
                 chrono_tz::UTC,
                 now + TimeDelta::hours(25),
@@ -714,8 +792,10 @@ mod tests {
     async fn disables_member_but_not_self() {
         let store = test_store().await;
         let now = timestamp();
+        let owner = principal("1");
+        let member_principal = principal("2");
         let admin = store
-            .bootstrap_admin(TelegramUserId(1), chrono_tz::UTC, now)
+            .bootstrap_admin(&owner, chrono_tz::UTC, now)
             .await
             .expect("admin should bootstrap");
         let invite = store
@@ -723,13 +803,13 @@ mod tests {
             .await
             .expect("invite should be created");
         let member = store
-            .redeem_invite(TelegramUserId(2), &invite.token, chrono_tz::UTC, now)
+            .redeem_invite(&member_principal, &invite.token, chrono_tz::UTC, now)
             .await
             .expect("invite should redeem");
         let reminder_store = ReminderStore::new(store.pool.clone());
         let reminder = NewReminder::new(
             member.id,
-            member.telegram_id.0 as i64,
+            delivery_target("2"),
             "Private reminder",
             now + TimeDelta::hours(1),
             now,
@@ -748,7 +828,7 @@ mod tests {
             .await
             .expect("admin should disable member");
         let disabled = store
-            .resolve_telegram_user(member.telegram_id)
+            .resolve_principal(&member_principal)
             .await
             .expect("identity lookup should succeed")
             .expect("member should exist");
@@ -800,5 +880,13 @@ mod tests {
         Utc.with_ymd_and_hms(2026, 8, 5, 12, 0, 0)
             .single()
             .expect("timestamp should be valid")
+    }
+
+    fn principal(id: &str) -> Principal {
+        Principal::new(Transport::telegram(), ExternalId::new(id).unwrap())
+    }
+
+    fn delivery_target(address: &str) -> DeliveryTarget {
+        DeliveryTarget::new(Transport::telegram(), ExternalId::new(address).unwrap())
     }
 }

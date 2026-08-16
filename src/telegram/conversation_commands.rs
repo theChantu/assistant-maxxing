@@ -8,9 +8,8 @@ use teloxide::{
 use uuid::Uuid;
 
 use crate::{
-    conversation::{
-        ConversationError, ConversationStatus, ConversationSummary, service::ConversationService,
-    },
+    application::ApplicationServices,
+    conversation::{ConversationError, ConversationStatus, ConversationSummary},
     identity::User,
 };
 
@@ -22,12 +21,10 @@ const MAX_EXPORT_BYTES: usize = 10 * 1024 * 1024;
 pub(super) async fn new_conversation(
     bot: &Bot,
     message: &Message,
-    conversations: &ConversationService,
+    services: &ApplicationServices,
     user: &User,
 ) -> Result<(), TelegramError> {
-    let id = conversations
-        .new_conversation(user.id, message.chat.id.0, Utc::now())
-        .await?;
+    let id = services.new_conversation(user, Utc::now()).await?;
     bot.send_message(message.chat.id, format!("Started a new conversation: {id}"))
         .await?;
     Ok(())
@@ -36,12 +33,10 @@ pub(super) async fn new_conversation(
 pub(super) async fn history(
     bot: &Bot,
     message: &Message,
-    conversations: &ConversationService,
+    services: &ApplicationServices,
     user: &User,
 ) -> Result<(), TelegramError> {
-    let history = conversations
-        .list_conversations(user.id, message.chat.id.0, HISTORY_LIMIT)
-        .await?;
+    let history = services.list_conversations(user, HISTORY_LIMIT).await?;
     bot.send_message(message.chat.id, format_history(&history))
         .await?;
     Ok(())
@@ -50,17 +45,14 @@ pub(super) async fn history(
 pub(super) async fn open(
     bot: &Bot,
     message: &Message,
-    conversations: &ConversationService,
+    services: &ApplicationServices,
     user: &User,
     id: Option<&str>,
 ) -> Result<(), TelegramError> {
     let Some(id) = id.filter(|id| valid_conversation_id(id)) else {
         return send_usage(bot, message, "/history_open <conversation-id>").await;
     };
-    match conversations
-        .activate_conversation(user.id, message.chat.id.0, id, Utc::now())
-        .await
-    {
+    match services.activate_conversation(user, id, Utc::now()).await {
         Ok(()) => {
             bot.send_message(message.chat.id, format!("Resumed conversation: {id}"))
                 .await?;
@@ -77,7 +69,7 @@ pub(super) async fn open(
 pub(super) async fn delete(
     bot: &Bot,
     message: &Message,
-    conversations: &ConversationService,
+    services: &ApplicationServices,
     user: &User,
     arguments: &str,
 ) -> Result<(), TelegramError> {
@@ -102,10 +94,7 @@ pub(super) async fn delete(
         )
         .await;
     };
-    match conversations
-        .delete_conversation(user.id, message.chat.id.0, target)
-        .await
-    {
+    match services.delete_conversation(user, target).await {
         Ok(()) => {
             bot.send_message(message.chat.id, "Conversation permanently deleted.")
                 .await?;
@@ -122,7 +111,7 @@ pub(super) async fn delete(
 pub(super) async fn export(
     bot: &Bot,
     message: &Message,
-    conversations: &ConversationService,
+    services: &ApplicationServices,
     user: &User,
     target: Option<&str>,
 ) -> Result<(), TelegramError> {
@@ -133,10 +122,7 @@ pub(super) async fn export(
             return send_usage(bot, message, "/history_export <conversation-id|all>").await;
         }
     };
-    let export = match conversations
-        .export_conversations(user.id, message.chat.id.0, target)
-        .await
-    {
+    let export = match services.export_conversations(user, target).await {
         Ok(export) => export,
         Err(ConversationError::NotFound) => {
             bot.send_message(message.chat.id, "Conversation history is empty.")

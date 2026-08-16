@@ -3,7 +3,10 @@ use sqlx::{FromRow, SqlitePool};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::identity::UserId;
+use crate::{
+    identity::UserId,
+    transport::{DeliveryTarget, ExternalId, Transport},
+};
 
 use super::{
     CancelReminderOutcome, CreateReminderOutcome, NewReminder, Reminder, ReminderListFilter,
@@ -31,7 +34,7 @@ impl ReminderStore {
         let existing = sqlx::query_as::<_, ReminderRow>(
             r#"
             SELECT
-                id, user_id, chat_id, content, creation_idempotency_key,
+                id, user_id, delivery_transport, delivery_address, content, creation_idempotency_key,
                 cancellation_idempotency_key, due_at_unix, status, attempt_count,
                 next_attempt_at_unix, claimed_at_unix, last_error, created_at_unix,
                 delivered_at_unix, cancelled_at_unix
@@ -69,7 +72,8 @@ impl ReminderStore {
             INSERT INTO reminders (
                 id,
                 user_id,
-                chat_id,
+                delivery_transport,
+                delivery_address,
                 content,
                 creation_idempotency_key,
                 cancellation_idempotency_key,
@@ -83,12 +87,13 @@ impl ReminderStore {
                 delivered_at_unix,
                 cancelled_at_unix
             )
-            VALUES (?, ?, ?, ?, ?, NULL, ?, 'pending', 0, ?, NULL, NULL, ?, NULL, NULL)
+            VALUES (?, ?, ?, ?, ?, ?, NULL, ?, 'pending', 0, ?, NULL, NULL, ?, NULL, NULL)
             "#,
         )
         .bind(&id)
         .bind(user_id)
-        .bind(reminder.chat_id)
+        .bind(reminder.delivery_target.transport.as_str())
+        .bind(reminder.delivery_target.address.as_str())
         .bind(&reminder.content)
         .bind(&reminder.idempotency_key)
         .bind(due_at_unix)
@@ -122,7 +127,7 @@ impl ReminderStore {
         let row = sqlx::query_as::<_, ReminderRow>(
             r#"
             SELECT
-                id, user_id, chat_id, content, creation_idempotency_key,
+                id, user_id, delivery_transport, delivery_address, content, creation_idempotency_key,
                 cancellation_idempotency_key, due_at_unix, status, attempt_count,
                 next_attempt_at_unix, claimed_at_unix, last_error, created_at_unix,
                 delivered_at_unix, cancelled_at_unix
@@ -147,12 +152,21 @@ impl ReminderStore {
         if limit == 0 || limit > MAX_LIST_LIMIT {
             return Err(StoreError::InvalidListLimit(limit));
         }
+        let active = sqlx::query_scalar::<_, i64>(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE id = ? AND status = 'active')",
+        )
+        .bind(user_id.as_i64())
+        .fetch_one(&self.pool)
+        .await?;
+        if active == 0 {
+            return Err(StoreError::Forbidden);
+        }
 
         let active_only = i64::from(matches!(filter, ReminderListFilter::Active));
         let rows = sqlx::query_as::<_, ReminderRow>(
             r#"
             SELECT
-                id, user_id, chat_id, content, creation_idempotency_key,
+                id, user_id, delivery_transport, delivery_address, content, creation_idempotency_key,
                 cancellation_idempotency_key, due_at_unix, status, attempt_count,
                 next_attempt_at_unix, claimed_at_unix, last_error, created_at_unix,
                 delivered_at_unix, cancelled_at_unix
@@ -183,11 +197,20 @@ impl ReminderStore {
 
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let user_id_value = user_id.as_i64();
+        let active = sqlx::query_scalar::<_, i64>(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE id = ? AND status = 'active')",
+        )
+        .bind(user_id_value)
+        .fetch_one(&mut *transaction)
+        .await?;
+        if active == 0 {
+            return Err(StoreError::Forbidden);
+        }
         let id_value = id.to_string();
         let existing_key = sqlx::query_as::<_, ReminderRow>(
             r#"
             SELECT
-                id, user_id, chat_id, content, creation_idempotency_key,
+                id, user_id, delivery_transport, delivery_address, content, creation_idempotency_key,
                 cancellation_idempotency_key, due_at_unix, status, attempt_count,
                 next_attempt_at_unix, claimed_at_unix, last_error, created_at_unix,
                 delivered_at_unix, cancelled_at_unix
@@ -229,7 +252,7 @@ impl ReminderStore {
                 AND user_id = ?
                 AND status = 'pending'
             RETURNING
-                id, user_id, chat_id, content, creation_idempotency_key,
+                id, user_id, delivery_transport, delivery_address, content, creation_idempotency_key,
                 cancellation_idempotency_key, due_at_unix, status, attempt_count,
                 next_attempt_at_unix, claimed_at_unix, last_error, created_at_unix,
                 delivered_at_unix, cancelled_at_unix
@@ -314,7 +337,7 @@ impl ReminderStore {
             WHERE (id, user_id) = (SELECT id, user_id FROM candidate)
                 AND status = 'pending'
             RETURNING
-                id, user_id, chat_id, content, creation_idempotency_key,
+                id, user_id, delivery_transport, delivery_address, content, creation_idempotency_key,
                 cancellation_idempotency_key, due_at_unix, status, attempt_count,
                 next_attempt_at_unix, claimed_at_unix, last_error, created_at_unix,
                 delivered_at_unix, cancelled_at_unix
@@ -429,7 +452,8 @@ impl ReminderStore {
 struct ReminderRow {
     id: String,
     user_id: i64,
-    chat_id: i64,
+    delivery_transport: String,
+    delivery_address: String,
     content: String,
     creation_idempotency_key: String,
     cancellation_idempotency_key: Option<String>,
@@ -451,7 +475,10 @@ impl TryFrom<ReminderRow> for Reminder {
         Ok(Self {
             id: Uuid::parse_str(&row.id)?,
             user_id: UserId::from_i64(row.user_id),
-            chat_id: row.chat_id,
+            delivery_target: DeliveryTarget::new(
+                Transport::new(row.delivery_transport)?,
+                ExternalId::new(row.delivery_address)?,
+            ),
             content: row.content,
             creation_idempotency_key: row.creation_idempotency_key,
             cancellation_idempotency_key: row.cancellation_idempotency_key,
@@ -479,7 +506,7 @@ async fn fetch_reminder(
     let row = sqlx::query_as::<_, ReminderRow>(
         r#"
         SELECT
-            id, user_id, chat_id, content, creation_idempotency_key,
+            id, user_id, delivery_transport, delivery_address, content, creation_idempotency_key,
             cancellation_idempotency_key, due_at_unix, status, attempt_count,
             next_attempt_at_unix, claimed_at_unix, last_error, created_at_unix,
             delivered_at_unix, cancelled_at_unix
@@ -496,7 +523,7 @@ async fn fetch_reminder(
 
 fn same_creation(existing: &Reminder, requested: &NewReminder) -> bool {
     existing.user_id == requested.user_id
-        && existing.chat_id == requested.chat_id
+        && existing.delivery_target == requested.delivery_target
         && existing.content == requested.content
         && existing.due_at.timestamp() == requested.due_at.timestamp()
 }
@@ -531,8 +558,14 @@ pub(crate) enum StoreError {
     #[error("reminder database operation failed")]
     Database(#[from] sqlx::Error),
 
+    #[error("reminder operation requires an active user")]
+    Forbidden,
+
     #[error("stored reminder ID is invalid")]
     InvalidId(#[from] uuid::Error),
+
+    #[error(transparent)]
+    InvalidDeliveryTarget(#[from] crate::transport::TransportValueError),
 
     #[error(transparent)]
     InvalidStatus(#[from] ReminderStatusError),
@@ -571,7 +604,6 @@ mod tests {
         SqlitePool,
         sqlite::{SqliteConnectOptions, SqliteJournalMode},
     };
-    use teloxide::types::UserId as TelegramUserId;
     use tempfile::TempDir;
     use uuid::Uuid;
 
@@ -581,6 +613,7 @@ mod tests {
             CancelReminderOutcome, CreateReminderOutcome, ReminderListFilter, ReminderStatus,
         },
         storage::connect_with_options,
+        transport::{test_delivery_target, test_principal},
     };
 
     use super::{MAX_LIST_LIMIT, NewReminder, ReminderStore, StoreError};
@@ -604,7 +637,7 @@ mod tests {
         assert_eq!(inserted, found);
         assert_eq!(found.id, reminder.id);
         assert_eq!(found.user_id, user_id);
-        assert_eq!(found.chat_id, reminder.chat_id);
+        assert_eq!(found.delivery_target, reminder.delivery_target);
         assert_eq!(found.content, reminder.content);
         assert_eq!(found.creation_idempotency_key, reminder.idempotency_key);
         assert_eq!(found.cancellation_idempotency_key, None);
@@ -955,6 +988,16 @@ mod tests {
             .expect("claim should succeed");
 
         assert!(claimed.is_none());
+        assert!(matches!(
+            store.list(user_id, ReminderListFilter::Active, 10).await,
+            Err(StoreError::Forbidden)
+        ));
+        assert!(matches!(
+            store
+                .cancel(user_id, reminder.id, "disabled-cancel", reminder.created_at,)
+                .await,
+            Err(StoreError::Forbidden)
+        ));
     }
 
     #[tokio::test]
@@ -1114,7 +1157,7 @@ mod tests {
             .await
             .expect("database should connect");
         let user = IdentityStore::new(pool.clone())
-            .bootstrap_admin(TelegramUserId(123456789), chrono_tz::UTC, Utc::now())
+            .bootstrap_admin(&test_principal("123456789"), chrono_tz::UTC, Utc::now())
             .await
             .expect("admin should bootstrap");
 
@@ -1133,7 +1176,7 @@ mod tests {
 
         NewReminder::new(
             user_id,
-            123456789,
+            test_delivery_target("123456789"),
             "Call Mom",
             created_at + Duration::hours(1),
             created_at,

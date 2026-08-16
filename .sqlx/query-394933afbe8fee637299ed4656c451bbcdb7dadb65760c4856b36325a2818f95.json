@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "\n                DELETE FROM conversations\n                WHERE user_id = ? AND status = 'active'\n                    AND EXISTS (SELECT 1 FROM users WHERE id = ? AND status = 'active')\n                ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "394933afbe8fee637299ed4656c451bbcdb7dadb65760c4856b36325a2818f95"
+}

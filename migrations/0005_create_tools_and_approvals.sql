@@ -94,10 +94,18 @@ CREATE TABLE approval_decisions (
     approval_id TEXT PRIMARY KEY NOT NULL,
     user_id INTEGER NOT NULL,
     decision TEXT NOT NULL CHECK (decision IN ('approved', 'rejected', 'expired')),
-    channel TEXT NOT NULL CHECK (
-        channel IN ('telegram_callback', 'telegram_command', 'system')
-    ),
+    decided_by_identity_id TEXT,
+    decision_transport TEXT NOT NULL CHECK (length(trim(decision_transport)) > 0),
+    decision_method TEXT NOT NULL CHECK (length(trim(decision_method)) > 0),
     decided_at_unix INTEGER NOT NULL,
     FOREIGN KEY (approval_id, user_id)
-        REFERENCES approvals (id, user_id) ON DELETE CASCADE
+        REFERENCES approvals (id, user_id) ON DELETE CASCADE,
+    FOREIGN KEY (decided_by_identity_id, user_id, decision_transport)
+        REFERENCES user_identities (id, user_id, transport) ON DELETE RESTRICT,
+    CHECK (
+        (decision = 'expired' AND decided_by_identity_id IS NULL
+            AND decision_transport = 'system')
+        OR (decision IN ('approved', 'rejected') AND decided_by_identity_id IS NOT NULL
+            AND decision_transport != 'system')
+    )
 ) STRICT;

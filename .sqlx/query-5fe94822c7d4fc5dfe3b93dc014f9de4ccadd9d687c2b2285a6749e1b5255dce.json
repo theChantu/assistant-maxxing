@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            INSERT INTO model_invocations (\n                id, user_id, conversation_id, input_message_id, attempt_number, status,\n                selected_model_alias, requested_model_id, context_window_tokens,\n                estimated_input_tokens, requested_output_tokens, included_message_count,\n                origin_transport, origin_scope, origin_operation_id, origin_payload_sha256,\n                delivery_transport, delivery_address, timezone,\n                started_at_unix\n            )\n            VALUES (\n                ?, ?, ?, ?, ?, 'running',\n                ?, ?, ?, ?, ?, ?,\n                ?, ?, ?, ?,\n                ?, ?, ?, ?\n            )\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 19
+    },
+    "nullable": []
+  },
+  "hash": "5fe94822c7d4fc5dfe3b93dc014f9de4ccadd9d687c2b2285a6749e1b5255dce"
+}

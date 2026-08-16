@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "\n            SELECT user_id AS \"user_id!\"\n            FROM user_identities\n            WHERE provider = ? AND external_id = ?\n            ",
+  "query": "\n            SELECT user_id AS \"user_id!\"\n            FROM user_identities\n            WHERE transport = ? AND external_id = ?\n            ",
   "describe": {
     "columns": [
       {
@@ -22,5 +22,5 @@
       false
     ]
   },
-  "hash": "08d5c4bdcc6c6546c3abde390bef61bfa1d1d80ed06ac47392310360ea5ac498"
+  "hash": "e7ed9aad5c9951ed6bf0daa8aa031b1f31db5319d953f04545471fe15c1bb818"
 }

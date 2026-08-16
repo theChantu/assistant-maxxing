@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            SELECT EXISTS(\n                SELECT 1 FROM conversations\n                WHERE id = ? AND user_id = ?\n            ) AS \"owns_target!\"\n            ",
+  "describe": {
+    "columns": [
+      {
+        "name": "owns_target!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "c25c95fbac8ed40e689f92ef3ec63eb69baf3e28523d309a774f65a8938d5489"
+}

@@ -36,7 +36,7 @@ abstraction.
 ## Architecture
 
 ```text
-Telegram Adapter
+Telegram / HTTP / CLI Adapters
       |
 Identity and Authorization
       |
@@ -57,7 +57,7 @@ Recommended module boundaries:
 
 | Module | Responsibility |
 | --- | --- |
-| `identity` | Users, Telegram identities, invitations, roles, and account status |
+| `identity` | Users, external transport identities, invitations, roles, and account status |
 | `conversation` | Threads, messages, summaries, and context selection |
 | `assistant` | Bounded model and tool orchestration |
 | `model` | Provider-neutral gateway, model catalog, capabilities, and adapters |
@@ -68,7 +68,7 @@ Recommended module boundaries:
 | `reminder` | One-time scheduled notifications |
 | `automation` | Recurring schedules and proactive behavior |
 | `jobs` | Durable execution queue, claims, retries, and run history |
-| `delivery` | Telegram outbox and retryable outbound messages |
+| `delivery` | Transport-neutral outbox and retryable outbound messages |
 | `integrations` | Web, Markdown vault, and calendar adapters |
 | `telegram` | Transport-specific updates and callbacks |
 | `storage` | Database setup and migrations |

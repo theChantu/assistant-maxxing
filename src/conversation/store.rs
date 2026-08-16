@@ -2,13 +2,17 @@ use chrono::{DateTime, Utc};
 use sqlx::{SqliteConnection, SqlitePool};
 use uuid::Uuid;
 
-use crate::identity::UserId;
+use crate::{
+    identity::UserId,
+    transport::{DeliveryTarget, ExternalId, SourceEvent, Transport},
+};
 
 use super::{
-    ApprovalChannel, ApprovalDecision, ApprovalSummary, ClaimedApproval, ContextMessage,
+    ApprovalDecision, ApprovalProvenance, ApprovalSummary, ClaimedApproval, ContextMessage,
     ConversationError, ConversationExport, ConversationRole, ConversationStatus,
-    ConversationSummary, ExportedConversation, ExportedInvocation, ExportedMessage, InvocationPlan,
-    InvocationResume, RoundSuccess, StoredInbound, StoredRound, StoredToolRun, ToolRunOutcome,
+    ConversationSummary, ExportedConversation, ExportedInvocation, ExportedMessage,
+    InvocationOrigin, InvocationPlan, InvocationResume, RoundSuccess, StoredInbound, StoredRound,
+    StoredToolRun, ToolRunOutcome,
 };
 
 const MAX_EXPORT_CONTENT_BYTES: i64 = 8 * 1024 * 1024;
@@ -16,7 +20,7 @@ const MAX_EXPORT_RECORDS: i64 = 10_000;
 
 #[derive(Clone, Debug)]
 pub(crate) struct ConversationStore {
-    pool: SqlitePool,
+    pub(super) pool: SqlitePool,
 }
 
 impl ConversationStore {
@@ -27,8 +31,7 @@ impl ConversationStore {
     pub(crate) async fn append_inbound(
         &self,
         user_id: UserId,
-        thread_id: i64,
-        source_message_id: i64,
+        source: &SourceEvent,
         content: &str,
         now: DateTime<Utc>,
     ) -> Result<StoredInbound, ConversationError> {
@@ -42,6 +45,7 @@ impl ConversationStore {
             SELECT
                 input.id AS message_id,
                 input.conversation_id,
+                input.source_payload_sha256 AS "source_payload_sha256!",
                 output.content AS existing_response,
                 model_invocations.status AS existing_attempt_status
             FROM messages AS input
@@ -55,17 +59,21 @@ impl ConversationStore {
             LEFT JOIN messages AS output ON output.id = model_invocations.output_message_id
             WHERE input.user_id = ?
                 AND input.role = 'user'
-                AND input.source = 'telegram'
-                AND input.source_chat_id = ?
-                AND input.source_message_id = ?
+                AND input.source_transport = ?
+                AND input.source_scope = ?
+                AND input.source_operation_id = ?
             "#,
             user_id_value,
-            thread_id,
-            source_message_id,
+            source.transport.as_str(),
+            source.scope.as_str(),
+            source.operation_id.as_str(),
         )
         .fetch_optional(&mut *transaction)
         .await?;
         if let Some(existing) = existing {
+            if existing.source_payload_sha256 != source.payload_sha256() {
+                return Err(ConversationError::IdempotencyConflict);
+            }
             transaction.commit().await?;
             return Ok(StoredInbound {
                 conversation_id: existing.conversation_id,
@@ -81,12 +89,9 @@ impl ConversationStore {
             SELECT id
             FROM conversations
             WHERE user_id = ?
-                AND channel = 'telegram'
-                AND external_thread_id = ?
                 AND status = 'active'
             "#,
             user_id_value,
-            thread_id,
         )
         .fetch_optional(&mut *transaction)
         .await?;
@@ -97,14 +102,12 @@ impl ConversationStore {
             sqlx::query!(
                 r#"
                 INSERT INTO conversations (
-                    id, user_id, channel, external_thread_id, status,
-                    created_at_unix, updated_at_unix
+                    id, user_id, status, created_at_unix, updated_at_unix
                 )
-                VALUES (?, ?, 'telegram', ?, 'active', ?, ?)
+                VALUES (?, ?, 'active', ?, ?)
                 "#,
                 conversation_id,
                 user_id_value,
-                thread_id,
                 now_unix,
                 now_unix,
             )
@@ -118,17 +121,20 @@ impl ConversationStore {
             r#"
             INSERT INTO messages (
                 id, user_id, conversation_id, sequence, role, content,
-                source, source_chat_id, source_message_id, created_at_unix
+                source_transport, source_scope, source_operation_id,
+                source_payload_sha256, created_at_unix
             )
-            VALUES (?, ?, ?, ?, 'user', ?, 'telegram', ?, ?, ?)
+            VALUES (?, ?, ?, ?, 'user', ?, ?, ?, ?, ?, ?)
             "#,
             message_id,
             user_id_value,
             conversation_id,
             sequence,
             content,
-            thread_id,
-            source_message_id,
+            source.transport.as_str(),
+            source.scope.as_str(),
+            source.operation_id.as_str(),
+            source.payload_sha256(),
             now_unix,
         )
         .execute(&mut *transaction)
@@ -349,6 +355,7 @@ impl ConversationStore {
         conversation_id: &str,
         input_message_id: &str,
         plan: &InvocationPlan<'_>,
+        origin: &InvocationOrigin,
         now: DateTime<Utc>,
     ) -> Result<String, ConversationError> {
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -414,9 +421,16 @@ impl ConversationStore {
                 id, user_id, conversation_id, input_message_id, attempt_number, status,
                 selected_model_alias, requested_model_id, context_window_tokens,
                 estimated_input_tokens, requested_output_tokens, included_message_count,
+                origin_transport, origin_scope, origin_operation_id, origin_payload_sha256,
+                delivery_transport, delivery_address, timezone,
                 started_at_unix
             )
-            VALUES (?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?)
+            VALUES (
+                ?, ?, ?, ?, ?, 'running',
+                ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, ?,
+                ?, ?, ?, ?
+            )
             "#,
             invocation_id,
             user_id_value,
@@ -429,6 +443,13 @@ impl ConversationStore {
             estimated_input_tokens,
             requested_output_tokens,
             included_message_count,
+            origin.source.transport.as_str(),
+            origin.source.scope.as_str(),
+            origin.source.operation_id.as_str(),
+            origin.source.payload_sha256(),
+            origin.delivery_target.transport.as_str(),
+            origin.delivery_target.address.as_str(),
+            origin.timezone.name(),
             now_unix,
         )
         .execute(&mut *transaction)
@@ -938,7 +959,7 @@ impl ConversationStore {
         user_id: UserId,
         approval_id: &str,
         decision: ApprovalDecision,
-        channel: ApprovalChannel,
+        provenance: &ApprovalProvenance,
         now: DateTime<Utc>,
     ) -> Result<ClaimedApproval, ConversationError> {
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -958,8 +979,17 @@ impl ConversationStore {
                 approvals.arguments_json,
                 approvals.arguments_sha256,
                 approvals.idempotency_key,
-                approvals.expires_at_unix
+                approvals.expires_at_unix,
+                model_invocations.origin_transport,
+                model_invocations.origin_scope,
+                model_invocations.origin_operation_id,
+                model_invocations.origin_payload_sha256,
+                model_invocations.delivery_transport,
+                model_invocations.delivery_address,
+                model_invocations.timezone
             FROM approvals
+            JOIN model_invocations ON model_invocations.id = approvals.model_invocation_id
+                AND model_invocations.user_id = approvals.user_id
             LEFT JOIN approval_decisions ON approval_decisions.approval_id = approvals.id
             WHERE approvals.id = ? AND approvals.user_id = ?
                 AND approval_decisions.approval_id IS NULL
@@ -971,39 +1001,74 @@ impl ConversationStore {
         .await?
         .ok_or(ConversationError::ApprovalUnavailable)?;
         let now_unix = now.timestamp();
-        let (decision_value, channel_value, tool_status, result_json, approved) =
-            if now_unix >= row.expires_at_unix {
-                (
-                    "expired",
-                    "system",
-                    "expired",
-                    Some("{\"error\":{\"code\":\"approval_expired\"}}"),
-                    false,
-                )
-            } else if decision == ApprovalDecision::Approve {
-                ("approved", channel.as_str(), "running", None, true)
-            } else {
-                (
-                    "rejected",
-                    channel.as_str(),
-                    "rejected",
-                    Some("{\"error\":{\"code\":\"approval_rejected\"}}"),
-                    false,
-                )
-            };
-        sqlx::query!(
+        let (
+            decision_value,
+            identity_id,
+            decision_transport,
+            decision_method,
+            tool_status,
+            result_json,
+            approved,
+        ) = if now_unix >= row.expires_at_unix {
+            (
+                "expired",
+                None,
+                "system",
+                "expiration",
+                "expired",
+                Some("{\"error\":{\"code\":\"approval_expired\"}}"),
+                false,
+            )
+        } else if decision == ApprovalDecision::Approve {
+            (
+                "approved",
+                Some(provenance.identity_id.as_str()),
+                provenance.transport.as_str(),
+                provenance.method.as_str(),
+                "running",
+                None,
+                true,
+            )
+        } else {
+            (
+                "rejected",
+                Some(provenance.identity_id.as_str()),
+                provenance.transport.as_str(),
+                provenance.method.as_str(),
+                "rejected",
+                Some("{\"error\":{\"code\":\"approval_rejected\"}}"),
+                false,
+            )
+        };
+        let inserted = sqlx::query!(
             r#"
-            INSERT INTO approval_decisions (approval_id, user_id, decision, channel, decided_at_unix)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO approval_decisions (
+                approval_id, user_id, decision, decided_by_identity_id,
+                decision_transport, decision_method, decided_at_unix
+            )
+            SELECT ?, ?, ?, ?, ?, ?, ?
+            WHERE ? IS NULL OR EXISTS (
+                SELECT 1 FROM user_identities
+                WHERE id = ? AND user_id = ? AND transport = ?
+            )
             "#,
             approval_id,
             user_id_value,
             decision_value,
-            channel_value,
+            identity_id,
+            decision_transport,
+            decision_method,
             now_unix,
+            identity_id,
+            identity_id,
+            user_id_value,
+            decision_transport,
         )
         .execute(&mut *transaction)
         .await?;
+        if inserted.rows_affected() != 1 {
+            return Err(ConversationError::ApprovalUnavailable);
+        }
         let started_at_unix = approved.then_some(now_unix);
         let completed_at_unix = (!approved).then_some(now_unix);
         sqlx::query!(
@@ -1029,6 +1094,10 @@ impl ConversationStore {
             .map_err(|_| ConversationError::InvalidStoredValue("tool version"))?;
         let arguments = serde_json::from_str(&row.arguments_json)
             .map_err(|_| ConversationError::InvalidStoredValue("tool arguments"))?;
+        let timezone = row
+            .timezone
+            .parse()
+            .map_err(|_| ConversationError::InvalidStoredValue("invocation timezone"))?;
         Ok(ClaimedApproval {
             invocation_id: row.model_invocation_id,
             tool_run_id: row.tool_run_id,
@@ -1039,6 +1108,19 @@ impl ConversationStore {
             arguments,
             arguments_sha256: row.arguments_sha256,
             idempotency_key: row.idempotency_key,
+            origin: InvocationOrigin {
+                source: SourceEvent::from_stored(
+                    Transport::new(row.origin_transport)?,
+                    ExternalId::new(row.origin_scope)?,
+                    crate::transport::OperationId::new(row.origin_operation_id)?,
+                    row.origin_payload_sha256,
+                )?,
+                delivery_target: DeliveryTarget::new(
+                    Transport::new(row.delivery_transport)?,
+                    ExternalId::new(row.delivery_address)?,
+                ),
+                timezone,
+            },
             approved,
         })
     }
@@ -1210,7 +1292,6 @@ impl ConversationStore {
     pub(crate) async fn new_conversation(
         &self,
         user_id: UserId,
-        thread_id: i64,
         now: DateTime<Utc>,
     ) -> Result<String, ConversationError> {
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -1223,12 +1304,10 @@ impl ConversationStore {
             r#"
             UPDATE conversations
             SET status = 'archived', updated_at_unix = ?
-            WHERE user_id = ? AND channel = 'telegram'
-                AND external_thread_id = ? AND status = 'active'
+            WHERE user_id = ? AND status = 'active'
             "#,
             now_unix,
             user_id,
-            thread_id,
         )
         .execute(&mut *transaction)
         .await?;
@@ -1236,14 +1315,12 @@ impl ConversationStore {
         sqlx::query!(
             r#"
             INSERT INTO conversations (
-                id, user_id, channel, external_thread_id, status,
-                created_at_unix, updated_at_unix
+                id, user_id, status, created_at_unix, updated_at_unix
             )
-            VALUES (?, ?, 'telegram', ?, 'active', ?, ?)
+            VALUES (?, ?, 'active', ?, ?)
             "#,
             conversation_id,
             user_id,
-            thread_id,
             now_unix,
             now_unix,
         )
@@ -1256,7 +1333,6 @@ impl ConversationStore {
     pub(crate) async fn list_conversations(
         &self,
         user_id: UserId,
-        thread_id: i64,
         limit: u32,
     ) -> Result<Vec<ConversationSummary>, ConversationError> {
         let user_id = user_id.as_i64();
@@ -1284,14 +1360,11 @@ impl ConversationStore {
             LEFT JOIN messages ON messages.conversation_id = conversations.id
                 AND messages.user_id = conversations.user_id
             WHERE conversations.user_id = ?
-                AND conversations.channel = 'telegram'
-                AND conversations.external_thread_id = ?
             GROUP BY conversations.id
             ORDER BY conversations.updated_at_unix DESC, conversations.id
             LIMIT ?
             "#,
             user_id,
-            thread_id,
             limit,
         )
         .fetch_all(&self.pool)
@@ -1305,7 +1378,6 @@ impl ConversationStore {
     pub(crate) async fn activate_conversation(
         &self,
         user_id: UserId,
-        thread_id: i64,
         conversation_id: &str,
         now: DateTime<Utc>,
     ) -> Result<(), ConversationError> {
@@ -1318,13 +1390,11 @@ impl ConversationStore {
             r#"
             SELECT EXISTS(
                 SELECT 1 FROM conversations
-                WHERE id = ? AND user_id = ? AND channel = 'telegram'
-                    AND external_thread_id = ?
+                WHERE id = ? AND user_id = ?
             ) AS "owns_target!"
             "#,
             conversation_id,
             user_id,
-            thread_id,
         )
         .fetch_one(&mut *transaction)
         .await?;
@@ -1336,12 +1406,10 @@ impl ConversationStore {
             r#"
             UPDATE conversations
             SET status = 'archived', updated_at_unix = ?
-            WHERE user_id = ? AND channel = 'telegram'
-                AND external_thread_id = ? AND status = 'active'
+            WHERE user_id = ? AND status = 'active'
             "#,
             now_unix,
             user_id,
-            thread_id,
         )
         .execute(&mut *transaction)
         .await?;
@@ -1349,13 +1417,11 @@ impl ConversationStore {
             r#"
             UPDATE conversations
             SET status = 'active', updated_at_unix = ?
-            WHERE id = ? AND user_id = ? AND channel = 'telegram'
-                AND external_thread_id = ?
+            WHERE id = ? AND user_id = ?
             "#,
             now_unix,
             conversation_id,
             user_id,
-            thread_id,
         )
         .execute(&mut *transaction)
         .await?;
@@ -1366,7 +1432,6 @@ impl ConversationStore {
     pub(crate) async fn delete_conversation(
         &self,
         user_id: UserId,
-        thread_id: i64,
         conversation_id: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<(), ConversationError> {
@@ -1379,13 +1444,11 @@ impl ConversationStore {
             sqlx::query!(
                 r#"
                 DELETE FROM conversations
-                WHERE id = ? AND user_id = ? AND channel = 'telegram'
-                    AND external_thread_id = ?
+                WHERE id = ? AND user_id = ?
                     AND EXISTS (SELECT 1 FROM users WHERE id = ? AND status = 'active')
                 "#,
                 conversation_id,
                 user_id,
-                thread_id,
                 user_id,
             )
             .execute(&mut *transaction)
@@ -1394,12 +1457,10 @@ impl ConversationStore {
             sqlx::query!(
                 r#"
                 DELETE FROM conversations
-                WHERE user_id = ? AND channel = 'telegram'
-                    AND external_thread_id = ? AND status = 'active'
+                WHERE user_id = ? AND status = 'active'
                     AND EXISTS (SELECT 1 FROM users WHERE id = ? AND status = 'active')
                 "#,
                 user_id,
-                thread_id,
                 user_id,
             )
             .execute(&mut *transaction)
@@ -1416,7 +1477,6 @@ impl ConversationStore {
     pub(crate) async fn export_conversations(
         &self,
         user_id: UserId,
-        thread_id: i64,
         conversation_id: Option<&str>,
     ) -> Result<ConversationExport, ConversationError> {
         let user_id_value = user_id.as_i64();
@@ -1431,12 +1491,9 @@ impl ConversationStore {
             LEFT JOIN messages ON messages.conversation_id = conversations.id
                 AND messages.user_id = conversations.user_id
             WHERE conversations.user_id = ?
-                AND conversations.channel = 'telegram'
-                AND conversations.external_thread_id = ?
                 AND (? IS NULL OR conversations.id = ?)
             "#,
             user_id_value,
-            thread_id,
             conversation_id,
             conversation_id,
         )
@@ -1450,12 +1507,9 @@ impl ConversationStore {
                 ON model_invocations.conversation_id = conversations.id
                 AND model_invocations.user_id = conversations.user_id
             WHERE conversations.user_id = ?
-                AND conversations.channel = 'telegram'
-                AND conversations.external_thread_id = ?
                 AND (? IS NULL OR conversations.id = ?)
             "#,
             user_id_value,
-            thread_id,
             conversation_id,
             conversation_id,
         )
@@ -1466,12 +1520,9 @@ impl ConversationStore {
             SELECT COUNT(id) AS "count!: i64"
             FROM conversations
             WHERE user_id = ?
-                AND channel = 'telegram'
-                AND external_thread_id = ?
                 AND (? IS NULL OR id = ?)
             "#,
             user_id_value,
-            thread_id,
             conversation_id,
             conversation_id,
         )
@@ -1494,13 +1545,10 @@ impl ConversationStore {
             FROM conversations
             JOIN users ON users.id = conversations.user_id AND users.status = 'active'
             WHERE conversations.user_id = ?
-                AND conversations.channel = 'telegram'
-                AND conversations.external_thread_id = ?
                 AND (? IS NULL OR conversations.id = ?)
             ORDER BY conversations.created_at_unix, conversations.id
             "#,
             user_id_value,
-            thread_id,
             conversation_id,
             conversation_id,
         )
@@ -1590,6 +1638,7 @@ impl ConversationStore {
 struct ExistingInboundRow {
     message_id: String,
     conversation_id: String,
+    source_payload_sha256: String,
     existing_response: Option<String>,
     existing_attempt_status: Option<String>,
 }
@@ -1622,6 +1671,13 @@ struct ApprovalClaimRow {
     arguments_sha256: String,
     idempotency_key: String,
     expires_at_unix: i64,
+    origin_transport: String,
+    origin_scope: String,
+    origin_operation_id: String,
+    origin_payload_sha256: String,
+    delivery_transport: String,
+    delivery_address: String,
+    timezone: String,
 }
 
 #[derive(Debug)]
@@ -1767,7 +1823,7 @@ async fn require_no_pending_approval(
     if pending == 0 {
         Ok(())
     } else {
-        Err(ConversationError::ApprovalRequired)
+        Err(ConversationError::PendingApproval)
     }
 }
 
@@ -1781,9 +1837,10 @@ async fn expire_pending_approvals(
     sqlx::query!(
         r#"
         INSERT OR IGNORE INTO approval_decisions (
-            approval_id, user_id, decision, channel, decided_at_unix
+            approval_id, user_id, decision, decided_by_identity_id,
+            decision_transport, decision_method, decided_at_unix
         )
-        SELECT approvals.id, approvals.user_id, 'expired', 'system', ?
+        SELECT approvals.id, approvals.user_id, 'expired', NULL, 'system', 'expiration', ?
         FROM approvals
         WHERE approvals.user_id = ?
             AND approvals.model_invocation_id IN (
@@ -1936,11 +1993,16 @@ fn optional_u64(value: Option<i64>, field: &'static str) -> Result<Option<u64>, 
 
 #[cfg(test)]
 mod tests {
+    use crate::{
+        conversation::InvocationOrigin,
+        identity::IdentityStore,
+        storage::connect_with_options,
+        transport::{
+            ExternalId, OperationId, SourceEvent, Transport, test_delivery_target, test_principal,
+        },
+    };
     use chrono::{TimeZone, Utc};
     use sqlx::sqlite::SqliteConnectOptions;
-    use teloxide::types::UserId as TelegramUserId;
-
-    use crate::{identity::IdentityStore, storage::connect_with_options};
 
     use super::{ConversationStore, InvocationPlan, RoundSuccess};
     use crate::conversation::{ConversationError, ConversationRole, ConversationStatus};
@@ -1949,48 +2011,53 @@ mod tests {
     async fn persists_isolated_conversation_lifecycle() {
         let (_directory, store, _identities, admin, member) = test_store().await;
         let first = store
-            .append_inbound(admin.id, 1, 10, "First message", timestamp())
+            .append_inbound(
+                admin.id,
+                &source("10", "First message"),
+                "First message",
+                timestamp(),
+            )
             .await
             .unwrap();
-        let duplicate = store
-            .append_inbound(admin.id, 1, 10, "Changed duplicate", timestamp())
+        let conflict = store
+            .append_inbound(
+                admin.id,
+                &source("10", "Changed duplicate"),
+                "Changed duplicate",
+                timestamp(),
+            )
             .await
-            .unwrap();
+            .expect_err("changed duplicate should conflict");
 
-        assert_eq!(duplicate.message_id, first.message_id);
-        assert_eq!(duplicate.conversation_id, first.conversation_id);
-        assert_eq!(duplicate.existing_response, None);
+        assert!(matches!(conflict, ConversationError::IdempotencyConflict));
         assert!(
             store
-                .list_conversations(member.id, 2, 10)
+                .list_conversations(member.id, 10)
                 .await
                 .unwrap()
                 .is_empty()
         );
         assert!(matches!(
             store
-                .activate_conversation(member.id, 2, &first.conversation_id, timestamp())
+                .activate_conversation(member.id, &first.conversation_id, timestamp())
                 .await,
             Err(ConversationError::NotFound)
         ));
         assert!(matches!(
             store
-                .delete_conversation(member.id, 2, Some(&first.conversation_id), timestamp())
+                .delete_conversation(member.id, Some(&first.conversation_id), timestamp())
                 .await,
             Err(ConversationError::NotFound)
         ));
         assert!(matches!(
             store
-                .export_conversations(member.id, 2, Some(&first.conversation_id))
+                .export_conversations(member.id, Some(&first.conversation_id))
                 .await,
             Err(ConversationError::NotFound)
         ));
 
-        let second_id = store
-            .new_conversation(admin.id, 1, timestamp())
-            .await
-            .unwrap();
-        let history = store.list_conversations(admin.id, 1, 10).await.unwrap();
+        let second_id = store.new_conversation(admin.id, timestamp()).await.unwrap();
+        let history = store.list_conversations(admin.id, 10).await.unwrap();
         assert_eq!(history.len(), 2);
         let active = history.iter().find(|item| item.id == second_id).unwrap();
         let archived = history
@@ -2003,10 +2070,10 @@ mod tests {
         assert_eq!(archived.preview.as_deref(), Some("First message"));
 
         store
-            .activate_conversation(admin.id, 1, &first.conversation_id, timestamp())
+            .activate_conversation(admin.id, &first.conversation_id, timestamp())
             .await
             .unwrap();
-        let history = store.list_conversations(admin.id, 1, 10).await.unwrap();
+        let history = store.list_conversations(admin.id, 10).await.unwrap();
         assert_eq!(
             history
                 .iter()
@@ -2021,7 +2088,7 @@ mod tests {
     async fn records_success_and_reuses_completed_duplicate_without_reinvoking() {
         let (_directory, store, _identities, admin, _member) = test_store().await;
         let inbound = store
-            .append_inbound(admin.id, 1, 10, "Hello", timestamp())
+            .append_inbound(admin.id, &source("10", "Hello"), "Hello", timestamp())
             .await
             .unwrap();
         let invocation = store
@@ -2030,6 +2097,7 @@ mod tests {
                 &inbound.conversation_id,
                 &inbound.message_id,
                 &plan(),
+                &origin("10", "Hello"),
                 timestamp(),
             )
             .await
@@ -2068,11 +2136,16 @@ mod tests {
             .await
             .unwrap();
         let duplicate = store
-            .append_inbound(admin.id, 1, 10, "Hello", timestamp())
+            .append_inbound(admin.id, &source("10", "Hello"), "Hello", timestamp())
             .await
             .unwrap();
         let next = store
-            .append_inbound(admin.id, 1, 11, "Follow up", timestamp())
+            .append_inbound(
+                admin.id,
+                &source("11", "Follow up"),
+                "Follow up",
+                timestamp(),
+            )
             .await
             .unwrap();
         let context = store
@@ -2080,7 +2153,7 @@ mod tests {
             .await
             .unwrap();
         let export = store
-            .export_conversations(admin.id, 1, Some(&inbound.conversation_id))
+            .export_conversations(admin.id, Some(&inbound.conversation_id))
             .await
             .unwrap();
         let actual_model = sqlx::query_scalar::<_, Option<String>>(
@@ -2112,7 +2185,7 @@ mod tests {
     async fn prevents_duplicate_attempts_recovers_restart_and_cascades_deletion() {
         let (_directory, store, _identities, admin, _member) = test_store().await;
         let inbound = store
-            .append_inbound(admin.id, 1, 10, "Hello", timestamp())
+            .append_inbound(admin.id, &source("10", "Hello"), "Hello", timestamp())
             .await
             .unwrap();
         let first_attempt = store
@@ -2121,6 +2194,7 @@ mod tests {
                 &inbound.conversation_id,
                 &inbound.message_id,
                 &plan(),
+                &origin("10", "Hello"),
                 timestamp(),
             )
             .await
@@ -2131,6 +2205,7 @@ mod tests {
                 &inbound.conversation_id,
                 &inbound.message_id,
                 &plan(),
+                &origin("10", "Hello"),
                 timestamp(),
             )
             .await
@@ -2143,6 +2218,7 @@ mod tests {
                 &inbound.conversation_id,
                 &inbound.message_id,
                 &plan(),
+                &origin("10", "Hello"),
                 timestamp(),
             )
             .await
@@ -2155,7 +2231,7 @@ mod tests {
                 .await
                 .unwrap();
         let export = store
-            .export_conversations(admin.id, 1, Some(&inbound.conversation_id))
+            .export_conversations(admin.id, Some(&inbound.conversation_id))
             .await
             .unwrap();
 
@@ -2164,11 +2240,11 @@ mod tests {
         assert_eq!(export.conversations[0].invocations[0].status, "failed");
 
         store
-            .delete_conversation(admin.id, 1, Some(&inbound.conversation_id), timestamp())
+            .delete_conversation(admin.id, Some(&inbound.conversation_id), timestamp())
             .await
             .unwrap();
         assert!(matches!(
-            store.export_conversations(admin.id, 1, None).await,
+            store.export_conversations(admin.id, None).await,
             Err(ConversationError::NotFound)
         ));
     }
@@ -2176,20 +2252,45 @@ mod tests {
     #[tokio::test]
     async fn serializes_concurrent_message_sequences() {
         let (_directory, store, _identities, admin, _member) = test_store().await;
-        let first = store.append_inbound(admin.id, 1, 10, "First", timestamp());
-        let second = store.append_inbound(admin.id, 1, 11, "Second", timestamp());
+        let first_source = source("10", "First");
+        let second_source = source("11", "Second");
+        let first = store.append_inbound(admin.id, &first_source, "First", timestamp());
+        let second = store.append_inbound(admin.id, &second_source, "Second", timestamp());
         let (first, second) = tokio::join!(first, second);
         let first = first.unwrap();
         let second = second.unwrap();
         assert_eq!(first.conversation_id, second.conversation_id);
 
         let export = store
-            .export_conversations(admin.id, 1, Some(&first.conversation_id))
+            .export_conversations(admin.id, Some(&first.conversation_id))
             .await
             .unwrap();
         assert_eq!(export.conversations[0].messages.len(), 2);
         assert_eq!(export.conversations[0].messages[0].sequence, 1);
         assert_eq!(export.conversations[0].messages[1].sequence, 2);
+    }
+
+    #[tokio::test]
+    async fn shares_one_active_conversation_across_fake_transports() {
+        let (_directory, store, _identities, admin, _member) = test_store().await;
+        let http = FakeAdapter::new("http", "request-session");
+        let cli = FakeAdapter::new("cli", "terminal-session");
+        let first_event = http.event("550e8400-e29b-41d4-a716-446655440000", "First");
+        let second_event = cli.event("6ba7b810-9dad-41d1-80b4-00c04fd430c8", "Second");
+
+        let first = store
+            .append_inbound(admin.id, &first_event, "First", timestamp())
+            .await
+            .unwrap();
+        let second = store
+            .append_inbound(admin.id, &second_event, "Second", timestamp())
+            .await
+            .unwrap();
+
+        assert_eq!(first.conversation_id, second.conversation_id);
+        let history = store.list_conversations(admin.id, 10).await.unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].message_count, 2);
     }
 
     #[tokio::test]
@@ -2202,19 +2303,24 @@ mod tests {
             .foreign_keys(true);
         let pool = connect_with_options(options.clone()).await.unwrap();
         let admin = IdentityStore::new(pool.clone())
-            .bootstrap_admin(TelegramUserId(1), chrono_tz::UTC, timestamp())
+            .bootstrap_admin(&test_principal("1"), chrono_tz::UTC, timestamp())
             .await
             .unwrap();
         let store = ConversationStore::new(pool.clone());
         let inbound = store
-            .append_inbound(admin.id, 1, 10, "Persistent", timestamp())
+            .append_inbound(
+                admin.id,
+                &source("10", "Persistent"),
+                "Persistent",
+                timestamp(),
+            )
             .await
             .unwrap();
         pool.close().await;
 
         let reopened = ConversationStore::new(connect_with_options(options).await.unwrap());
         let export = reopened
-            .export_conversations(admin.id, 1, Some(&inbound.conversation_id))
+            .export_conversations(admin.id, Some(&inbound.conversation_id))
             .await
             .unwrap();
 
@@ -2229,12 +2335,12 @@ mod tests {
         let (_directory, store, _identities, admin, _member) = test_store().await;
         let content = "x".repeat((super::MAX_EXPORT_CONTENT_BYTES + 1) as usize);
         store
-            .append_inbound(admin.id, 1, 10, &content, timestamp())
+            .append_inbound(admin.id, &source("10", &content), &content, timestamp())
             .await
             .unwrap();
 
         let error = store
-            .export_conversations(admin.id, 1, None)
+            .export_conversations(admin.id, None)
             .await
             .expect_err("oversized export should fail during preflight");
 
@@ -2256,7 +2362,7 @@ mod tests {
         let pool = connect_with_options(options).await.unwrap();
         let identities = IdentityStore::new(pool.clone());
         let admin = identities
-            .bootstrap_admin(TelegramUserId(1), chrono_tz::UTC, timestamp())
+            .bootstrap_admin(&test_principal("1"), chrono_tz::UTC, timestamp())
             .await
             .unwrap();
         let invite = identities
@@ -2265,7 +2371,7 @@ mod tests {
             .unwrap();
         let member = identities
             .redeem_invite(
-                TelegramUserId(2),
+                &test_principal("2"),
                 &invite.token,
                 chrono_tz::UTC,
                 timestamp(),
@@ -2294,5 +2400,45 @@ mod tests {
 
     fn timestamp() -> chrono::DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 8, 5, 12, 0, 0).single().unwrap()
+    }
+
+    fn source(operation_id: &str, content: &str) -> SourceEvent {
+        SourceEvent::new(
+            Transport::new("test").unwrap(),
+            ExternalId::new("scope").unwrap(),
+            OperationId::new(operation_id).unwrap(),
+            content.as_bytes(),
+        )
+    }
+
+    struct FakeAdapter {
+        transport: Transport,
+        scope: ExternalId,
+    }
+
+    impl FakeAdapter {
+        fn new(transport: &str, scope: &str) -> Self {
+            Self {
+                transport: Transport::new(transport).unwrap(),
+                scope: ExternalId::new(scope).unwrap(),
+            }
+        }
+
+        fn event(&self, operation_id: &str, content: &str) -> SourceEvent {
+            SourceEvent::new(
+                self.transport.clone(),
+                self.scope.clone(),
+                OperationId::new(operation_id).unwrap(),
+                content.as_bytes(),
+            )
+        }
+    }
+
+    fn origin(operation_id: &str, content: &str) -> InvocationOrigin {
+        InvocationOrigin {
+            source: source(operation_id, content),
+            delivery_target: test_delivery_target("original"),
+            timezone: chrono_tz::UTC,
+        }
     }
 }

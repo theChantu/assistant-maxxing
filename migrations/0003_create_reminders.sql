@@ -1,7 +1,8 @@
 CREATE TABLE reminders (
     id TEXT PRIMARY KEY NOT NULL CHECK (length(trim(id)) > 0),
     user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
-    chat_id INTEGER NOT NULL,
+    delivery_transport TEXT NOT NULL CHECK (length(trim(delivery_transport)) > 0),
+    delivery_address TEXT NOT NULL CHECK (length(trim(delivery_address)) > 0),
     content TEXT NOT NULL
         CHECK (length(trim(content, char(9) || char(10) || char(11) || char(12) || char(13) || char(32))) > 0)
         CHECK (length(CAST(content AS BLOB)) <= 1500),

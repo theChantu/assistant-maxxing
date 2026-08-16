@@ -123,7 +123,7 @@ impl Tool for ScheduleReminderTool {
             };
             let reminder = NewReminder::new(
                 context.user_id,
-                context.chat_id,
+                context.delivery_target,
                 arguments.content,
                 due_at,
                 context.now,
@@ -521,7 +521,6 @@ mod tests {
     use chrono::{TimeZone, Utc};
     use serde_json::json;
     use sqlx::sqlite::SqliteConnectOptions;
-    use teloxide::types::UserId as TelegramUserId;
 
     use super::{ScheduleArguments, resolve_due_at};
     use crate::{
@@ -530,6 +529,7 @@ mod tests {
         reminder::store::ReminderStore,
         storage::connect_with_options,
         tools::{ToolContext, ToolRegistry, ToolRequestContext, ToolRisk},
+        transport::{test_delivery_target, test_principal},
     };
 
     #[test]
@@ -705,7 +705,11 @@ mod tests {
             .foreign_keys(true);
         let pool = connect_with_options(options).await.unwrap();
         let user = IdentityStore::new(pool.clone())
-            .bootstrap_admin(TelegramUserId(1), chrono_tz::America::New_York, timestamp())
+            .bootstrap_admin(
+                &test_principal("1"),
+                chrono_tz::America::New_York,
+                timestamp(),
+            )
             .await
             .unwrap();
         (
@@ -725,7 +729,7 @@ mod tests {
     fn execution_context(user_id: UserId, idempotency_key: &str) -> ToolContext {
         ToolContext {
             user_id,
-            chat_id: 1,
+            delivery_target: test_delivery_target("1"),
             timezone: chrono_tz::America::New_York,
             now: timestamp(),
             idempotency_key: idempotency_key.to_owned(),

@@ -1,0 +1,76 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            SELECT\n                conversations.id,\n                conversations.status,\n                conversations.created_at_unix,\n                conversations.updated_at_unix,\n                COUNT(messages.id) AS \"message_count!: i64\",\n                (\n                    SELECT substr(first_message.content, 1, 80)\n                    FROM messages AS first_message\n                    WHERE first_message.conversation_id = conversations.id\n                        AND first_message.user_id = conversations.user_id\n                        AND first_message.role = 'user'\n                    ORDER BY first_message.sequence\n                    LIMIT 1\n                ) AS \"preview?: String\"\n            FROM conversations\n            JOIN users ON users.id = conversations.user_id AND users.status = 'active'\n            LEFT JOIN messages ON messages.conversation_id = conversations.id\n                AND messages.user_id = conversations.user_id\n            WHERE conversations.user_id = ?\n            GROUP BY conversations.id\n            ORDER BY conversations.updated_at_unix DESC, conversations.id\n            LIMIT ?\n            ",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "conversations",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "status",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "conversations",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "name": "created_at_unix",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "conversations",
+            "name": "created_at_unix"
+          }
+        }
+      },
+      {
+        "name": "updated_at_unix",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "conversations",
+            "name": "updated_at_unix"
+          }
+        }
+      },
+      {
+        "name": "message_count!: i64",
+        "ordinal": 4,
+        "type_info": "Null",
+        "origin": "Expression"
+      },
+      {
+        "name": "preview?: String",
+        "ordinal": 5,
+        "type_info": "Null",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "d1a9e37730d450d75ea4f2b559288de99edf1d466324ab272de301ab771a1357"
+}

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            INSERT INTO approval_decisions (\n                approval_id, user_id, decision, decided_by_identity_id,\n                decision_transport, decision_method, decided_at_unix\n            )\n            SELECT ?, ?, ?, ?, ?, ?, ?\n            WHERE ? IS NULL OR EXISTS (\n                SELECT 1 FROM user_identities\n                WHERE id = ? AND user_id = ? AND transport = ?\n            )\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 11
+    },
+    "nullable": []
+  },
+  "hash": "38bf013158536eef51b1f8a0109e395d72c48cacf3c68e79e371db944ebd91f7"
+}

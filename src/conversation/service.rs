@@ -10,28 +10,24 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 use crate::{
     assistant::{Assistant, PreparedAssistantTurn},
     identity::UserId,
-    model::{
-        gateway::ModelFailureKind,
-        types::{MessageRole, ModelMessage, ToolDefinition},
-    },
+    model::types::{MessageRole, ModelMessage, ToolDefinition},
     tools::{PreparedToolCall, ToolContext, ToolRegistry, ToolRequestContext},
+    transport::DeliveryTarget,
 };
 
 use super::{
-    ApprovalChannel, ApprovalDecision, ApprovalResult, ApprovalSummary, ContextMessage,
-    ConversationError, ConversationExport, ConversationRole, ConversationSummary, InvocationPlan,
-    RoundSuccess, StoredToolRun, ToolRunOutcome, TurnResult,
+    ApprovalDecision, ApprovalProvenance, ApprovalResult, ApprovalSummary, ContextMessage,
+    ConversationError, ConversationExport, ConversationRole, ConversationSummary, InvocationOrigin,
+    InvocationPlan, RoundSuccess, StoredToolRun, ToolRunOutcome, TurnOutcome, TurnResult,
     context::{build_context, estimate_fixed_input, output_limit},
     store::ConversationStore,
 };
 
-type ScopeKey = (i64, i64);
-type ScopeLocks = Arc<Mutex<HashMap<ScopeKey, Arc<Mutex<()>>>>>;
+type UserLocks = Arc<Mutex<HashMap<i64, Arc<Mutex<()>>>>>;
 
 struct InvocationExecution {
     user_id: UserId,
-    chat_id: i64,
-    timezone: Tz,
+    origin: InvocationOrigin,
     now: DateTime<Utc>,
     prepared: PreparedAssistantTurn,
     tool_definitions: Vec<ToolDefinition>,
@@ -42,11 +38,9 @@ struct InvocationExecution {
 
 pub(crate) struct ApprovalRequest<'a> {
     pub(crate) user_id: UserId,
-    pub(crate) thread_id: i64,
     pub(crate) approval_id: &'a str,
     pub(crate) decision: ApprovalDecision,
-    pub(crate) channel: ApprovalChannel,
-    pub(crate) timezone: Tz,
+    pub(crate) provenance: ApprovalProvenance,
     pub(crate) now: DateTime<Utc>,
 }
 
@@ -55,7 +49,7 @@ pub(crate) struct ConversationService {
     store: ConversationStore,
     assistant: Assistant,
     tools: ToolRegistry,
-    locks: ScopeLocks,
+    locks: UserLocks,
 }
 
 impl ConversationService {
@@ -71,23 +65,25 @@ impl ConversationService {
     pub(crate) async fn respond(
         &self,
         user_id: UserId,
-        thread_id: i64,
-        source_message_id: i64,
+        origin: InvocationOrigin,
         content: &str,
-        timezone: Tz,
         now: DateTime<Utc>,
-    ) -> Result<TurnResult, ConversationError> {
-        let _guard = self.scope_guard(user_id, thread_id).await;
+    ) -> Result<TurnOutcome, ConversationError> {
+        let _guard = self.user_guard(user_id).await;
         let inbound = self
             .store
-            .append_inbound(user_id, thread_id, source_message_id, content, now)
+            .append_inbound(user_id, &origin.source, content, now)
             .await?;
         if let Some(text) = inbound.existing_response {
-            return Ok(TurnResult { text, reused: true });
+            return Ok(TurnOutcome::Completed(TurnResult { text, reused: true }));
         }
         match inbound.existing_attempt_status.as_deref() {
             Some("running") => return Err(ConversationError::TurnInProgress),
-            Some("awaiting_approval") => return Err(ConversationError::ApprovalRequired),
+            Some("awaiting_approval") => {
+                return Ok(TurnOutcome::AwaitingApproval(
+                    self.store.pending_approvals(user_id, now).await?,
+                ));
+            }
             Some("failed") => return Err(ConversationError::PreviousTurnFailed),
             Some(_) => return Err(ConversationError::InvalidStoredValue("invocation status")),
             None => {}
@@ -132,6 +128,7 @@ impl ConversationService {
                         &inbound.conversation_id,
                         &inbound.message_id,
                         &plan,
+                        &origin,
                         now,
                     )
                     .await?;
@@ -157,6 +154,7 @@ impl ConversationService {
                 &inbound.conversation_id,
                 &inbound.message_id,
                 &plan,
+                &origin,
                 now,
             )
             .await?;
@@ -167,8 +165,7 @@ impl ConversationService {
             .collect::<Vec<_>>();
         self.run_invocation(InvocationExecution {
             user_id,
-            chat_id: thread_id,
-            timezone,
+            origin,
             now,
             prepared,
             tool_definitions,
@@ -182,11 +179,10 @@ impl ConversationService {
     async fn run_invocation(
         &self,
         execution: InvocationExecution,
-    ) -> Result<TurnResult, ConversationError> {
+    ) -> Result<TurnOutcome, ConversationError> {
         let InvocationExecution {
             user_id,
-            chat_id,
-            timezone,
+            origin,
             now,
             prepared,
             tool_definitions,
@@ -255,7 +251,7 @@ impl ConversationService {
                         call,
                         ToolRequestContext {
                             user_id,
-                            timezone,
+                            timezone: origin.timezone,
                             now,
                         },
                     )
@@ -329,10 +325,10 @@ impl ConversationService {
                         Utc::now(),
                     )
                     .await?;
-                return Ok(TurnResult {
+                return Ok(TurnOutcome::Completed(TurnResult {
                     text,
                     reused: false,
-                });
+                }));
             }
             let requires_approval = calls.iter().any(|call| call.risk.requires_approval());
             let (automatic_calls, automatic_runs): (Vec<_>, Vec<_>) = calls
@@ -344,8 +340,8 @@ impl ConversationService {
             let outcomes = self
                 .execute_tools(
                     user_id,
-                    chat_id,
-                    timezone,
+                    &origin.delivery_target,
+                    origin.timezone,
                     now,
                     automatic_calls,
                     automatic_runs,
@@ -357,7 +353,9 @@ impl ConversationService {
                     .await?;
             }
             if requires_approval {
-                return Err(ConversationError::ApprovalRequired);
+                return Ok(TurnOutcome::AwaitingApproval(
+                    self.store.pending_approvals(user_id, Utc::now()).await?,
+                ));
             }
 
             messages.push(ModelMessage::assistant(step.text, step.tool_calls));
@@ -373,7 +371,7 @@ impl ConversationService {
     async fn execute_tools(
         &self,
         user_id: UserId,
-        chat_id: i64,
+        delivery_target: &DeliveryTarget,
         timezone: Tz,
         now: DateTime<Utc>,
         calls: Vec<PreparedToolCall>,
@@ -383,13 +381,14 @@ impl ConversationService {
         for (call, stored) in calls.into_iter().zip(stored_runs) {
             let registry = self.tools.clone();
             let fallback = stored.clone();
+            let delivery_target = delivery_target.clone();
             let task = tokio::spawn(async move {
                 let result = registry
                     .execute(
                         &call,
                         ToolContext {
                             user_id,
-                            chat_id,
+                            delivery_target,
                             timezone,
                             now,
                             idempotency_key: stored.idempotency_key.clone(),
@@ -460,10 +459,9 @@ impl ConversationService {
     pub(crate) async fn pending_approvals(
         &self,
         user_id: UserId,
-        thread_id: i64,
         now: DateTime<Utc>,
     ) -> Result<Vec<ApprovalSummary>, ConversationError> {
-        let _guard = self.scope_guard(user_id, thread_id).await;
+        let _guard = self.user_guard(user_id).await;
         self.store.pending_approvals(user_id, now).await
     }
 
@@ -473,18 +471,17 @@ impl ConversationService {
     ) -> Result<ApprovalResult, ConversationError> {
         let ApprovalRequest {
             user_id,
-            thread_id,
             approval_id,
             decision,
-            channel,
-            timezone,
+            provenance,
             now,
         } = request;
-        let _guard = self.scope_guard(user_id, thread_id).await;
+        let _guard = self.user_guard(user_id).await;
         let claim = self
             .store
-            .claim_approval(user_id, approval_id, decision, channel, now)
+            .claim_approval(user_id, approval_id, decision, &provenance, now)
             .await?;
+        let origin = claim.origin.clone();
         if claim.approved {
             let call = crate::model::types::ToolCall {
                 id: claim.provider_tool_call_id.clone(),
@@ -497,7 +494,7 @@ impl ConversationService {
                     call,
                     ToolRequestContext {
                         user_id,
-                        timezone,
+                        timezone: origin.timezone,
                         now,
                     },
                 )
@@ -514,8 +511,8 @@ impl ConversationService {
                             &prepared,
                             ToolContext {
                                 user_id,
-                                chat_id: thread_id,
-                                timezone,
+                                delivery_target: origin.delivery_target.clone(),
+                                timezone: origin.timezone,
                                 now,
                                 idempotency_key: claim.idempotency_key.clone(),
                             },
@@ -563,7 +560,7 @@ impl ConversationService {
         else {
             return Ok(ApprovalResult {
                 approved: claim.approved,
-                response: None,
+                outcome: None,
             });
         };
         let prepared = match self
@@ -614,11 +611,10 @@ impl ConversationService {
             .into_iter()
             .map(model_message)
             .collect::<Vec<_>>();
-        let response = self
+        let outcome = self
             .run_invocation(InvocationExecution {
                 user_id,
-                chat_id: thread_id,
-                timezone,
+                origin,
                 now,
                 prepared,
                 tool_definitions,
@@ -629,71 +625,64 @@ impl ConversationService {
             .await?;
         Ok(ApprovalResult {
             approved: claim.approved,
-            response: Some(response),
+            outcome: Some(outcome),
         })
     }
 
     pub(crate) async fn new_conversation(
         &self,
         user_id: UserId,
-        thread_id: i64,
         now: DateTime<Utc>,
     ) -> Result<String, ConversationError> {
-        let _guard = self.scope_guard(user_id, thread_id).await;
-        self.store.new_conversation(user_id, thread_id, now).await
+        let _guard = self.user_guard(user_id).await;
+        self.store.new_conversation(user_id, now).await
     }
 
     pub(crate) async fn list_conversations(
         &self,
         user_id: UserId,
-        thread_id: i64,
         limit: u32,
     ) -> Result<Vec<ConversationSummary>, ConversationError> {
-        let _guard = self.scope_guard(user_id, thread_id).await;
-        self.store
-            .list_conversations(user_id, thread_id, limit)
-            .await
+        let _guard = self.user_guard(user_id).await;
+        self.store.list_conversations(user_id, limit).await
     }
 
     pub(crate) async fn activate_conversation(
         &self,
         user_id: UserId,
-        thread_id: i64,
         conversation_id: &str,
         now: DateTime<Utc>,
     ) -> Result<(), ConversationError> {
-        let _guard = self.scope_guard(user_id, thread_id).await;
+        let _guard = self.user_guard(user_id).await;
         self.store
-            .activate_conversation(user_id, thread_id, conversation_id, now)
+            .activate_conversation(user_id, conversation_id, now)
             .await
     }
 
     pub(crate) async fn delete_conversation(
         &self,
         user_id: UserId,
-        thread_id: i64,
         conversation_id: Option<&str>,
     ) -> Result<(), ConversationError> {
-        let _guard = self.scope_guard(user_id, thread_id).await;
+        let _guard = self.user_guard(user_id).await;
         self.store
-            .delete_conversation(user_id, thread_id, conversation_id, Utc::now())
+            .delete_conversation(user_id, conversation_id, Utc::now())
             .await
     }
 
     pub(crate) async fn export_conversations(
         &self,
         user_id: UserId,
-        thread_id: i64,
         conversation_id: Option<&str>,
     ) -> Result<ConversationExport, ConversationError> {
-        let _guard = self.scope_guard(user_id, thread_id).await;
+        let _guard = self.user_guard(user_id).await;
         self.store
-            .export_conversations(user_id, thread_id, conversation_id)
+            .export_conversations(user_id, conversation_id)
             .await
     }
 
-    async fn scope_guard(&self, user_id: UserId, thread_id: i64) -> OwnedMutexGuard<()> {
-        let key = (user_id.as_i64(), thread_id);
+    async fn user_guard(&self, user_id: UserId) -> OwnedMutexGuard<()> {
+        let key = user_id.as_i64();
         let lock = {
             let mut locks = self.locks.lock().await;
             Arc::clone(locks.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
@@ -718,16 +707,6 @@ fn model_message(message: ContextMessage) -> ModelMessage {
     }
 }
 
-pub(crate) fn model_failure_message(error: &ConversationError) -> Option<&'static str> {
-    match error.model_failure_kind() {
-        Some(ModelFailureKind::ModelUnavailable) => Some(
-            "Your selected model is unavailable. Use /models to choose another, or /model_reset.",
-        ),
-        Some(_) => Some("I couldn't reach the model just now. Please try again."),
-        None => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::{
@@ -742,7 +721,6 @@ mod tests {
     use reqwest::Url;
     use serde_json::json;
     use sqlx::sqlite::SqliteConnectOptions;
-    use teloxide::types::UserId as TelegramUserId;
     use wiremock::{
         Mock, MockServer, Request, Respond, ResponseTemplate,
         matchers::{body_json, method, path},
@@ -751,15 +729,21 @@ mod tests {
     use crate::{
         assistant::Assistant,
         config::InitialModelSettings,
-        conversation::{ConversationError, ConversationRole, store::ConversationStore},
+        conversation::{
+            ConversationError, ConversationRole, InvocationOrigin, TurnOutcome,
+            store::ConversationStore,
+        },
         identity::IdentityStore,
         model::{ProviderKind, catalog::ModelCatalogStore, gateway::ModelGateway},
         reminder::{ReminderListFilter, store::ReminderStore},
         storage::connect_with_options,
         tools::{Tool, ToolContext, ToolError, ToolFuture, ToolRegistry, ToolRisk},
+        transport::{
+            ExternalId, OperationId, SourceEvent, Transport, test_delivery_target, test_principal,
+        },
     };
 
-    use super::{ApprovalChannel, ApprovalDecision, ApprovalRequest, ConversationService};
+    use super::{ApprovalDecision, ApprovalProvenance, ApprovalRequest, ConversationService};
 
     #[tokio::test]
     async fn persists_and_reuses_multi_turn_context() {
@@ -814,10 +798,8 @@ mod tests {
             first_service
                 .respond(
                     user_id,
-                    1,
-                    10,
+                    origin("10", "My name is Ada", chrono_tz::UTC, "original"),
                     "My name is Ada",
-                    chrono_tz::UTC,
                     timestamp(),
                 )
                 .await
@@ -833,10 +815,8 @@ mod tests {
             second_service
                 .respond(
                     user_id,
-                    1,
-                    11,
+                    origin("11", "What is my name?", chrono_tz::UTC, "original"),
                     "What is my name?",
-                    chrono_tz::UTC,
                     timestamp(),
                 )
                 .await
@@ -846,21 +826,17 @@ mod tests {
         let duplicate = service
             .respond(
                 user_id,
-                1,
-                10,
+                origin("10", "My name is Ada", chrono_tz::UTC, "original"),
                 "My name is Ada",
-                chrono_tz::UTC,
                 timestamp(),
             )
             .await
             .unwrap();
-        let export = service
-            .export_conversations(user_id, 1, None)
-            .await
-            .unwrap();
+        let export = service.export_conversations(user_id, None).await.unwrap();
 
-        assert_eq!(first.text, "Hello Ada");
-        assert_eq!(second.text, "Ada");
+        assert_eq!(completed(first).text, "Hello Ada");
+        assert_eq!(completed(second).text, "Ada");
+        let duplicate = completed(duplicate);
         assert_eq!(duplicate.text, "Hello Ada");
         assert!(duplicate.reused);
         assert_eq!(server.received_requests().await.unwrap().len(), 2);
@@ -883,17 +859,24 @@ mod tests {
         let (service, user_id) = service(&server).await;
 
         let error = service
-            .respond(user_id, 1, 10, "Hello", chrono_tz::UTC, timestamp())
+            .respond(
+                user_id,
+                origin("10", "Hello", chrono_tz::UTC, "original"),
+                "Hello",
+                timestamp(),
+            )
             .await
             .expect_err("provider request should fail");
         let duplicate = service
-            .respond(user_id, 1, 10, "Hello", chrono_tz::UTC, timestamp())
+            .respond(
+                user_id,
+                origin("10", "Hello", chrono_tz::UTC, "original"),
+                "Hello",
+                timestamp(),
+            )
             .await
             .expect_err("failed Telegram update should not be reinvoked");
-        let export = service
-            .export_conversations(user_id, 1, None)
-            .await
-            .unwrap();
+        let export = service.export_conversations(user_id, None).await.unwrap();
 
         assert!(!error.to_string().contains("sensitive provider body"));
         assert!(matches!(duplicate, ConversationError::PreviousTurnFailed));
@@ -991,20 +974,20 @@ mod tests {
         let response = service
             .respond(
                 user_id,
-                1,
-                10,
+                origin(
+                    "10",
+                    "What time is it?",
+                    chrono_tz::America::New_York,
+                    "original",
+                ),
                 "What time is it?",
-                chrono_tz::America::New_York,
                 timestamp(),
             )
             .await
             .unwrap();
-        let export = service
-            .export_conversations(user_id, 1, None)
-            .await
-            .unwrap();
+        let export = service.export_conversations(user_id, None).await.unwrap();
 
-        assert_eq!(response.text, "It is 8:00 AM.");
+        assert_eq!(completed(response).text, "It is 8:00 AM.");
         assert_eq!(export.conversations[0].messages.len(), 4);
         assert_eq!(export.conversations[0].messages[1].content, None);
         assert_eq!(
@@ -1083,36 +1066,58 @@ mod tests {
         };
         let (service, user_id) = service_with_registry(&server, capabilities, registry).await;
 
-        let error = service
-            .respond(user_id, 1, 10, "Write it", chrono_tz::UTC, timestamp())
+        let outcome = service
+            .respond(
+                user_id,
+                origin("10", "Write it", chrono_tz::UTC, "original"),
+                "Write it",
+                timestamp(),
+            )
             .await
-            .expect_err("write should wait for approval");
-        assert!(matches!(error, ConversationError::ApprovalRequired));
+            .expect("write should wait for approval");
+        assert!(matches!(outcome, TurnOutcome::AwaitingApproval(_)));
         let pending = service
-            .pending_approvals(user_id, 1, timestamp())
+            .pending_approvals(user_id, timestamp())
             .await
             .unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].summary, "Write the test value");
 
+        let valid_provenance = provenance(&service, user_id, "fake").await;
+        let forged_provenance = ApprovalProvenance {
+            identity_id: valid_provenance.identity_id.clone(),
+            transport: Transport::new("forged").unwrap(),
+            method: valid_provenance.method.clone(),
+        };
+        assert!(matches!(
+            service
+                .decide_approval(ApprovalRequest {
+                    user_id,
+                    approval_id: &pending[0].id,
+                    decision: ApprovalDecision::Approve,
+                    provenance: forged_provenance,
+                    now: timestamp(),
+                })
+                .await,
+            Err(ConversationError::ApprovalUnavailable)
+        ));
+
         let result = service
             .decide_approval(ApprovalRequest {
                 user_id,
-                thread_id: 1,
                 approval_id: &pending[0].id,
                 decision: ApprovalDecision::Approve,
-                channel: ApprovalChannel::TelegramCommand,
-                timezone: chrono_tz::UTC,
+                provenance: valid_provenance,
                 now: timestamp(),
             })
             .await
             .unwrap();
 
         assert!(result.approved);
-        assert_eq!(result.response.unwrap().text, "Saved.");
+        assert_eq!(completed(result.outcome.unwrap()).text, "Saved.");
         assert!(
             service
-                .pending_approvals(user_id, 1, timestamp())
+                .pending_approvals(user_id, timestamp())
                 .await
                 .unwrap()
                 .is_empty()
@@ -1121,11 +1126,9 @@ mod tests {
             service
                 .decide_approval(ApprovalRequest {
                     user_id,
-                    thread_id: 1,
                     approval_id: &pending[0].id,
                     decision: ApprovalDecision::Approve,
-                    channel: ApprovalChannel::TelegramCommand,
-                    timezone: chrono_tz::UTC,
+                    provenance: provenance(&service, user_id, "fake").await,
                     now: timestamp(),
                 })
                 .await,
@@ -1158,16 +1161,21 @@ mod tests {
         };
         let (service, user_id) = service_with_registry(&server, capabilities, registry).await;
         service
-            .respond(user_id, 1, 10, "Write it", chrono_tz::UTC, timestamp())
+            .respond(
+                user_id,
+                origin("10", "Write it", chrono_tz::UTC, "original"),
+                "Write it",
+                timestamp(),
+            )
             .await
-            .expect_err("write should wait for approval");
+            .expect("write should wait for approval");
 
         assert!(matches!(
-            service.new_conversation(user_id, 1, timestamp()).await,
-            Err(ConversationError::ApprovalRequired)
+            service.new_conversation(user_id, timestamp()).await,
+            Err(ConversationError::PendingApproval)
         ));
         let expires_at = service
-            .pending_approvals(user_id, 1, timestamp())
+            .pending_approvals(user_id, timestamp())
             .await
             .unwrap()[0]
             .expires_at_unix;
@@ -1175,13 +1183,13 @@ mod tests {
             chrono::DateTime::from_timestamp(expires_at, 0).unwrap() + TimeDelta::seconds(1);
         assert!(
             service
-                .pending_approvals(user_id, 1, after_expiry)
+                .pending_approvals(user_id, after_expiry)
                 .await
                 .unwrap()
                 .is_empty()
         );
         service
-            .new_conversation(user_id, 1, after_expiry)
+            .new_conversation(user_id, after_expiry)
             .await
             .expect("expired approval should no longer block lifecycle changes");
     }
@@ -1211,11 +1219,16 @@ mod tests {
         };
         let (service, user_id) = service_with_registry(&server, capabilities, registry).await;
         service
-            .respond(user_id, 1, 10, "Write it", chrono_tz::UTC, timestamp())
+            .respond(
+                user_id,
+                origin("10", "Write it", chrono_tz::UTC, "original"),
+                "Write it",
+                timestamp(),
+            )
             .await
-            .expect_err("write should wait for approval");
+            .expect("write should wait for approval");
         let approval = service
-            .pending_approvals(user_id, 1, timestamp())
+            .pending_approvals(user_id, timestamp())
             .await
             .unwrap()
             .remove(0);
@@ -1225,7 +1238,7 @@ mod tests {
                 user_id,
                 &approval.id,
                 ApprovalDecision::Approve,
-                ApprovalChannel::TelegramCommand,
+                &provenance(&service, user_id, "fake").await,
                 timestamp(),
             )
             .await
@@ -1241,13 +1254,13 @@ mod tests {
         );
         assert!(
             service
-                .pending_approvals(user_id, 1, timestamp())
+                .pending_approvals(user_id, timestamp())
                 .await
                 .unwrap()
                 .is_empty()
         );
         service
-            .new_conversation(user_id, 1, timestamp())
+            .new_conversation(user_id, timestamp())
             .await
             .expect("recovery should unblock the user");
     }
@@ -1311,19 +1324,18 @@ mod tests {
             ..Default::default()
         };
         let (service, user_id) = service_with_registry(&server, capabilities, registry).await;
-        service
+        let outcome = service
             .respond(
                 user_id,
-                1,
-                10,
+                origin("10", "Read and write", chrono_tz::UTC, "original"),
                 "Read and write",
-                chrono_tz::UTC,
                 timestamp(),
             )
             .await
-            .expect_err("write should wait for approval");
+            .expect("write should wait for approval");
+        assert!(matches!(outcome, TurnOutcome::AwaitingApproval(_)));
         let approval = service
-            .pending_approvals(user_id, 1, timestamp())
+            .pending_approvals(user_id, timestamp())
             .await
             .unwrap()
             .remove(0);
@@ -1331,17 +1343,15 @@ mod tests {
         let result = service
             .decide_approval(ApprovalRequest {
                 user_id,
-                thread_id: 1,
                 approval_id: &approval.id,
                 decision: ApprovalDecision::Approve,
-                channel: ApprovalChannel::TelegramCommand,
-                timezone: chrono_tz::UTC,
+                provenance: provenance(&service, user_id, "fake").await,
                 now: timestamp(),
             })
             .await
             .unwrap();
 
-        assert_eq!(result.response.unwrap().text, "Finished.");
+        assert_eq!(completed(result.outcome.unwrap()).text, "Finished.");
     }
 
     #[tokio::test]
@@ -1355,18 +1365,21 @@ mod tests {
             .await;
         let (service, reminders, user_id) = service_with_reminders(&server).await;
 
-        let error = service
+        let outcome = service
             .respond(
                 user_id,
-                1,
-                10,
+                origin(
+                    "10",
+                    "Remind me tomorrow morning",
+                    chrono_tz::UTC,
+                    "original",
+                ),
                 "Remind me tomorrow morning",
-                chrono_tz::UTC,
                 timestamp(),
             )
             .await
-            .expect_err("scheduling should wait for approval");
-        assert!(matches!(error, ConversationError::ApprovalRequired));
+            .expect("scheduling should wait for approval");
+        assert!(matches!(outcome, TurnOutcome::AwaitingApproval(_)));
         assert!(
             reminders
                 .list(user_id, ReminderListFilter::Active, 10)
@@ -1375,7 +1388,7 @@ mod tests {
                 .is_empty()
         );
         let approval = service
-            .pending_approvals(user_id, 1, timestamp())
+            .pending_approvals(user_id, timestamp())
             .await
             .unwrap()
             .remove(0);
@@ -1383,11 +1396,9 @@ mod tests {
         let result = service
             .decide_approval(ApprovalRequest {
                 user_id,
-                thread_id: 1,
                 approval_id: &approval.id,
                 decision: ApprovalDecision::Approve,
-                channel: ApprovalChannel::TelegramCommand,
-                timezone: chrono_tz::UTC,
+                provenance: provenance(&service, user_id, "fake").await,
                 now: timestamp(),
             })
             .await
@@ -1397,10 +1408,13 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(result.response.unwrap().text, "Reminder scheduled.");
+        assert_eq!(
+            completed(result.outcome.unwrap()).text,
+            "Reminder scheduled."
+        );
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].content, "Call Mom");
-        assert_eq!(stored[0].chat_id, 1);
+        assert_eq!(stored[0].delivery_target, test_delivery_target("original"));
         let requests = server.received_requests().await.unwrap();
         let second: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
         assert_eq!(second["messages"][3]["role"], "tool");
@@ -1574,7 +1588,7 @@ mod tests {
             .foreign_keys(true);
         let pool = connect_with_options(options).await.unwrap();
         let user = IdentityStore::new(pool.clone())
-            .bootstrap_admin(TelegramUserId(1), chrono_tz::UTC, timestamp())
+            .bootstrap_admin(&test_principal("1"), chrono_tz::UTC, timestamp())
             .await
             .unwrap();
         let catalog = ModelCatalogStore::new(pool.clone());
@@ -1611,7 +1625,7 @@ mod tests {
             .foreign_keys(true);
         let pool = connect_with_options(options).await.unwrap();
         let user = IdentityStore::new(pool.clone())
-            .bootstrap_admin(TelegramUserId(1), chrono_tz::UTC, timestamp())
+            .bootstrap_admin(&test_principal("1"), chrono_tz::UTC, timestamp())
             .await
             .unwrap();
         let catalog = ModelCatalogStore::new(pool.clone());
@@ -1645,5 +1659,67 @@ mod tests {
 
     fn timestamp() -> chrono::DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 8, 5, 12, 0, 0).single().unwrap()
+    }
+
+    fn origin(
+        operation_id: &str,
+        content: &str,
+        timezone: chrono_tz::Tz,
+        address: &str,
+    ) -> InvocationOrigin {
+        InvocationOrigin {
+            source: SourceEvent::new(
+                Transport::new("fake_origin").unwrap(),
+                ExternalId::new("scope").unwrap(),
+                OperationId::new(operation_id).unwrap(),
+                content.as_bytes(),
+            ),
+            delivery_target: test_delivery_target(address),
+            timezone,
+        }
+    }
+
+    async fn provenance(
+        service: &ConversationService,
+        user_id: crate::identity::UserId,
+        transport: &str,
+    ) -> ApprovalProvenance {
+        let identity_id = sqlx::query_scalar::<_, String>(
+            "SELECT id FROM user_identities WHERE user_id = ? AND transport = ? LIMIT 1",
+        )
+        .bind(user_id.as_i64())
+        .bind(transport)
+        .fetch_optional(&service.store.pool)
+        .await
+        .unwrap();
+        let identity_id = if let Some(identity_id) = identity_id {
+            identity_id
+        } else {
+            let identity_id = uuid::Uuid::new_v4().to_string();
+            sqlx::query(
+                "INSERT INTO user_identities (id, user_id, transport, external_id, created_at_unix) VALUES (?, ?, ?, ?, ?)",
+            )
+            .bind(&identity_id)
+            .bind(user_id.as_i64())
+            .bind(transport)
+            .bind(format!("{transport}-identity"))
+            .bind(timestamp().timestamp())
+            .execute(&service.store.pool)
+            .await
+            .unwrap();
+            identity_id
+        };
+        ApprovalProvenance {
+            identity_id,
+            transport: Transport::new(transport).unwrap(),
+            method: ExternalId::new("test").unwrap(),
+        }
+    }
+
+    fn completed(outcome: TurnOutcome) -> super::TurnResult {
+        match outcome {
+            TurnOutcome::Completed(result) => result,
+            TurnOutcome::AwaitingApproval(_) => panic!("turn should be completed"),
+        }
     }
 }
