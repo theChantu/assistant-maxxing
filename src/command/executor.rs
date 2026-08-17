@@ -8,6 +8,7 @@ use crate::{
     application::ApplicationServices,
     conversation::{ApprovalProvenance, ConversationError, InvocationOrigin, TurnOutcome},
     identity::{IdentityError, User},
+    memory::{CreateMemoryOutcome, EditMemoryOutcome, MemoryError, MemoryFilter, MemoryId},
     model::{
         ModelCapabilities, NewModelProfile, NewProvider, ProviderKind, catalog::CatalogError,
         gateway::ModelFailureKind,
@@ -27,6 +28,7 @@ use super::{
 
 const HISTORY_LIMIT: u32 = 10;
 const REMINDER_LIST_LIMIT: u32 = 20;
+const MEMORY_LIST_LIMIT: u32 = 20;
 const MAX_EXPORT_BYTES: usize = 10 * 1024 * 1024;
 const ASSISTANT_FAILURE_MESSAGE: &str = "I couldn't reach the model just now. Please try again.";
 
@@ -479,6 +481,158 @@ pub(crate) async fn execute(
             };
             Ok(outcome)
         }
+        Command::Remember { content } => {
+            if content.is_empty() {
+                return Ok(validation("Usage: /remember <text>"));
+            }
+            let outcome = match services
+                .remember(user, &content, &context.origin.source, context.now)
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(error) => return memory_failure(error),
+            };
+            Ok(match outcome {
+                CreateMemoryOutcome::Created(memory) => {
+                    mutated(format!("Memory created: {}", memory.id))
+                }
+                CreateMemoryOutcome::Promoted(memory) => {
+                    mutated(format!("Memory promoted to explicit: {}", memory.id))
+                }
+                CreateMemoryOutcome::Existing(memory) => {
+                    mutated(format!("Memory already exists: {}", memory.id))
+                }
+                CreateMemoryOutcome::PreviouslyHandled => mutated(
+                    "This remember request was previously handled; its memory is no longer present.",
+                ),
+                CreateMemoryOutcome::IdempotencyConflict => {
+                    conflict("This remember request conflicts with an earlier request.")
+                }
+            })
+        }
+        Command::ListMemories { filter } => {
+            let filter = match filter.as_deref() {
+                None | Some("all") => MemoryFilter::All,
+                Some("explicit") => MemoryFilter::Explicit,
+                Some("inferred") => MemoryFilter::Inferred,
+                Some(_) => return Ok(validation("Usage: /memories [all|explicit|inferred]")),
+            };
+            let memories = match services
+                .list_memories(user, filter, MEMORY_LIST_LIMIT)
+                .await
+            {
+                Ok(memories) => memories,
+                Err(error) => return memory_failure(error),
+            };
+            Ok(display(presentation::memories(&memories)))
+        }
+        Command::ShowMemory { id } => {
+            let Some(id) = id.and_then(|value| value.parse::<MemoryId>().ok()) else {
+                return Ok(validation("Usage: /memory_show <id>"));
+            };
+            let memory = match services.show_memory(user, id).await {
+                Ok(memory) => memory,
+                Err(error) => return memory_failure(error),
+            };
+            Ok(display(presentation::memory(&memory)))
+        }
+        Command::EditMemory { arguments } => {
+            let Some(split_at) = arguments.find(char::is_whitespace) else {
+                return Ok(validation("Usage: /memory_edit <id> <replacement>"));
+            };
+            let id = &arguments[..split_at];
+            let replacement = arguments[split_at..].trim();
+            let Ok(id) = id.parse::<MemoryId>() else {
+                return Ok(validation("Usage: /memory_edit <id> <replacement>"));
+            };
+            if replacement.is_empty() {
+                return Ok(validation("Usage: /memory_edit <id> <replacement>"));
+            }
+            let outcome = match services
+                .edit_memory(user, id, replacement, context.now)
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(error) => return memory_failure(error),
+            };
+            Ok(match outcome {
+                EditMemoryOutcome::Updated(memory) => {
+                    mutated(format!("Memory updated: {}", memory.id))
+                }
+                EditMemoryOutcome::Promoted(memory) => mutated(format!(
+                    "Memory updated and promoted to explicit: {}",
+                    memory.id
+                )),
+                EditMemoryOutcome::NotFound => not_found("Memory not found."),
+                EditMemoryOutcome::ContentConflict => {
+                    conflict("An explicit memory with that content already exists.")
+                }
+            })
+        }
+        Command::ForgetMemory { arguments } => {
+            let fields = arguments.split_whitespace().collect::<Vec<_>>();
+            let [id, "confirm"] = fields.as_slice() else {
+                return Ok(validation("Usage: /memory_forget <id> confirm"));
+            };
+            let Ok(id) = id.parse::<MemoryId>() else {
+                return Ok(validation("Usage: /memory_forget <id> confirm"));
+            };
+            match services.forget_memory(user, id).await {
+                Ok(true) => Ok(mutated("Memory permanently forgotten.")),
+                Ok(false) => Ok(not_found("Memory not found.")),
+                Err(error) => memory_failure(error),
+            }
+        }
+        Command::ExportMemory { target } => {
+            let target = match target.as_deref() {
+                None | Some("all") => None,
+                Some(id) => match id.parse::<MemoryId>() {
+                    Ok(id) => Some(id),
+                    Err(_) => return Ok(validation("Usage: /memory_export [id|all]")),
+                },
+            };
+            let export = match services.export_memories(user, target).await {
+                Ok(export) => export,
+                Err(error) => return memory_failure(error),
+            };
+            let Some(bytes) = serialize_export(&export).map_err(CommandError::internal)? else {
+                return Ok(input_too_large(
+                    "Memory export exceeds the 10 MiB export limit.",
+                ));
+            };
+            let file_name = target
+                .map(|id| format!("memory-{id}.json"))
+                .unwrap_or_else(|| "memories.json".to_owned());
+            Ok(CommandOutcome {
+                artifact: Some(NeutralArtifact {
+                    file_name,
+                    media_type: "application/json".to_owned(),
+                    bytes,
+                }),
+                ..CommandOutcome::default()
+            })
+        }
+        Command::MemoryInference { value } => {
+            let Some(value) = value else {
+                let enabled = match services.memory_inference_enabled(user).await {
+                    Ok(enabled) => enabled,
+                    Err(error) => return memory_failure(error),
+                };
+                return Ok(display(inference_status(enabled)));
+            };
+            let enabled = match value.as_str() {
+                "on" => true,
+                "off" => false,
+                _ => return Ok(validation("Usage: /memory_inference [on|off]")),
+            };
+            if let Err(error) = services
+                .set_memory_inference_enabled(user, enabled, context.now)
+                .await
+            {
+                return memory_failure(error);
+            }
+            Ok(mutated(inference_status(enabled)))
+        }
         Command::Timezone { value } => {
             let Some(value) = value else {
                 return Ok(display(format!(
@@ -562,6 +716,49 @@ fn catalog_failure(error: CatalogError) -> Result<CommandOutcome, CommandError> 
             Ok(validation("Catalog configuration is invalid."))
         }
         error => Err(catalog_error(error)),
+    }
+}
+
+fn memory_failure(error: MemoryError) -> Result<CommandOutcome, CommandError> {
+    match error {
+        MemoryError::InvalidContent
+        | MemoryError::ObviousSecret
+        | MemoryError::InvalidQuery
+        | MemoryError::InvalidListLimit
+        | MemoryError::InvalidContextLimit
+        | MemoryError::InvalidConfidence
+        | MemoryError::InvalidExtractorMetadata
+        | MemoryError::InvalidIdempotencyKey
+        | MemoryError::InvalidSelection
+        | MemoryError::TooManyCandidates => {
+            Ok(validation("Memory input is invalid or exceeds its limit."))
+        }
+        MemoryError::NotFound => Ok(not_found("Memory not found.")),
+        MemoryError::Forbidden => Ok(forbidden("This memory operation is not permitted.")),
+        MemoryError::ExportTooLarge => {
+            Ok(input_too_large("Memory export exceeds the export limit."))
+        }
+        MemoryError::InferenceUnavailable => Ok(conflict(
+            "Automatic memory inference is unavailable because its extraction model is missing, disabled, or unsupported.",
+        )),
+        MemoryError::InferenceDisabled
+        | MemoryError::JobTransitionConflict
+        | MemoryError::InvocationMemoryConflict => Ok(conflict(
+            "The memory operation conflicts with its current state.",
+        )),
+        MemoryError::Database(_)
+        | MemoryError::Catalog(_)
+        | MemoryError::InvalidStoredValue(_)
+        | MemoryError::InvalidTimestamp
+        | MemoryError::InvalidId(_) => Err(CommandError::internal(error)),
+    }
+}
+
+fn inference_status(enabled: bool) -> &'static str {
+    if enabled {
+        "Automatic inferred memory retrieval and extraction is on."
+    } else {
+        "Automatic inferred memory retrieval and extraction is off. Existing inferred memories are retained."
     }
 }
 
@@ -654,9 +851,7 @@ fn positive_u32(value: &str) -> Option<u32> {
     value.parse().ok().filter(|value| *value > 0)
 }
 
-fn serialize_export(
-    export: &crate::conversation::ConversationExport,
-) -> Result<Option<Vec<u8>>, serde_json::Error> {
+fn serialize_export<T: serde::Serialize>(export: &T) -> Result<Option<Vec<u8>>, serde_json::Error> {
     let mut writer = LimitedWriter::new(MAX_EXPORT_BYTES);
     match serde_json::to_writer_pretty(&mut writer, export) {
         Ok(()) => Ok(Some(writer.bytes)),
@@ -685,7 +880,7 @@ impl Write for LimitedWriter {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
         if self.bytes.len().saturating_add(buffer.len()) > self.limit {
             self.exceeded = true;
-            return Err(io::Error::other("conversation export limit exceeded"));
+            return Err(io::Error::other("export limit exceeded"));
         }
         self.bytes.extend_from_slice(buffer);
         Ok(buffer.len())
@@ -705,7 +900,7 @@ mod tests {
 
     use crate::{
         api_token::ApiTokenStore,
-        application::ApplicationServices,
+        application::{ApplicationMemory, ApplicationServices},
         assistant::Assistant,
         config::InitialModelSettings,
         conversation::{
@@ -713,6 +908,7 @@ mod tests {
             store::ConversationStore,
         },
         identity::{IdentityStore, User},
+        memory::store::MemoryStore,
         model::{
             ModelCapabilities, ProviderKind,
             catalog::{CatalogError, ModelCatalogStore},
@@ -721,12 +917,14 @@ mod tests {
         reminder::{ReminderOperationLocks, store::ReminderStore},
         storage::connect_with_options,
         tools::ToolRegistry,
-        transport::{DeliveryTarget, ExternalId, OperationId, SourceEvent, test_principal},
+        transport::{
+            DeliveryTarget, ExternalId, OperationId, SourceEvent, Transport, test_principal,
+        },
     };
 
     use super::{
-        Command, CommandContext, LimitedWriter, catalog_failure, conversation_error, execute,
-        positive_u32, valid_uuid,
+        Command, CommandContext, LimitedWriter, MAX_EXPORT_BYTES, catalog_failure,
+        conversation_error, execute, memory_failure, positive_u32, valid_uuid,
     };
 
     #[test]
@@ -754,6 +952,12 @@ mod tests {
         );
         assert_eq!(internal.code().as_str(), "internal");
         assert!(!internal.to_string().contains("secret"));
+
+        let memory = conversation_error(ConversationError::Memory(
+            crate::memory::MemoryError::InvalidStoredValue("private memory"),
+        ));
+        assert_eq!(memory.code().as_str(), "internal");
+        assert!(!memory.to_string().contains("private memory"));
     }
 
     #[test]
@@ -767,6 +971,22 @@ mod tests {
     }
 
     #[test]
+    fn maps_memory_failures_without_debugging_private_state() {
+        let validation = memory_failure(crate::memory::MemoryError::ObviousSecret).unwrap();
+        assert_eq!(validation.status, super::CommandStatus::Validation);
+        let too_large = memory_failure(crate::memory::MemoryError::ExportTooLarge).unwrap();
+        assert_eq!(too_large.status, super::CommandStatus::InputTooLarge);
+
+        let internal = memory_failure(crate::memory::MemoryError::InvalidStoredValue(
+            "private source content",
+        ))
+        .unwrap_err();
+        let debug = format!("{internal:?}");
+        assert!(!debug.contains("private source content"));
+        assert_eq!(internal.code().as_str(), "internal");
+    }
+
+    #[test]
     fn bounds_artifact_serialization_writes() {
         let mut writer = LimitedWriter::new(3);
         let error = writer.write_all(b"1234").unwrap_err();
@@ -777,7 +997,7 @@ mod tests {
 
     #[tokio::test]
     async fn executes_conversation_and_export_commands_into_typed_outcomes() {
-        let (_directory, services, user) = test_services().await;
+        let (_directory, services, user, _, _) = test_services(true).await;
 
         let created = execute(&services, Command::NewConversation, context(&user, "new"))
             .await
@@ -808,8 +1028,142 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn executes_explicit_memory_lifecycle_without_model_calls() {
+        let (_directory, services, user, memories, conversation_store) = test_services(true).await;
+        let sensitive = execute(
+            &services,
+            Command::Remember {
+                content: "I am Sikh, take insulin, and support Labour".into(),
+            },
+            context(&user, "remember-sensitive"),
+        )
+        .await
+        .unwrap();
+        assert!(sensitive.mutation_performed);
+        assert!(sensitive.display.render().starts_with("Memory created: "));
+
+        let created = execute(
+            &services,
+            Command::Remember {
+                content: "Prefers jasmine tea".into(),
+            },
+            context(&user, "remember"),
+        )
+        .await
+        .unwrap();
+        assert!(created.mutation_performed);
+        let id = created
+            .display
+            .render()
+            .strip_prefix("Memory created: ")
+            .unwrap()
+            .to_owned();
+
+        let listed = execute(
+            &services,
+            Command::ListMemories { filter: None },
+            context(&user, "list"),
+        )
+        .await
+        .unwrap();
+        assert!(listed.display.render().contains(&id));
+        assert!(listed.display.render().contains("explicit | other"));
+
+        let edited = execute(
+            &services,
+            Command::EditMemory {
+                arguments: format!("{id} Prefers oolong tea"),
+            },
+            context(&user, "edit"),
+        )
+        .await
+        .unwrap();
+        assert!(edited.mutation_performed);
+        let shown = execute(
+            &services,
+            Command::ShowMemory {
+                id: Some(id.clone()),
+            },
+            context(&user, "show"),
+        )
+        .await
+        .unwrap();
+        assert!(shown.display.render().contains("Prefers oolong tea"));
+
+        let inference = execute(
+            &services,
+            Command::MemoryInference {
+                value: Some("on".into()),
+            },
+            context(&user, "inference"),
+        )
+        .await
+        .unwrap();
+        assert!(inference.display.render().ends_with("is on."));
+
+        let inferred_source = SourceEvent::new(
+            Transport::new("test").unwrap(),
+            ExternalId::new("memory-source").unwrap(),
+            OperationId::new("inferred-source").unwrap(),
+            b"Seed inferred memory",
+        );
+        let inbound = conversation_store
+            .append_inbound(
+                user.id,
+                &inferred_source,
+                "Seed inferred memory",
+                timestamp(),
+            )
+            .await
+            .unwrap();
+        memories
+            .create_inferred(
+                user.id,
+                "Prefers green tea",
+                crate::memory::MemoryCategory::Preference,
+                900,
+                "test-v1",
+                "test-model",
+                "inferred-command-memory",
+                &crate::memory::MemorySource::new(inbound.conversation_id, inbound.message_id),
+                timestamp(),
+            )
+            .await
+            .unwrap();
+        let promoted = execute(
+            &services,
+            Command::Remember {
+                content: "Prefers green tea".into(),
+            },
+            context(&user, "promote"),
+        )
+        .await
+        .unwrap();
+        assert!(
+            promoted
+                .display
+                .render()
+                .starts_with("Memory promoted to explicit: ")
+        );
+
+        let exported = execute(
+            &services,
+            Command::ExportMemory {
+                target: Some(id.clone()),
+            },
+            context(&user, "memory-export"),
+        )
+        .await
+        .unwrap();
+        let artifact = exported.artifact.unwrap();
+        assert_eq!(artifact.file_name, format!("memory-{id}.json"));
+        assert_eq!(artifact.media_type, "application/json");
+        assert!(artifact.bytes.len() < MAX_EXPORT_BYTES);
+    }
+
+    #[tokio::test]
     async fn executes_identity_catalog_and_validation_without_delivery_details() {
-        let (_directory, services, user) = test_services().await;
+        let (_directory, services, user, _, _) = test_services(true).await;
 
         let invite = execute(&services, Command::CreateInvite, context(&user, "invite"))
             .await
@@ -893,7 +1247,48 @@ mod tests {
         );
     }
 
-    async fn test_services() -> (tempfile::TempDir, ApplicationServices, User) {
+    #[tokio::test]
+    async fn unavailable_inference_rejects_enable_without_changing_preference() {
+        let (_directory, services, user, memories, _) = test_services(false).await;
+
+        let outcome = execute(
+            &services,
+            Command::MemoryInference {
+                value: Some("on".into()),
+            },
+            context(&user, "inference-unavailable"),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            outcome.status,
+            crate::command::outcome::CommandStatus::Conflict
+        );
+        assert!(outcome.display.render().contains("unavailable"));
+        assert!(!memories.inference_enabled(user.id).await.unwrap());
+
+        let off = execute(
+            &services,
+            Command::MemoryInference {
+                value: Some("off".into()),
+            },
+            context(&user, "inference-off-unavailable"),
+        )
+        .await
+        .unwrap();
+        assert!(off.mutation_performed);
+    }
+
+    async fn test_services(
+        inference_available: bool,
+    ) -> (
+        tempfile::TempDir,
+        ApplicationServices,
+        User,
+        MemoryStore,
+        ConversationStore,
+    ) {
         let directory = tempfile::tempdir().unwrap();
         let options = SqliteConnectOptions::new()
             .filename(directory.path().join("assistant.db"))
@@ -916,27 +1311,38 @@ mod tests {
                     model: "test-model".into(),
                     context_window: 4096,
                     max_output_tokens: 512,
-                    capabilities: ModelCapabilities::default(),
+                    capabilities: ModelCapabilities {
+                        structured_output: true,
+                        ..ModelCapabilities::default()
+                    },
                 }),
                 timestamp(),
             )
             .await
             .unwrap();
         let reminders = ReminderStore::new(pool.clone());
+        let memories = MemoryStore::new(pool.clone());
+        let conversation_store = ConversationStore::new(pool);
         let conversations = ConversationService::new(
-            ConversationStore::new(pool),
+            conversation_store.clone(),
+            memories.clone(),
             Assistant::new(ModelGateway::new(catalog.clone())),
-            ToolRegistry::with_reminders(reminders.clone()).unwrap(),
+            ToolRegistry::with_application_tools(reminders.clone(), memories.clone()).unwrap(),
+            None,
         );
         let services = ApplicationServices::new(
             api_tokens,
             conversations,
             identities,
             catalog,
+            ApplicationMemory::new(
+                memories.clone(),
+                inference_available.then(|| "default".to_owned()),
+            ),
             reminders,
             ReminderOperationLocks::default(),
         );
-        (directory, services, user)
+        (directory, services, user, memories, conversation_store)
     }
 
     fn context<'a>(user: &'a User, operation: &str) -> CommandContext<'a> {

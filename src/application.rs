@@ -12,6 +12,10 @@ use crate::{
         service::{ApprovalRequest, ConversationService},
     },
     identity::{ExecutionClaim, IdentityError, IdentityStore, InviteCode, User},
+    memory::{
+        CreateMemoryOutcome, EditMemoryOutcome, MemoryError, MemoryExport, MemoryFilter, MemoryId,
+        MemoryRecord, store::MemoryStore,
+    },
     model::{
         ModelProfile, ModelProvider, NewModelProfile, NewProvider,
         catalog::{CatalogError, ModelCatalogStore, SelectableModels},
@@ -20,7 +24,7 @@ use crate::{
         CancelReminderOutcome, Reminder, ReminderListFilter, ReminderOperationLocks,
         store::{ReminderStore, StoreError as ReminderStoreError},
     },
-    transport::{DeliveryTarget, Principal, Transport},
+    transport::{DeliveryTarget, Principal, SourceEvent, Transport},
 };
 
 #[derive(Clone)]
@@ -29,8 +33,21 @@ pub(crate) struct ApplicationServices {
     conversations: ConversationService,
     identities: IdentityStore,
     model_catalog: ModelCatalogStore,
+    memories: MemoryStore,
     reminders: ReminderStore,
     reminder_operation_locks: ReminderOperationLocks,
+    memory_model_alias: Option<String>,
+}
+
+pub(crate) struct ApplicationMemory {
+    store: MemoryStore,
+    model_alias: Option<String>,
+}
+
+impl ApplicationMemory {
+    pub(crate) const fn new(store: MemoryStore, model_alias: Option<String>) -> Self {
+        Self { store, model_alias }
+    }
 }
 
 impl ApplicationServices {
@@ -39,6 +56,7 @@ impl ApplicationServices {
         conversations: ConversationService,
         identities: IdentityStore,
         model_catalog: ModelCatalogStore,
+        memory: ApplicationMemory,
         reminders: ReminderStore,
         reminder_operation_locks: ReminderOperationLocks,
     ) -> Self {
@@ -47,8 +65,10 @@ impl ApplicationServices {
             conversations,
             identities,
             model_catalog,
+            memories: memory.store,
             reminders,
             reminder_operation_locks,
+            memory_model_alias: memory.model_alias,
         }
     }
 
@@ -314,6 +334,100 @@ impl ApplicationServices {
         self.reminders.list(user.id, filter, limit).await
     }
 
+    pub(crate) async fn remember(
+        &self,
+        user: &User,
+        content: &str,
+        source: &SourceEvent,
+        now: DateTime<Utc>,
+    ) -> Result<CreateMemoryOutcome, MemoryError> {
+        let idempotency_key = direct_memory_idempotency_key(source);
+        self.memories
+            .create_explicit(
+                user.id,
+                content,
+                crate::memory::MemoryCategory::Other,
+                &idempotency_key,
+                None,
+                now,
+            )
+            .await
+    }
+
+    pub(crate) async fn list_memories(
+        &self,
+        user: &User,
+        filter: MemoryFilter,
+        limit: u32,
+    ) -> Result<Vec<MemoryRecord>, MemoryError> {
+        self.memories.list(user.id, filter, limit).await
+    }
+
+    pub(crate) async fn show_memory(
+        &self,
+        user: &User,
+        id: MemoryId,
+    ) -> Result<MemoryRecord, MemoryError> {
+        self.memories.show(user.id, id).await
+    }
+
+    pub(crate) async fn edit_memory(
+        &self,
+        user: &User,
+        id: MemoryId,
+        content: &str,
+        now: DateTime<Utc>,
+    ) -> Result<EditMemoryOutcome, MemoryError> {
+        self.memories.edit(user.id, id, content, now).await
+    }
+
+    pub(crate) async fn forget_memory(
+        &self,
+        user: &User,
+        id: MemoryId,
+    ) -> Result<bool, MemoryError> {
+        self.memories.forget(user.id, id).await
+    }
+
+    pub(crate) async fn export_memories(
+        &self,
+        user: &User,
+        id: Option<MemoryId>,
+    ) -> Result<MemoryExport, MemoryError> {
+        self.memories.export(user.id, id).await
+    }
+
+    pub(crate) async fn memory_inference_enabled(&self, user: &User) -> Result<bool, MemoryError> {
+        self.memories.inference_enabled(user.id).await
+    }
+
+    pub(crate) async fn set_memory_inference_enabled(
+        &self,
+        user: &User,
+        enabled: bool,
+        now: DateTime<Utc>,
+    ) -> Result<(), MemoryError> {
+        if enabled {
+            let alias = self
+                .memory_model_alias
+                .as_deref()
+                .ok_or(MemoryError::InferenceUnavailable)?;
+            let profile = match self.model_catalog.model_for_alias(user.id, alias).await {
+                Ok(profile) => profile,
+                Err(CatalogError::ModelUnavailable) => {
+                    return Err(MemoryError::InferenceUnavailable);
+                }
+                Err(error) => return Err(MemoryError::Catalog(error)),
+            };
+            if !profile.capabilities.structured_output {
+                return Err(MemoryError::InferenceUnavailable);
+            }
+        }
+        self.memories
+            .set_inference_enabled(user.id, enabled, now)
+            .await
+    }
+
     pub(crate) async fn cancel_reminder(
         &self,
         user: &User,
@@ -423,6 +537,15 @@ fn source_belongs_to_principal(user: &User, origin: &InvocationOrigin) -> bool {
         && origin.source.scope == user.principal.external_id
 }
 
+fn direct_memory_idempotency_key(source: &SourceEvent) -> String {
+    format!(
+        "remember:v1:{}:{}:{}",
+        source.transport,
+        source.scope,
+        source.operation_id.as_str()
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{
@@ -431,7 +554,7 @@ mod tests {
         transport::{DeliveryTarget, ExternalId, OperationId, Principal, SourceEvent, Transport},
     };
 
-    use super::source_belongs_to_principal;
+    use super::{direct_memory_idempotency_key, source_belongs_to_principal};
 
     #[test]
     fn validates_source_scope_independently_from_delivery_target() {
@@ -464,5 +587,22 @@ mod tests {
 
         assert!(source_belongs_to_principal(&user, &valid));
         assert!(source_belongs_to_principal(&user, &redirected));
+    }
+
+    #[test]
+    fn direct_memory_keys_are_stable_bounded_source_tuples() {
+        let source = SourceEvent::new(
+            Transport::new("t".repeat(64)).unwrap(),
+            ExternalId::new("s".repeat(512)).unwrap(),
+            OperationId::new("o".repeat(512)).unwrap(),
+            b"content is deliberately excluded",
+        );
+
+        let key = direct_memory_idempotency_key(&source);
+        assert_eq!(key, direct_memory_idempotency_key(&source));
+        assert!(key.len() <= 1_152);
+        assert!(key.contains(&"s".repeat(512)));
+        assert!(key.contains(&"o".repeat(512)));
+        assert!(!key.contains("content is deliberately excluded"));
     }
 }

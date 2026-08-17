@@ -697,6 +697,20 @@ impl IdentityStore {
             )
             .execute(&mut *transaction)
             .await?;
+            sqlx::query!(
+                r#"
+                UPDATE memory_extraction_jobs
+                SET status = 'cancelled', claim_token = NULL, next_retry_at_unix = NULL,
+                    terminal_at_unix = MAX(
+                        created_at_unix, COALESCE(claimed_at_unix, created_at_unix), ?
+                    ), failure_kind = NULL
+                WHERE user_id = ? AND status IN ('pending', 'running')
+                "#,
+                now_unix,
+                target_id,
+            )
+            .execute(&mut *transaction)
+            .await?;
             transaction.commit().await?;
             Ok(())
         } else {
@@ -830,9 +844,11 @@ pub(crate) enum IdentityError {
 #[cfg(test)]
 mod tests {
     use crate::{
+        conversation::store::ConversationStore,
+        memory::{EXTRACTOR_VERSION, MemorySource, store::MemoryStore},
         reminder::{NewReminder, ReminderStatus, store::ReminderStore},
         storage::connect_with_options,
-        transport::{DeliveryTarget, ExternalId, Principal, Transport},
+        transport::{DeliveryTarget, ExternalId, OperationId, Principal, SourceEvent, Transport},
     };
     use chrono::{TimeDelta, TimeZone, Utc};
     use sqlx::sqlite::SqliteConnectOptions;
@@ -1239,6 +1255,38 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        let memory_store = MemoryStore::new(store.pool.clone());
+        memory_store
+            .set_inference_enabled(member.id, true, now)
+            .await
+            .unwrap();
+        for index in 0..2 {
+            let content = format!("pending extraction source {index}");
+            let event = SourceEvent::new(
+                member_principal.transport.clone(),
+                member_principal.external_id.clone(),
+                OperationId::new(format!("disable-memory-{index}")).unwrap(),
+                content.as_bytes(),
+            );
+            let inbound = ConversationStore::new(store.pool.clone())
+                .append_inbound(member.id, &event, &content, now)
+                .await
+                .unwrap();
+            memory_store
+                .enqueue_extraction(
+                    member.id,
+                    &MemorySource::new(inbound.conversation_id, inbound.message_id),
+                    EXTRACTOR_VERSION,
+                    now,
+                )
+                .await
+                .unwrap();
+        }
+        memory_store
+            .claim_next_extraction_job(now)
+            .await
+            .unwrap()
+            .unwrap();
 
         store
             .disable_user(admin.id, member.id, now)
@@ -1263,6 +1311,31 @@ mod tests {
         assert_eq!(paused.status, ReminderStatus::Pending);
         assert_eq!(paused.attempt_count, 0);
         assert!(!reminder_store.is_deliverable(&claim).await.unwrap());
+        let extraction_jobs = sqlx::query_as::<
+            _,
+            (
+                String,
+                Option<String>,
+                Option<i64>,
+                Option<i64>,
+                Option<String>,
+            ),
+        >(
+            r#"SELECT status, claim_token, next_retry_at_unix, terminal_at_unix, failure_kind
+               FROM memory_extraction_jobs WHERE user_id = ? ORDER BY id"#,
+        )
+        .bind(member.id.as_i64())
+        .fetch_all(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(extraction_jobs.len(), 2);
+        assert!(extraction_jobs.iter().all(|job| {
+            job.0 == "cancelled"
+                && job.1.is_none()
+                && job.2.is_none()
+                && job.3.is_some_and(|terminal| terminal >= now.timestamp())
+                && job.4.is_none()
+        }));
         assert!(matches!(self_disable, IdentityError::Forbidden));
     }
 

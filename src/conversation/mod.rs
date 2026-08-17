@@ -3,10 +3,12 @@ pub(crate) mod service;
 pub(crate) mod store;
 
 use crate::{
+    memory::MemorySource,
     model::types::ToolCall,
     transport::{DeliveryTarget, ExternalId, SourceEvent, Transport},
 };
 use serde::Serialize;
+use std::fmt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -29,7 +31,7 @@ impl TryFrom<&str> for ConversationRole {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct ContextMessage {
     pub(crate) role: ConversationRole,
     pub(crate) content: Option<String>,
@@ -37,7 +39,19 @@ pub(crate) struct ContextMessage {
     pub(crate) tool_call_id: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+impl fmt::Debug for ContextMessage {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ContextMessage")
+            .field("role", &self.role)
+            .field("content", &self.content.as_ref().map(|_| "[REDACTED]"))
+            .field("tool_call_count", &self.tool_calls.len())
+            .field("tool_call_id", &self.tool_call_id)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct StoredInbound {
     pub(crate) conversation_id: String,
     pub(crate) message_id: String,
@@ -45,10 +59,35 @@ pub(crate) struct StoredInbound {
     pub(crate) existing_attempt_status: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+impl fmt::Debug for StoredInbound {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("StoredInbound")
+            .field("conversation_id", &self.conversation_id)
+            .field("message_id", &self.message_id)
+            .field(
+                "existing_response",
+                &self.existing_response.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("existing_attempt_status", &self.existing_attempt_status)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct TurnResult {
     pub(crate) text: String,
     pub(crate) reused: bool,
+}
+
+impl fmt::Debug for TurnResult {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("TurnResult")
+            .field("text", &"[REDACTED]")
+            .field("reused", &self.reused)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,7 +103,7 @@ pub(crate) struct InvocationOrigin {
     pub(crate) timezone: chrono_tz::Tz,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ConversationSummary {
     pub(crate) id: String,
     pub(crate) status: ConversationStatus,
@@ -72,6 +111,20 @@ pub(crate) struct ConversationSummary {
     pub(crate) preview: Option<String>,
     pub(crate) created_at_unix: i64,
     pub(crate) updated_at_unix: i64,
+}
+
+impl fmt::Debug for ConversationSummary {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ConversationSummary")
+            .field("id", &self.id)
+            .field("status", &self.status)
+            .field("message_count", &self.message_count)
+            .field("preview", &self.preview.as_ref().map(|_| "[REDACTED]"))
+            .field("created_at_unix", &self.created_at_unix)
+            .field("updated_at_unix", &self.updated_at_unix)
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -103,7 +156,7 @@ pub(crate) struct InvocationPlan<'a> {
     pub(crate) included_message_count: usize,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct RoundSuccess<'a> {
     pub(crate) text: Option<&'a str>,
     pub(crate) tool_calls: &'a [crate::tools::PreparedToolCall],
@@ -114,6 +167,23 @@ pub(crate) struct RoundSuccess<'a> {
     pub(crate) completion_tokens: Option<u64>,
     pub(crate) total_tokens: Option<u64>,
     pub(crate) provider_cost: Option<f64>,
+}
+
+impl fmt::Debug for RoundSuccess<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RoundSuccess")
+            .field("text", &self.text.map(|_| "[REDACTED]"))
+            .field("tool_call_count", &self.tool_calls.len())
+            .field("actual_provider_model_id", &self.actual_provider_model_id)
+            .field("provider_request_id", &self.provider_request_id)
+            .field("finish_reason", &self.finish_reason)
+            .field("prompt_tokens", &self.prompt_tokens)
+            .field("completion_tokens", &self.completion_tokens)
+            .field("total_tokens", &self.total_tokens)
+            .field("provider_cost", &self.provider_cost)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -129,7 +199,7 @@ pub(crate) struct StoredToolRun {
     pub(crate) idempotency_key: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct ToolRunOutcome {
     pub(crate) tool_run_id: String,
     pub(crate) provider_tool_call_id: String,
@@ -137,11 +207,34 @@ pub(crate) struct ToolRunOutcome {
     pub(crate) failure_kind: Option<&'static str>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+impl fmt::Debug for ToolRunOutcome {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ToolRunOutcome")
+            .field("tool_run_id", &self.tool_run_id)
+            .field("provider_tool_call_id", &self.provider_tool_call_id)
+            .field("result_json", &"[REDACTED]")
+            .field("failure_kind", &self.failure_kind)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ApprovalSummary {
     pub(crate) id: String,
     pub(crate) summary: String,
     pub(crate) expires_at_unix: i64,
+}
+
+impl fmt::Debug for ApprovalSummary {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ApprovalSummary")
+            .field("id", &self.id)
+            .field("summary", &"[REDACTED]")
+            .field("expires_at_unix", &self.expires_at_unix)
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,7 +250,7 @@ pub(crate) struct ApprovalProvenance {
     pub(crate) method: ExternalId,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct ClaimedApproval {
     pub(crate) invocation_id: String,
     pub(crate) tool_run_id: String,
@@ -169,7 +262,27 @@ pub(crate) struct ClaimedApproval {
     pub(crate) arguments_sha256: String,
     pub(crate) idempotency_key: String,
     pub(crate) origin: InvocationOrigin,
+    pub(crate) source: MemorySource,
     pub(crate) approved: bool,
+}
+
+impl fmt::Debug for ClaimedApproval {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ClaimedApproval")
+            .field("invocation_id", &self.invocation_id)
+            .field("tool_run_id", &self.tool_run_id)
+            .field("provider_tool_call_id", &self.provider_tool_call_id)
+            .field("tool_name", &self.tool_name)
+            .field("tool_version", &self.tool_version)
+            .field("risk", &self.risk)
+            .field("arguments", &"[REDACTED]")
+            .field("arguments_sha256", &self.arguments_sha256)
+            .field("idempotency_key", &"[REDACTED]")
+            .field("source", &"[REDACTED]")
+            .field("approved", &self.approved)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -186,12 +299,21 @@ pub(crate) struct ApprovalResult {
     pub(crate) outcome: Option<TurnOutcome>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 pub(crate) struct ConversationExport {
     pub(crate) conversations: Vec<ExportedConversation>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+impl fmt::Debug for ConversationExport {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ConversationExport")
+            .field("conversation_count", &self.conversations.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize)]
 pub(crate) struct ExportedConversation {
     pub(crate) id: String,
     pub(crate) status: ConversationStatus,
@@ -201,13 +323,40 @@ pub(crate) struct ExportedConversation {
     pub(crate) invocations: Vec<ExportedInvocation>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+impl fmt::Debug for ExportedConversation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ExportedConversation")
+            .field("id", &self.id)
+            .field("status", &self.status)
+            .field("message_count", &self.messages.len())
+            .field("invocation_count", &self.invocations.len())
+            .field("created_at_unix", &self.created_at_unix)
+            .field("updated_at_unix", &self.updated_at_unix)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct ExportedMessage {
     pub(crate) id: String,
     pub(crate) sequence: u32,
     pub(crate) role: ConversationRole,
     pub(crate) content: Option<String>,
     pub(crate) created_at_unix: i64,
+}
+
+impl fmt::Debug for ExportedMessage {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ExportedMessage")
+            .field("id", &self.id)
+            .field("sequence", &self.sequence)
+            .field("role", &self.role)
+            .field("content", &self.content.as_ref().map(|_| "[REDACTED]"))
+            .field("created_at_unix", &self.created_at_unix)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -274,6 +423,9 @@ pub(crate) enum ConversationError {
     Tool(#[from] crate::tools::ToolError),
 
     #[error(transparent)]
+    Memory(#[from] crate::memory::MemoryError),
+
+    #[error(transparent)]
     Assistant(#[from] crate::assistant::AssistantError),
 }
 
@@ -283,5 +435,55 @@ impl ConversationError {
             Self::Assistant(error) => Some(error.kind()),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{ApprovalSummary, ClaimedApproval, InvocationOrigin};
+    use crate::{
+        memory::MemorySource,
+        transport::{OperationId, SourceEvent, test_delivery_target, test_principal},
+    };
+
+    #[test]
+    fn approval_debug_redacts_summary_arguments_and_source_sensitive_values() {
+        let sentinel = "sentinel-private-memory";
+        let summary = ApprovalSummary {
+            id: "approval-safe-id".to_owned(),
+            summary: sentinel.to_owned(),
+            expires_at_unix: 123,
+        };
+        let principal = test_principal("safe-user-id");
+        let claim = ClaimedApproval {
+            invocation_id: "invocation-safe-id".to_owned(),
+            tool_run_id: "run-safe-id".to_owned(),
+            provider_tool_call_id: "call-safe-id".to_owned(),
+            tool_name: "remember_memory".to_owned(),
+            tool_version: 1,
+            risk: "internal_write".to_owned(),
+            arguments: json!({"content": sentinel}),
+            arguments_sha256: "hash-safe".to_owned(),
+            idempotency_key: sentinel.to_owned(),
+            origin: InvocationOrigin {
+                source: SourceEvent::new(
+                    principal.transport,
+                    principal.external_id,
+                    OperationId::new("operation-safe-id").unwrap(),
+                    sentinel.as_bytes(),
+                ),
+                delivery_target: test_delivery_target("delivery-safe-id"),
+                timezone: chrono_tz::UTC,
+            },
+            source: MemorySource::new(sentinel, sentinel),
+            approved: true,
+        };
+
+        let debug = format!("{summary:?} {claim:?}");
+        assert!(!debug.contains(sentinel));
+        assert!(debug.contains("approval-safe-id"));
+        assert!(debug.contains("invocation-safe-id"));
     }
 }

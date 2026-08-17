@@ -8,11 +8,13 @@ use thiserror::Error;
 
 use crate::{
     identity::UserId,
+    memory::{MemorySource, store::MemoryStore},
     model::types::{ToolCall, ToolDefinition},
     reminder::store::ReminderStore,
     transport::DeliveryTarget,
 };
 
+mod memory;
 mod reminders;
 
 const MAX_ARGUMENT_BYTES: usize = 16 * 1024;
@@ -66,6 +68,7 @@ pub(crate) struct ToolContext {
         reason = "write tools use this key to make external side effects idempotent"
     )]
     pub(crate) idempotency_key: String,
+    pub(crate) source: Option<MemorySource>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -75,10 +78,22 @@ pub(crate) struct ToolRequestContext {
     pub(crate) now: DateTime<Utc>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(crate) enum ToolPreparation {
     Ready { approval_summary: Option<String> },
     ImmediateResult(Value),
+}
+
+impl std::fmt::Debug for ToolPreparation {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ready { approval_summary } => formatter
+                .debug_struct("Ready")
+                .field("has_approval_summary", &approval_summary.is_some())
+                .finish(),
+            Self::ImmediateResult(_) => formatter.write_str("ImmediateResult([REDACTED])"),
+        }
+    }
 }
 
 pub(crate) trait Tool: Send + Sync {
@@ -117,9 +132,13 @@ impl ToolRegistry {
         Self::new(vec![Arc::new(CurrentTimeTool)])
     }
 
-    pub(crate) fn with_reminders(reminder_store: ReminderStore) -> Result<Self, ToolError> {
+    pub(crate) fn with_application_tools(
+        reminder_store: ReminderStore,
+        memory_store: MemoryStore,
+    ) -> Result<Self, ToolError> {
         Self::new(vec![
             Arc::new(CurrentTimeTool),
+            Arc::new(memory::RememberMemoryTool::new(memory_store)),
             Arc::new(reminders::ScheduleReminderTool::new(reminder_store.clone())),
             Arc::new(reminders::ListRemindersTool::new(reminder_store.clone())),
             Arc::new(reminders::CancelReminderTool::new(reminder_store)),
@@ -395,6 +414,7 @@ mod tests {
                     timezone: chrono_tz::America::New_York,
                     now: Utc.with_ymd_and_hms(2026, 8, 5, 16, 0, 0).single().unwrap(),
                     idempotency_key: "test-call".to_owned(),
+                    source: None,
                 },
             )
             .await

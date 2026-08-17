@@ -67,6 +67,9 @@ CREATE TABLE user_settings (
     timezone TEXT NOT NULL,
     selected_model_profile_id INTEGER
         REFERENCES model_profiles (id) ON DELETE RESTRICT,
+    memory_inference_enabled INTEGER NOT NULL DEFAULT 0
+        CHECK (memory_inference_enabled IN (0, 1)),
+    memory_inference_changed_at_unix INTEGER NOT NULL DEFAULT 0,
     created_at_unix INTEGER NOT NULL,
     updated_at_unix INTEGER NOT NULL
 ) STRICT;

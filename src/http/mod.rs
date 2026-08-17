@@ -676,6 +676,7 @@ mod tests {
     use serde_json::{Value, json};
     use sqlx::sqlite::SqliteConnectOptions;
     use tower::ServiceExt;
+    use uuid::Uuid;
     use wiremock::{
         Mock, MockServer, Request as MockRequest, Respond, ResponseTemplate,
         matchers::{method, path},
@@ -683,7 +684,7 @@ mod tests {
 
     use crate::{
         api_token::ApiTokenStore,
-        application::ApplicationServices,
+        application::{ApplicationMemory, ApplicationServices},
         assistant::Assistant,
         command::{
             CommandContext, ParsedInput, execute,
@@ -693,6 +694,7 @@ mod tests {
         config::InitialModelSettings,
         conversation::{InvocationOrigin, service::ConversationService, store::ConversationStore},
         identity::{IdentityStore, User},
+        memory::{MemoryCategory, MemorySource, store::MemoryStore},
         model::{
             ModelCapabilities, ProviderKind, catalog::ModelCatalogStore, gateway::ModelGateway,
         },
@@ -829,6 +831,382 @@ mod tests {
                 && command["usage"] == "/history_export [conversation-id|all]"
                 && command["argument_policy"] == "at_most_1"
         }));
+        assert!(commands.iter().any(|command| {
+            command["name"] == "memory_edit"
+                && command["usage"] == "/memory_edit <id> <replacement>"
+                && command["argument_policy"] == "any"
+        }));
+    }
+
+    #[tokio::test]
+    async fn memory_create_list_show_and_edit_cross_transports() {
+        let fixture = fixture(true).await;
+        let created = fixture
+            .telegram_execute("/remember Prefers jasmine tea", "telegram-remember")
+            .await;
+        let id = created
+            .display
+            .render()
+            .strip_prefix("Memory created: ")
+            .unwrap()
+            .to_owned();
+
+        let listed = fixture
+            .execute("http-memory-list", json!({"input": "/memories explicit"}))
+            .await;
+        assert_eq!(listed.status(), StatusCode::OK);
+        let listed: ExecuteResponse = json_from_response(listed).await;
+        assert!(listed.outcome.contains(&id));
+        assert!(listed.outcome.contains("explicit | other"));
+
+        let shown = fixture
+            .execute(
+                "http-memory-show",
+                json!({"input": format!("/memory_show {id}")}),
+            )
+            .await;
+        assert_eq!(shown.status(), StatusCode::OK);
+        let shown: ExecuteResponse = json_from_response(shown).await;
+        assert!(shown.outcome.contains("Prefers jasmine tea"));
+
+        let edited = fixture
+            .execute(
+                "http-memory-edit",
+                json!({"input": format!("/memory_edit {id} Prefers oolong tea")}),
+            )
+            .await;
+        assert_eq!(edited.status(), StatusCode::OK);
+        let telegram_show = fixture
+            .telegram_execute(&format!("/memory_show {id}"), "telegram-memory-show")
+            .await;
+        assert!(
+            telegram_show
+                .display
+                .render()
+                .contains("Prefers oolong tea")
+        );
+        assert!(
+            !telegram_show
+                .display
+                .render()
+                .contains("Prefers jasmine tea")
+        );
+    }
+
+    #[tokio::test]
+    async fn http_remember_is_idempotent_and_consumes_successful_mutations() {
+        let fixture = fixture(true).await;
+        let first = fixture
+            .execute(
+                "remember-key",
+                json!({"input": "/remember Likes green tea"}),
+            )
+            .await;
+        assert_eq!(first.status(), StatusCode::OK);
+
+        let replay = fixture
+            .execute(
+                "remember-key",
+                json!({"input": "/remember Likes green tea"}),
+            )
+            .await;
+        assert_eq!(replay.status(), StatusCode::CONFLICT);
+        let replay: ErrorResponse = json_from_response(replay).await;
+        assert_eq!(replay.error.code, "mutation_replay");
+
+        let conflict = fixture
+            .execute("remember-key", json!({"input": "/remember Likes coffee"}))
+            .await;
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+        let count = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM memories WHERE user_id = ?")
+            .bind(fixture.user_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[tokio::test]
+    async fn memory_forget_is_owner_scoped_and_exports_source_ids_as_base64_json() {
+        let fixture = fixture(true).await;
+        let other = IdentityStore::new(fixture.pool.clone())
+            .bootstrap_admin(
+                &Principal::new(
+                    Transport::new("other").unwrap(),
+                    ExternalId::new("other-user").unwrap(),
+                ),
+                chrono_tz::UTC,
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+        let memory_store = MemoryStore::new(fixture.pool.clone());
+        let other_memory = match memory_store
+            .create_explicit(
+                other.id,
+                "Private other-user memory",
+                MemoryCategory::Other,
+                "other-memory",
+                None,
+                Utc::now(),
+            )
+            .await
+            .unwrap()
+        {
+            crate::memory::CreateMemoryOutcome::Created(memory) => memory,
+            _ => panic!("other memory should be created"),
+        };
+        let isolated = fixture
+            .execute(
+                "forget-isolation",
+                json!({"input": format!("/memory_forget {} confirm", other_memory.id)}),
+            )
+            .await;
+        assert_eq!(isolated.status(), StatusCode::NOT_FOUND);
+        let isolated: ErrorResponse = json_from_response(isolated).await;
+        let missing = fixture
+            .execute(
+                "forget-missing",
+                json!({"input": format!("/memory_forget {} confirm", Uuid::new_v4())}),
+            )
+            .await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        let missing: ErrorResponse = json_from_response(missing).await;
+        assert_eq!(isolated.error.code, missing.error.code);
+        assert_eq!(isolated.error.message, missing.error.message);
+        assert!(memory_store.show(other.id, other_memory.id).await.is_ok());
+
+        let conversation_id = Uuid::new_v4().to_string();
+        let message_id = Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO conversations (id, user_id, status, created_at_unix, updated_at_unix) VALUES (?, ?, 'active', ?, ?)",
+        )
+        .bind(&conversation_id)
+        .bind(fixture.user_id)
+        .bind(Utc::now().timestamp())
+        .bind(Utc::now().timestamp())
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            r#"INSERT INTO messages (
+                id, user_id, conversation_id, sequence, role, content, source_transport,
+                source_scope, source_operation_id, source_payload_sha256, created_at_unix
+            ) VALUES (?, ?, ?, 1, 'user', ?, 'telegram', 'scope', 'source-op', ?, ?)"#,
+        )
+        .bind(&message_id)
+        .bind(fixture.user_id)
+        .bind(&conversation_id)
+        .bind("Source message text must not be exported")
+        .bind("a".repeat(64))
+        .bind(Utc::now().timestamp())
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+        let source = MemorySource::new(conversation_id.clone(), message_id.clone());
+        let sourced = match memory_store
+            .create_explicit(
+                fixture.telegram_user.id,
+                "Exported memory content",
+                MemoryCategory::Fact,
+                "sourced-memory",
+                Some(&source),
+                Utc::now(),
+            )
+            .await
+            .unwrap()
+        {
+            crate::memory::CreateMemoryOutcome::Created(memory) => memory,
+            _ => panic!("sourced memory should be created"),
+        };
+
+        let response = fixture
+            .execute(
+                "memory-export",
+                json!({"input": format!("/memory_export {}", sourced.id)}),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let response: ExecuteResponse = json_from_response(response).await;
+        let artifact = response.artifact.unwrap();
+        assert_eq!(artifact.file_name, format!("memory-{}.json", sourced.id));
+        assert_eq!(artifact.media_type, "application/json");
+        let decoded = STANDARD.decode(&artifact.data_base64).unwrap();
+        let export: Value = serde_json::from_slice(&decoded).unwrap();
+        assert_eq!(export["memories"][0]["content"], "Exported memory content");
+        assert_eq!(
+            export["memories"][0]["source"]["conversation_id"],
+            conversation_id
+        );
+        assert_eq!(export["memories"][0]["source"]["message_id"], message_id);
+        assert!(
+            !String::from_utf8(decoded)
+                .unwrap()
+                .contains("Source message text")
+        );
+
+        let forgotten = fixture
+            .execute(
+                "forget-owned",
+                json!({"input": format!("/memory_forget {} confirm", sourced.id)}),
+            )
+            .await;
+        assert_eq!(forgotten.status(), StatusCode::OK);
+        assert!(matches!(
+            memory_store
+                .show(fixture.telegram_user.id, sourced.id)
+                .await,
+            Err(crate::memory::MemoryError::NotFound)
+        ));
+    }
+
+    #[tokio::test]
+    async fn memory_inference_preference_is_shared_and_defaults_off() {
+        let fixture = fixture(true).await;
+        let initial = fixture
+            .telegram_execute("/memory_inference", "inference-initial")
+            .await;
+        assert!(initial.display.render().contains("is off"));
+        assert!(initial.display.render().contains("retained"));
+
+        let enabled = fixture
+            .execute("inference-on", json!({"input": "/memory_inference on"}))
+            .await;
+        assert_eq!(enabled.status(), StatusCode::OK);
+        let shared = fixture
+            .telegram_execute("/memory_inference", "inference-shared")
+            .await;
+        assert!(shared.display.render().contains("is on"));
+
+        let disabled = fixture
+            .telegram_execute("/memory_inference off", "inference-off")
+            .await;
+        assert!(disabled.mutation_performed);
+        let shared_back = fixture
+            .execute("inference-read", json!({"input": "/memory_inference"}))
+            .await;
+        let shared_back: ExecuteResponse = json_from_response(shared_back).await;
+        assert!(shared_back.outcome.contains("is off"));
+        assert!(shared_back.outcome.contains("retained"));
+    }
+
+    #[tokio::test]
+    async fn dynamic_inference_enable_rejects_missing_disabled_and_unsupported_config_without_mutation()
+     {
+        let fixture = fixture(true).await;
+        let cases = [
+            "UPDATE model_profiles SET alias = 'renamed'",
+            "UPDATE model_profiles SET alias = 'default', enabled = 0",
+            "UPDATE model_profiles SET enabled = 1; UPDATE model_providers SET enabled = 0",
+            "UPDATE model_providers SET enabled = 1; UPDATE model_profiles SET supports_structured_output = 0",
+        ];
+        for (index, statements) in cases.into_iter().enumerate() {
+            for statement in statements.split(';') {
+                sqlx::query(statement.trim())
+                    .execute(&fixture.pool)
+                    .await
+                    .unwrap();
+            }
+            let response = fixture
+                .execute(
+                    &format!("dynamic-inference-{index}"),
+                    json!({"input": "/memory_inference on"}),
+                )
+                .await;
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT memory_inference_enabled FROM user_settings WHERE user_id = ?"
+                )
+                .bind(fixture.user_id)
+                .fetch_one(&fixture.pool)
+                .await
+                .unwrap(),
+                0
+            );
+        }
+
+        fixture.pool.close().await;
+        assert!(matches!(
+            fixture
+                .services
+                .set_memory_inference_enabled(&fixture.telegram_user, true, Utc::now())
+                .await,
+            Err(crate::memory::MemoryError::Catalog(
+                crate::model::catalog::CatalogError::Database(_)
+            ))
+        ));
+    }
+
+    #[tokio::test]
+    async fn memory_failures_have_semantic_statuses_and_retryable_mutation_receipts() {
+        let fixture = fixture(true).await;
+        let missing_id = Uuid::new_v4();
+        let cases = [
+            (
+                "memory-validation",
+                "/remember password = verysecretvalue".to_owned(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "validation",
+            ),
+            (
+                "memory-not-found",
+                format!("/memory_edit {missing_id} replacement"),
+                StatusCode::NOT_FOUND,
+                "not_found",
+            ),
+        ];
+        for (key, input, status, code) in cases {
+            let response = fixture.execute(key, json!({"input": input})).await;
+            assert_eq!(response.status(), status);
+            let response: ErrorResponse = json_from_response(response).await;
+            assert_eq!(response.error.code, code);
+            assert_eq!(
+                fixture
+                    .execute(key, json!({"input": "/memory_inference on"}))
+                    .await
+                    .status(),
+                StatusCode::OK
+            );
+        }
+
+        let first = fixture
+            .telegram_execute("/remember Duplicate content", "duplicate-one")
+            .await;
+        let first_id = first
+            .display
+            .render()
+            .strip_prefix("Memory created: ")
+            .unwrap()
+            .to_owned();
+        let second = fixture
+            .telegram_execute("/remember Different content", "duplicate-two")
+            .await;
+        let second_id = second
+            .display
+            .render()
+            .strip_prefix("Memory created: ")
+            .unwrap()
+            .to_owned();
+        let conflict = fixture
+            .execute(
+                "memory-conflict",
+                json!({"input": format!("/memory_edit {second_id} Duplicate content")}),
+            )
+            .await;
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+        let conflict: ErrorResponse = json_from_response(conflict).await;
+        assert_eq!(conflict.error.code, "conflict");
+        assert_eq!(
+            fixture
+                .execute(
+                    "memory-conflict",
+                    json!({"input": format!("/memory_edit {first_id} Updated content")}),
+                )
+                .await
+                .status(),
+            StatusCode::OK
+        );
     }
 
     #[tokio::test]
@@ -1418,6 +1796,7 @@ mod tests {
                     max_output_tokens: 512,
                     capabilities: ModelCapabilities {
                         tools: true,
+                        structured_output: true,
                         ..ModelCapabilities::default()
                     },
                 }),
@@ -1426,17 +1805,21 @@ mod tests {
             .await
             .unwrap();
         let reminders = ReminderStore::new(pool.clone());
+        let memories = MemoryStore::new(pool.clone());
         let fixture_pool = pool.clone();
         let conversations = ConversationService::new(
             ConversationStore::new(pool),
+            memories.clone(),
             Assistant::new(ModelGateway::new(catalog.clone())),
-            ToolRegistry::with_reminders(reminders.clone()).unwrap(),
+            ToolRegistry::with_application_tools(reminders.clone(), memories.clone()).unwrap(),
+            None,
         );
         let services = ApplicationServices::new(
             api_tokens,
             conversations,
             identities,
             catalog,
+            ApplicationMemory::new(memories, Some("default".to_owned())),
             reminders,
             ReminderOperationLocks::default(),
         );

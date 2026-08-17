@@ -2,11 +2,22 @@ use std::{error::Error, fmt};
 
 use crate::api_token::ApiTokenSecret;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct PlainDisplay {
     pub(crate) messages: Vec<String>,
     pub(crate) onboarding_link: Option<OnboardingLink>,
     pub(crate) api_token: Option<PresentedApiToken>,
+}
+
+impl fmt::Debug for PlainDisplay {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PlainDisplay")
+            .field("message_count", &self.messages.len())
+            .field("has_onboarding_link", &self.onboarding_link.is_some())
+            .field("has_api_token", &self.api_token.is_some())
+            .finish()
+    }
 }
 
 impl PlainDisplay {
@@ -57,10 +68,20 @@ pub(crate) struct PresentedApiToken {
     pub(crate) token: ApiTokenSecret,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct PresentedApproval {
     pub(crate) id: String,
     pub(crate) display: PlainDisplay,
+}
+
+impl fmt::Debug for PresentedApproval {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PresentedApproval")
+            .field("id", &self.id)
+            .field("display", &self.display)
+            .finish()
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -283,7 +304,7 @@ impl fmt::Debug for CommandError {
             .field("code", &self.code.as_str())
             .field("class", &self.class)
             .field("safe_message", &self.safe_message)
-            .field("source", &self.source)
+            .field("source", &"[REDACTED]")
             .finish()
     }
 }
@@ -302,6 +323,8 @@ impl Error for CommandError {
 
 #[cfg(test)]
 mod tests {
+    use std::error::Error as _;
+
     use crate::api_token::ApiTokenSecret;
 
     use super::{
@@ -336,7 +359,7 @@ mod tests {
         };
 
         let output = format!("{display:?}");
-        assert!(output.contains("[REDACTED]"));
+        assert!(output.contains("has_onboarding_link: true"));
         assert!(!output.contains("secret-invitation"));
     }
 
@@ -351,19 +374,47 @@ mod tests {
         };
 
         let output = format!("{display:?}");
-        assert!(output.contains("[REDACTED]"));
+        assert!(output.contains("has_api_token: true"));
         assert!(!output.contains("secret-api-token"));
     }
 
     #[test]
+    fn outcome_and_approval_debug_redact_all_display_content() {
+        let sentinel = "sentinel-private-memory";
+        let outcome = super::CommandOutcome {
+            display: PlainDisplay::one(sentinel),
+            approvals: vec![super::PresentedApproval {
+                id: "approval-safe-id".to_owned(),
+                display: PlainDisplay::one(sentinel),
+            }],
+            ..Default::default()
+        };
+
+        let debug = format!("{outcome:?}");
+        assert!(!debug.contains(sentinel));
+        assert!(debug.contains("approval-safe-id"));
+    }
+
+    #[test]
     fn command_errors_expose_stable_safe_metadata() {
-        let error = CommandError::internal(std::io::Error::other("database password leaked"));
+        let sentinel = "sentinel-source-secret";
+        let error = CommandError::internal(std::io::Error::other(sentinel));
 
         assert_eq!(error.code(), CommandErrorCode::Internal);
         assert_eq!(error.code().as_str(), "internal");
         assert_eq!(error.class(), CommandErrorClass::Internal);
         assert_eq!(error.to_string(), "Something went wrong. Please try again.");
-        assert!(!error.to_string().contains("password"));
+        let debug = format!("{error:?}");
+        let simulated_log = format!(
+            "code={} class={:?} message={}",
+            error.code().as_str(),
+            error.class(),
+            error.safe_message()
+        );
+        assert!(debug.contains("[REDACTED]"));
+        assert!(!debug.contains(sentinel));
+        assert!(!simulated_log.contains(sentinel));
+        assert_eq!(error.source().unwrap().to_string(), sentinel);
     }
 
     #[test]

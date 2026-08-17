@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "\n                UPDATE memory_extraction_jobs\n                SET status = 'cancelled', claim_token = NULL, next_retry_at_unix = NULL,\n                    terminal_at_unix = MAX(\n                        created_at_unix, COALESCE(claimed_at_unix, created_at_unix), ?\n                    ), failure_kind = NULL\n                WHERE user_id = ? AND status IN ('pending', 'running')\n                ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "7162ceeb642a513098b7547c1c5b272c661b46dc28b2129e8b173176149dc603"
+}

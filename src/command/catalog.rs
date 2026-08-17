@@ -25,6 +25,13 @@ pub(crate) enum CommandKind {
     Reject,
     Reminders,
     ReminderCancel,
+    Remember,
+    Memories,
+    MemoryShow,
+    MemoryEdit,
+    MemoryForget,
+    MemoryExport,
+    MemoryInference,
     Timezone,
 }
 
@@ -215,6 +222,48 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         "/reminder_cancel <reminder-id> confirm",
         CommandKind::ReminderCancel,
         ArgumentCount::AtMost(2),
+    ),
+    spec(
+        "remember",
+        "/remember <text>",
+        CommandKind::Remember,
+        ArgumentCount::Any,
+    ),
+    spec(
+        "memories",
+        "/memories [all|explicit|inferred]",
+        CommandKind::Memories,
+        ArgumentCount::AtMost(1),
+    ),
+    spec(
+        "memory_show",
+        "/memory_show <id>",
+        CommandKind::MemoryShow,
+        ArgumentCount::AtMost(1),
+    ),
+    spec(
+        "memory_edit",
+        "/memory_edit <id> <replacement>",
+        CommandKind::MemoryEdit,
+        ArgumentCount::Any,
+    ),
+    spec(
+        "memory_forget",
+        "/memory_forget <id> confirm",
+        CommandKind::MemoryForget,
+        ArgumentCount::AtMost(2),
+    ),
+    spec(
+        "memory_export",
+        "/memory_export [id|all]",
+        CommandKind::MemoryExport,
+        ArgumentCount::AtMost(1),
+    ),
+    spec(
+        "memory_inference",
+        "/memory_inference [on|off]",
+        CommandKind::MemoryInference,
+        ArgumentCount::AtMost(1),
     ),
     spec(
         "timezone",

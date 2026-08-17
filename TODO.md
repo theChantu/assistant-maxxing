@@ -9,7 +9,7 @@ The full product and technical plan is in [ROADMAP.md](ROADMAP.md).
 - [x] Add native tool calling with approval-gated writes
 - [x] Expose reminder scheduling, listing, and cancellation as tools
 - [x] Refactor Telegram-specific orchestration into a transport-agnostic assistant core, with Telegram, HTTP API, and CLI adapters sharing the same application services
-- [ ] Add hybrid long-term memory with review and deletion controls
+- [x] Add hybrid long-term memory with review and deletion controls
 
 ## Optional features
 - [ ] Add proactive check-ins with quiet hours, frequency limits, and adaptive backoff

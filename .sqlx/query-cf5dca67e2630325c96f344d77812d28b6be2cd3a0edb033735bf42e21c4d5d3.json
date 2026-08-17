@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "\n            SELECT\n                approvals.model_invocation_id,\n                approvals.tool_run_id,\n                approvals.provider_tool_call_id,\n                approvals.tool_name,\n                approvals.tool_version,\n                approvals.risk,\n                approvals.arguments_json,\n                approvals.arguments_sha256,\n                approvals.idempotency_key,\n                approvals.expires_at_unix,\n                model_invocations.origin_transport,\n                model_invocations.origin_scope,\n                model_invocations.origin_operation_id,\n                model_invocations.origin_payload_sha256,\n                model_invocations.delivery_transport,\n                model_invocations.delivery_address,\n                model_invocations.timezone\n            FROM approvals\n            JOIN model_invocations ON model_invocations.id = approvals.model_invocation_id\n                AND model_invocations.user_id = approvals.user_id\n            LEFT JOIN approval_decisions ON approval_decisions.approval_id = approvals.id\n            WHERE approvals.id = ? AND approvals.user_id = ?\n                AND approval_decisions.approval_id IS NULL\n            ",
+  "query": "\n            SELECT\n                approvals.model_invocation_id,\n                approvals.tool_run_id,\n                approvals.provider_tool_call_id,\n                approvals.tool_name,\n                approvals.tool_version,\n                approvals.risk,\n                approvals.arguments_json,\n                approvals.arguments_sha256,\n                approvals.idempotency_key,\n                approvals.expires_at_unix,\n                model_invocations.conversation_id,\n                model_invocations.input_message_id,\n                model_invocations.origin_transport,\n                model_invocations.origin_scope,\n                model_invocations.origin_operation_id,\n                model_invocations.origin_payload_sha256,\n                model_invocations.delivery_transport,\n                model_invocations.delivery_address,\n                model_invocations.timezone\n            FROM approvals\n            JOIN model_invocations ON model_invocations.id = approvals.model_invocation_id\n                AND model_invocations.user_id = approvals.user_id\n            LEFT JOIN approval_decisions ON approval_decisions.approval_id = approvals.id\n            WHERE approvals.id = ? AND approvals.user_id = ?\n                AND approval_decisions.approval_id IS NULL\n            ",
   "describe": {
     "columns": [
       {
@@ -114,8 +114,30 @@
         }
       },
       {
-        "name": "origin_transport",
+        "name": "conversation_id",
         "ordinal": 10,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "model_invocations",
+            "name": "conversation_id"
+          }
+        }
+      },
+      {
+        "name": "input_message_id",
+        "ordinal": 11,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "model_invocations",
+            "name": "input_message_id"
+          }
+        }
+      },
+      {
+        "name": "origin_transport",
+        "ordinal": 12,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -126,7 +148,7 @@
       },
       {
         "name": "origin_scope",
-        "ordinal": 11,
+        "ordinal": 13,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -137,7 +159,7 @@
       },
       {
         "name": "origin_operation_id",
-        "ordinal": 12,
+        "ordinal": 14,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -148,7 +170,7 @@
       },
       {
         "name": "origin_payload_sha256",
-        "ordinal": 13,
+        "ordinal": 15,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -159,7 +181,7 @@
       },
       {
         "name": "delivery_transport",
-        "ordinal": 14,
+        "ordinal": 16,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -170,7 +192,7 @@
       },
       {
         "name": "delivery_address",
-        "ordinal": 15,
+        "ordinal": 17,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -181,7 +203,7 @@
       },
       {
         "name": "timezone",
-        "ordinal": 16,
+        "ordinal": 18,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -211,8 +233,10 @@
       false,
       false,
       false,
+      false,
+      false,
       false
     ]
   },
-  "hash": "7bdbca9340e3ea10006a94051f71698b8c932a896ec077fb5d501017bcf81aaf"
+  "hash": "cf5dca67e2630325c96f344d77812d28b6be2cd3a0edb033735bf42e21c4d5d3"
 }

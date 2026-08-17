@@ -4,6 +4,7 @@ use chrono_tz::Tz;
 use crate::{
     api_token::ApiTokenMetadata,
     conversation::{ApprovalSummary, ConversationStatus, ConversationSummary},
+    memory::{MemoryOrigin, MemoryRecord},
     model::{ModelProfile, ModelProvider, catalog::SelectableModels},
     reminder::{Reminder, ReminderStatus},
 };
@@ -11,6 +12,8 @@ use crate::{
 use super::outcome::{PlainDisplay, PresentedApproval};
 
 const REMINDER_PREVIEW_CHARS: usize = 80;
+const MEMORY_PREVIEW_CHARS: usize = 96;
+const MAX_MEMORY_LIST_BYTES: usize = 8 * 1024;
 
 pub(crate) fn api_tokens(tokens: &[ApiTokenMetadata], now: DateTime<Utc>) -> String {
     if tokens.is_empty() {
@@ -175,6 +178,67 @@ pub(crate) fn reminders(reminders: &[Reminder], timezone: Tz) -> String {
         .join("\n")
 }
 
+pub(crate) fn memories(memories: &[MemoryRecord]) -> String {
+    if memories.is_empty() {
+        return "No matching memories.".to_owned();
+    }
+    let mut output = String::from("Recent memories:");
+    for memory in memories {
+        let preview = memory
+            .content
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let preview = safe_content(&preview);
+        let line = format!(
+            "\n{} | {} | {} | updated {} | {}",
+            memory.id,
+            memory.current_origin.as_str(),
+            memory.category.as_str(),
+            memory.updated_at.to_rfc3339(),
+            truncate_chars(&preview, MEMORY_PREVIEW_CHARS)
+        );
+        if output.len().saturating_add(line.len()) > MAX_MEMORY_LIST_BYTES {
+            output.push_str("\nAdditional memories omitted.");
+            break;
+        }
+        output.push_str(&line);
+    }
+    output
+}
+
+pub(crate) fn memory(memory: &MemoryRecord) -> String {
+    let mut fields = vec![
+        format!("Memory {}", memory.id),
+        format!("Current origin: {}", memory.current_origin.as_str()),
+        format!("Created origin: {}", memory.created_origin.as_str()),
+        format!("Category: {}", memory.category.as_str()),
+    ];
+    if memory.created_origin == MemoryOrigin::Inferred {
+        if let Some(confidence) = memory.confidence_millis {
+            fields.push(format!(
+                "Confidence: {}.{:03}",
+                confidence / 1000,
+                confidence % 1000
+            ));
+        }
+        if let Some(alias) = &memory.extractor_model_alias {
+            fields.push(format!("Extractor alias: {}", safe_metadata(alias)));
+        }
+        if let Some(version) = &memory.extractor_version {
+            fields.push(format!("Extractor version: {}", safe_metadata(version)));
+        }
+    }
+    if let Some(source) = &memory.source {
+        fields.push(format!("Source conversation: {}", source.conversation_id));
+        fields.push(format!("Source message: {}", source.message_id));
+    }
+    fields.push(format!("Created: {}", memory.created_at.to_rfc3339()));
+    fields.push(format!("Updated: {}", memory.updated_at.to_rfc3339()));
+    fields.push(format!("Content:\n{}", safe_content(&memory.content)));
+    fields.join("\n")
+}
+
 pub(crate) fn approvals(approvals: Vec<ApprovalSummary>, timezone: Tz) -> Vec<PresentedApproval> {
     approvals
         .into_iter()
@@ -206,6 +270,31 @@ fn truncate_chars(value: &str, max_chars: usize) -> String {
     }
 }
 
+fn safe_metadata(value: &str) -> String {
+    value
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                '?'
+            } else {
+                character
+            }
+        })
+        .collect()
+}
+
+fn safe_content(value: &str) -> String {
+    value
+        .chars()
+        .map(|character| match character {
+            '\n' => '\n',
+            '\t' => ' ',
+            character if character.is_control() => '?',
+            character => character,
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::{TimeZone, Utc};
@@ -214,6 +303,7 @@ mod tests {
         api_token::{ApiTokenId, ApiTokenMetadata},
         conversation::{ApprovalSummary, ConversationStatus, ConversationSummary},
         identity::UserId,
+        memory::{MemoryCategory, MemoryId, MemoryOrigin, MemoryRecord, MemorySource},
         model::{
             ModelCapabilities,
             catalog::{SelectableModel, SelectableModels},
@@ -222,7 +312,10 @@ mod tests {
         transport::test_delivery_target,
     };
 
-    use super::{api_tokens, approvals, history, reminders, selectable_models, truncate_chars};
+    use super::{
+        api_tokens, approvals, history, memories, memory, reminders, selectable_models,
+        truncate_chars,
+    };
 
     #[test]
     fn formats_api_token_metadata_without_credentials() {
@@ -320,6 +413,44 @@ mod tests {
         assert!(output.contains("2026-08-05T12:00:00-04:00"));
         assert!(output.contains("Call Mom"));
         assert_eq!(truncate_chars("🙂🙂🙂", 2), "🙂🙂...");
+    }
+
+    #[test]
+    fn formats_bounded_memory_lists_and_full_safe_details() {
+        let now = Utc
+            .with_ymd_and_hms(2026, 8, 16, 12, 0, 0)
+            .single()
+            .unwrap();
+        let record = MemoryRecord {
+            id: "550e8400-e29b-41d4-a716-446655440000"
+                .parse::<MemoryId>()
+                .unwrap(),
+            current_origin: MemoryOrigin::Inferred,
+            created_origin: MemoryOrigin::Inferred,
+            category: MemoryCategory::Preference,
+            content: format!("A full line\n{}\u{1b}", "🙂".repeat(120)),
+            confidence_millis: Some(875),
+            extractor_version: Some("v1\nunsafe".into()),
+            extractor_model_alias: Some("memory-model".into()),
+            source: Some(MemorySource::new("conversation-1", "message-1")),
+            created_at: now,
+            updated_at: now,
+        };
+
+        let list = memories(std::slice::from_ref(&record));
+        assert!(list.contains("550e8400-e29b-41d4-a716-446655440000 | inferred | preference"));
+        assert!(list.contains("updated 2026-08-16T12:00:00+00:00"));
+        assert!(list.contains("..."));
+        assert!(list.len() < 8 * 1024);
+        assert!(!list.contains('\u{1b}'));
+
+        let detail = memory(&record);
+        assert!(detail.contains(&"🙂".repeat(120)));
+        assert!(!detail.contains('\u{1b}'));
+        assert!(detail.contains("Confidence: 0.875"));
+        assert!(detail.contains("Source conversation: conversation-1"));
+        assert!(detail.contains("Source message: message-1"));
+        assert!(detail.contains("Extractor version: v1?unsafe"));
     }
 
     #[test]

@@ -10,6 +10,10 @@ limits. Administrator-created aliases require the same limits through `/model_ad
 only sent when the selected model declares `tools`; declare `parallel_tools` only when the provider
 supports multiple calls in one assistant response.
 
+`MEMORY_MODEL_ALIAS` optionally selects the exact administrator-approved model used for inferred
+memory extraction. The alias must be enabled and declare `structured_output`. No inference model is
+selected automatically, and inference cannot be enabled when this setting is absent or invalid.
+
 ## Conversations
 
 Text messages are persisted and recent complete turns are included within the selected model's
@@ -45,6 +49,44 @@ turn's persisted timezone and delivery target; the deciding transport cannot red
 Until a durable response outbox exists, continuation replies are returned synchronously to the
 adapter that decided the approval.
 
+The `remember_memory` internal-write tool is available to tool-capable models when a user explicitly
+asks in natural language to remember something. It always requires approval. The direct `/remember`
+command is already an explicit user action and writes immediately without invoking a model.
+
+## Memory
+
+Durable memories are isolated per user and shared across linked Telegram, HTTP, and CLI identities.
+Relevant records are retrieved with owner-scoped SQLite FTS5 and added to future model requests as
+bounded JSON data, not instructions. At most five memories and 1,024 conservatively estimated input
+tokens are included, before older conversation history. Models without tool support still receive
+retrieved memory context.
+
+Memory commands are:
+
+- `/remember <text>` immediately stores an explicit memory.
+- `/memories [all|explicit|inferred]` lists recent memories.
+- `/memory_show <id>` shows content and safe provenance.
+- `/memory_edit <id> <replacement>` corrects a memory and promotes inferred content to explicit.
+- `/memory_forget <id> confirm` permanently deletes a memory.
+- `/memory_export [id|all]` returns a size-bounded JSON export; no target exports all.
+- `/memory_inference [on|off]` displays or changes automatic inference.
+
+Inference is off by default and requires `MEMORY_MODEL_ALIAS`. Successful opted-in turns enqueue
+durable extraction work; enabling inference does not backfill earlier conversations. The configured
+model sees only the current user message and must return strict structured output. Inference uses
+exact user clauses plus conservative server gates to retain only high-confidence, non-sensitive
+preferences, relationships, goals, or narrowly allowed facts. Credentials and private-key material
+are rejected. Health, financial, precise-location, legal, sexual, political, religious, biometric,
+race, and ethnicity data are excluded from automatic inference. Explicit memories remain
+user-controlled, but credentials should never be stored.
+
+Turning inference off cancels pending extraction and excludes existing inferred records from
+automatic retrieval while retaining them for review and export. Inferred memories are deleted when
+their source conversation is permanently deleted. Explicit and user-corrected memories survive
+history deletion. Forgetting is a hard delete without a suppression tombstone, so a fact stated in a
+later message may be inferred again. Rolling conversation summaries, contradiction handling, and
+memory expiration remain deferred.
+
 ## Reminders
 
 Reminder times use the user's configured IANA timezone. Ambiguous daylight-saving transitions must
@@ -69,9 +111,9 @@ transport where the creating turn originated.
 
 Transport adapters authenticate principals and map input through the shared command parser and
 executor into `ApplicationServices`. The core owns authorization, shared conversation locking,
-approvals, models, and reminders. Telegram retains only onboarding, bot-target parsing, inline
-keyboards, document delivery, and provider errors; HTTP owns bearer authentication and versioned
-JSON; the CLI owns terminal output and local artifact writes.
+approvals, models, memories, and reminders. Telegram retains only onboarding, bot-target parsing,
+inline keyboards, document delivery, and provider errors; HTTP owns bearer authentication and
+versioned JSON; the CLI owns terminal output and local artifact writes.
 
 Inbound operation IDs are namespaced by transport and identity. HTTP requires an
 `Idempotency-Key` on every execution. Reads may be replayed, conversation turns reuse their durable

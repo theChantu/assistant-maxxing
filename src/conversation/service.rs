@@ -4,22 +4,24 @@ use std::{
 };
 
 use chrono::{DateTime, Utc};
-use chrono_tz::Tz;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use crate::{
     assistant::{Assistant, PreparedAssistantTurn},
     identity::UserId,
-    model::types::{MessageRole, ModelMessage, ToolDefinition},
+    memory::{ContextMemory, MAX_QUERY_BYTES, MemorySource, store::MemoryStore},
+    model::types::{ModelMessage, ToolDefinition},
     tools::{PreparedToolCall, ToolContext, ToolRegistry, ToolRequestContext},
-    transport::DeliveryTarget,
 };
 
 use super::{
-    ApprovalDecision, ApprovalProvenance, ApprovalResult, ApprovalSummary, ContextMessage,
-    ConversationError, ConversationExport, ConversationRole, ConversationSummary, InvocationOrigin,
-    InvocationPlan, RoundSuccess, StoredToolRun, ToolRunOutcome, TurnOutcome, TurnResult,
-    context::{build_context, estimate_fixed_input, output_limit},
+    ApprovalDecision, ApprovalProvenance, ApprovalResult, ApprovalSummary, ConversationError,
+    ConversationExport, ConversationSummary, InvocationOrigin, InvocationPlan, RoundSuccess,
+    StoredToolRun, ToolRunOutcome, TurnOutcome, TurnResult,
+    context::{
+        SAFETY_MARGIN_TOKENS, build_context, current_messages, output_limit, unavoidable_context,
+        validate_model_request,
+    },
     store::ConversationStore,
 };
 
@@ -34,6 +36,7 @@ struct InvocationExecution {
     messages: Vec<ModelMessage>,
     requested_output_tokens: u32,
     invocation_id: String,
+    source: MemorySource,
 }
 
 pub(crate) struct ApprovalRequest<'a> {
@@ -47,18 +50,28 @@ pub(crate) struct ApprovalRequest<'a> {
 #[derive(Clone)]
 pub(crate) struct ConversationService {
     store: ConversationStore,
+    memories: MemoryStore,
     assistant: Assistant,
     tools: ToolRegistry,
     locks: UserLocks,
+    extractor_version: Option<&'static str>,
 }
 
 impl ConversationService {
-    pub(crate) fn new(store: ConversationStore, assistant: Assistant, tools: ToolRegistry) -> Self {
+    pub(crate) fn new(
+        store: ConversationStore,
+        memories: MemoryStore,
+        assistant: Assistant,
+        tools: ToolRegistry,
+        extractor_version: Option<&'static str>,
+    ) -> Self {
         Self {
             store,
+            memories,
             assistant,
             tools,
             locks: Arc::new(Mutex::new(HashMap::new())),
+            extractor_version,
         }
     }
 
@@ -99,27 +112,31 @@ impl ConversationService {
             .store
             .context_messages(user_id, &inbound.conversation_id, &inbound.message_id)
             .await?;
+        let requested_output_tokens = output_limit(prepared.max_output_tokens());
+        let memory_candidates = self
+            .memories
+            .search_context(user_id, bounded_retrieval_query(content), 5)
+            .await?;
         let context = match build_context(
             self.assistant.system_prompt(),
             &history,
+            &memory_candidates,
             &tool_definitions,
             prepared.context_window(),
-            prepared.max_output_tokens(),
+            requested_output_tokens,
         ) {
             Ok(context) => context,
             Err(ConversationError::InputTooLarge) => {
-                let current = history.last().ok_or(ConversationError::NotFound)?;
+                let current = current_messages(&history)?;
+                let unavoidable =
+                    unavoidable_context(self.assistant.system_prompt(), current, &tool_definitions);
                 let plan = InvocationPlan {
                     selected_model_alias: prepared.model_alias(),
                     requested_model_id: prepared.requested_model_id(),
                     context_window_tokens: prepared.context_window(),
-                    estimated_input_tokens: estimate_fixed_input(
-                        self.assistant.system_prompt(),
-                        current,
-                    )
-                    .saturating_add(super::context::estimate_tools(&tool_definitions)),
-                    requested_output_tokens: output_limit(prepared.max_output_tokens()),
-                    included_message_count: 2,
+                    estimated_input_tokens: unavoidable.estimated_input_tokens,
+                    requested_output_tokens,
+                    included_message_count: unavoidable.messages.len(),
                 };
                 let invocation_id = self
                     .store
@@ -131,6 +148,8 @@ impl ConversationService {
                         &origin,
                         now,
                     )
+                    .await?;
+                self.pin_invocation_memories(user_id, &invocation_id, &[], now)
                     .await?;
                 self.store
                     .fail_invocation(user_id, &invocation_id, "input_too_large", None, Utc::now())
@@ -145,7 +164,7 @@ impl ConversationService {
             context_window_tokens: prepared.context_window(),
             estimated_input_tokens: context.estimated_input_tokens,
             requested_output_tokens: context.requested_output_tokens,
-            included_message_count: context.messages.len() + 1,
+            included_message_count: context.messages.len(),
         };
         let invocation_id = self
             .store
@@ -158,20 +177,18 @@ impl ConversationService {
                 now,
             )
             .await?;
-        let messages = context
-            .messages
-            .into_iter()
-            .map(model_message)
-            .collect::<Vec<_>>();
+        self.pin_invocation_memories(user_id, &invocation_id, &context.selected_memories, now)
+            .await?;
         self.run_invocation(InvocationExecution {
             user_id,
             origin,
             now,
             prepared,
             tool_definitions,
-            messages,
+            messages: context.messages,
             requested_output_tokens: context.requested_output_tokens,
             invocation_id,
+            source: MemorySource::new(inbound.conversation_id, inbound.message_id),
         })
         .await
     }
@@ -189,8 +206,23 @@ impl ConversationService {
             mut messages,
             requested_output_tokens,
             invocation_id,
+            source,
         } = execution;
         loop {
+            if validate_model_request(
+                &messages,
+                &tool_definitions,
+                prepared.context_window(),
+                requested_output_tokens,
+                SAFETY_MARGIN_TOKENS,
+            )
+            .is_err()
+            {
+                self.store
+                    .fail_invocation(user_id, &invocation_id, "context_limit", None, Utc::now())
+                    .await?;
+                return Err(ConversationError::ToolLimitExceeded);
+            }
             let (round_id, round_number) = self
                 .store
                 .begin_round(user_id, &invocation_id, Utc::now())
@@ -322,6 +354,7 @@ impl ConversationService {
                         user_id,
                         &invocation_id,
                         &stored_round.assistant_message_id,
+                        self.extractor_version,
                         Utc::now(),
                     )
                     .await?;
@@ -340,11 +373,11 @@ impl ConversationService {
             let outcomes = self
                 .execute_tools(
                     user_id,
-                    &origin.delivery_target,
-                    origin.timezone,
+                    &origin,
                     now,
                     automatic_calls,
                     automatic_runs,
+                    &source,
                 )
                 .await;
             if !outcomes.is_empty() {
@@ -371,17 +404,19 @@ impl ConversationService {
     async fn execute_tools(
         &self,
         user_id: UserId,
-        delivery_target: &DeliveryTarget,
-        timezone: Tz,
+        origin: &InvocationOrigin,
         now: DateTime<Utc>,
         calls: Vec<PreparedToolCall>,
         stored_runs: Vec<StoredToolRun>,
+        source: &MemorySource,
     ) -> Vec<ToolRunOutcome> {
         let mut tasks = Vec::with_capacity(calls.len());
         for (call, stored) in calls.into_iter().zip(stored_runs) {
             let registry = self.tools.clone();
             let fallback = stored.clone();
-            let delivery_target = delivery_target.clone();
+            let delivery_target = origin.delivery_target.clone();
+            let timezone = origin.timezone;
+            let source = source.clone();
             let task = tokio::spawn(async move {
                 let result = registry
                     .execute(
@@ -392,6 +427,7 @@ impl ConversationService {
                             timezone,
                             now,
                             idempotency_key: stored.idempotency_key.clone(),
+                            source: Some(source),
                         },
                     )
                     .await;
@@ -515,6 +551,7 @@ impl ConversationService {
                                 timezone: origin.timezone,
                                 now,
                                 idempotency_key: claim.idempotency_key.clone(),
+                                source: Some(claim.source.clone()),
                             },
                         )
                         .await
@@ -591,14 +628,40 @@ impl ConversationService {
             .store
             .invocation_context_messages(user_id, &resume.id)
             .await?;
+        let pinned_memories = match self
+            .memories
+            .load_invocation_memories(user_id, &resume.id)
+            .await
+        {
+            Ok(memories) => memories,
+            Err(error) => {
+                self.store
+                    .fail_invocation(
+                        user_id,
+                        &resume.id,
+                        "memory_retrieval_failed",
+                        None,
+                        Utc::now(),
+                    )
+                    .await?;
+                return Err(error.into());
+            }
+        };
         let context = match build_context(
             self.assistant.system_prompt(),
             &history,
+            &pinned_memories,
             &tool_definitions,
             prepared.context_window(),
-            prepared.max_output_tokens(),
+            resume.requested_output_tokens,
         ) {
-            Ok(context) => context,
+            Ok(context) if context.selected_memories.len() == pinned_memories.len() => context,
+            Ok(_) => {
+                self.store
+                    .fail_invocation(user_id, &resume.id, "context_error", None, Utc::now())
+                    .await?;
+                return Err(ConversationError::InputTooLarge);
+            }
             Err(error) => {
                 self.store
                     .fail_invocation(user_id, &resume.id, "context_error", None, Utc::now())
@@ -606,11 +669,6 @@ impl ConversationService {
                 return Err(error);
             }
         };
-        let messages = context
-            .messages
-            .into_iter()
-            .map(model_message)
-            .collect::<Vec<_>>();
         let outcome = self
             .run_invocation(InvocationExecution {
                 user_id,
@@ -618,9 +676,10 @@ impl ConversationService {
                 now,
                 prepared,
                 tool_definitions,
-                messages,
+                messages: context.messages,
                 requested_output_tokens: resume.requested_output_tokens,
                 invocation_id: resume.id,
+                source: claim.source,
             })
             .await?;
         Ok(ApprovalResult {
@@ -689,22 +748,48 @@ impl ConversationService {
         };
         lock.lock_owned().await
     }
+
+    async fn pin_invocation_memories(
+        &self,
+        user_id: UserId,
+        invocation_id: &str,
+        selected: &[ContextMemory],
+        now: DateTime<Utc>,
+    ) -> Result<(), ConversationError> {
+        if let Err(error) = self
+            .memories
+            .pin_invocation_memories(user_id, invocation_id, selected, now)
+            .await
+        {
+            self.store
+                .fail_invocation(
+                    user_id,
+                    invocation_id,
+                    "memory_persistence_failed",
+                    None,
+                    Utc::now(),
+                )
+                .await?;
+            return Err(error.into());
+        }
+        Ok(())
+    }
 }
 
-fn model_message(message: ContextMessage) -> ModelMessage {
-    match message.role {
-        ConversationRole::User => ModelMessage::text(
-            MessageRole::User,
-            message.content.expect("stored user message has content"),
-        ),
-        ConversationRole::Assistant => ModelMessage::assistant(message.content, message.tool_calls),
-        ConversationRole::Tool => ModelMessage::tool(
-            message
-                .tool_call_id
-                .expect("stored tool message has a call identifier"),
-            message.content.expect("stored tool message has content"),
-        ),
+fn bounded_retrieval_query(content: &str) -> &str {
+    let content = content.trim();
+    if content.is_empty() {
+        return "_";
     }
+    if content.len() <= MAX_QUERY_BYTES {
+        return content;
+    }
+
+    let mut end = MAX_QUERY_BYTES;
+    while !content.is_char_boundary(end) {
+        end -= 1;
+    }
+    &content[..end]
 }
 
 #[cfg(test)]
@@ -734,6 +819,9 @@ mod tests {
             store::ConversationStore,
         },
         identity::IdentityStore,
+        memory::{
+            CreateMemoryOutcome, MemoryCategory, MemoryRecord, MemorySource, store::MemoryStore,
+        },
         model::{ProviderKind, catalog::ModelCatalogStore, gateway::ModelGateway},
         reminder::{ReminderListFilter, store::ReminderStore},
         storage::connect_with_options,
@@ -743,7 +831,25 @@ mod tests {
         },
     };
 
-    use super::{ApprovalDecision, ApprovalProvenance, ApprovalRequest, ConversationService};
+    use super::{
+        ApprovalDecision, ApprovalProvenance, ApprovalRequest, ConversationService,
+        bounded_retrieval_query,
+    };
+
+    #[test]
+    fn retrieval_query_is_nonblank_and_utf8_bounded() {
+        let ascii = format!("early-ascii {}", "x".repeat(600));
+        let multibyte = format!("early-unicode {}", "🙂".repeat(200));
+
+        let ascii_query = bounded_retrieval_query(&ascii);
+        let multibyte_query = bounded_retrieval_query(&multibyte);
+
+        assert_eq!(ascii_query.len(), crate::memory::MAX_QUERY_BYTES);
+        assert!(ascii_query.starts_with("early-ascii"));
+        assert!(multibyte_query.len() <= crate::memory::MAX_QUERY_BYTES);
+        assert!(multibyte_query.starts_with("early-unicode"));
+        assert_eq!(bounded_retrieval_query("  \n\t"), "_");
+    }
 
     #[tokio::test]
     async fn persists_and_reuses_multi_turn_context() {
@@ -842,9 +948,347 @@ mod tests {
         assert_eq!(server.received_requests().await.unwrap().len(), 2);
         assert_eq!(export.conversations[0].messages.len(), 4);
         assert_eq!(export.conversations[0].invocations.len(), 2);
+        let empty_pins = sqlx::query_as::<_, (i64, i64)>(
+            r#"SELECT COUNT(*), COALESCE(SUM(selected_count), 0)
+               FROM model_invocation_memory_pins WHERE user_id = ?"#,
+        )
+        .bind(user_id.as_i64())
+        .fetch_one(&service.store.pool)
+        .await
+        .unwrap();
+        assert_eq!(empty_pins, (2, 0));
         assert_eq!(
             export.conversations[0].invocations[0].selected_model_alias,
             "default"
+        );
+    }
+
+    #[tokio::test]
+    async fn sends_only_owner_eligible_relevant_memory_and_persists_exact_request_plan() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{"finish_reason": "stop", "message": {"content": "ok"}}]
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let (service, user_id) = service(&server).await;
+        service
+            .respond(
+                user_id,
+                origin("seed", "Seed inferred source", chrono_tz::UTC, "original"),
+                "Seed inferred source",
+                timestamp(),
+            )
+            .await
+            .unwrap();
+        let (conversation_id, message_id) = sqlx::query_as::<_, (String, String)>(
+            "SELECT conversation_id, id FROM messages WHERE user_id = ? AND role = 'user' AND content = ?",
+        )
+        .bind(user_id.as_i64())
+        .bind("Seed inferred source")
+        .fetch_one(&service.store.pool)
+        .await
+        .unwrap();
+        service
+            .memories
+            .set_inference_enabled(user_id, true, timestamp())
+            .await
+            .unwrap();
+        service
+            .memories
+            .create_inferred(
+                user_id,
+                "The write preference is inferred and hidden",
+                MemoryCategory::Preference,
+                900,
+                "test-v1",
+                "default",
+                "inferred-memory",
+                &MemorySource::new(conversation_id, message_id),
+                timestamp(),
+            )
+            .await
+            .unwrap();
+        service
+            .memories
+            .set_inference_enabled(user_id, false, timestamp())
+            .await
+            .unwrap();
+        let relevant = create_explicit_memory(
+            &service.memories,
+            user_id,
+            "The write preference is explicit and visible",
+            "relevant-memory",
+        )
+        .await;
+        create_explicit_memory(
+            &service.memories,
+            user_id,
+            "Favorite dessert is pie",
+            "irrelevant-memory",
+        )
+        .await;
+        let other = IdentityStore::new(service.store.pool.clone())
+            .bootstrap_admin(&test_principal("other-user"), chrono_tz::UTC, timestamp())
+            .await
+            .unwrap();
+        create_explicit_memory(
+            &service.memories,
+            other.id,
+            "The write preference belongs to another owner",
+            "cross-user-memory",
+        )
+        .await;
+
+        service
+            .respond(
+                user_id,
+                origin(
+                    "memory-query",
+                    "What is the write preference?",
+                    chrono_tz::UTC,
+                    "original",
+                ),
+                "What is the write preference?",
+                timestamp(),
+            )
+            .await
+            .unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        let request: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+        let messages = request["messages"].as_array().unwrap();
+        let system_messages = messages
+            .iter()
+            .filter(|message| message["role"] == "system")
+            .collect::<Vec<_>>();
+        assert_eq!(system_messages.len(), 2);
+        assert_eq!(
+            system_messages[0]["content"],
+            "You are a helpful personal assistant. Respond clearly and concisely."
+        );
+        let memory_prompt = system_messages[1]["content"].as_str().unwrap();
+        assert!(memory_prompt.contains("The write preference is explicit and visible"));
+        assert!(!memory_prompt.contains("inferred and hidden"));
+        assert!(!memory_prompt.contains("another owner"));
+        assert!(!memory_prompt.contains("Favorite dessert"));
+        assert!(request.get("tools").is_none());
+
+        let (invocation_id, included_message_count) = sqlx::query_as::<_, (String, i64)>(
+            "SELECT id, included_message_count FROM model_invocations WHERE user_id = ? ORDER BY started_at_unix DESC, rowid DESC LIMIT 1",
+        )
+        .bind(user_id.as_i64())
+        .fetch_one(&service.store.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            included_message_count,
+            i64::try_from(messages.len()).unwrap()
+        );
+        let selected_count = sqlx::query_scalar::<_, i64>(
+            "SELECT selected_count FROM model_invocation_memory_pins WHERE model_invocation_id = ?",
+        )
+        .bind(&invocation_id)
+        .fetch_one(&service.store.pool)
+        .await
+        .unwrap();
+        let pinned_id = sqlx::query_scalar::<_, String>(
+            "SELECT memory_id FROM model_invocation_memories WHERE model_invocation_id = ?",
+        )
+        .bind(invocation_id)
+        .fetch_one(&service.store.pool)
+        .await
+        .unwrap();
+        assert_eq!(selected_count, 1);
+        assert_eq!(pinned_id, relevant.id.to_string());
+    }
+
+    #[tokio::test]
+    async fn long_ascii_and_multibyte_turns_retrieve_early_memory_terms() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{"finish_reason": "stop", "message": {"content": "ok"}}]
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let (service, user_id) = service(&server).await;
+        create_explicit_memory(
+            &service.memories,
+            user_id,
+            "earlyascii is the relevant stored fact",
+            "long-ascii-memory",
+        )
+        .await;
+        create_explicit_memory(
+            &service.memories,
+            user_id,
+            "earlyunicode is the relevant stored fact",
+            "long-unicode-memory",
+        )
+        .await;
+        let ascii = format!("earlyascii {}", "x".repeat(600));
+        let multibyte = format!("earlyunicode {}", "🙂".repeat(200));
+
+        service
+            .respond(
+                user_id,
+                origin("long-ascii", &ascii, chrono_tz::UTC, "original"),
+                &ascii,
+                timestamp(),
+            )
+            .await
+            .unwrap();
+        service
+            .respond(
+                user_id,
+                origin("long-unicode", &multibyte, chrono_tz::UTC, "original"),
+                &multibyte,
+                timestamp(),
+            )
+            .await
+            .unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        let ascii_request: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        let multibyte_request: serde_json::Value =
+            serde_json::from_slice(&requests[1].body).unwrap();
+        assert!(request_memory_prompt(&ascii_request).contains("earlyascii"));
+        assert!(request_memory_prompt(&multibyte_request).contains("earlyunicode"));
+        assert_eq!(last_user_content(&ascii_request), ascii);
+        assert_eq!(last_user_content(&multibyte_request), multibyte);
+    }
+
+    #[tokio::test]
+    async fn approval_resume_reuses_memory_snapshot_after_edit() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(WriteSequenceResponder::default())
+            .expect(2)
+            .mount(&server)
+            .await;
+        let registry = ToolRegistry::new(vec![Arc::new(TestWriteTool)]).unwrap();
+        let capabilities = crate::model::ModelCapabilities {
+            tools: true,
+            ..Default::default()
+        };
+        let (service, user_id) = service_with_registry(&server, capabilities, registry).await;
+        let memory = create_explicit_memory(
+            &service.memories,
+            user_id,
+            "When asked to write it, use the original snapshot",
+            "approval-edit-memory",
+        )
+        .await;
+        let outcome = service
+            .respond(
+                user_id,
+                origin("approval-edit", "Write it", chrono_tz::UTC, "original"),
+                "Write it",
+                timestamp(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(outcome, TurnOutcome::AwaitingApproval(_)));
+        service
+            .memories
+            .edit(
+                user_id,
+                memory.id,
+                "When asked to write it, use the changed value",
+                timestamp(),
+            )
+            .await
+            .unwrap();
+        let approval = service
+            .pending_approvals(user_id, timestamp())
+            .await
+            .unwrap()
+            .remove(0);
+        service
+            .decide_approval(ApprovalRequest {
+                user_id,
+                approval_id: &approval.id,
+                decision: ApprovalDecision::Approve,
+                provenance: provenance(&service, user_id, "fake").await,
+                now: timestamp(),
+            })
+            .await
+            .unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        let first = memory_system_message(&requests[0]);
+        let second = memory_system_message(&requests[1]);
+        assert_eq!(first, second);
+        assert!(second.contains("original snapshot"));
+        assert!(!second.contains("changed value"));
+    }
+
+    #[tokio::test]
+    async fn approval_resume_omits_hard_forgotten_snapshot() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(WriteSequenceResponder::default())
+            .expect(2)
+            .mount(&server)
+            .await;
+        let registry = ToolRegistry::new(vec![Arc::new(TestWriteTool)]).unwrap();
+        let capabilities = crate::model::ModelCapabilities {
+            tools: true,
+            ..Default::default()
+        };
+        let (service, user_id) = service_with_registry(&server, capabilities, registry).await;
+        let memory = create_explicit_memory(
+            &service.memories,
+            user_id,
+            "When asked to write it, this snapshot will be forgotten",
+            "approval-forget-memory",
+        )
+        .await;
+        service
+            .respond(
+                user_id,
+                origin("approval-forget", "Write it", chrono_tz::UTC, "original"),
+                "Write it",
+                timestamp(),
+            )
+            .await
+            .unwrap();
+        assert!(service.memories.forget(user_id, memory.id).await.unwrap());
+        let approval = service
+            .pending_approvals(user_id, timestamp())
+            .await
+            .unwrap()
+            .remove(0);
+        service
+            .decide_approval(ApprovalRequest {
+                user_id,
+                approval_id: &approval.id,
+                decision: ApprovalDecision::Approve,
+                provenance: provenance(&service, user_id, "fake").await,
+                now: timestamp(),
+            })
+            .await
+            .unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        assert!(memory_system_message(&requests[0]).contains("will be forgotten"));
+        let resumed: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+        assert_eq!(
+            resumed["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|message| message["role"] == "system")
+                .count(),
+            1
         );
     }
 
@@ -995,6 +1439,65 @@ mod tests {
             ConversationRole::Tool
         );
         assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn oversized_automatic_tool_result_fails_before_a_second_provider_request() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{
+                    "finish_reason": "tool_calls",
+                    "message": {"tool_calls": [{
+                        "id": "large-read-1",
+                        "type": "function",
+                        "function": {"name": "large_read", "arguments": "{}"}
+                    }]}
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let registry = ToolRegistry::new(vec![Arc::new(LargeReadTool)]).unwrap();
+        let (service, user_id) = service_with_registry(
+            &server,
+            crate::model::ModelCapabilities {
+                tools: true,
+                ..Default::default()
+            },
+            registry,
+        )
+        .await;
+
+        let error = service
+            .respond(
+                user_id,
+                origin(
+                    "large-read",
+                    "Read the large value",
+                    chrono_tz::UTC,
+                    "original",
+                ),
+                "Read the large value",
+                timestamp(),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, ConversationError::ToolLimitExceeded));
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        let state = sqlx::query_as::<_, (String, Option<String>)>(
+            "SELECT status, failure_kind FROM model_invocations WHERE user_id = ?",
+        )
+        .bind(user_id.as_i64())
+        .fetch_one(&service.store.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            state,
+            ("failed".to_owned(), Some("context_limit".to_owned()))
+        );
     }
 
     #[tokio::test]
@@ -1363,7 +1866,7 @@ mod tests {
             .expect(2)
             .mount(&server)
             .await;
-        let (service, reminders, user_id) = service_with_reminders(&server).await;
+        let (service, reminders, _, user_id) = service_with_application_tools(&server).await;
 
         let outcome = service
             .respond(
@@ -1421,9 +1924,215 @@ mod tests {
         assert_eq!(second["messages"][3]["tool_call_id"], "schedule-1");
     }
 
+    #[tokio::test]
+    async fn remembers_only_after_approval_with_original_source_and_survives_source_deletion() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(MemorySequenceResponder::default())
+            .expect(2)
+            .mount(&server)
+            .await;
+        let (service, _, memories, user_id) = service_with_application_tools(&server).await;
+        let content = "Please remember that I prefer jasmine tea";
+
+        let outcome = service
+            .respond(
+                user_id,
+                origin("remember-approval", content, chrono_tz::UTC, "original"),
+                content,
+                timestamp(),
+            )
+            .await
+            .unwrap();
+        let TurnOutcome::AwaitingApproval(approvals) = outcome else {
+            panic!("remember_memory should await approval");
+        };
+        assert_eq!(approvals.len(), 1);
+        assert!(approvals[0].summary.contains("jasmine tea"));
+        assert!(
+            memories
+                .list(user_id, crate::memory::MemoryFilter::All, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let (conversation_id, input_message_id) =
+            sqlx::query_as::<_, (String, String)>(
+                "SELECT conversation_id, id FROM messages WHERE user_id = ? AND role = 'user' AND content = ?",
+            )
+            .bind(user_id.as_i64())
+            .bind(content)
+            .fetch_one(&service.store.pool)
+            .await
+            .unwrap();
+
+        let result = service
+            .decide_approval(ApprovalRequest {
+                user_id,
+                approval_id: &approvals[0].id,
+                decision: ApprovalDecision::Approve,
+                provenance: provenance(&service, user_id, "linked_decider").await,
+                now: timestamp(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            completed(result.outcome.unwrap()).text,
+            "I will remember that."
+        );
+
+        let stored = memories
+            .list(user_id, crate::memory::MemoryFilter::All, 10)
+            .await
+            .unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(
+            stored[0].current_origin,
+            crate::memory::MemoryOrigin::Explicit
+        );
+        assert_eq!(stored[0].category, MemoryCategory::Other);
+        assert_eq!(
+            stored[0].source,
+            Some(MemorySource::new(conversation_id.clone(), input_message_id))
+        );
+
+        let requests = server.received_requests().await.unwrap();
+        let expected_tools = wire_tool_definitions(&service.tools);
+        for request in &requests {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            assert_eq!(body["tools"], expected_tools);
+        }
+        let continuation: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+        let result: serde_json::Value =
+            serde_json::from_str(continuation["messages"][3]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(result["status"], "created");
+        assert_eq!(result["origin"], "explicit");
+        assert!(result.get("content").is_none());
+        assert!(result.get("source").is_none());
+
+        assert!(matches!(
+            service
+                .decide_approval(ApprovalRequest {
+                    user_id,
+                    approval_id: &approvals[0].id,
+                    decision: ApprovalDecision::Approve,
+                    provenance: provenance(&service, user_id, "linked_decider").await,
+                    now: timestamp(),
+                })
+                .await,
+            Err(ConversationError::ApprovalUnavailable)
+        ));
+        assert_eq!(
+            memories
+                .list(user_id, crate::memory::MemoryFilter::All, 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        service
+            .delete_conversation(user_id, Some(&conversation_id))
+            .await
+            .unwrap();
+        let retained = memories
+            .list(user_id, crate::memory::MemoryFilter::All, 10)
+            .await
+            .unwrap();
+        assert_eq!(retained.len(), 1);
+        assert_eq!(retained[0].source, None);
+    }
+
+    #[tokio::test]
+    async fn rejected_remember_memory_does_not_create_memory() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(MemorySequenceResponder::default())
+            .expect(2)
+            .mount(&server)
+            .await;
+        let (service, _, memories, user_id) = service_with_application_tools(&server).await;
+        let outcome = service
+            .respond(
+                user_id,
+                origin(
+                    "remember-reject",
+                    "Remember that I prefer jasmine tea",
+                    chrono_tz::UTC,
+                    "original",
+                ),
+                "Remember that I prefer jasmine tea",
+                timestamp(),
+            )
+            .await
+            .unwrap();
+        let TurnOutcome::AwaitingApproval(approvals) = outcome else {
+            panic!("remember_memory should await approval");
+        };
+
+        let result = service
+            .decide_approval(ApprovalRequest {
+                user_id,
+                approval_id: &approvals[0].id,
+                decision: ApprovalDecision::Reject,
+                provenance: provenance(&service, user_id, "linked_decider").await,
+                now: timestamp(),
+            })
+            .await
+            .unwrap();
+
+        assert!(!result.approved);
+        assert!(
+            memories
+                .list(user_id, crate::memory::MemoryFilter::All, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let requests = server.received_requests().await.unwrap();
+        let continuation: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+        assert_eq!(
+            continuation["messages"][3]["content"],
+            "{\"error\":{\"code\":\"approval_rejected\"}}"
+        );
+    }
+
     #[derive(Default)]
     struct ReminderSequenceResponder {
         calls: AtomicUsize,
+    }
+
+    #[derive(Default)]
+    struct MemorySequenceResponder {
+        calls: AtomicUsize,
+    }
+
+    #[derive(Default)]
+    struct WriteSequenceResponder {
+        calls: AtomicUsize,
+    }
+
+    impl Respond for WriteSequenceResponder {
+        fn respond(&self, _request: &Request) -> ResponseTemplate {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "choices": [{
+                        "finish_reason": "tool_calls",
+                        "message": {"tool_calls": [{
+                            "id": "write-1",
+                            "type": "function",
+                            "function": {"name": "test_write", "arguments": "{}"}
+                        }]}
+                    }]
+                }))
+            } else {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "choices": [{"finish_reason": "stop", "message": {"content": "Saved."}}]
+                }))
+            }
+        }
     }
 
     impl Respond for ReminderSequenceResponder {
@@ -1453,9 +2162,38 @@ mod tests {
         }
     }
 
+    impl Respond for MemorySequenceResponder {
+        fn respond(&self, _request: &Request) -> ResponseTemplate {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "choices": [{
+                        "finish_reason": "tool_calls",
+                        "message": {"tool_calls": [{
+                            "id": "remember-1",
+                            "type": "function",
+                            "function": {
+                                "name": "remember_memory",
+                                "arguments": "{\"content\":\"Prefers jasmine tea\"}"
+                            }
+                        }]}
+                    }]
+                }))
+            } else {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "choices": [{
+                        "finish_reason": "stop",
+                        "message": {"content": "I will remember that."}
+                    }]
+                }))
+            }
+        }
+    }
+
     struct TestWriteTool;
 
     struct TestReadTool;
+
+    struct LargeReadTool;
 
     fn test_tool_definition(name: &str, description: &str) -> serde_json::Value {
         json!({
@@ -1515,6 +2253,52 @@ mod tests {
             _arguments: &'a serde_json::Value,
         ) -> ToolFuture<'a> {
             Box::pin(async { Ok(json!({"read": true})) })
+        }
+    }
+
+    impl Tool for LargeReadTool {
+        fn name(&self) -> &'static str {
+            "large_read"
+        }
+
+        fn version(&self) -> u32 {
+            1
+        }
+
+        fn risk(&self) -> ToolRisk {
+            ToolRisk::ReadOnly
+        }
+
+        fn definition(&self) -> crate::model::types::ToolDefinition {
+            crate::model::types::ToolDefinition {
+                name: self.name().to_owned(),
+                description: "Return a large bounded test value.".to_owned(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }),
+            }
+        }
+
+        fn validate(&self, arguments: &serde_json::Value) -> Result<(), ToolError> {
+            if arguments.as_object().is_some_and(serde_json::Map::is_empty) {
+                Ok(())
+            } else {
+                Err(ToolError::InvalidArguments)
+            }
+        }
+
+        fn approval_summary(&self, _arguments: &serde_json::Value) -> Result<String, ToolError> {
+            Err(ToolError::InvalidCall)
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _context: ToolContext,
+            _arguments: &'a serde_json::Value,
+        ) -> ToolFuture<'a> {
+            Box::pin(async { Ok(json!({"value": "x".repeat(32_740)})) })
         }
     }
 
@@ -1609,14 +2393,25 @@ mod tests {
             .unwrap();
         let assistant = Assistant::new(ModelGateway::new(catalog));
         (
-            ConversationService::new(ConversationStore::new(pool), assistant, registry),
+            ConversationService::new(
+                ConversationStore::new(pool.clone()),
+                MemoryStore::new(pool),
+                assistant,
+                registry,
+                None,
+            ),
             user.id,
         )
     }
 
-    async fn service_with_reminders(
+    async fn service_with_application_tools(
         server: &MockServer,
-    ) -> (ConversationService, ReminderStore, crate::identity::UserId) {
+    ) -> (
+        ConversationService,
+        ReminderStore,
+        MemoryStore,
+        crate::identity::UserId,
+    ) {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.keep().join("assistant.db");
         let options = SqliteConnectOptions::new()
@@ -1648,12 +2443,40 @@ mod tests {
             .await
             .unwrap();
         let reminders = ReminderStore::new(pool.clone());
-        let registry = ToolRegistry::with_reminders(reminders.clone()).unwrap();
+        let memories = MemoryStore::new(pool.clone());
+        let registry =
+            ToolRegistry::with_application_tools(reminders.clone(), memories.clone()).unwrap();
         let assistant = Assistant::new(ModelGateway::new(catalog));
         (
-            ConversationService::new(ConversationStore::new(pool), assistant, registry),
+            ConversationService::new(
+                ConversationStore::new(pool.clone()),
+                memories.clone(),
+                assistant,
+                registry,
+                None,
+            ),
             reminders,
+            memories,
             user.id,
+        )
+    }
+
+    fn wire_tool_definitions(registry: &ToolRegistry) -> serde_json::Value {
+        serde_json::Value::Array(
+            registry
+                .definitions()
+                .into_iter()
+                .map(|definition| {
+                    json!({
+                        "type": "function",
+                        "function": {
+                            "name": definition.name,
+                            "description": definition.description,
+                            "parameters": definition.parameters
+                        }
+                    })
+                })
+                .collect(),
         )
     }
 
@@ -1714,6 +2537,67 @@ mod tests {
             transport: Transport::new(transport).unwrap(),
             method: ExternalId::new("test").unwrap(),
         }
+    }
+
+    async fn create_explicit_memory(
+        store: &MemoryStore,
+        user_id: crate::identity::UserId,
+        content: &str,
+        idempotency_key: &str,
+    ) -> MemoryRecord {
+        match store
+            .create_explicit(
+                user_id,
+                content,
+                MemoryCategory::Fact,
+                idempotency_key,
+                None,
+                timestamp(),
+            )
+            .await
+            .unwrap()
+        {
+            CreateMemoryOutcome::Created(memory) => memory,
+            _ => panic!("test memory should be newly created"),
+        }
+    }
+
+    fn memory_system_message(request: &Request) -> String {
+        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+        body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["role"] == "system")
+            .nth(1)
+            .expect("request should contain a memory system message")["content"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    fn request_memory_prompt(request: &serde_json::Value) -> &str {
+        request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["role"] == "system")
+            .nth(1)
+            .expect("request should contain a memory system message")["content"]
+            .as_str()
+            .unwrap()
+    }
+
+    fn last_user_content(request: &serde_json::Value) -> &str {
+        request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|message| message["role"] == "user")
+            .expect("request should contain a user message")["content"]
+            .as_str()
+            .unwrap()
     }
 
     fn completed(outcome: TurnOutcome) -> super::TurnResult {

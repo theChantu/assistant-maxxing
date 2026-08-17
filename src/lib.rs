@@ -8,6 +8,7 @@ mod config;
 mod conversation;
 pub mod http;
 mod identity;
+mod memory;
 mod model;
 #[allow(
     dead_code,

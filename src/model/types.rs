@@ -3,13 +3,26 @@ use serde_json::Value;
 
 use super::{ModelCapabilities, ModelProfile};
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct ModelRequest {
     pub(crate) messages: Vec<ModelMessage>,
     pub(crate) tools: Vec<ToolDefinition>,
     pub(crate) structured_output: Option<StructuredOutput>,
     pub(crate) max_output_tokens: Option<u32>,
     pub(crate) temperature: Option<f32>,
+}
+
+impl std::fmt::Debug for ModelRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ModelRequest")
+            .field("message_count", &self.messages.len())
+            .field("tool_count", &self.tools.len())
+            .field("structured_output", &self.structured_output)
+            .field("max_output_tokens", &self.max_output_tokens)
+            .field("temperature", &self.temperature)
+            .finish()
+    }
 }
 
 impl ModelRequest {
@@ -43,12 +56,24 @@ impl ModelRequest {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct ModelMessage {
     pub(crate) role: MessageRole,
     pub(crate) content: Vec<ContentPart>,
     pub(crate) tool_calls: Vec<ToolCall>,
     pub(crate) tool_call_id: Option<String>,
+}
+
+impl std::fmt::Debug for ModelMessage {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ModelMessage")
+            .field("role", &self.role)
+            .field("content", &"[REDACTED]")
+            .field("tool_call_count", &self.tool_calls.len())
+            .field("tool_call_id", &self.tool_call_id)
+            .finish()
+    }
 }
 
 impl ModelMessage {
@@ -80,17 +105,41 @@ impl ModelMessage {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(crate) enum ContentPart {
     Text(String),
     #[allow(dead_code, reason = "Telegram image ingestion is a later milestone")]
     Image(ImageContent),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+impl std::fmt::Debug for ContentPart {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Text(_) => formatter.write_str("Text([REDACTED])"),
+            Self::Image(image) => formatter
+                .debug_struct("Image")
+                .field("media_type", &image.media_type)
+                .field("data", &"[REDACTED]")
+                .finish(),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ImageContent {
     pub(crate) media_type: String,
     pub(crate) data: Vec<u8>,
+}
+
+impl std::fmt::Debug for ImageContent {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ImageContent")
+            .field("media_type", &self.media_type)
+            .field("data", &"[REDACTED]")
+            .field("size_bytes", &self.data.len())
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -134,7 +183,7 @@ pub(crate) struct StructuredOutput {
     pub(crate) strict: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct ModelResponse {
     pub(crate) text: Option<String>,
     pub(crate) tool_calls: Vec<ToolCall>,
@@ -142,6 +191,20 @@ pub(crate) struct ModelResponse {
     pub(crate) usage: Option<ModelUsage>,
     pub(crate) provider_request_id: Option<String>,
     pub(crate) provider_model_id: Option<String>,
+}
+
+impl std::fmt::Debug for ModelResponse {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ModelResponse")
+            .field("text", &self.text.as_ref().map(|_| "[REDACTED]"))
+            .field("tool_call_count", &self.tool_calls.len())
+            .field("finish_reason", &self.finish_reason)
+            .field("usage", &self.usage)
+            .field("provider_request_id", &self.provider_request_id)
+            .field("provider_model_id", &self.provider_model_id)
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -242,5 +305,25 @@ mod tests {
             request.required_capability(&profile),
             Some(ModelCapability::Vision)
         );
+    }
+
+    #[test]
+    fn request_and_response_debug_redact_content() {
+        let request = ModelRequest::text(vec![ModelMessage::text(
+            MessageRole::User,
+            "private source content",
+        )]);
+        let response = super::ModelResponse {
+            text: Some("private response content".to_owned()),
+            tool_calls: Vec::new(),
+            finish_reason: super::FinishReason::Stop,
+            usage: None,
+            provider_request_id: None,
+            provider_model_id: None,
+        };
+
+        assert!(!format!("{request:?}").contains("private source content"));
+        assert!(!format!("{:?}", request.messages[0]).contains("private source content"));
+        assert!(!format!("{response:?}").contains("private response content"));
     }
 }

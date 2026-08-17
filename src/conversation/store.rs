@@ -30,7 +30,7 @@ impl ConversationStore {
 
     pub(crate) async fn append_inbound(
         &self,
-        user_id: UserId,
+        user_id: crate::identity::UserId,
         source: &SourceEvent,
         content: &str,
         now: DateTime<Utc>,
@@ -820,8 +820,14 @@ impl ConversationStore {
         user_id: UserId,
         invocation_id: &str,
         output_message_id: &str,
+        extractor_version: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<(), ConversationError> {
+        if extractor_version.is_some_and(|value| value.trim().is_empty() || value.len() > 128) {
+            return Err(ConversationError::InvalidStoredValue(
+                "memory extractor version",
+            ));
+        }
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let user_id_value = user_id.as_i64();
         let invocation = sqlx::query!(
@@ -848,6 +854,34 @@ impl ConversationStore {
         .await?;
         if result.rows_affected() != 1 {
             return Err(ConversationError::NotFound);
+        }
+        if let Some(extractor_version) = extractor_version {
+            sqlx::query(
+                r#"INSERT INTO memory_extraction_jobs (
+                       id, user_id, conversation_id, source_message_id, extractor_version,
+                       status, attempt_count, created_at_unix, next_retry_at_unix
+                   )
+                   SELECT ?, invocations.user_id, invocations.conversation_id,
+                          invocations.input_message_id, ?, 'pending', 0, ?, ?
+                   FROM model_invocations AS invocations
+                   JOIN messages ON messages.id = invocations.input_message_id
+                       AND messages.user_id = invocations.user_id
+                       AND messages.conversation_id = invocations.conversation_id
+                       AND messages.role = 'user'
+                   JOIN user_settings ON user_settings.user_id = invocations.user_id
+                       AND user_settings.memory_inference_enabled = 1
+                   WHERE invocations.id = ? AND invocations.user_id = ?
+                       AND invocations.status = 'succeeded'
+                   ON CONFLICT (source_message_id, extractor_version) DO NOTHING"#,
+            )
+            .bind(Uuid::new_v4().to_string())
+            .bind(extractor_version)
+            .bind(now_unix)
+            .bind(now_unix)
+            .bind(invocation_id)
+            .bind(user_id_value)
+            .execute(&mut *transaction)
+            .await?;
         }
         sqlx::query!(
             "UPDATE conversations SET updated_at_unix = ? WHERE id = ? AND user_id = ?",
@@ -980,6 +1014,8 @@ impl ConversationStore {
                 approvals.arguments_sha256,
                 approvals.idempotency_key,
                 approvals.expires_at_unix,
+                model_invocations.conversation_id,
+                model_invocations.input_message_id,
                 model_invocations.origin_transport,
                 model_invocations.origin_scope,
                 model_invocations.origin_operation_id,
@@ -1121,6 +1157,7 @@ impl ConversationStore {
                 ),
                 timezone,
             },
+            source: crate::memory::MemorySource::new(row.conversation_id, row.input_message_id),
             approved,
         })
     }
@@ -1634,7 +1671,6 @@ impl ConversationStore {
     }
 }
 
-#[derive(Debug)]
 struct ExistingInboundRow {
     message_id: String,
     conversation_id: String,
@@ -1643,7 +1679,6 @@ struct ExistingInboundRow {
     existing_attempt_status: Option<String>,
 }
 
-#[derive(Debug)]
 struct ContextMessageRow {
     id: String,
     conversation_id: String,
@@ -1652,14 +1687,12 @@ struct ContextMessageRow {
     tool_call_id: Option<String>,
 }
 
-#[derive(Debug)]
 struct ApprovalSummaryRow {
     id: String,
     approval_summary: String,
     expires_at_unix: i64,
 }
 
-#[derive(Debug)]
 struct ApprovalClaimRow {
     model_invocation_id: String,
     tool_run_id: String,
@@ -1671,6 +1704,8 @@ struct ApprovalClaimRow {
     arguments_sha256: String,
     idempotency_key: String,
     expires_at_unix: i64,
+    conversation_id: String,
+    input_message_id: String,
     origin_transport: String,
     origin_scope: String,
     origin_operation_id: String,
@@ -1680,20 +1715,17 @@ struct ApprovalClaimRow {
     timezone: String,
 }
 
-#[derive(Debug)]
 struct CompletedToolMessageRow {
     result_json: String,
     provider_tool_call_id: String,
 }
 
-#[derive(Debug)]
 struct ContextToolCallRow {
     provider_tool_call_id: String,
     tool_name: String,
     arguments_json: String,
 }
 
-#[derive(Debug)]
 struct ConversationSummaryRow {
     id: String,
     status: String,
@@ -1729,7 +1761,6 @@ struct ExportConversationRow {
     updated_at_unix: i64,
 }
 
-#[derive(Debug)]
 struct ExportMessageRow {
     id: String,
     sequence: i64,
@@ -2087,6 +2118,11 @@ mod tests {
     #[tokio::test]
     async fn records_success_and_reuses_completed_duplicate_without_reinvoking() {
         let (_directory, store, _identities, admin, _member) = test_store().await;
+        sqlx::query("UPDATE user_settings SET memory_inference_enabled = 1 WHERE user_id = ?")
+            .bind(admin.id.as_i64())
+            .execute(&store.pool)
+            .await
+            .unwrap();
         let inbound = store
             .append_inbound(admin.id, &source("10", "Hello"), "Hello", timestamp())
             .await
@@ -2131,10 +2167,34 @@ mod tests {
                 admin.id,
                 &invocation,
                 &round.assistant_message_id,
+                Some(crate::memory::EXTRACTOR_VERSION),
                 timestamp(),
             )
             .await
             .unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM memory_extraction_jobs WHERE source_message_id = ? AND extractor_version = ?"
+            )
+            .bind(&inbound.message_id)
+            .bind(crate::memory::EXTRACTOR_VERSION)
+            .fetch_one(&store.pool)
+            .await
+            .unwrap(),
+            1
+        );
+        assert!(
+            store
+                .complete_invocation(
+                    admin.id,
+                    &invocation,
+                    &round.assistant_message_id,
+                    Some(crate::memory::EXTRACTOR_VERSION),
+                    timestamp(),
+                )
+                .await
+                .is_err()
+        );
         let duplicate = store
             .append_inbound(admin.id, &source("10", "Hello"), "Hello", timestamp())
             .await
@@ -2179,6 +2239,71 @@ mod tests {
             export.conversations[0].invocations[0].total_tokens,
             Some(12)
         );
+    }
+
+    #[tokio::test]
+    async fn completion_does_not_enqueue_when_disabled_or_unconfigured_and_never_backfills() {
+        let (_directory, store, _identities, admin, _member) = test_store().await;
+        let (disabled_invocation, disabled_output) =
+            completed_round(&store, admin.id, "disabled", "disabled input").await;
+        store
+            .complete_invocation(
+                admin.id,
+                &disabled_invocation,
+                &disabled_output,
+                Some(crate::memory::EXTRACTOR_VERSION),
+                timestamp(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(extraction_job_count(&store).await, 0);
+
+        sqlx::query("UPDATE user_settings SET memory_inference_enabled = 1 WHERE user_id = ?")
+            .bind(admin.id.as_i64())
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(extraction_job_count(&store).await, 0);
+
+        let (unconfigured_invocation, unconfigured_output) =
+            completed_round(&store, admin.id, "unconfigured", "unconfigured input").await;
+        store
+            .complete_invocation(
+                admin.id,
+                &unconfigured_invocation,
+                &unconfigured_output,
+                None,
+                timestamp(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(extraction_job_count(&store).await, 0);
+
+        let failed = store
+            .append_inbound(
+                admin.id,
+                &source("failed", "failed input"),
+                "failed input",
+                timestamp(),
+            )
+            .await
+            .unwrap();
+        let failed_invocation = store
+            .begin_invocation(
+                admin.id,
+                &failed.conversation_id,
+                &failed.message_id,
+                &plan(),
+                &origin("failed", "failed input"),
+                timestamp(),
+            )
+            .await
+            .unwrap();
+        store
+            .fail_invocation(admin.id, &failed_invocation, "test", None, timestamp())
+            .await
+            .unwrap();
+        assert_eq!(extraction_job_count(&store).await, 0);
     }
 
     #[tokio::test]
@@ -2385,6 +2510,61 @@ mod tests {
             admin,
             member,
         )
+    }
+
+    async fn completed_round(
+        store: &ConversationStore,
+        user_id: crate::identity::UserId,
+        operation: &str,
+        content: &str,
+    ) -> (String, String) {
+        let inbound = store
+            .append_inbound(user_id, &source(operation, content), content, timestamp())
+            .await
+            .unwrap();
+        let invocation = store
+            .begin_invocation(
+                user_id,
+                &inbound.conversation_id,
+                &inbound.message_id,
+                &plan(),
+                &origin(operation, content),
+                timestamp(),
+            )
+            .await
+            .unwrap();
+        let (round_id, _) = store
+            .begin_round(user_id, &invocation, timestamp())
+            .await
+            .unwrap();
+        let round = store
+            .complete_round(
+                user_id,
+                &invocation,
+                &round_id,
+                &RoundSuccess {
+                    text: Some("output"),
+                    tool_calls: &[],
+                    actual_provider_model_id: None,
+                    provider_request_id: None,
+                    finish_reason: "stop",
+                    prompt_tokens: None,
+                    completion_tokens: None,
+                    total_tokens: None,
+                    provider_cost: None,
+                },
+                timestamp(),
+            )
+            .await
+            .unwrap();
+        (invocation, round.assistant_message_id)
+    }
+
+    async fn extraction_job_count(store: &ConversationStore) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM memory_extraction_jobs")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap()
     }
 
     fn plan() -> InvocationPlan<'static> {

@@ -12,9 +12,15 @@ const TELEGRAM_USER_ID_MAX: u64 = (1_u64 << 40) - 1;
 pub struct Config {
     pub(crate) telegram: TelegramSettings,
     pub(crate) initial_model: Option<InitialModelSettings>,
+    pub(crate) memory: MemorySettings,
     pub(crate) user_defaults: UserDefaults,
     pub(crate) storage: StorageSettings,
     pub(crate) http: HttpSettings,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct MemorySettings {
+    pub(crate) model_alias: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -63,6 +69,9 @@ impl Config {
                 owner_id: required_user_id(&mut lookup, ConfigKey::TelegramOwnerId)?,
             },
             initial_model: optional_initial_model_settings(&mut lookup)?,
+            memory: MemorySettings {
+                model_alias: optional_bounded_value(&mut lookup, ConfigKey::MemoryModelAlias, 128)?,
+            },
             user_defaults: UserDefaults {
                 timezone: required_timezone(&mut lookup, ConfigKey::Timezone)?,
             },
@@ -83,9 +92,22 @@ impl fmt::Debug for Config {
             .debug_struct("Config")
             .field("telegram", &self.telegram)
             .field("initial_model", &self.initial_model)
+            .field("memory", &self.memory)
             .field("user_defaults", &self.user_defaults)
             .field("storage", &self.storage)
             .field("http", &self.http)
+            .finish()
+    }
+}
+
+impl fmt::Debug for MemorySettings {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("MemorySettings")
+            .field(
+                "model_alias",
+                &self.model_alias.as_ref().map(|_| "[REDACTED]"),
+            )
             .finish()
     }
 }
@@ -126,6 +148,7 @@ pub enum ConfigKey {
     LlmContextWindow,
     LlmMaxOutputTokens,
     LlmCapabilities,
+    MemoryModelAlias,
     Timezone,
     DatabaseUrl,
     HttpBindAddress,
@@ -143,6 +166,7 @@ impl ConfigKey {
             Self::LlmContextWindow => "LLM_CONTEXT_WINDOW",
             Self::LlmMaxOutputTokens => "LLM_MAX_OUTPUT_TOKENS",
             Self::LlmCapabilities => "LLM_CAPABILITIES",
+            Self::MemoryModelAlias => "MEMORY_MODEL_ALIAS",
             Self::Timezone => "TIMEZONE",
             Self::DatabaseUrl => "DATABASE_URL",
             Self::HttpBindAddress => "HTTP_BIND_ADDRESS",
@@ -182,6 +206,19 @@ fn optional_value(
     lookup(key.as_str())
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
+}
+
+fn optional_bounded_value(
+    lookup: &mut impl FnMut(&str) -> Option<String>,
+    key: ConfigKey,
+    max_bytes: usize,
+) -> Result<Option<String>, ConfigError> {
+    let value = optional_value(lookup, key);
+    if value.as_ref().is_some_and(|value| value.len() > max_bytes) {
+        Err(ConfigError::Invalid(key))
+    } else {
+        Ok(value)
+    }
 }
 
 fn optional_initial_model_settings(
@@ -423,6 +460,47 @@ mod tests {
             .expect("config should load");
 
         assert_eq!(config.initial_model, None);
+        assert_eq!(config.memory.model_alias, None);
+    }
+
+    #[test]
+    fn loads_trims_and_bounds_optional_memory_model_alias() {
+        let base = HashMap::from([
+            ("TELEGRAM_BOT_TOKEN", "telegram-token".to_owned()),
+            ("TELEGRAM_OWNER_ID", "123456789".to_owned()),
+            ("TIMEZONE", "UTC".to_owned()),
+            ("MEMORY_MODEL_ALIAS", "  extraction-model  ".to_owned()),
+        ]);
+        let config = Config::from_lookup(|key| base.get(key).cloned()).unwrap();
+        assert_eq!(
+            config.memory.model_alias.as_deref(),
+            Some("extraction-model")
+        );
+
+        let blank = HashMap::from([
+            ("TELEGRAM_BOT_TOKEN", "telegram-token".to_owned()),
+            ("TELEGRAM_OWNER_ID", "123456789".to_owned()),
+            ("TIMEZONE", "UTC".to_owned()),
+            ("MEMORY_MODEL_ALIAS", "   ".to_owned()),
+        ]);
+        assert_eq!(
+            Config::from_lookup(|key| blank.get(key).cloned())
+                .unwrap()
+                .memory
+                .model_alias,
+            None
+        );
+
+        let too_long = HashMap::from([
+            ("TELEGRAM_BOT_TOKEN", "telegram-token".to_owned()),
+            ("TELEGRAM_OWNER_ID", "123456789".to_owned()),
+            ("TIMEZONE", "UTC".to_owned()),
+            ("MEMORY_MODEL_ALIAS", "x".repeat(129)),
+        ]);
+        assert_eq!(
+            Config::from_lookup(|key| too_long.get(key).cloned()).unwrap_err(),
+            ConfigError::Invalid(ConfigKey::MemoryModelAlias)
+        );
     }
 
     #[test]
@@ -469,6 +547,7 @@ mod tests {
             ("LLM_CONTEXT_WINDOW", "8192"),
             ("LLM_MAX_OUTPUT_TOKENS", "2048"),
             ("TIMEZONE", "UTC"),
+            ("MEMORY_MODEL_ALIAS", "private-memory-alias"),
         ]);
         let config = Config::from_lookup(|key| values.get(key).map(|value| value.to_string()))
             .expect("config should load");
@@ -477,6 +556,7 @@ mod tests {
 
         assert!(!debug_output.contains("telegram-secret"));
         assert!(!debug_output.contains("llm-secret"));
+        assert!(!debug_output.contains("private-memory-alias"));
         assert!(debug_output.contains("[REDACTED]"));
     }
 

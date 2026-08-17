@@ -6,10 +6,7 @@ use crate::{
     identity::UserId,
     model::{
         gateway::{ModelError, ModelFailureKind, ModelGateway, PreparedModel},
-        types::{
-            FinishReason, MessageRole, ModelMessage, ModelRequest, ModelUsage, ToolCall,
-            ToolDefinition,
-        },
+        types::{FinishReason, ModelMessage, ModelRequest, ModelUsage, ToolCall, ToolDefinition},
     },
 };
 
@@ -85,10 +82,7 @@ impl PreparedAssistantTurn {
         tools: Vec<ToolDefinition>,
         max_output_tokens: u32,
     ) -> Result<AssistantStep, AssistantError> {
-        let mut request_messages = Vec::with_capacity(messages.len() + 1);
-        request_messages.push(ModelMessage::text(MessageRole::System, SYSTEM_PROMPT));
-        request_messages.extend(messages);
-        let mut request = ModelRequest::text(request_messages);
+        let mut request = ModelRequest::text(messages);
         request.tools = tools;
         request.max_output_tokens = Some(max_output_tokens);
         let response = self.model.complete(request).await?;
@@ -104,7 +98,7 @@ impl PreparedAssistantTurn {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct AssistantStep {
     pub(crate) text: Option<String>,
     pub(crate) tool_calls: Vec<ToolCall>,
@@ -112,6 +106,20 @@ pub(crate) struct AssistantStep {
     pub(crate) usage: Option<ModelUsage>,
     pub(crate) provider_request_id: Option<String>,
     pub(crate) provider_model_id: Option<String>,
+}
+
+impl std::fmt::Debug for AssistantStep {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AssistantStep")
+            .field("text", &self.text.as_ref().map(|_| "[REDACTED]"))
+            .field("tool_call_count", &self.tool_calls.len())
+            .field("finish_reason", &self.finish_reason)
+            .field("usage", &self.usage)
+            .field("provider_request_id", &self.provider_request_id)
+            .field("provider_model_id", &self.provider_model_id)
+            .finish()
+    }
 }
 
 #[derive(Debug, Error)]

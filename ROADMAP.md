@@ -277,12 +277,17 @@ Conversation continuity has three layers:
 - Rolling summaries for older conversation
 - Curated durable memories for preferences, relationships, goals, and important facts
 
-Explicit requests such as "remember this" create memory immediately. Inferred memories are
-stored only at high confidence, exclude sensitive categories by default, and retain their source
-message. Users can list, correct, forget, export, or disable inferred memories.
+Explicit `/remember` requests create memory immediately. Natural-language memory writes use the
+approval-gated `remember_memory` tool. Inferred memories are opt-in, use an exact configured
+structured-output model alias, and use exact user clauses plus conservative server gates. Only
+high-confidence clauses that exclude sensitive categories are stored with their source message.
+Users can list, inspect, correct, forget, export, or disable inferred memories.
 
 Personality settings remain separate from inferred memories. Start retrieval with SQLite FTS5
 and structured filters. Add embeddings only if lexical retrieval is demonstrably insufficient.
+The initial implementation injects at most five relevant memories within a dedicated context budget,
+pins that selection across approval continuation, and runs durable extraction under `App`
+supervision. Rolling conversation summaries, contradiction handling, and expiration remain deferred.
 
 ## Scheduling And Proactivity
 
@@ -327,14 +332,14 @@ reason. The model cannot create unrestricted high-frequency schedules.
 
 ## Runtime
 
-`App` is the central supervisor for Telegram, HTTP, reminders, and coordinated shutdown. As workers
-are added, it should also supervise:
+`App` is the central supervisor for Telegram, HTTP, reminders, memory extraction, and coordinated
+shutdown. As workers are added, it should also supervise:
 
 - Telegram dispatch
 - HTTP ingress
 - Scheduled jobs
 - Outbox delivery
-- Memory summarization and extraction
+- Memory summarization
 - Document indexing
 - OAuth callbacks
 
@@ -408,9 +413,10 @@ remain part of the later outbox phase.
 
 ### Phase 6: Companion Memory
 
-- Add conversation summaries.
-- Add explicit memory commands and conservative inference.
-- Add FTS retrieval and memory review controls.
+- Add explicit memory commands, exports, correction, and hard-forget controls.
+- Add bounded owner-scoped FTS retrieval and invocation-pinned context.
+- Add approval-gated natural-language writes and opt-in conservative background inference.
+- Defer rolling conversation summaries to the optional summary milestone.
 
 ### Phase 7: User Todos
 

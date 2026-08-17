@@ -10,12 +10,17 @@ use tokio::{
 
 use crate::{
     api_token::ApiTokenStore,
-    application::ApplicationServices,
+    application::{ApplicationMemory, ApplicationServices},
     assistant::Assistant,
     config::Config,
     conversation::{ConversationError, service::ConversationService, store::ConversationStore},
     http::{HttpServer, HttpServerError},
     identity::{IdentityError, IdentityStore},
+    memory::{
+        EXTRACTOR_VERSION,
+        store::MemoryStore,
+        worker::{MemoryWorker, MemoryWorkerError},
+    },
     model::{
         catalog::{CatalogError, ModelCatalogStore},
         gateway::ModelGateway,
@@ -35,6 +40,7 @@ pub struct App {
     telegram_bot: TelegramBot,
     http_server: HttpServer,
     reminder_worker: ReminderWorker<teloxide::Bot>,
+    memory_worker: Option<MemoryWorker>,
 }
 
 impl App {
@@ -47,7 +53,7 @@ impl App {
             ExternalId::new(config.telegram.owner_id.to_string())
                 .expect("configured Telegram owner ID is valid"),
         );
-        identities
+        let admin = identities
             .bootstrap_admin(&owner, config.user_defaults.timezone, chrono::Utc::now())
             .await?;
         let model_catalog = ModelCatalogStore::new(pool.clone());
@@ -59,18 +65,30 @@ impl App {
             .recover_interrupted(chrono::Utc::now())
             .await?;
         let reminder_store = ReminderStore::new(pool.clone());
+        let memory_store = MemoryStore::new(pool.clone());
         let reminder_operation_locks = ReminderOperationLocks::default();
-        let assistant = Assistant::new(ModelGateway::new(model_catalog.clone()));
+        let model_gateway = ModelGateway::new(model_catalog.clone());
+        let memory_alias =
+            validated_memory_model_alias(&model_catalog, admin.id, config.memory.model_alias)
+                .await?;
+        let memory_worker = memory_alias.as_ref().map(|alias| {
+            MemoryWorker::new(memory_store.clone(), model_gateway.clone(), alias.clone())
+        });
+        let inference_available = memory_alias.is_some();
+        let assistant = Assistant::new(model_gateway);
         let conversations = ConversationService::new(
             conversation_store,
+            memory_store.clone(),
             assistant,
-            ToolRegistry::with_reminders(reminder_store.clone())?,
+            ToolRegistry::with_application_tools(reminder_store.clone(), memory_store.clone())?,
+            inference_available.then_some(EXTRACTOR_VERSION),
         );
         let services = ApplicationServices::new(
             api_tokens,
             conversations,
             identities,
             model_catalog,
+            ApplicationMemory::new(memory_store, memory_alias),
             reminder_store.clone(),
             reminder_operation_locks.clone(),
         );
@@ -92,6 +110,7 @@ impl App {
             telegram_bot,
             http_server,
             reminder_worker,
+            memory_worker,
         })
     }
 
@@ -102,6 +121,7 @@ impl App {
             telegram_bot,
             http_server,
             reminder_worker,
+            memory_worker,
         } = self;
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let mut tasks = JoinSet::new();
@@ -126,10 +146,20 @@ impl App {
             (Component::Http, result)
         });
 
+        let reminder_shutdown = shutdown_rx.clone();
         tasks.spawn(async move {
-            reminder_worker.run(shutdown_rx).await;
+            reminder_worker.run(reminder_shutdown).await;
             (Component::Reminder, Ok(()))
         });
+
+        if let Some(memory_worker) = memory_worker {
+            tasks.spawn(async move {
+                (
+                    Component::Memory,
+                    memory_worker.run(shutdown_rx).await.map_err(AppError::from),
+                )
+            });
+        }
 
         let result = supervise(
             tasks,
@@ -145,11 +175,36 @@ impl App {
     }
 }
 
+async fn validated_memory_model_alias(
+    catalog: &ModelCatalogStore,
+    admin_id: crate::identity::UserId,
+    alias: Option<String>,
+) -> Result<Option<String>, AppError> {
+    let Some(alias) = alias else {
+        return Ok(None);
+    };
+    let profile = match catalog.model_for_alias(admin_id, &alias).await {
+        Ok(profile) => profile,
+        Err(source @ CatalogError::ModelUnavailable) => {
+            return Err(AppError(AppErrorKind::MemoryModelUnavailable {
+                alias,
+                source,
+            }));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if !profile.capabilities.structured_output {
+        return Err(AppError(AppErrorKind::MemoryModelUnsupported(alias)));
+    }
+    Ok(Some(alias))
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Component {
     Telegram,
     Http,
     Reminder,
+    Memory,
 }
 
 impl fmt::Display for Component {
@@ -158,6 +213,7 @@ impl fmt::Display for Component {
             Self::Telegram => formatter.write_str("Telegram adapter"),
             Self::Http => formatter.write_str("HTTP server"),
             Self::Reminder => formatter.write_str("reminder worker"),
+            Self::Memory => formatter.write_str("memory extraction worker"),
         }
     }
 }
@@ -261,6 +317,19 @@ enum AppErrorKind {
     #[error(transparent)]
     Http(#[from] HttpServerError),
 
+    #[error("configured memory model alias '{alias}' is missing or disabled")]
+    MemoryModelUnavailable {
+        alias: String,
+        #[source]
+        source: CatalogError,
+    },
+
+    #[error("configured memory model alias '{0}' does not support structured output")]
+    MemoryModelUnsupported(String),
+
+    #[error(transparent)]
+    MemoryWorker(#[from] MemoryWorkerError),
+
     #[error("failed to listen for Ctrl-C")]
     Signal(#[source] io::Error),
 
@@ -319,6 +388,12 @@ impl From<HttpServerError> for AppError {
     }
 }
 
+impl From<MemoryWorkerError> for AppError {
+    fn from(error: MemoryWorkerError) -> Self {
+        Self(AppErrorKind::MemoryWorker(error))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{
@@ -327,6 +402,84 @@ mod tests {
     };
 
     use super::*;
+
+    #[tokio::test]
+    async fn memory_model_startup_validation_is_local_exact_and_capability_checked() {
+        let directory = tempfile::tempdir().unwrap();
+        let pool = crate::storage::connect_with_options(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(directory.path().join("assistant.db"))
+                .create_if_missing(true)
+                .foreign_keys(true),
+        )
+        .await
+        .unwrap();
+        let admin = IdentityStore::new(pool.clone())
+            .bootstrap_admin(
+                &crate::transport::test_principal("app-memory-admin"),
+                chrono_tz::UTC,
+                chrono::Utc::now(),
+            )
+            .await
+            .unwrap();
+        let catalog = ModelCatalogStore::new(pool.clone());
+        catalog
+            .initialize(
+                Some(&crate::config::InitialModelSettings {
+                    provider_kind: crate::model::ProviderKind::OpenAiCompatible,
+                    base_url: "http://127.0.0.1:9/v1".parse().unwrap(),
+                    api_key_env: None,
+                    model: "local-only".to_owned(),
+                    context_window: 8_192,
+                    max_output_tokens: 512,
+                    capabilities: crate::model::ModelCapabilities::default(),
+                }),
+                chrono::Utc::now(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            validated_memory_model_alias(&catalog, admin.id, None)
+                .await
+                .unwrap(),
+            None
+        );
+        let missing = validated_memory_model_alias(&catalog, admin.id, Some("missing".to_owned()))
+            .await
+            .unwrap_err();
+        assert!(missing.to_string().contains("missing or disabled"));
+        let unsupported =
+            validated_memory_model_alias(&catalog, admin.id, Some("default".to_owned()))
+                .await
+                .unwrap_err();
+        assert!(unsupported.to_string().contains("structured output"));
+
+        sqlx::query("UPDATE model_profiles SET supports_structured_output = 1")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            validated_memory_model_alias(&catalog, admin.id, Some("default".to_owned()))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("default")
+        );
+        sqlx::query("UPDATE model_profiles SET enabled = 0")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let disabled = validated_memory_model_alias(&catalog, admin.id, Some("default".to_owned()))
+            .await
+            .unwrap_err();
+        assert!(disabled.to_string().contains("missing or disabled"));
+    }
+
+    #[test]
+    fn memory_component_has_supervision_identity() {
+        assert_eq!(Component::Memory.to_string(), "memory extraction worker");
+    }
 
     #[tokio::test]
     async fn external_cancellation_stops_all_components() {
@@ -354,8 +507,8 @@ mod tests {
         let mut tasks = JoinSet::new();
         tasks.spawn(async {
             (
-                Component::Telegram,
-                Err(AppError(AppErrorKind::UnexpectedExit(Component::Telegram))),
+                Component::Memory,
+                Err(AppError(AppErrorKind::UnexpectedExit(Component::Memory))),
             )
         });
         tasks.spawn(async move {
@@ -376,7 +529,7 @@ mod tests {
             result
                 .expect_err("component failure should be returned")
                 .to_string(),
-            "Telegram adapter stopped unexpectedly"
+            "memory extraction worker stopped unexpectedly"
         );
         assert!(sibling_stopped.load(Ordering::SeqCst));
     }

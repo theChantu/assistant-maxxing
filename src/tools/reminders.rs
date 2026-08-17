@@ -525,6 +525,7 @@ mod tests {
     use super::{ScheduleArguments, resolve_due_at};
     use crate::{
         identity::{IdentityStore, UserId},
+        memory::store::MemoryStore,
         model::types::ToolCall,
         reminder::store::ReminderStore,
         storage::connect_with_options,
@@ -713,7 +714,11 @@ mod tests {
             .await
             .unwrap();
         (
-            ToolRegistry::with_reminders(ReminderStore::new(pool)).unwrap(),
+            ToolRegistry::with_application_tools(
+                ReminderStore::new(pool.clone()),
+                MemoryStore::new(pool),
+            )
+            .unwrap(),
             user.id,
         )
     }
@@ -733,6 +738,7 @@ mod tests {
             timezone: chrono_tz::America::New_York,
             now: timestamp(),
             idempotency_key: idempotency_key.to_owned(),
+            source: None,
         }
     }
 

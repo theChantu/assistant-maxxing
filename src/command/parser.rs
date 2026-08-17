@@ -1,3 +1,5 @@
+use std::fmt;
+
 use crate::conversation::ApprovalDecision;
 
 use super::catalog::{CommandKind, find};
@@ -9,7 +11,7 @@ pub(crate) enum ParsedInput {
     UnknownCommand,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) enum Command {
     CreateInvite,
     CreateApiToken {
@@ -66,12 +68,73 @@ pub(crate) enum Command {
     CancelReminder {
         arguments: String,
     },
+    Remember {
+        content: String,
+    },
+    ListMemories {
+        filter: Option<String>,
+    },
+    ShowMemory {
+        id: Option<String>,
+    },
+    EditMemory {
+        arguments: String,
+    },
+    ForgetMemory {
+        arguments: String,
+    },
+    ExportMemory {
+        target: Option<String>,
+    },
+    MemoryInference {
+        value: Option<String>,
+    },
     Timezone {
         value: Option<String>,
     },
     SubmitText {
         content: String,
     },
+}
+
+impl fmt::Debug for Command {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::CreateInvite => "CreateInvite",
+            Self::CreateApiToken { .. } => "CreateApiToken",
+            Self::ListApiTokens => "ListApiTokens",
+            Self::RevokeApiToken { .. } => "RevokeApiToken",
+            Self::DisableUser { .. } => "DisableUser",
+            Self::NewConversation => "NewConversation",
+            Self::ListHistory => "ListHistory",
+            Self::OpenHistory { .. } => "OpenHistory",
+            Self::DeleteHistory { .. } => "DeleteHistory",
+            Self::ExportHistory { .. } => "ExportHistory",
+            Self::ListProviders => "ListProviders",
+            Self::ListModels => "ListModels",
+            Self::SelectModel { .. } => "SelectModel",
+            Self::ResetModelSelection => "ResetModelSelection",
+            Self::ListModelCatalog => "ListModelCatalog",
+            Self::AddProvider { .. } => "AddProvider",
+            Self::DisableProvider { .. } => "DisableProvider",
+            Self::AddModel { .. } => "AddModel",
+            Self::SetDefaultModel { .. } => "SetDefaultModel",
+            Self::DisableModel { .. } => "DisableModel",
+            Self::ListApprovals => "ListApprovals",
+            Self::DecideApproval { .. } => "DecideApproval",
+            Self::ListReminders { .. } => "ListReminders",
+            Self::CancelReminder { .. } => "CancelReminder",
+            Self::Remember { .. } => "Remember",
+            Self::ListMemories { .. } => "ListMemories",
+            Self::ShowMemory { .. } => "ShowMemory",
+            Self::EditMemory { .. } => "EditMemory",
+            Self::ForgetMemory { .. } => "ForgetMemory",
+            Self::ExportMemory { .. } => "ExportMemory",
+            Self::MemoryInference { .. } => "MemoryInference",
+            Self::Timezone { .. } => "Timezone",
+            Self::SubmitText { .. } => "SubmitText",
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,6 +166,10 @@ impl Command {
             | Self::ListModelCatalog
             | Self::ListApprovals
             | Self::ListReminders { .. }
+            | Self::ListMemories { .. }
+            | Self::ShowMemory { .. }
+            | Self::ExportMemory { .. }
+            | Self::MemoryInference { value: None }
             | Self::Timezone { value: None } => CommandClass::Read,
             _ => CommandClass::Mutation,
         }
@@ -176,6 +243,19 @@ pub(crate) fn parse(input: &str) -> ParsedInput {
         CommandKind::ReminderCancel => Command::CancelReminder {
             arguments: arguments.to_owned(),
         },
+        CommandKind::Remember => Command::Remember {
+            content: arguments.to_owned(),
+        },
+        CommandKind::Memories => Command::ListMemories { filter: first },
+        CommandKind::MemoryShow => Command::ShowMemory { id: first },
+        CommandKind::MemoryEdit => Command::EditMemory {
+            arguments: arguments.to_owned(),
+        },
+        CommandKind::MemoryForget => Command::ForgetMemory {
+            arguments: arguments.to_owned(),
+        },
+        CommandKind::MemoryExport => Command::ExportMemory { target: first },
+        CommandKind::MemoryInference => Command::MemoryInference { value: first },
         CommandKind::Timezone => Command::Timezone { value: first },
     };
     ParsedInput::Command(command)
@@ -198,10 +278,21 @@ mod tests {
         );
         assert_eq!(Command::ListHistory.class(), CommandClass::Read);
         assert_eq!(
+            Command::MemoryInference { value: None }.class(),
+            CommandClass::Read
+        );
+        assert_eq!(
             Command::Timezone { value: None }.class(),
             CommandClass::Read
         );
         assert_eq!(Command::NewConversation.class(), CommandClass::Mutation);
+        assert_eq!(
+            Command::MemoryInference {
+                value: Some("on".into())
+            }
+            .class(),
+            CommandClass::Mutation
+        );
         assert_eq!(
             Command::Timezone {
                 value: Some("UTC".into())
@@ -308,6 +399,48 @@ mod tests {
                 },
             ),
             (
+                "/remember prefers green tea",
+                Command::Remember {
+                    content: "prefers green tea".into(),
+                },
+            ),
+            (
+                "/memories inferred",
+                Command::ListMemories {
+                    filter: Some("inferred".into()),
+                },
+            ),
+            (
+                "/memory_show id",
+                Command::ShowMemory {
+                    id: Some("id".into()),
+                },
+            ),
+            (
+                "/memory_edit id replacement with spaces",
+                Command::EditMemory {
+                    arguments: "id replacement with spaces".into(),
+                },
+            ),
+            (
+                "/memory_forget id confirm",
+                Command::ForgetMemory {
+                    arguments: "id confirm".into(),
+                },
+            ),
+            (
+                "/memory_export all",
+                Command::ExportMemory {
+                    target: Some("all".into()),
+                },
+            ),
+            (
+                "/memory_inference on",
+                Command::MemoryInference {
+                    value: Some("on".into()),
+                },
+            ),
+            (
                 "/timezone UTC",
                 Command::Timezone {
                     value: Some("UTC".into()),
@@ -368,6 +501,24 @@ mod tests {
     }
 
     #[test]
+    fn command_debug_exposes_only_variant_names() {
+        let sentinel = "sentinel-private-memory";
+        for command in [
+            Command::Remember {
+                content: sentinel.to_owned(),
+            },
+            Command::EditMemory {
+                arguments: sentinel.to_owned(),
+            },
+            Command::SubmitText {
+                content: sentinel.to_owned(),
+            },
+        ] {
+            assert!(!format!("{command:?}").contains(sentinel));
+        }
+    }
+
+    #[test]
     fn rejects_unknown_commands_and_invalid_catalog_arity() {
         assert_eq!(parse("/start token"), ParsedInput::UnknownCommand);
         assert_eq!(parse("/new accidental"), ParsedInput::UnknownCommand);
@@ -382,6 +533,11 @@ mod tests {
             "/model_disable one extra",
             "/api_token_revoke one confirm extra",
             "/reminder_cancel one confirm extra",
+            "/memories all extra",
+            "/memory_show one extra",
+            "/memory_forget one confirm extra",
+            "/memory_export all extra",
+            "/memory_inference on extra",
         ] {
             assert_eq!(parse(input), ParsedInput::UnknownCommand, "{input}");
         }

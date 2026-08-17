@@ -315,7 +315,6 @@ async fn execute_and_send(
             error!(
                 error_code = failure.code().as_str(),
                 error_class = ?failure.class(),
-                error = ?failure,
                 "command execution failed"
             );
             bot.send_message(chat_id, failure.safe_message()).await?;
