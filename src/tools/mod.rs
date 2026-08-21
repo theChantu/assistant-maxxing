@@ -11,11 +11,13 @@ use crate::{
     memory::{MemorySource, store::MemoryStore},
     model::types::{ToolCall, ToolDefinition},
     reminder::store::ReminderStore,
+    todo::service::TodoService,
     transport::DeliveryTarget,
 };
 
 mod memory;
 mod reminders;
+mod todos;
 
 const MAX_ARGUMENT_BYTES: usize = 16 * 1024;
 const MAX_RESULT_BYTES: usize = 32 * 1024;
@@ -135,6 +137,7 @@ impl ToolRegistry {
     pub(crate) fn with_application_tools(
         reminder_store: ReminderStore,
         memory_store: MemoryStore,
+        todo_service: TodoService,
     ) -> Result<Self, ToolError> {
         Self::new(vec![
             Arc::new(CurrentTimeTool),
@@ -142,6 +145,13 @@ impl ToolRegistry {
             Arc::new(reminders::ScheduleReminderTool::new(reminder_store.clone())),
             Arc::new(reminders::ListRemindersTool::new(reminder_store.clone())),
             Arc::new(reminders::CancelReminderTool::new(reminder_store)),
+            Arc::new(todos::ListTodosTool::new(todo_service.clone())),
+            Arc::new(todos::GetTodoTool::new(todo_service.clone())),
+            Arc::new(todos::CreateTodoTool::new(todo_service.clone())),
+            Arc::new(todos::UpdateTodoTool::new(todo_service.clone())),
+            Arc::new(todos::TransitionTodoTool::complete(todo_service.clone())),
+            Arc::new(todos::TransitionTodoTool::reopen(todo_service.clone())),
+            Arc::new(todos::TransitionTodoTool::cancel(todo_service)),
         ])
     }
 

@@ -32,6 +32,13 @@ pub(crate) enum CommandKind {
     MemoryForget,
     MemoryExport,
     MemoryInference,
+    TodoCreate,
+    Todos,
+    TodoShow,
+    TodoUpdate,
+    TodoComplete,
+    TodoReopen,
+    TodoCancel,
     Timezone,
 }
 
@@ -266,6 +273,48 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         ArgumentCount::AtMost(1),
     ),
     spec(
+        "todo_create",
+        "/todo_create <title>",
+        CommandKind::TodoCreate,
+        ArgumentCount::Any,
+    ),
+    spec(
+        "todos",
+        "/todos [open|completed|cancelled|all] [any|none|low|medium|high] [any|upcoming|overdue|no_due]",
+        CommandKind::Todos,
+        ArgumentCount::AtMost(3),
+    ),
+    spec(
+        "todo_show",
+        "/todo_show <todo-id>",
+        CommandKind::TodoShow,
+        ArgumentCount::AtMost(1),
+    ),
+    spec(
+        "todo_update",
+        "/todo_update <todo-id> <title|notes|priority|due_at|notification> <value>",
+        CommandKind::TodoUpdate,
+        ArgumentCount::Any,
+    ),
+    spec(
+        "todo_complete",
+        "/todo_complete <todo-id>",
+        CommandKind::TodoComplete,
+        ArgumentCount::AtMost(1),
+    ),
+    spec(
+        "todo_reopen",
+        "/todo_reopen <todo-id>",
+        CommandKind::TodoReopen,
+        ArgumentCount::AtMost(1),
+    ),
+    spec(
+        "todo_cancel",
+        "/todo_cancel <todo-id> confirm",
+        CommandKind::TodoCancel,
+        ArgumentCount::AtMost(2),
+    ),
+    spec(
         "timezone",
         "/timezone [iana-timezone]",
         CommandKind::Timezone,
@@ -325,5 +374,16 @@ mod tests {
         assert!(ArgumentCount::Exactly(0).accepts(0));
         assert!(!ArgumentCount::Exactly(0).accepts(1));
         assert!(ArgumentCount::Any.accepts(usize::MAX));
+    }
+
+    #[test]
+    fn todo_commands_allow_free_text_without_weakening_fixed_arity_commands() {
+        assert_eq!(find("todo_create").unwrap().arguments, ArgumentCount::Any);
+        assert_eq!(find("todo_update").unwrap().arguments, ArgumentCount::Any);
+        assert_eq!(find("todos").unwrap().arguments, ArgumentCount::AtMost(3));
+        assert_eq!(
+            find("todo_cancel").unwrap().arguments,
+            ArgumentCount::AtMost(2)
+        );
     }
 }

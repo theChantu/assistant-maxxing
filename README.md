@@ -34,9 +34,9 @@ until the durable outbox milestone.
 
 ## Tools And Approvals
 
-The `current_time` and `list_reminders` tools run automatically. Scheduling and natural-language
-cancellation require immutable, user-owned approvals. Tool calls are persisted and bounded to four
-model rounds, eight calls per turn, and four calls per parallel batch.
+The `current_time`, `list_reminders`, `list_todos`, and `get_todo` tools run automatically.
+Scheduling and natural-language writes require immutable, user-owned approvals. Tool calls are
+persisted and bounded to four model rounds, eight calls per turn, and four calls per parallel batch.
 
 - `/approvals` lists actions waiting for approval.
 - `/approve <approval-id>` approves an action.
@@ -52,6 +52,10 @@ adapter that decided the approval.
 The `remember_memory` internal-write tool is available to tool-capable models when a user explicitly
 asks in natural language to remember something. It always requires approval. The direct `/remember`
 command is already an explicit user action and writes immediately without invoking a model.
+
+Todo creation, editing, completion, and reopening are internal writes; cancellation is destructive.
+All natural-language todo writes require approval. Direct todo commands are already explicit user
+actions and execute immediately.
 
 ## Memory
 
@@ -87,6 +91,31 @@ history deletion. Forgetting is a hard delete without a suppression tombstone, s
 later message may be inferred again. Rolling conversation summaries, contradiction handling, and
 memory expiration remain deferred.
 
+## Todos
+
+Todos are isolated per user and shared across linked Telegram, HTTP, and CLI identities. Each todo
+has an `open`, `completed`, or `cancelled` status; a `none`, `low`, `medium`, or `high` priority;
+optional notes; and an optional due instant. Every status transition is retained as append-only
+history. Completed and cancelled todos may both be reopened.
+
+- `/todo_create <title>` creates an open todo.
+- `/todos [open|completed|cancelled|all] [any|none|low|medium|high] [any|upcoming|overdue|no_due]`
+  lists and filters todos; the defaults are `open any any`.
+- `/todo_show <todo-id>` shows details and status history.
+- `/todo_update <todo-id> <title|notes|priority|due_at|notification> <value>` updates one field.
+  Notes and due times accept `clear`; due times otherwise require RFC3339; notifications accept
+  `on` or `off`.
+- `/todo_complete <todo-id>` completes an open todo.
+- `/todo_reopen <todo-id>` reopens a completed or cancelled todo.
+- `/todo_cancel <todo-id> confirm` cancels an open todo.
+
+Due times are resolved to fixed UTC instants and do not move after a timezone change. Optional due
+notifications reuse ordinary reminders through an owner-scoped link rather than merging the two
+domains. Completing or cancelling a todo atomically cancels its pending notification. Reopening
+does not re-enable it. Natural-language mutations are bound to the reviewed todo revision, so an
+approval fails safely if another command changes the todo first. The existing reminder worker
+remains the only notification worker.
+
 ## Reminders
 
 Reminder times use the user's configured IANA timezone. Ambiguous daylight-saving transitions must
@@ -111,7 +140,7 @@ transport where the creating turn originated.
 
 Transport adapters authenticate principals and map input through the shared command parser and
 executor into `ApplicationServices`. The core owns authorization, shared conversation locking,
-approvals, models, memories, and reminders. Telegram retains only onboarding, bot-target parsing,
+approvals, models, memories, todos, and reminders. Telegram retains only onboarding, bot-target parsing,
 inline keyboards, document delivery, and provider errors; HTTP owns bearer authentication and
 versioned JSON; the CLI owns terminal output and local artifact writes.
 

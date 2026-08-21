@@ -825,6 +825,9 @@ mod tests {
         model::{ProviderKind, catalog::ModelCatalogStore, gateway::ModelGateway},
         reminder::{ReminderListFilter, store::ReminderStore},
         storage::connect_with_options,
+        todo::{
+            CreateTodoRequest, TodoListFilter, TodoPatch, service::TodoService, store::TodoStore,
+        },
         tools::{Tool, ToolContext, ToolError, ToolFuture, ToolRegistry, ToolRisk},
         transport::{
             ExternalId, OperationId, SourceEvent, Transport, test_delivery_target, test_principal,
@@ -1866,7 +1869,7 @@ mod tests {
             .expect(2)
             .mount(&server)
             .await;
-        let (service, reminders, _, user_id) = service_with_application_tools(&server).await;
+        let (service, reminders, _, _, user_id) = service_with_application_tools(&server).await;
 
         let outcome = service
             .respond(
@@ -1925,6 +1928,317 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn list_todos_executes_without_approval_and_feeds_persisted_result_to_model() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ListTodosSequenceResponder::default())
+            .expect(2)
+            .mount(&server)
+            .await;
+        let (service, _, _, todos, user_id) = service_with_application_tools(&server).await;
+        todos
+            .create(
+                user_id,
+                &CreateTodoRequest::new("Buy milk"),
+                "seed-list-todo",
+                timestamp(),
+            )
+            .await
+            .unwrap();
+
+        let outcome = service
+            .respond(
+                user_id,
+                origin(
+                    "list-todos",
+                    "What is on my todo list?",
+                    chrono_tz::UTC,
+                    "original",
+                ),
+                "What is on my todo list?",
+                timestamp(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(completed(outcome).text, "You have one todo.");
+        assert!(
+            service
+                .pending_approvals(user_id, timestamp())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let requests = server.received_requests().await.unwrap();
+        let continuation: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+        let tool_message = continuation["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["tool_call_id"] == "list-todos-1")
+            .unwrap();
+        let result: serde_json::Value =
+            serde_json::from_str(tool_message["content"].as_str().unwrap()).unwrap();
+        assert_eq!(result["todos"].as_array().unwrap().len(), 1);
+        assert_eq!(result["todos"][0]["title"], "Buy milk");
+
+        let export = service.export_conversations(user_id, None).await.unwrap();
+        let persisted = export.conversations[0]
+            .messages
+            .iter()
+            .find(|message| message.role == ConversationRole::Tool)
+            .unwrap();
+        assert_eq!(
+            persisted.content.as_deref(),
+            tool_message["content"].as_str()
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM todo_mutation_receipts WHERE user_id = ?",
+            )
+            .bind(user_id.as_i64())
+            .fetch_one(&service.store.pool)
+            .await
+            .unwrap(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn create_todo_rejection_is_inert_and_separate_approval_mutates_once() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(CreateTodoSequenceResponder::default())
+            .expect(4)
+            .mount(&server)
+            .await;
+        let (service, reminders, _, todos, user_id) = service_with_application_tools(&server).await;
+        let content = "Create a todo to file taxes tomorrow";
+
+        let rejected = service
+            .respond(
+                user_id,
+                origin("create-rejected", content, chrono_tz::UTC, "1"),
+                content,
+                timestamp(),
+            )
+            .await
+            .unwrap();
+        let TurnOutcome::AwaitingApproval(rejected_approvals) = rejected else {
+            panic!("create_todo should await approval");
+        };
+        assert_eq!(rejected_approvals.len(), 1);
+        let rejection = service
+            .decide_approval(ApprovalRequest {
+                user_id,
+                approval_id: &rejected_approvals[0].id,
+                decision: ApprovalDecision::Reject,
+                provenance: provenance(&service, user_id, "linked_decider").await,
+                now: timestamp(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            completed(rejection.outcome.unwrap()).text,
+            "The todo was not created."
+        );
+        assert!(
+            todos
+                .list(user_id, TodoListFilter::default(), 10, timestamp())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let approved = service
+            .respond(
+                user_id,
+                origin("create-approved", content, chrono_tz::UTC, "1"),
+                content,
+                timestamp(),
+            )
+            .await
+            .unwrap();
+        let TurnOutcome::AwaitingApproval(approved_approvals) = approved else {
+            panic!("separate create_todo should await approval");
+        };
+        let approval = service
+            .decide_approval(ApprovalRequest {
+                user_id,
+                approval_id: &approved_approvals[0].id,
+                decision: ApprovalDecision::Approve,
+                provenance: provenance(&service, user_id, "linked_decider").await,
+                now: timestamp(),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(completed(approval.outcome.unwrap()).text, "Todo created.");
+        let stored = todos
+            .list(user_id, TodoListFilter::default(), 10, timestamp())
+            .await
+            .unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].title, "File taxes");
+        assert!(stored[0].notification.is_some());
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM todo_mutation_receipts WHERE user_id = ?",
+            )
+            .bind(user_id.as_i64())
+            .fetch_one(&service.store.pool)
+            .await
+            .unwrap(),
+            1
+        );
+        let notifications = reminders
+            .list(user_id, ReminderListFilter::Active, 10)
+            .await
+            .unwrap();
+        assert_eq!(notifications.len(), 1);
+        assert_eq!(notifications[0].delivery_target, test_delivery_target("1"));
+    }
+
+    #[tokio::test]
+    async fn approving_stale_todo_update_returns_revision_error_without_mutating_newer_todo() {
+        let server = MockServer::start().await;
+        let (service, _, _, todos, user_id) = service_with_application_tools(&server).await;
+        todos
+            .create(
+                user_id,
+                &CreateTodoRequest::new("Original title"),
+                "seed-stale-approval-todo",
+                timestamp(),
+            )
+            .await
+            .unwrap();
+        let todo = todos
+            .list(user_id, TodoListFilter::default(), 1, timestamp())
+            .await
+            .unwrap()
+            .remove(0);
+        let content = "Rename my todo";
+        let arguments = json!({
+            "todo_id": todo.id.to_string(),
+            "expected_revision": todo.revision,
+            "title": "Approved title"
+        })
+        .to_string();
+        let stale_result = json!({
+            "error": {
+                "code": "stale_todo_revision",
+                "expected_revision": todo.revision,
+                "actual_revision": todo.revision + 1
+            }
+        })
+        .to_string();
+        let tool_definitions = wire_tool_definitions(&service.tools);
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_json(json!({
+                "model": "local-model",
+                "messages": [
+                    {"role": "system", "content": "You are a helpful personal assistant. Respond clearly and concisely."},
+                    {"role": "user", "content": content}
+                ],
+                "tools": tool_definitions.clone(),
+                "max_tokens": 2048
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{
+                    "finish_reason": "tool_calls",
+                    "message": {"tool_calls": [{
+                        "id": "stale-update-1",
+                        "type": "function",
+                        "function": {"name": "update_todo", "arguments": arguments.clone()}
+                    }]}
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_json(json!({
+                "model": "local-model",
+                "messages": [
+                    {"role": "system", "content": "You are a helpful personal assistant. Respond clearly and concisely."},
+                    {"role": "user", "content": content},
+                    {"role": "assistant", "tool_calls": [{
+                        "id": "stale-update-1",
+                        "type": "function",
+                        "function": {"name": "update_todo", "arguments": arguments}
+                    }]},
+                    {"role": "tool", "content": stale_result, "tool_call_id": "stale-update-1"}
+                ],
+                "tools": tool_definitions,
+                "max_tokens": 2048
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{"finish_reason": "stop", "message": {"content": "The todo changed before approval."}}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let outcome = service
+            .respond(
+                user_id,
+                origin("stale-todo-update", content, chrono_tz::UTC, "original"),
+                content,
+                timestamp(),
+            )
+            .await
+            .unwrap();
+        let TurnOutcome::AwaitingApproval(approvals) = outcome else {
+            panic!("update_todo should await approval");
+        };
+        let newer_patch = TodoPatch {
+            title: Some("Newer direct title".to_owned()),
+            ..Default::default()
+        };
+        todos
+            .update(
+                user_id,
+                todo.id,
+                &newer_patch,
+                "revise-while-approval-pending",
+                timestamp(),
+            )
+            .await
+            .unwrap();
+
+        let approval = service
+            .decide_approval(ApprovalRequest {
+                user_id,
+                approval_id: &approvals[0].id,
+                decision: ApprovalDecision::Approve,
+                provenance: provenance(&service, user_id, "linked_decider").await,
+                now: timestamp(),
+            })
+            .await
+            .unwrap();
+
+        assert!(approval.approved);
+        assert_eq!(
+            completed(approval.outcome.unwrap()).text,
+            "The todo changed before approval."
+        );
+        let current = todos.show(user_id, todo.id).await.unwrap().todo;
+        assert_eq!(current.revision, todo.revision + 1);
+        assert_eq!(current.title, "Newer direct title");
+        let requests = server.received_requests().await.unwrap();
+        let continuation: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+        let tool_result: serde_json::Value =
+            serde_json::from_str(continuation["messages"][3]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(tool_result["error"]["code"], "stale_todo_revision");
+        assert_eq!(tool_result["error"]["expected_revision"], todo.revision);
+        assert_eq!(tool_result["error"]["actual_revision"], todo.revision + 1);
+    }
+
+    #[tokio::test]
     async fn remembers_only_after_approval_with_original_source_and_survives_source_deletion() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -1933,7 +2247,7 @@ mod tests {
             .expect(2)
             .mount(&server)
             .await;
-        let (service, _, memories, user_id) = service_with_application_tools(&server).await;
+        let (service, _, memories, _, user_id) = service_with_application_tools(&server).await;
         let content = "Please remember that I prefer jasmine tea";
 
         let outcome = service
@@ -2053,7 +2367,7 @@ mod tests {
             .expect(2)
             .mount(&server)
             .await;
-        let (service, _, memories, user_id) = service_with_application_tools(&server).await;
+        let (service, _, memories, _, user_id) = service_with_application_tools(&server).await;
         let outcome = service
             .respond(
                 user_id,
@@ -2106,6 +2420,16 @@ mod tests {
 
     #[derive(Default)]
     struct MemorySequenceResponder {
+        calls: AtomicUsize,
+    }
+
+    #[derive(Default)]
+    struct ListTodosSequenceResponder {
+        calls: AtomicUsize,
+    }
+
+    #[derive(Default)]
+    struct CreateTodoSequenceResponder {
         calls: AtomicUsize,
     }
 
@@ -2184,6 +2508,65 @@ mod tests {
                         "finish_reason": "stop",
                         "message": {"content": "I will remember that."}
                     }]
+                }))
+            }
+        }
+    }
+
+    impl Respond for ListTodosSequenceResponder {
+        fn respond(&self, _request: &Request) -> ResponseTemplate {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "choices": [{
+                        "finish_reason": "tool_calls",
+                        "message": {"tool_calls": [{
+                            "id": "list-todos-1",
+                            "type": "function",
+                            "function": {"name": "list_todos", "arguments": "{}"}
+                        }]}
+                    }]
+                }))
+            } else {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "choices": [{
+                        "finish_reason": "stop",
+                        "message": {"content": "You have one todo."}
+                    }]
+                }))
+            }
+        }
+    }
+
+    impl Respond for CreateTodoSequenceResponder {
+        fn respond(&self, _request: &Request) -> ResponseTemplate {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if call == 0 || call == 2 {
+                let id = if call == 0 {
+                    "create-rejected-1"
+                } else {
+                    "create-approved-1"
+                };
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "choices": [{
+                        "finish_reason": "tool_calls",
+                        "message": {"tool_calls": [{
+                            "id": id,
+                            "type": "function",
+                            "function": {
+                                "name": "create_todo",
+                                "arguments": "{\"title\":\"File taxes\",\"due_at\":\"2026-08-06T09:00:00Z\",\"notify_due\":true}"
+                            }
+                        }]}
+                    }]
+                }))
+            } else {
+                let content = if call == 1 {
+                    "The todo was not created."
+                } else {
+                    "Todo created."
+                };
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "choices": [{"finish_reason": "stop", "message": {"content": content}}]
                 }))
             }
         }
@@ -2410,6 +2793,7 @@ mod tests {
         ConversationService,
         ReminderStore,
         MemoryStore,
+        TodoService,
         crate::identity::UserId,
     ) {
         let directory = tempfile::tempdir().unwrap();
@@ -2444,8 +2828,13 @@ mod tests {
             .unwrap();
         let reminders = ReminderStore::new(pool.clone());
         let memories = MemoryStore::new(pool.clone());
-        let registry =
-            ToolRegistry::with_application_tools(reminders.clone(), memories.clone()).unwrap();
+        let todos = TodoService::new(TodoStore::new(pool.clone()));
+        let registry = ToolRegistry::with_application_tools(
+            reminders.clone(),
+            memories.clone(),
+            todos.clone(),
+        )
+        .unwrap();
         let assistant = Assistant::new(ModelGateway::new(catalog));
         (
             ConversationService::new(
@@ -2457,6 +2846,7 @@ mod tests {
             ),
             reminders,
             memories,
+            todos,
             user.id,
         )
     }

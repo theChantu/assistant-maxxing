@@ -89,6 +89,27 @@ pub(crate) enum Command {
     MemoryInference {
         value: Option<String>,
     },
+    CreateTodo {
+        title: String,
+    },
+    ListTodos {
+        arguments: String,
+    },
+    ShowTodo {
+        id: Option<String>,
+    },
+    UpdateTodo {
+        arguments: String,
+    },
+    CompleteTodo {
+        id: Option<String>,
+    },
+    ReopenTodo {
+        id: Option<String>,
+    },
+    CancelTodo {
+        arguments: String,
+    },
     Timezone {
         value: Option<String>,
     },
@@ -131,6 +152,13 @@ impl fmt::Debug for Command {
             Self::ForgetMemory { .. } => "ForgetMemory",
             Self::ExportMemory { .. } => "ExportMemory",
             Self::MemoryInference { .. } => "MemoryInference",
+            Self::CreateTodo { .. } => "CreateTodo",
+            Self::ListTodos { .. } => "ListTodos",
+            Self::ShowTodo { .. } => "ShowTodo",
+            Self::UpdateTodo { .. } => "UpdateTodo",
+            Self::CompleteTodo { .. } => "CompleteTodo",
+            Self::ReopenTodo { .. } => "ReopenTodo",
+            Self::CancelTodo { .. } => "CancelTodo",
             Self::Timezone { .. } => "Timezone",
             Self::SubmitText { .. } => "SubmitText",
         })
@@ -170,6 +198,8 @@ impl Command {
             | Self::ShowMemory { .. }
             | Self::ExportMemory { .. }
             | Self::MemoryInference { value: None }
+            | Self::ListTodos { .. }
+            | Self::ShowTodo { .. }
             | Self::Timezone { value: None } => CommandClass::Read,
             _ => CommandClass::Mutation,
         }
@@ -256,6 +286,21 @@ pub(crate) fn parse(input: &str) -> ParsedInput {
         },
         CommandKind::MemoryExport => Command::ExportMemory { target: first },
         CommandKind::MemoryInference => Command::MemoryInference { value: first },
+        CommandKind::TodoCreate => Command::CreateTodo {
+            title: arguments.to_owned(),
+        },
+        CommandKind::Todos => Command::ListTodos {
+            arguments: arguments.to_owned(),
+        },
+        CommandKind::TodoShow => Command::ShowTodo { id: first },
+        CommandKind::TodoUpdate => Command::UpdateTodo {
+            arguments: arguments.to_owned(),
+        },
+        CommandKind::TodoComplete => Command::CompleteTodo { id: first },
+        CommandKind::TodoReopen => Command::ReopenTodo { id: first },
+        CommandKind::TodoCancel => Command::CancelTodo {
+            arguments: arguments.to_owned(),
+        },
         CommandKind::Timezone => Command::Timezone { value: first },
     };
     ParsedInput::Command(command)
@@ -277,6 +322,14 @@ mod tests {
             CommandClass::Turn
         );
         assert_eq!(Command::ListHistory.class(), CommandClass::Read);
+        assert_eq!(
+            Command::ListTodos {
+                arguments: String::new()
+            }
+            .class(),
+            CommandClass::Read
+        );
+        assert_eq!(Command::ShowTodo { id: None }.class(), CommandClass::Read);
         assert_eq!(
             Command::MemoryInference { value: None }.class(),
             CommandClass::Read
@@ -441,6 +494,48 @@ mod tests {
                 },
             ),
             (
+                "/todo_create Write a release summary",
+                Command::CreateTodo {
+                    title: "Write a release summary".into(),
+                },
+            ),
+            (
+                "/todos completed high overdue",
+                Command::ListTodos {
+                    arguments: "completed high overdue".into(),
+                },
+            ),
+            (
+                "/todo_show id",
+                Command::ShowTodo {
+                    id: Some("id".into()),
+                },
+            ),
+            (
+                "/todo_update id notes replacement with spaces",
+                Command::UpdateTodo {
+                    arguments: "id notes replacement with spaces".into(),
+                },
+            ),
+            (
+                "/todo_complete id",
+                Command::CompleteTodo {
+                    id: Some("id".into()),
+                },
+            ),
+            (
+                "/todo_reopen id",
+                Command::ReopenTodo {
+                    id: Some("id".into()),
+                },
+            ),
+            (
+                "/todo_cancel id confirm",
+                Command::CancelTodo {
+                    arguments: "id confirm".into(),
+                },
+            ),
+            (
                 "/timezone UTC",
                 Command::Timezone {
                     value: Some("UTC".into()),
@@ -510,6 +605,12 @@ mod tests {
             Command::EditMemory {
                 arguments: sentinel.to_owned(),
             },
+            Command::CreateTodo {
+                title: sentinel.to_owned(),
+            },
+            Command::UpdateTodo {
+                arguments: sentinel.to_owned(),
+            },
             Command::SubmitText {
                 content: sentinel.to_owned(),
             },
@@ -538,6 +639,11 @@ mod tests {
             "/memory_forget one confirm extra",
             "/memory_export all extra",
             "/memory_inference on extra",
+            "/todos open any any extra",
+            "/todo_show one extra",
+            "/todo_complete one extra",
+            "/todo_reopen one extra",
+            "/todo_cancel one confirm extra",
         ] {
             assert_eq!(parse(input), ParsedInput::UnknownCommand, "{input}");
         }

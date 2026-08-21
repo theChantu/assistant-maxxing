@@ -24,6 +24,10 @@ use crate::{
         CancelReminderOutcome, Reminder, ReminderListFilter, ReminderOperationLocks,
         store::{ReminderStore, StoreError as ReminderStoreError},
     },
+    todo::{
+        CreateTodoRequest, Todo, TodoDetails, TodoError, TodoId, TodoListFilter,
+        TodoMutationOutcome, TodoPatch, service::TodoService,
+    },
     transport::{DeliveryTarget, Principal, SourceEvent, Transport},
 };
 
@@ -36,12 +40,33 @@ pub(crate) struct ApplicationServices {
     memories: MemoryStore,
     reminders: ReminderStore,
     reminder_operation_locks: ReminderOperationLocks,
+    todos: TodoService,
     memory_model_alias: Option<String>,
 }
 
 pub(crate) struct ApplicationMemory {
     store: MemoryStore,
     model_alias: Option<String>,
+}
+
+pub(crate) struct ApplicationProductivity {
+    reminders: ReminderStore,
+    reminder_operation_locks: ReminderOperationLocks,
+    todos: TodoService,
+}
+
+impl ApplicationProductivity {
+    pub(crate) const fn new(
+        reminders: ReminderStore,
+        reminder_operation_locks: ReminderOperationLocks,
+        todos: TodoService,
+    ) -> Self {
+        Self {
+            reminders,
+            reminder_operation_locks,
+            todos,
+        }
+    }
 }
 
 impl ApplicationMemory {
@@ -57,8 +82,7 @@ impl ApplicationServices {
         identities: IdentityStore,
         model_catalog: ModelCatalogStore,
         memory: ApplicationMemory,
-        reminders: ReminderStore,
-        reminder_operation_locks: ReminderOperationLocks,
+        productivity: ApplicationProductivity,
     ) -> Self {
         Self {
             api_tokens,
@@ -66,8 +90,9 @@ impl ApplicationServices {
             identities,
             model_catalog,
             memories: memory.store,
-            reminders,
-            reminder_operation_locks,
+            reminders: productivity.reminders,
+            reminder_operation_locks: productivity.reminder_operation_locks,
+            todos: productivity.todos,
             memory_model_alias: memory.model_alias,
         }
     }
@@ -438,6 +463,79 @@ impl ApplicationServices {
         self.reminders
             .cancel(user.id, id, idempotency_key, now)
             .await
+    }
+
+    pub(crate) async fn create_todo(
+        &self,
+        user: &User,
+        request: &CreateTodoRequest,
+        idempotency_key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<TodoMutationOutcome, TodoError> {
+        self.todos
+            .create(user.id, request, idempotency_key, now)
+            .await
+    }
+
+    pub(crate) async fn list_todos(
+        &self,
+        user: &User,
+        filter: TodoListFilter,
+        limit: u32,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<Todo>, TodoError> {
+        self.todos.list(user.id, filter, limit, now).await
+    }
+
+    pub(crate) async fn show_todo(
+        &self,
+        user: &User,
+        id: TodoId,
+    ) -> Result<TodoDetails, TodoError> {
+        self.todos.show(user.id, id).await
+    }
+
+    pub(crate) async fn update_todo(
+        &self,
+        user: &User,
+        id: TodoId,
+        patch: &TodoPatch,
+        idempotency_key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<TodoMutationOutcome, TodoError> {
+        self.todos
+            .update(user.id, id, patch, idempotency_key, now)
+            .await
+    }
+
+    pub(crate) async fn complete_todo(
+        &self,
+        user: &User,
+        id: TodoId,
+        idempotency_key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<TodoMutationOutcome, TodoError> {
+        self.todos.complete(user.id, id, idempotency_key, now).await
+    }
+
+    pub(crate) async fn reopen_todo(
+        &self,
+        user: &User,
+        id: TodoId,
+        idempotency_key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<TodoMutationOutcome, TodoError> {
+        self.todos.reopen(user.id, id, idempotency_key, now).await
+    }
+
+    pub(crate) async fn cancel_todo(
+        &self,
+        user: &User,
+        id: TodoId,
+        idempotency_key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<TodoMutationOutcome, TodoError> {
+        self.todos.cancel(user.id, id, idempotency_key, now).await
     }
 
     pub(crate) async fn selectable_models(

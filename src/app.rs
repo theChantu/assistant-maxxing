@@ -10,7 +10,7 @@ use tokio::{
 
 use crate::{
     api_token::ApiTokenStore,
-    application::{ApplicationMemory, ApplicationServices},
+    application::{ApplicationMemory, ApplicationProductivity, ApplicationServices},
     assistant::Assistant,
     config::Config,
     conversation::{ConversationError, service::ConversationService, store::ConversationStore},
@@ -28,6 +28,7 @@ use crate::{
     reminder::{ReminderOperationLocks, store::ReminderStore, worker::ReminderWorker},
     storage::{self, StorageError},
     telegram::{TelegramBot, TelegramError},
+    todo::{service::TodoService, store::TodoStore},
     tools::{ToolError, ToolRegistry},
     transport::{ExternalId, Principal, Transport},
 };
@@ -66,6 +67,7 @@ impl App {
             .await?;
         let reminder_store = ReminderStore::new(pool.clone());
         let memory_store = MemoryStore::new(pool.clone());
+        let todo_service = TodoService::new(TodoStore::new(pool.clone()));
         let reminder_operation_locks = ReminderOperationLocks::default();
         let model_gateway = ModelGateway::new(model_catalog.clone());
         let memory_alias =
@@ -80,7 +82,11 @@ impl App {
             conversation_store,
             memory_store.clone(),
             assistant,
-            ToolRegistry::with_application_tools(reminder_store.clone(), memory_store.clone())?,
+            ToolRegistry::with_application_tools(
+                reminder_store.clone(),
+                memory_store.clone(),
+                todo_service.clone(),
+            )?,
             inference_available.then_some(EXTRACTOR_VERSION),
         );
         let services = ApplicationServices::new(
@@ -89,8 +95,11 @@ impl App {
             identities,
             model_catalog,
             ApplicationMemory::new(memory_store, memory_alias),
-            reminder_store.clone(),
-            reminder_operation_locks.clone(),
+            ApplicationProductivity::new(
+                reminder_store.clone(),
+                reminder_operation_locks.clone(),
+                todo_service,
+            ),
         );
         let telegram_bot = TelegramBot::new(
             config.telegram.bot_token,

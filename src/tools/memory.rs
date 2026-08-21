@@ -409,8 +409,12 @@ mod tests {
             .unwrap();
         let store = MemoryStore::new(pool.clone());
         Fixture {
-            registry: ToolRegistry::with_application_tools(ReminderStore::new(pool), store.clone())
-                .unwrap(),
+            registry: ToolRegistry::with_application_tools(
+                ReminderStore::new(pool.clone()),
+                store.clone(),
+                crate::todo::service::TodoService::new(crate::todo::store::TodoStore::new(pool)),
+            )
+            .unwrap(),
             store,
             user_id: user.id,
             source: MemorySource::new(inbound.conversation_id, inbound.message_id),

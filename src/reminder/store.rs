@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use sqlx::{FromRow, SqlitePool};
+use sqlx::{FromRow, SqliteConnection, SqlitePool};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -30,6 +30,15 @@ impl ReminderStore {
         reminder: &NewReminder,
     ) -> Result<CreateReminderOutcome, StoreError> {
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let outcome = Self::create_idempotent_on(&mut transaction, reminder).await?;
+        transaction.commit().await?;
+        Ok(outcome)
+    }
+
+    pub(crate) async fn create_idempotent_on(
+        connection: &mut SqliteConnection,
+        reminder: &NewReminder,
+    ) -> Result<CreateReminderOutcome, StoreError> {
         let user_id = reminder.user_id.as_i64();
         let existing = sqlx::query_as::<_, ReminderRow>(
             r#"
@@ -47,7 +56,7 @@ impl ReminderStore {
         .bind(user_id)
         .bind(&reminder.idempotency_key)
         .bind(&reminder.idempotency_key)
-        .fetch_optional(&mut *transaction)
+        .fetch_optional(&mut *connection)
         .await?;
 
         if let Some(row) = existing {
@@ -59,7 +68,6 @@ impl ReminderStore {
             } else {
                 CreateReminderOutcome::IdempotencyConflict
             };
-            transaction.commit().await?;
             return Ok(outcome);
         }
 
@@ -99,13 +107,12 @@ impl ReminderStore {
         .bind(due_at_unix)
         .bind(due_at_unix)
         .bind(created_at_unix)
-        .execute(&mut *transaction)
+        .execute(&mut *connection)
         .await?;
 
-        let inserted = fetch_reminder(&mut transaction, user_id, &id)
+        let inserted = fetch_reminder(connection, user_id, &id)
             .await?
             .ok_or(StoreError::InsertedReminderMissing(reminder.id))?;
-        transaction.commit().await?;
         Ok(CreateReminderOutcome::Created(inserted))
     }
 
@@ -196,12 +203,26 @@ impl ReminderStore {
         validate_idempotency_key(idempotency_key).map_err(StoreError::InvalidIdempotencyKey)?;
 
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let outcome =
+            Self::cancel_on(&mut transaction, user_id, id, idempotency_key, cancelled_at).await?;
+        transaction.commit().await?;
+        Ok(outcome)
+    }
+
+    pub(crate) async fn cancel_on(
+        connection: &mut SqliteConnection,
+        user_id: UserId,
+        id: Uuid,
+        idempotency_key: &str,
+        cancelled_at: DateTime<Utc>,
+    ) -> Result<CancelReminderOutcome, StoreError> {
+        validate_idempotency_key(idempotency_key).map_err(StoreError::InvalidIdempotencyKey)?;
         let user_id_value = user_id.as_i64();
         let active = sqlx::query_scalar::<_, i64>(
             "SELECT EXISTS(SELECT 1 FROM users WHERE id = ? AND status = 'active')",
         )
         .bind(user_id_value)
-        .fetch_one(&mut *transaction)
+        .fetch_one(&mut *connection)
         .await?;
         if active == 0 {
             return Err(StoreError::Forbidden);
@@ -223,7 +244,7 @@ impl ReminderStore {
         .bind(user_id_value)
         .bind(idempotency_key)
         .bind(idempotency_key)
-        .fetch_optional(&mut *transaction)
+        .fetch_optional(&mut *connection)
         .await?;
 
         if let Some(row) = existing_key {
@@ -236,7 +257,6 @@ impl ReminderStore {
             } else {
                 CancelReminderOutcome::IdempotencyConflict
             };
-            transaction.commit().await?;
             return Ok(outcome);
         }
 
@@ -262,7 +282,7 @@ impl ReminderStore {
         .bind(cancelled_at.timestamp())
         .bind(&id_value)
         .bind(user_id_value)
-        .fetch_optional(&mut *transaction)
+        .fetch_optional(&mut *connection)
         .await?;
 
         let outcome = if let Some(row) = cancelled {
@@ -274,7 +294,7 @@ impl ReminderStore {
             )
             .bind(&id_value)
             .bind(user_id_value)
-            .fetch_optional(&mut *transaction)
+            .fetch_optional(&mut *connection)
             .await?;
             match status.as_deref() {
                 Some("processing") => CancelReminderOutcome::Processing,
@@ -287,7 +307,6 @@ impl ReminderStore {
             }
         };
 
-        transaction.commit().await?;
         Ok(outcome)
     }
 
@@ -499,7 +518,7 @@ impl TryFrom<ReminderRow> for Reminder {
 }
 
 async fn fetch_reminder(
-    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    connection: &mut SqliteConnection,
     user_id: i64,
     id: &str,
 ) -> Result<Option<Reminder>, StoreError> {
@@ -516,7 +535,7 @@ async fn fetch_reminder(
     )
     .bind(id)
     .bind(user_id)
-    .fetch_optional(&mut **transaction)
+    .fetch_optional(connection)
     .await?;
     row.map(Reminder::try_from).transpose()
 }

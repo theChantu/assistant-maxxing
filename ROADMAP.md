@@ -423,6 +423,10 @@ remain part of the later outbox phase.
 - Add status, priority, notes, due dates, and completion history.
 - Link optional due notifications without merging todos and reminders.
 - Add list, filter, complete, reopen, and cancel operations.
+- Store fixed UTC due instants and append-only status transitions in owner-scoped todo tables.
+- Reuse reminders through a narrow owner-scoped link; completing or cancelling atomically cancels
+  pending notification delivery, while reopening leaves notification disabled.
+- Keep the reminder worker as the only notification worker and defer shared scheduling extraction.
 
 ### Phase 8: Web Search
 

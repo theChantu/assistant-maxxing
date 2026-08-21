@@ -1,6 +1,7 @@
 use std::io::{self, Write};
 
 use chrono::{DateTime, Utc};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{
@@ -14,7 +15,11 @@ use crate::{
         gateway::ModelFailureKind,
     },
     reminder::{CancelReminderOutcome, ReminderListFilter},
-    transport::{ExternalId, Principal, Transport},
+    todo::{
+        CreateTodoRequest, NotificationUpdate, TodoDueFilter, TodoError, TodoId, TodoListFilter,
+        TodoMutationOutcome, TodoPatch, TodoPriority, TodoStatusFilter,
+    },
+    transport::{ExternalId, Principal, SourceEvent, Transport},
 };
 
 use super::{
@@ -29,6 +34,7 @@ use super::{
 const HISTORY_LIMIT: u32 = 10;
 const REMINDER_LIST_LIMIT: u32 = 20;
 const MEMORY_LIST_LIMIT: u32 = 20;
+const TODO_LIST_LIMIT: u32 = 20;
 const MAX_EXPORT_BYTES: usize = 10 * 1024 * 1024;
 const ASSISTANT_FAILURE_MESSAGE: &str = "I couldn't reach the model just now. Please try again.";
 
@@ -633,6 +639,165 @@ pub(crate) async fn execute(
             }
             Ok(mutated(inference_status(enabled)))
         }
+        Command::CreateTodo { title } => {
+            if title.is_empty() {
+                return Ok(validation("Usage: /todo_create <title>"));
+            }
+            let request = CreateTodoRequest::new(title);
+            let key = todo_idempotency_key(&context.origin.source, "create");
+            let outcome = match services
+                .create_todo(user, &request, &key, context.now)
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(error) => return todo_failure(error),
+            };
+            Ok(todo_mutation_outcome(outcome, "Todo created"))
+        }
+        Command::ListTodos { arguments } => {
+            let Some(filter) = parse_todo_filter(&arguments) else {
+                return Ok(validation(
+                    "Usage: /todos [open|completed|cancelled|all] [any|none|low|medium|high] [any|upcoming|overdue|no_due]",
+                ));
+            };
+            let todos = match services
+                .list_todos(user, filter, TODO_LIST_LIMIT, context.now)
+                .await
+            {
+                Ok(todos) => todos,
+                Err(error) => return todo_failure(error),
+            };
+            Ok(display(presentation::todos(
+                &todos,
+                user.timezone,
+                context.now,
+            )))
+        }
+        Command::ShowTodo { id } => {
+            let Some(id) = id.and_then(|value| value.parse::<TodoId>().ok()) else {
+                return Ok(validation("Usage: /todo_show <todo-id>"));
+            };
+            let details = match services.show_todo(user, id).await {
+                Ok(details) => details,
+                Err(error) => return todo_failure(error),
+            };
+            Ok(display(presentation::todo(
+                &details,
+                user.timezone,
+                context.now,
+            )))
+        }
+        Command::UpdateTodo { arguments } => {
+            let Some((id, remainder)) = split_argument(&arguments) else {
+                return Ok(todo_update_usage());
+            };
+            let Some((field, value)) = split_argument(remainder) else {
+                return Ok(todo_update_usage());
+            };
+            let Ok(id) = id.parse::<TodoId>() else {
+                return Ok(todo_update_usage());
+            };
+            let existing = match services.show_todo(user, id).await {
+                Ok(details) => details.todo,
+                Err(error) => return todo_failure(error),
+            };
+            let target = context.origin.delivery_target.clone();
+            let mut patch = TodoPatch::default();
+            match field {
+                "title" => {
+                    patch.title = Some(value.to_owned());
+                    if existing.notification.is_some() {
+                        patch.notification = NotificationUpdate::Replace(target);
+                    }
+                }
+                "notes" => {
+                    patch.notes = Some(if value == "clear" {
+                        None
+                    } else {
+                        Some(value.to_owned())
+                    });
+                }
+                "priority" => {
+                    patch.priority = match value {
+                        "none" => Some(TodoPriority::None),
+                        "low" => Some(TodoPriority::Low),
+                        "medium" => Some(TodoPriority::Medium),
+                        "high" => Some(TodoPriority::High),
+                        _ => return Ok(todo_update_usage()),
+                    };
+                }
+                "due_at" => {
+                    let due_at = if value == "clear" {
+                        None
+                    } else {
+                        let Ok(value) = DateTime::parse_from_rfc3339(value) else {
+                            return Ok(validation("due_at must be an RFC3339 timestamp or clear."));
+                        };
+                        Some(value.with_timezone(&Utc))
+                    };
+                    if due_at.is_none() {
+                        patch.notification = NotificationUpdate::Disable;
+                    } else if existing.notification.is_some() {
+                        patch.notification = NotificationUpdate::Replace(target);
+                    }
+                    patch.due_at = Some(due_at);
+                }
+                "notification" => {
+                    patch.notification = match value {
+                        "on" => NotificationUpdate::Replace(target),
+                        "off" => NotificationUpdate::Disable,
+                        _ => return Ok(todo_update_usage()),
+                    };
+                }
+                _ => return Ok(todo_update_usage()),
+            }
+            let key = todo_idempotency_key(&context.origin.source, "update");
+            let outcome = match services
+                .update_todo(user, id, &patch, &key, context.now)
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(error) => return todo_failure(error),
+            };
+            Ok(todo_mutation_outcome(outcome, "Todo updated"))
+        }
+        Command::CompleteTodo { id } => {
+            let Some(id) = id.and_then(|value| value.parse::<TodoId>().ok()) else {
+                return Ok(validation("Usage: /todo_complete <todo-id>"));
+            };
+            let key = todo_idempotency_key(&context.origin.source, "complete");
+            let outcome = match services.complete_todo(user, id, &key, context.now).await {
+                Ok(outcome) => outcome,
+                Err(error) => return todo_failure(error),
+            };
+            Ok(todo_mutation_outcome(outcome, "Todo completed"))
+        }
+        Command::ReopenTodo { id } => {
+            let Some(id) = id.and_then(|value| value.parse::<TodoId>().ok()) else {
+                return Ok(validation("Usage: /todo_reopen <todo-id>"));
+            };
+            let key = todo_idempotency_key(&context.origin.source, "reopen");
+            let outcome = match services.reopen_todo(user, id, &key, context.now).await {
+                Ok(outcome) => outcome,
+                Err(error) => return todo_failure(error),
+            };
+            Ok(todo_mutation_outcome(outcome, "Todo reopened"))
+        }
+        Command::CancelTodo { arguments } => {
+            let fields = arguments.split_whitespace().collect::<Vec<_>>();
+            let [id, "confirm"] = fields.as_slice() else {
+                return Ok(validation("Usage: /todo_cancel <todo-id> confirm"));
+            };
+            let Ok(id) = id.parse::<TodoId>() else {
+                return Ok(validation("Usage: /todo_cancel <todo-id> confirm"));
+            };
+            let key = todo_idempotency_key(&context.origin.source, "cancel");
+            let outcome = match services.cancel_todo(user, id, &key, context.now).await {
+                Ok(outcome) => outcome,
+                Err(error) => return todo_failure(error),
+            };
+            Ok(todo_mutation_outcome(outcome, "Todo cancelled"))
+        }
         Command::Timezone { value } => {
             let Some(value) = value else {
                 return Ok(display(format!(
@@ -752,6 +917,105 @@ fn memory_failure(error: MemoryError) -> Result<CommandOutcome, CommandError> {
         | MemoryError::InvalidTimestamp
         | MemoryError::InvalidId(_) => Err(CommandError::internal(error)),
     }
+}
+
+fn todo_failure(error: TodoError) -> Result<CommandOutcome, CommandError> {
+    match error {
+        TodoError::InvalidTitle
+        | TodoError::InvalidNotes
+        | TodoError::InvalidIdempotencyKey
+        | TodoError::InvalidListLimit
+        | TodoError::InvalidNotificationDueTime => {
+            Ok(validation("Todo input is invalid or exceeds its limit."))
+        }
+        TodoError::NotFound => Ok(not_found("Todo not found.")),
+        TodoError::Forbidden => Ok(forbidden("This todo operation is not permitted.")),
+        TodoError::NotificationReplacementRequired
+        | TodoError::NotificationBusy
+        | TodoError::InvalidTransition
+        | TodoError::StaleRevision { .. } => Ok(conflict(
+            "The todo operation conflicts with its current state.",
+        )),
+        TodoError::Database(_)
+        | TodoError::InvalidStoredValue(_)
+        | TodoError::InvalidTimestamp
+        | TodoError::InvalidId(_)
+        | TodoError::Reminder(_) => Err(CommandError::internal(error)),
+    }
+}
+
+fn todo_mutation_outcome(outcome: TodoMutationOutcome, message: &str) -> CommandOutcome {
+    match outcome {
+        TodoMutationOutcome::Applied(todo) | TodoMutationOutcome::Replayed(todo) => {
+            mutated(format!("{message}: {}", todo.id))
+        }
+        TodoMutationOutcome::PreviouslyHandled(id) => {
+            mutated(format!("Todo request was previously handled: {id}"))
+        }
+        TodoMutationOutcome::IdempotencyConflict => {
+            conflict("This todo request conflicts with an earlier request.")
+        }
+    }
+}
+
+fn parse_todo_filter(arguments: &str) -> Option<TodoListFilter> {
+    let fields = arguments.split_whitespace().collect::<Vec<_>>();
+    if fields.len() > 3 {
+        return None;
+    }
+    let status = match fields.first().copied().unwrap_or("open") {
+        "open" => TodoStatusFilter::Open,
+        "completed" => TodoStatusFilter::Completed,
+        "cancelled" => TodoStatusFilter::Cancelled,
+        "all" => TodoStatusFilter::All,
+        _ => return None,
+    };
+    let priority = match fields.get(1).copied().unwrap_or("any") {
+        "any" => None,
+        "none" => Some(TodoPriority::None),
+        "low" => Some(TodoPriority::Low),
+        "medium" => Some(TodoPriority::Medium),
+        "high" => Some(TodoPriority::High),
+        _ => return None,
+    };
+    let due = match fields.get(2).copied().unwrap_or("any") {
+        "any" => TodoDueFilter::Any,
+        "upcoming" => TodoDueFilter::Upcoming,
+        "overdue" => TodoDueFilter::Overdue,
+        "no_due" => TodoDueFilter::None,
+        _ => return None,
+    };
+    Some(TodoListFilter {
+        status,
+        priority,
+        due,
+    })
+}
+
+fn split_argument(value: &str) -> Option<(&str, &str)> {
+    let value = value.trim_start();
+    let split_at = value.find(char::is_whitespace)?;
+    let remainder = value[split_at..].trim_start();
+    (!remainder.is_empty()).then_some((&value[..split_at], remainder))
+}
+
+fn todo_update_usage() -> CommandOutcome {
+    validation("Usage: /todo_update <todo-id> <title|notes|priority|due_at|notification> <value>")
+}
+
+fn todo_idempotency_key(source: &SourceEvent, action: &str) -> String {
+    let mut hash = Sha256::new();
+    for field in [
+        action.as_bytes(),
+        source.transport.as_str().as_bytes(),
+        source.scope.as_str().as_bytes(),
+        source.operation_id.as_str().as_bytes(),
+    ] {
+        hash.update((field.len() as u64).to_be_bytes());
+        hash.update(field);
+    }
+    let digest = format!("{:x}", hash.finalize());
+    format!("todo:v1:{}", &digest[..32])
 }
 
 fn inference_status(enabled: bool) -> &'static str {
@@ -900,7 +1164,7 @@ mod tests {
 
     use crate::{
         api_token::ApiTokenStore,
-        application::{ApplicationMemory, ApplicationServices},
+        application::{ApplicationMemory, ApplicationProductivity, ApplicationServices},
         assistant::Assistant,
         config::InitialModelSettings,
         conversation::{
@@ -916,6 +1180,10 @@ mod tests {
         },
         reminder::{ReminderOperationLocks, store::ReminderStore},
         storage::connect_with_options,
+        todo::{
+            TodoDueFilter, TodoError, TodoMutationOutcome, TodoPriority, TodoStatusFilter,
+            service::TodoService, store::TodoStore,
+        },
         tools::ToolRegistry,
         transport::{
             DeliveryTarget, ExternalId, OperationId, SourceEvent, Transport, test_principal,
@@ -924,7 +1192,8 @@ mod tests {
 
     use super::{
         Command, CommandContext, LimitedWriter, MAX_EXPORT_BYTES, catalog_failure,
-        conversation_error, execute, memory_failure, positive_u32, valid_uuid,
+        conversation_error, execute, memory_failure, parse_todo_filter, positive_u32, todo_failure,
+        todo_idempotency_key, todo_mutation_outcome, valid_uuid,
     };
 
     #[test]
@@ -934,6 +1203,68 @@ mod tests {
         assert_eq!(positive_u32("42"), Some(42));
         assert_eq!(positive_u32("0"), None);
         assert_eq!(positive_u32("no"), None);
+    }
+
+    #[test]
+    fn parses_todo_filters_with_open_any_any_defaults() {
+        let defaults = parse_todo_filter("").unwrap();
+        assert_eq!(defaults.status, TodoStatusFilter::Open);
+        assert_eq!(defaults.priority, None);
+        assert_eq!(defaults.due, TodoDueFilter::Any);
+
+        let filtered = parse_todo_filter("all high no_due").unwrap();
+        assert_eq!(filtered.status, TodoStatusFilter::All);
+        assert_eq!(filtered.priority, Some(TodoPriority::High));
+        assert_eq!(filtered.due, TodoDueFilter::None);
+        assert!(parse_todo_filter("open urgent any").is_none());
+    }
+
+    #[test]
+    fn todo_keys_are_short_stable_and_action_scoped() {
+        let source = SourceEvent::new(
+            Transport::new("t".repeat(64)).unwrap(),
+            ExternalId::new("s".repeat(512)).unwrap(),
+            OperationId::new("o".repeat(512)).unwrap(),
+            b"private payload",
+        );
+        let create = todo_idempotency_key(&source, "create");
+
+        assert_eq!(create, todo_idempotency_key(&source, "create"));
+        assert_ne!(create, todo_idempotency_key(&source, "update"));
+        assert!(create.len() < 64);
+        assert!(!create.contains(&"s".repeat(32)));
+        assert!(!create.contains("private payload"));
+    }
+
+    #[test]
+    fn maps_todo_failures_to_safe_outcomes() {
+        assert_eq!(
+            todo_failure(TodoError::InvalidTitle).unwrap().status,
+            super::CommandStatus::Validation
+        );
+        assert_eq!(
+            todo_failure(TodoError::NotFound).unwrap().status,
+            super::CommandStatus::NotFound
+        );
+        assert_eq!(
+            todo_failure(TodoError::Forbidden).unwrap().status,
+            super::CommandStatus::Forbidden
+        );
+        assert_eq!(
+            todo_failure(TodoError::InvalidTransition).unwrap().status,
+            super::CommandStatus::Conflict
+        );
+        assert_eq!(
+            todo_failure(TodoError::InvalidTimestamp)
+                .unwrap_err()
+                .code()
+                .as_str(),
+            "internal"
+        );
+        assert!(
+            !todo_mutation_outcome(TodoMutationOutcome::IdempotencyConflict, "Todo updated")
+                .mutation_performed
+        );
     }
 
     #[test]
@@ -1280,6 +1611,113 @@ mod tests {
         assert!(off.mutation_performed);
     }
 
+    #[tokio::test]
+    async fn executes_direct_todo_lifecycle_and_preserves_fixed_due_instants() {
+        let (_directory, services, user, _, _) = test_services(true).await;
+        let created = execute(
+            &services,
+            Command::CreateTodo {
+                title: "Write release notes".into(),
+            },
+            context(&user, "todo-create"),
+        )
+        .await
+        .unwrap();
+        assert!(created.mutation_performed);
+        let id = created
+            .display
+            .render()
+            .strip_prefix("Todo created: ")
+            .unwrap()
+            .to_owned();
+
+        let due = execute(
+            &services,
+            Command::UpdateTodo {
+                arguments: format!("{id} due_at 2026-08-07T09:30:00-04:00"),
+            },
+            context(&user, "todo-due"),
+        )
+        .await
+        .unwrap();
+        assert!(due.mutation_performed);
+        let notes = execute(
+            &services,
+            Command::UpdateTodo {
+                arguments: format!("{id} notes include migration details"),
+            },
+            context(&user, "todo-notes"),
+        )
+        .await
+        .unwrap();
+        assert!(notes.mutation_performed);
+        let notified = execute(
+            &services,
+            Command::UpdateTodo {
+                arguments: format!("{id} notification on"),
+            },
+            context(&user, "todo-notification"),
+        )
+        .await
+        .unwrap();
+        assert!(notified.mutation_performed);
+        let renamed = execute(
+            &services,
+            Command::UpdateTodo {
+                arguments: format!("{id} title Publish release notes"),
+            },
+            context(&user, "todo-title"),
+        )
+        .await
+        .unwrap();
+        assert!(renamed.mutation_performed);
+        let rename_replay = execute(
+            &services,
+            Command::UpdateTodo {
+                arguments: format!("{id} title Publish release notes"),
+            },
+            context(&user, "todo-title"),
+        )
+        .await
+        .unwrap();
+        assert!(rename_replay.mutation_performed);
+
+        let shown = execute(
+            &services,
+            Command::ShowTodo {
+                id: Some(id.clone()),
+            },
+            context(&user, "todo-show"),
+        )
+        .await
+        .unwrap();
+        let display = shown.display.render();
+        assert!(display.contains("Due: 2026-08-07T13:30:00+00:00"));
+        assert!(display.contains("include migration details"));
+        assert!(display.contains("Publish release notes"));
+        assert!(display.contains("Notification: on"));
+        assert!(!display.contains("reminder"));
+
+        let completed = execute(
+            &services,
+            Command::CompleteTodo {
+                id: Some(id.clone()),
+            },
+            context(&user, "todo-complete"),
+        )
+        .await
+        .unwrap();
+        assert!(completed.mutation_performed);
+        let replayed = execute(
+            &services,
+            Command::CompleteTodo { id: Some(id) },
+            context(&user, "todo-complete"),
+        )
+        .await
+        .unwrap();
+        assert!(replayed.mutation_performed);
+    }
+
     async fn test_services(
         inference_available: bool,
     ) -> (
@@ -1322,12 +1760,18 @@ mod tests {
             .unwrap();
         let reminders = ReminderStore::new(pool.clone());
         let memories = MemoryStore::new(pool.clone());
+        let todos = TodoService::new(TodoStore::new(pool.clone()));
         let conversation_store = ConversationStore::new(pool);
         let conversations = ConversationService::new(
             conversation_store.clone(),
             memories.clone(),
             Assistant::new(ModelGateway::new(catalog.clone())),
-            ToolRegistry::with_application_tools(reminders.clone(), memories.clone()).unwrap(),
+            ToolRegistry::with_application_tools(
+                reminders.clone(),
+                memories.clone(),
+                todos.clone(),
+            )
+            .unwrap(),
             None,
         );
         let services = ApplicationServices::new(
@@ -1339,8 +1783,7 @@ mod tests {
                 memories.clone(),
                 inference_available.then(|| "default".to_owned()),
             ),
-            reminders,
-            ReminderOperationLocks::default(),
+            ApplicationProductivity::new(reminders, ReminderOperationLocks::default(), todos),
         );
         (directory, services, user, memories, conversation_store)
     }

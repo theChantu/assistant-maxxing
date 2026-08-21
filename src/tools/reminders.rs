@@ -716,7 +716,8 @@ mod tests {
         (
             ToolRegistry::with_application_tools(
                 ReminderStore::new(pool.clone()),
-                MemoryStore::new(pool),
+                MemoryStore::new(pool.clone()),
+                crate::todo::service::TodoService::new(crate::todo::store::TodoStore::new(pool)),
             )
             .unwrap(),
             user.id,

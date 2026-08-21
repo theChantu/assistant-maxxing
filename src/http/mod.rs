@@ -684,7 +684,7 @@ mod tests {
 
     use crate::{
         api_token::ApiTokenStore,
-        application::{ApplicationMemory, ApplicationServices},
+        application::{ApplicationMemory, ApplicationProductivity, ApplicationServices},
         assistant::Assistant,
         command::{
             CommandContext, ParsedInput, execute,
@@ -1463,7 +1463,7 @@ mod tests {
         assert_eq!(error.error.code, "validation");
 
         let response = fixture
-            .execute("large-turn", json!({"input": "x".repeat(20_000)}))
+            .execute("large-turn", json!({"input": "x".repeat(50_000)}))
             .await;
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
         let error: ErrorResponse = json_from_response(response).await;
@@ -1792,7 +1792,7 @@ mod tests {
                     base_url: format!("{}/v1", model_server.uri()).parse().unwrap(),
                     api_key_env: None,
                     model: "test-model".into(),
-                    context_window: 4_096,
+                    context_window: 32_768,
                     max_output_tokens: 512,
                     capabilities: ModelCapabilities {
                         tools: true,
@@ -1806,12 +1806,20 @@ mod tests {
             .unwrap();
         let reminders = ReminderStore::new(pool.clone());
         let memories = MemoryStore::new(pool.clone());
+        let todos = crate::todo::service::TodoService::new(crate::todo::store::TodoStore::new(
+            pool.clone(),
+        ));
         let fixture_pool = pool.clone();
         let conversations = ConversationService::new(
             ConversationStore::new(pool),
             memories.clone(),
             Assistant::new(ModelGateway::new(catalog.clone())),
-            ToolRegistry::with_application_tools(reminders.clone(), memories.clone()).unwrap(),
+            ToolRegistry::with_application_tools(
+                reminders.clone(),
+                memories.clone(),
+                todos.clone(),
+            )
+            .unwrap(),
             None,
         );
         let services = ApplicationServices::new(
@@ -1820,8 +1828,7 @@ mod tests {
             identities,
             catalog,
             ApplicationMemory::new(memories, Some("default".to_owned())),
-            reminders,
-            ReminderOperationLocks::default(),
+            ApplicationProductivity::new(reminders, ReminderOperationLocks::default(), todos),
         );
 
         Fixture {
