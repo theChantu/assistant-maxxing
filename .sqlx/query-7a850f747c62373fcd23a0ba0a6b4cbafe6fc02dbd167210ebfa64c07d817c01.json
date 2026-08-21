@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            INSERT INTO web_daily_usage (\n                user_id, utc_day_start_unix, operation, request_count, updated_at_unix\n            ) VALUES (?, ?, ?, 1, ?)\n            ON CONFLICT (user_id, utc_day_start_unix, operation) DO UPDATE SET\n                request_count = web_daily_usage.request_count + 1,\n                updated_at_unix = excluded.updated_at_unix\n            WHERE web_daily_usage.request_count < ?\n            RETURNING request_count AS \"request_count!\"\n            ",
+  "describe": {
+    "columns": [
+      {
+        "name": "request_count!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "web_daily_usage",
+            "name": "request_count"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 5
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "7a850f747c62373fcd23a0ba0a6b4cbafe6fc02dbd167210ebfa64c07d817c01"
+}

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "\n                INSERT INTO web_fetch_authorizations (\n                    user_id, url_sha256, authorized_at_unix, expires_at_unix\n                ) VALUES (?, ?, ?, ?)\n                ON CONFLICT (user_id, url_sha256) DO UPDATE SET\n                    authorized_at_unix = excluded.authorized_at_unix,\n                    expires_at_unix = excluded.expires_at_unix\n                ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "4bb5c6436994fa8cb9ea46ec030810250f1ec78947646234f5fba54ad2b807ff"
+}

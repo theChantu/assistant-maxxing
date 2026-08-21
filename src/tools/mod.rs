@@ -13,11 +13,13 @@ use crate::{
     reminder::store::ReminderStore,
     todo::service::TodoService,
     transport::DeliveryTarget,
+    web::WebService,
 };
 
 mod memory;
 mod reminders;
 mod todos;
+mod web;
 
 const MAX_ARGUMENT_BYTES: usize = 16 * 1024;
 const MAX_RESULT_BYTES: usize = 32 * 1024;
@@ -58,7 +60,7 @@ impl ToolRisk {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct ToolContext {
     #[allow(dead_code, reason = "user-scoped tools use this ownership boundary")]
     pub(crate) user_id: UserId,
@@ -71,6 +73,19 @@ pub(crate) struct ToolContext {
     )]
     pub(crate) idempotency_key: String,
     pub(crate) source: Option<MemorySource>,
+    pub(crate) user_web_urls: Arc<Vec<String>>,
+}
+
+impl std::fmt::Debug for ToolContext {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ToolContext")
+            .field("user_id", &self.user_id)
+            .field("timezone", &self.timezone)
+            .field("has_source", &self.source.is_some())
+            .field("user_web_url_count", &self.user_web_urls.len())
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -139,20 +154,23 @@ impl ToolRegistry {
         memory_store: MemoryStore,
         todo_service: TodoService,
     ) -> Result<Self, ToolError> {
-        Self::new(vec![
-            Arc::new(CurrentTimeTool),
-            Arc::new(memory::RememberMemoryTool::new(memory_store)),
-            Arc::new(reminders::ScheduleReminderTool::new(reminder_store.clone())),
-            Arc::new(reminders::ListRemindersTool::new(reminder_store.clone())),
-            Arc::new(reminders::CancelReminderTool::new(reminder_store)),
-            Arc::new(todos::ListTodosTool::new(todo_service.clone())),
-            Arc::new(todos::GetTodoTool::new(todo_service.clone())),
-            Arc::new(todos::CreateTodoTool::new(todo_service.clone())),
-            Arc::new(todos::UpdateTodoTool::new(todo_service.clone())),
-            Arc::new(todos::TransitionTodoTool::complete(todo_service.clone())),
-            Arc::new(todos::TransitionTodoTool::reopen(todo_service.clone())),
-            Arc::new(todos::TransitionTodoTool::cancel(todo_service)),
-        ])
+        Self::new(application_tools(
+            reminder_store,
+            memory_store,
+            todo_service,
+        ))
+    }
+
+    pub(crate) fn with_web_application_tools(
+        reminder_store: ReminderStore,
+        memory_store: MemoryStore,
+        todo_service: TodoService,
+        web_service: WebService,
+    ) -> Result<Self, ToolError> {
+        let mut tools = application_tools(reminder_store, memory_store, todo_service);
+        tools.push(Arc::new(web::WebSearchTool::new(web_service.clone())));
+        tools.push(Arc::new(web::WebFetchTool::new(web_service)));
+        Self::new(tools)
     }
 
     pub(crate) fn new(tools: Vec<Arc<dyn Tool>>) -> Result<Self, ToolError> {
@@ -247,6 +265,27 @@ impl ToolRegistry {
     }
 }
 
+fn application_tools(
+    reminder_store: ReminderStore,
+    memory_store: MemoryStore,
+    todo_service: TodoService,
+) -> Vec<Arc<dyn Tool>> {
+    vec![
+        Arc::new(CurrentTimeTool),
+        Arc::new(memory::RememberMemoryTool::new(memory_store)),
+        Arc::new(reminders::ScheduleReminderTool::new(reminder_store.clone())),
+        Arc::new(reminders::ListRemindersTool::new(reminder_store.clone())),
+        Arc::new(reminders::CancelReminderTool::new(reminder_store)),
+        Arc::new(todos::ListTodosTool::new(todo_service.clone())),
+        Arc::new(todos::GetTodoTool::new(todo_service.clone())),
+        Arc::new(todos::CreateTodoTool::new(todo_service.clone())),
+        Arc::new(todos::UpdateTodoTool::new(todo_service.clone())),
+        Arc::new(todos::TransitionTodoTool::complete(todo_service.clone())),
+        Arc::new(todos::TransitionTodoTool::reopen(todo_service.clone())),
+        Arc::new(todos::TransitionTodoTool::cancel(todo_service)),
+    ]
+}
+
 #[derive(Clone)]
 pub(crate) struct PreparedToolCall {
     pub(crate) provider_call_id: String,
@@ -302,6 +341,10 @@ pub(crate) enum ToolError {
     InvalidResult,
     #[error("tool result exceeds the size limit")]
     ResultTooLarge,
+    #[error("tool request is rate limited")]
+    RateLimited,
+    #[error("web fetch URL is not authorized")]
+    UrlNotAuthorized,
     #[error("tool execution failed")]
     #[allow(dead_code, reason = "fallible tools use this generic safe failure")]
     Execution,
@@ -319,6 +362,8 @@ impl ToolError {
             Self::Timeout => "timeout",
             Self::InvalidResult => "invalid_result",
             Self::ResultTooLarge => "result_too_large",
+            Self::RateLimited => "rate_limited",
+            Self::UrlNotAuthorized => "url_not_authorized",
             Self::Execution => "execution_failed",
         }
     }
@@ -425,6 +470,7 @@ mod tests {
                     now: Utc.with_ymd_and_hms(2026, 8, 5, 16, 0, 0).single().unwrap(),
                     idempotency_key: "test-call".to_owned(),
                     source: None,
+                    user_web_urls: std::sync::Arc::new(Vec::new()),
                 },
             )
             .await
@@ -462,6 +508,27 @@ mod tests {
 
         assert!(matches!(unknown, Err(ToolError::UnknownTool)));
         assert!(matches!(invalid, Err(ToolError::InvalidArguments)));
+    }
+
+    #[test]
+    fn tool_context_debug_redacts_user_urls_and_execution_values() {
+        let context = ToolContext {
+            user_id: UserId::from_i64(1),
+            delivery_target: test_delivery_target("private-destination"),
+            timezone: chrono_tz::UTC,
+            now: Utc::now(),
+            idempotency_key: "private-idempotency-key".to_owned(),
+            source: None,
+            user_web_urls: std::sync::Arc::new(vec![
+                "https://example.com/private-value".to_owned(),
+            ]),
+        };
+
+        let debug = format!("{context:?}");
+        assert!(!debug.contains("private-destination"));
+        assert!(!debug.contains("private-idempotency-key"));
+        assert!(!debug.contains("private-value"));
+        assert!(debug.contains("user_web_url_count: 1"));
     }
 
     fn request_context() -> ToolRequestContext {

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM web_fetch_authorizations WHERE expires_at_unix <= ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "c3f428402f869a15531d72173319628bbe497ae71ed554b32b13272268196534"
+}

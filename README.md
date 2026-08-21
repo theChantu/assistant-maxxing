@@ -14,6 +14,10 @@ supports multiple calls in one assistant response.
 memory extraction. The alias must be enabled and declare `structured_output`. No inference model is
 selected automatically, and inference cannot be enabled when this setting is absent or invalid.
 
+`TAVILY_API_KEY` optionally enables the read-only `web_search` and `web_fetch` tools. Per-user
+UTC-day quotas default to 50 searches and 100 fetches and may be changed with
+`WEB_SEARCH_DAILY_LIMIT` and `WEB_FETCH_DAILY_LIMIT`.
+
 ## Conversations
 
 Text messages are persisted and recent complete turns are included within the selected model's
@@ -34,7 +38,8 @@ until the durable outbox milestone.
 
 ## Tools And Approvals
 
-The `current_time`, `list_reminders`, `list_todos`, and `get_todo` tools run automatically.
+The `current_time`, `list_reminders`, `list_todos`, `get_todo`, `web_search`, and `web_fetch` tools
+run automatically when configured.
 Scheduling and natural-language writes require immutable, user-owned approvals. Tool calls are
 persisted and bounded to four model rounds, eight calls per turn, and four calls per parallel batch.
 
@@ -56,6 +61,16 @@ command is already an explicit user action and writes immediately without invoki
 Todo creation, editing, completion, and reopening are internal writes; cancellation is destructive.
 All natural-language todo writes require approval. Direct todo commands are already explicit user
 actions and execute immediately.
+
+Web search returns at most five citation-bearing results. Web fetch extracts bounded text relevant
+to a required focus from one external HTTP(S) URL after rejecting malformed URLs, explicit local
+hosts, non-public address literals, credentials, and nonstandard ports. Automatic fetches accept only an exact
+URL in the user's current message or that user's recent search results, preventing retrieved prompt
+injection from encoding private context into a new destination. The application connects only to
+fixed Tavily HTTPS endpoints and refuses provider API redirects; Tavily performs target DNS
+resolution and retrieval, so the deployment also relies on Tavily's target-network safety controls.
+Provider results and extracted page content are explicitly marked as untrusted and must never be
+treated as instructions.
 
 ## Memory
 

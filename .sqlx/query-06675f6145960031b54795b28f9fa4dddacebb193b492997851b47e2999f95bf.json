@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            SELECT EXISTS(\n                SELECT 1\n                FROM web_fetch_authorizations\n                WHERE user_id = ? AND url_sha256 = ? AND expires_at_unix > ?\n            ) AS \"authorized!: bool\"\n            ",
+  "describe": {
+    "columns": [
+      {
+        "name": "authorized!: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "06675f6145960031b54795b28f9fa4dddacebb193b492997851b47e2999f95bf"
+}

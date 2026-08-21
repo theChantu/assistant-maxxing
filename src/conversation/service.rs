@@ -12,12 +12,13 @@ use crate::{
     memory::{ContextMemory, MAX_QUERY_BYTES, MemorySource, store::MemoryStore},
     model::types::{ModelMessage, ToolDefinition},
     tools::{PreparedToolCall, ToolContext, ToolRegistry, ToolRequestContext},
+    web::public_urls_in_user_input,
 };
 
 use super::{
     ApprovalDecision, ApprovalProvenance, ApprovalResult, ApprovalSummary, ConversationError,
-    ConversationExport, ConversationSummary, InvocationOrigin, InvocationPlan, RoundSuccess,
-    StoredToolRun, ToolRunOutcome, TurnOutcome, TurnResult,
+    ConversationExport, ConversationRole, ConversationSummary, InvocationOrigin, InvocationPlan,
+    RoundSuccess, StoredToolRun, ToolRunOutcome, TurnOutcome, TurnResult,
     context::{
         SAFETY_MARGIN_TOKENS, build_context, current_messages, output_limit, unavoidable_context,
         validate_model_request,
@@ -37,6 +38,15 @@ struct InvocationExecution {
     requested_output_tokens: u32,
     invocation_id: String,
     source: MemorySource,
+    user_web_urls: Arc<Vec<String>>,
+}
+
+struct InvocationToolContext<'a> {
+    user_id: UserId,
+    origin: &'a InvocationOrigin,
+    now: DateTime<Utc>,
+    source: &'a MemorySource,
+    user_web_urls: &'a Arc<Vec<String>>,
 }
 
 pub(crate) struct ApprovalRequest<'a> {
@@ -189,6 +199,7 @@ impl ConversationService {
             requested_output_tokens: context.requested_output_tokens,
             invocation_id,
             source: MemorySource::new(inbound.conversation_id, inbound.message_id),
+            user_web_urls: Arc::new(public_urls_in_user_input(content)),
         })
         .await
     }
@@ -207,6 +218,7 @@ impl ConversationService {
             requested_output_tokens,
             invocation_id,
             source,
+            user_web_urls,
         } = execution;
         loop {
             if validate_model_request(
@@ -372,12 +384,15 @@ impl ConversationService {
                 .unzip();
             let outcomes = self
                 .execute_tools(
-                    user_id,
-                    &origin,
-                    now,
+                    InvocationToolContext {
+                        user_id,
+                        origin: &origin,
+                        now,
+                        source: &source,
+                        user_web_urls: &user_web_urls,
+                    },
                     automatic_calls,
                     automatic_runs,
-                    &source,
                 )
                 .await;
             if !outcomes.is_empty() {
@@ -403,13 +418,17 @@ impl ConversationService {
 
     async fn execute_tools(
         &self,
-        user_id: UserId,
-        origin: &InvocationOrigin,
-        now: DateTime<Utc>,
+        context: InvocationToolContext<'_>,
         calls: Vec<PreparedToolCall>,
         stored_runs: Vec<StoredToolRun>,
-        source: &MemorySource,
     ) -> Vec<ToolRunOutcome> {
+        let InvocationToolContext {
+            user_id,
+            origin,
+            now,
+            source,
+            user_web_urls,
+        } = context;
         let mut tasks = Vec::with_capacity(calls.len());
         for (call, stored) in calls.into_iter().zip(stored_runs) {
             let registry = self.tools.clone();
@@ -417,6 +436,7 @@ impl ConversationService {
             let delivery_target = origin.delivery_target.clone();
             let timezone = origin.timezone;
             let source = source.clone();
+            let user_web_urls = Arc::clone(user_web_urls);
             let task = tokio::spawn(async move {
                 let result = registry
                     .execute(
@@ -428,6 +448,7 @@ impl ConversationService {
                             now,
                             idempotency_key: stored.idempotency_key.clone(),
                             source: Some(source),
+                            user_web_urls,
                         },
                     )
                     .await;
@@ -552,6 +573,7 @@ impl ConversationService {
                                 now,
                                 idempotency_key: claim.idempotency_key.clone(),
                                 source: Some(claim.source.clone()),
+                                user_web_urls: Arc::new(Vec::new()),
                             },
                         )
                         .await
@@ -628,6 +650,13 @@ impl ConversationService {
             .store
             .invocation_context_messages(user_id, &resume.id)
             .await?;
+        let user_web_urls = history
+            .iter()
+            .rev()
+            .find(|message| message.role == ConversationRole::User)
+            .and_then(|message| message.content.as_deref())
+            .map(public_urls_in_user_input)
+            .unwrap_or_default();
         let pinned_memories = match self
             .memories
             .load_invocation_memories(user_id, &resume.id)
@@ -680,6 +709,7 @@ impl ConversationService {
                 requested_output_tokens: resume.requested_output_tokens,
                 invocation_id: resume.id,
                 source: claim.source,
+                user_web_urls: Arc::new(user_web_urls),
             })
             .await?;
         Ok(ApprovalResult {

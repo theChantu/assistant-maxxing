@@ -31,6 +31,7 @@ use crate::{
     todo::{service::TodoService, store::TodoStore},
     tools::{ToolError, ToolRegistry},
     transport::{ExternalId, Principal, Transport},
+    web::WebService,
 };
 
 const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(30);
@@ -78,15 +79,25 @@ impl App {
         });
         let inference_available = memory_alias.is_some();
         let assistant = Assistant::new(model_gateway);
-        let conversations = ConversationService::new(
-            conversation_store,
-            memory_store.clone(),
-            assistant,
+        let tools = if let Some(web_settings) = config.web {
+            ToolRegistry::with_web_application_tools(
+                reminder_store.clone(),
+                memory_store.clone(),
+                todo_service.clone(),
+                WebService::new(pool.clone(), web_settings),
+            )?
+        } else {
             ToolRegistry::with_application_tools(
                 reminder_store.clone(),
                 memory_store.clone(),
                 todo_service.clone(),
-            )?,
+            )?
+        };
+        let conversations = ConversationService::new(
+            conversation_store,
+            memory_store.clone(),
+            assistant,
+            tools,
             inference_available.then_some(EXTRACTOR_VERSION),
         );
         let services = ApplicationServices::new(

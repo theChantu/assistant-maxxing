@@ -1814,6 +1814,7 @@ mod tests {
             now: timestamp(),
             idempotency_key: key.to_owned(),
             source: None,
+            user_web_urls: std::sync::Arc::new(Vec::new()),
         }
     }
 

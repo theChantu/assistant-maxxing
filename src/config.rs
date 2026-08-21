@@ -16,6 +16,7 @@ pub struct Config {
     pub(crate) user_defaults: UserDefaults,
     pub(crate) storage: StorageSettings,
     pub(crate) http: HttpSettings,
+    pub(crate) web: Option<WebSettings>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -55,6 +56,13 @@ pub(crate) struct HttpSettings {
     pub(crate) bind_address: SocketAddr,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct WebSettings {
+    pub(crate) tavily_api_key: String,
+    pub(crate) search_daily_limit: u32,
+    pub(crate) fetch_daily_limit: u32,
+}
+
 impl Config {
     pub fn from_env() -> Result<Self, ConfigError> {
         Self::from_lookup(|key| env::var(key).ok())
@@ -82,6 +90,7 @@ impl Config {
             http: HttpSettings {
                 bind_address: optional_bind_address(&mut lookup)?,
             },
+            web: optional_web_settings(&mut lookup)?,
         })
     }
 }
@@ -96,6 +105,7 @@ impl fmt::Debug for Config {
             .field("user_defaults", &self.user_defaults)
             .field("storage", &self.storage)
             .field("http", &self.http)
+            .field("web", &self.web)
             .finish()
     }
 }
@@ -137,6 +147,17 @@ impl fmt::Debug for InitialModelSettings {
     }
 }
 
+impl fmt::Debug for WebSettings {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("WebSettings")
+            .field("tavily_api_key", &"[REDACTED]")
+            .field("search_daily_limit", &self.search_daily_limit)
+            .field("fetch_daily_limit", &self.fetch_daily_limit)
+            .finish()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigKey {
     TelegramBotToken,
@@ -152,6 +173,9 @@ pub enum ConfigKey {
     Timezone,
     DatabaseUrl,
     HttpBindAddress,
+    TavilyApiKey,
+    WebSearchDailyLimit,
+    WebFetchDailyLimit,
 }
 
 impl ConfigKey {
@@ -170,6 +194,9 @@ impl ConfigKey {
             Self::Timezone => "TIMEZONE",
             Self::DatabaseUrl => "DATABASE_URL",
             Self::HttpBindAddress => "HTTP_BIND_ADDRESS",
+            Self::TavilyApiKey => "TAVILY_API_KEY",
+            Self::WebSearchDailyLimit => "WEB_SEARCH_DAILY_LIMIT",
+            Self::WebFetchDailyLimit => "WEB_FETCH_DAILY_LIMIT",
         }
     }
 }
@@ -329,6 +356,48 @@ fn optional_bind_address(
         .map_err(|_| ConfigError::Invalid(ConfigKey::HttpBindAddress))
 }
 
+fn optional_web_settings(
+    lookup: &mut impl FnMut(&str) -> Option<String>,
+) -> Result<Option<WebSettings>, ConfigError> {
+    const DEFAULT_SEARCH_LIMIT: u32 = 50;
+    const DEFAULT_FETCH_LIMIT: u32 = 100;
+    const MAX_DAILY_LIMIT: u32 = 10_000;
+
+    let api_key = optional_bounded_value(lookup, ConfigKey::TavilyApiKey, 512)?;
+    let search_limit = optional_value(lookup, ConfigKey::WebSearchDailyLimit);
+    let fetch_limit = optional_value(lookup, ConfigKey::WebFetchDailyLimit);
+    if api_key.is_none() && search_limit.is_none() && fetch_limit.is_none() {
+        return Ok(None);
+    }
+
+    let parse_limit = |value: Option<String>, key, default| {
+        value
+            .map(|value| {
+                value
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|value| (1..=MAX_DAILY_LIMIT).contains(value))
+                    .ok_or(ConfigError::Invalid(key))
+            })
+            .transpose()
+            .map(|value| value.unwrap_or(default))
+    };
+
+    Ok(Some(WebSettings {
+        tavily_api_key: api_key.ok_or(ConfigError::Missing(ConfigKey::TavilyApiKey))?,
+        search_daily_limit: parse_limit(
+            search_limit,
+            ConfigKey::WebSearchDailyLimit,
+            DEFAULT_SEARCH_LIMIT,
+        )?,
+        fetch_daily_limit: parse_limit(
+            fetch_limit,
+            ConfigKey::WebFetchDailyLimit,
+            DEFAULT_FETCH_LIMIT,
+        )?,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -461,6 +530,68 @@ mod tests {
 
         assert_eq!(config.initial_model, None);
         assert_eq!(config.memory.model_alias, None);
+        assert_eq!(config.web, None);
+    }
+
+    #[test]
+    fn loads_web_settings_with_defaults_and_custom_limits() {
+        let defaults = HashMap::from([
+            ("TELEGRAM_BOT_TOKEN", "telegram-token"),
+            ("TELEGRAM_OWNER_ID", "123456789"),
+            ("TIMEZONE", "UTC"),
+            ("TAVILY_API_KEY", "tavily-secret"),
+        ]);
+        let config = Config::from_lookup(|key| defaults.get(key).map(|value| value.to_string()))
+            .expect("web settings should load");
+        let web = config.web.expect("web settings should be enabled");
+        assert_eq!(web.tavily_api_key, "tavily-secret");
+        assert_eq!(web.search_daily_limit, 50);
+        assert_eq!(web.fetch_daily_limit, 100);
+
+        let custom = HashMap::from([
+            ("TELEGRAM_BOT_TOKEN", "telegram-token"),
+            ("TELEGRAM_OWNER_ID", "123456789"),
+            ("TIMEZONE", "UTC"),
+            ("TAVILY_API_KEY", "tavily-secret"),
+            ("WEB_SEARCH_DAILY_LIMIT", "7"),
+            ("WEB_FETCH_DAILY_LIMIT", "11"),
+        ]);
+        let web = Config::from_lookup(|key| custom.get(key).map(|value| value.to_string()))
+            .unwrap()
+            .web
+            .unwrap();
+        assert_eq!(web.search_daily_limit, 7);
+        assert_eq!(web.fetch_daily_limit, 11);
+    }
+
+    #[test]
+    fn rejects_partial_or_invalid_web_settings() {
+        let missing_key = HashMap::from([
+            ("TELEGRAM_BOT_TOKEN", "telegram-token"),
+            ("TELEGRAM_OWNER_ID", "123456789"),
+            ("TIMEZONE", "UTC"),
+            ("WEB_SEARCH_DAILY_LIMIT", "7"),
+        ]);
+        assert_eq!(
+            Config::from_lookup(|key| missing_key.get(key).map(|value| value.to_string()))
+                .unwrap_err(),
+            ConfigError::Missing(ConfigKey::TavilyApiKey)
+        );
+
+        for invalid in ["0", "10001", "nope"] {
+            let values = HashMap::from([
+                ("TELEGRAM_BOT_TOKEN", "telegram-token"),
+                ("TELEGRAM_OWNER_ID", "123456789"),
+                ("TIMEZONE", "UTC"),
+                ("TAVILY_API_KEY", "tavily-secret"),
+                ("WEB_FETCH_DAILY_LIMIT", invalid),
+            ]);
+            assert_eq!(
+                Config::from_lookup(|key| values.get(key).map(|value| value.to_string()))
+                    .unwrap_err(),
+                ConfigError::Invalid(ConfigKey::WebFetchDailyLimit)
+            );
+        }
     }
 
     #[test]
@@ -548,6 +679,7 @@ mod tests {
             ("LLM_MAX_OUTPUT_TOKENS", "2048"),
             ("TIMEZONE", "UTC"),
             ("MEMORY_MODEL_ALIAS", "private-memory-alias"),
+            ("TAVILY_API_KEY", "tavily-secret"),
         ]);
         let config = Config::from_lookup(|key| values.get(key).map(|value| value.to_string()))
             .expect("config should load");
@@ -557,6 +689,7 @@ mod tests {
         assert!(!debug_output.contains("telegram-secret"));
         assert!(!debug_output.contains("llm-secret"));
         assert!(!debug_output.contains("private-memory-alias"));
+        assert!(!debug_output.contains("tavily-secret"));
         assert!(debug_output.contains("[REDACTED]"));
     }
 

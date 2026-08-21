@@ -20,6 +20,7 @@ mod telegram;
 mod todo;
 mod tools;
 mod transport;
+mod web;
 
 pub use app::{App, AppError};
 pub use config::{Config, ConfigError, ConfigKey};
