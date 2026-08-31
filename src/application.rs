@@ -11,6 +11,7 @@ use crate::{
         ConversationExport, ConversationSummary, InvocationOrigin, TurnOutcome,
         service::{ApprovalRequest, ConversationService},
     },
+    delivery::DeliveryOperationLocks,
     identity::{ExecutionClaim, IdentityError, IdentityStore, InviteCode, User},
     memory::{
         CreateMemoryOutcome, EditMemoryOutcome, MemoryError, MemoryExport, MemoryFilter, MemoryId,
@@ -21,7 +22,7 @@ use crate::{
         catalog::{CatalogError, ModelCatalogStore, SelectableModels},
     },
     reminder::{
-        CancelReminderOutcome, Reminder, ReminderListFilter, ReminderOperationLocks,
+        CancelReminderOutcome, Reminder, ReminderListFilter,
         store::{ReminderStore, StoreError as ReminderStoreError},
     },
     todo::{
@@ -39,7 +40,7 @@ pub(crate) struct ApplicationServices {
     model_catalog: ModelCatalogStore,
     memories: MemoryStore,
     reminders: ReminderStore,
-    reminder_operation_locks: ReminderOperationLocks,
+    delivery_operation_locks: DeliveryOperationLocks,
     todos: TodoService,
     memory_model_alias: Option<String>,
 }
@@ -51,19 +52,19 @@ pub(crate) struct ApplicationMemory {
 
 pub(crate) struct ApplicationProductivity {
     reminders: ReminderStore,
-    reminder_operation_locks: ReminderOperationLocks,
+    delivery_operation_locks: DeliveryOperationLocks,
     todos: TodoService,
 }
 
 impl ApplicationProductivity {
     pub(crate) const fn new(
         reminders: ReminderStore,
-        reminder_operation_locks: ReminderOperationLocks,
+        delivery_operation_locks: DeliveryOperationLocks,
         todos: TodoService,
     ) -> Self {
         Self {
             reminders,
-            reminder_operation_locks,
+            delivery_operation_locks,
             todos,
         }
     }
@@ -91,7 +92,7 @@ impl ApplicationServices {
             model_catalog,
             memories: memory.store,
             reminders: productivity.reminders,
-            reminder_operation_locks: productivity.reminder_operation_locks,
+            delivery_operation_locks: productivity.delivery_operation_locks,
             todos: productivity.todos,
             memory_model_alias: memory.model_alias,
         }
@@ -241,7 +242,7 @@ impl ApplicationServices {
         target: &User,
         now: DateTime<Utc>,
     ) -> Result<(), IdentityError> {
-        let _guard = self.reminder_operation_locks.guard(target.id).await;
+        let _guard = self.delivery_operation_locks.guard(target.id).await;
         self.identities.disable_user(actor.id, target.id, now).await
     }
 

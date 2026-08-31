@@ -693,12 +693,13 @@ mod tests {
         },
         config::InitialModelSettings,
         conversation::{InvocationOrigin, service::ConversationService, store::ConversationStore},
+        delivery::DeliveryOperationLocks,
         identity::{IdentityStore, User},
         memory::{MemoryCategory, MemorySource, store::MemoryStore},
         model::{
             ModelCapabilities, ProviderKind, catalog::ModelCatalogStore, gateway::ModelGateway,
         },
-        reminder::{ReminderOperationLocks, store::ReminderStore},
+        reminder::store::ReminderStore,
         storage::connect_with_options,
         tools::ToolRegistry,
         transport::{DeliveryTarget, ExternalId, OperationId, Principal, SourceEvent, Transport},
@@ -1828,7 +1829,7 @@ mod tests {
             identities,
             catalog,
             ApplicationMemory::new(memories, Some("default".to_owned())),
-            ApplicationProductivity::new(reminders, ReminderOperationLocks::default(), todos),
+            ApplicationProductivity::new(reminders, DeliveryOperationLocks::default(), todos),
         );
 
         Fixture {

@@ -14,6 +14,11 @@ use crate::{
     assistant::Assistant,
     config::Config,
     conversation::{ConversationError, service::ConversationService, store::ConversationStore},
+    delivery::{
+        DeliveryOperationLocks,
+        store::{DeliveryStore, DeliveryStoreError},
+        worker::DeliveryWorker,
+    },
     http::{HttpServer, HttpServerError},
     identity::{IdentityError, IdentityStore},
     memory::{
@@ -25,7 +30,7 @@ use crate::{
         catalog::{CatalogError, ModelCatalogStore},
         gateway::ModelGateway,
     },
-    reminder::{ReminderOperationLocks, store::ReminderStore, worker::ReminderWorker},
+    reminder::{store::ReminderStore, worker::ReminderWorker},
     storage::{self, StorageError},
     telegram::{TelegramBot, TelegramError},
     todo::{service::TodoService, store::TodoStore},
@@ -41,7 +46,8 @@ pub struct App {
     services: ApplicationServices,
     telegram_bot: TelegramBot,
     http_server: HttpServer,
-    reminder_worker: ReminderWorker<teloxide::Bot>,
+    reminder_worker: ReminderWorker,
+    delivery_worker: DeliveryWorker<teloxide::Bot>,
     memory_worker: Option<MemoryWorker>,
 }
 
@@ -67,9 +73,10 @@ impl App {
             .recover_interrupted(chrono::Utc::now())
             .await?;
         let reminder_store = ReminderStore::new(pool.clone());
+        let delivery_store = DeliveryStore::new(pool.clone());
         let memory_store = MemoryStore::new(pool.clone());
         let todo_service = TodoService::new(TodoStore::new(pool.clone()));
-        let reminder_operation_locks = ReminderOperationLocks::default();
+        let delivery_operation_locks = DeliveryOperationLocks::default();
         let model_gateway = ModelGateway::new(model_catalog.clone());
         let memory_alias =
             validated_memory_model_alias(&model_catalog, admin.id, config.memory.model_alias)
@@ -108,7 +115,7 @@ impl App {
             ApplicationMemory::new(memory_store, memory_alias),
             ApplicationProductivity::new(
                 reminder_store.clone(),
-                reminder_operation_locks.clone(),
+                delivery_operation_locks.clone(),
                 todo_service,
             ),
         );
@@ -117,10 +124,11 @@ impl App {
             services.clone(),
             config.user_defaults.timezone,
         );
-        let reminder_worker = ReminderWorker::with_operation_locks(
-            reminder_store,
+        let reminder_worker = ReminderWorker::new(delivery_store.clone());
+        let delivery_worker = DeliveryWorker::with_operation_locks(
+            delivery_store,
             telegram_bot.client(),
-            reminder_operation_locks,
+            delivery_operation_locks,
         );
         let http_server = HttpServer::bind(services.clone(), config.http.bind_address).await?;
 
@@ -130,6 +138,7 @@ impl App {
             telegram_bot,
             http_server,
             reminder_worker,
+            delivery_worker,
             memory_worker,
         })
     }
@@ -141,6 +150,7 @@ impl App {
             telegram_bot,
             http_server,
             reminder_worker,
+            delivery_worker,
             memory_worker,
         } = self;
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -168,8 +178,24 @@ impl App {
 
         let reminder_shutdown = shutdown_rx.clone();
         tasks.spawn(async move {
-            reminder_worker.run(reminder_shutdown).await;
-            (Component::Reminder, Ok(()))
+            (
+                Component::Reminder,
+                reminder_worker
+                    .run(reminder_shutdown)
+                    .await
+                    .map_err(AppError::from),
+            )
+        });
+
+        let delivery_shutdown = shutdown_rx.clone();
+        tasks.spawn(async move {
+            (
+                Component::Delivery,
+                delivery_worker
+                    .run(delivery_shutdown)
+                    .await
+                    .map_err(AppError::from),
+            )
         });
 
         if let Some(memory_worker) = memory_worker {
@@ -224,6 +250,7 @@ enum Component {
     Telegram,
     Http,
     Reminder,
+    Delivery,
     Memory,
 }
 
@@ -233,6 +260,7 @@ impl fmt::Display for Component {
             Self::Telegram => formatter.write_str("Telegram adapter"),
             Self::Http => formatter.write_str("HTTP server"),
             Self::Reminder => formatter.write_str("reminder worker"),
+            Self::Delivery => formatter.write_str("delivery outbox worker"),
             Self::Memory => formatter.write_str("memory extraction worker"),
         }
     }
@@ -350,6 +378,9 @@ enum AppErrorKind {
     #[error(transparent)]
     MemoryWorker(#[from] MemoryWorkerError),
 
+    #[error(transparent)]
+    DeliveryWorker(#[from] DeliveryStoreError),
+
     #[error("failed to listen for Ctrl-C")]
     Signal(#[source] io::Error),
 
@@ -375,6 +406,12 @@ impl From<StorageError> for AppError {
 impl From<IdentityError> for AppError {
     fn from(error: IdentityError) -> Self {
         Self(AppErrorKind::Identity(error))
+    }
+}
+
+impl From<DeliveryStoreError> for AppError {
+    fn from(error: DeliveryStoreError) -> Self {
+        Self(AppErrorKind::DeliveryWorker(error))
     }
 }
 

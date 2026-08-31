@@ -312,11 +312,14 @@ impl Tool for CancelReminderTool {
                         )),
                     })
                 }
-                ReminderStatus::Processing => Ok(ToolPreparation::ImmediateResult(error_result(
+                ReminderStatus::Queued => Ok(ToolPreparation::ImmediateResult(error_result(
                     "reminder_delivery_in_progress",
                 ))),
                 ReminderStatus::Delivered => Ok(ToolPreparation::ImmediateResult(error_result(
                     "reminder_already_delivered",
+                ))),
+                ReminderStatus::Failed => Ok(ToolPreparation::ImmediateResult(error_result(
+                    "reminder_delivery_failed",
                 ))),
                 ReminderStatus::Cancelled => Ok(ToolPreparation::ImmediateResult(error_result(
                     "reminder_already_cancelled",
@@ -348,6 +351,7 @@ impl Tool for CancelReminderTool {
                 }),
                 CancelReminderOutcome::Processing => error_result("reminder_delivery_in_progress"),
                 CancelReminderOutcome::Delivered => error_result("reminder_already_delivered"),
+                CancelReminderOutcome::Failed => error_result("reminder_delivery_failed"),
                 CancelReminderOutcome::NotFound => error_result("reminder_not_found"),
                 CancelReminderOutcome::IdempotencyConflict => error_result("idempotency_conflict"),
             };

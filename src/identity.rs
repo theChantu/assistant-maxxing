@@ -688,11 +688,29 @@ impl IdentityStore {
         if result.rows_affected() == 1 {
             sqlx::query!(
                 r#"
-                UPDATE reminders
-                SET status = 'pending', attempt_count = attempt_count - 1,
-                    claimed_at_unix = NULL, last_error = NULL
-                WHERE user_id = ? AND status = 'processing' AND attempt_count > 0
+                UPDATE delivery_outbox
+                SET status = 'cancelled', claim_token = NULL, claimed_at_unix = NULL,
+                    terminal_at_unix = ?, failure_kind = NULL
+                WHERE user_id = ? AND status IN ('pending', 'sending')
                 "#,
+                now_unix,
+                target_id,
+            )
+            .execute(&mut *transaction)
+            .await?;
+            sqlx::query!(
+                r#"
+                UPDATE delivery_attempts
+                SET status = 'interrupted', finished_at_unix = ?, failure_kind = 'account_disabled'
+                WHERE user_id = ? AND status = 'running'
+                "#,
+                now_unix,
+                target_id,
+            )
+            .execute(&mut *transaction)
+            .await?;
+            sqlx::query!(
+                "UPDATE reminders SET status = 'pending' WHERE user_id = ? AND status = 'queued'",
                 target_id,
             )
             .execute(&mut *transaction)
@@ -845,6 +863,7 @@ pub(crate) enum IdentityError {
 mod tests {
     use crate::{
         conversation::store::ConversationStore,
+        delivery::store::DeliveryStore,
         memory::{EXTRACTOR_VERSION, MemorySource, store::MemoryStore},
         reminder::{NewReminder, ReminderStatus, store::ReminderStore},
         storage::connect_with_options,
@@ -1250,8 +1269,13 @@ mod tests {
         )
         .unwrap();
         reminder_store.insert(&reminder).await.unwrap();
-        let claim = reminder_store
-            .claim_due(now + TimeDelta::hours(1), now)
+        let delivery_store = DeliveryStore::new(store.pool.clone());
+        delivery_store
+            .queue_due_reminder(now + TimeDelta::hours(1))
+            .await
+            .unwrap();
+        let claim = delivery_store
+            .claim_next(now + TimeDelta::hours(1), now)
             .await
             .unwrap()
             .unwrap();
@@ -1288,8 +1312,9 @@ mod tests {
             .unwrap()
             .unwrap();
 
+        let disabled_at = now + TimeDelta::hours(1);
         store
-            .disable_user(admin.id, member.id, now)
+            .disable_user(admin.id, member.id, disabled_at)
             .await
             .expect("admin should disable member");
         let disabled = store
@@ -1309,8 +1334,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(paused.status, ReminderStatus::Pending);
-        assert_eq!(paused.attempt_count, 0);
-        assert!(!reminder_store.is_deliverable(&claim).await.unwrap());
+        assert!(!delivery_store.is_deliverable(&claim).await.unwrap());
         let extraction_jobs = sqlx::query_as::<
             _,
             (

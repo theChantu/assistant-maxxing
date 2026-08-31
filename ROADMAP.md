@@ -332,8 +332,8 @@ reason. The model cannot create unrestricted high-frequency schedules.
 
 ## Runtime
 
-`App` is the central supervisor for Telegram, HTTP, reminders, memory extraction, and coordinated
-shutdown. As workers are added, it should also supervise:
+`App` is the central supervisor for Telegram, HTTP, reminder queuing, outbox delivery, memory
+extraction, and coordinated shutdown. As workers are added, it should also supervise:
 
 - Telegram dispatch
 - HTTP ingress
@@ -426,7 +426,8 @@ remain part of the later outbox phase.
 - Store fixed UTC due instants and append-only status transitions in owner-scoped todo tables.
 - Reuse reminders through a narrow owner-scoped link; completing or cancelling atomically cancels
   pending notification delivery, while reopening leaves notification disabled.
-- Keep the reminder worker as the only notification worker and defer shared scheduling extraction.
+- Keep reminders as the notification source and defer shared job extraction until a second scheduled
+  domain exists.
 
 ### Phase 8: Web Search
 
@@ -438,6 +439,11 @@ remain part of the later outbox phase.
 - Extract durable jobs and attempts after the second scheduled use case exists.
 - Add recurring automations and bounded proactive check-ins.
 - Add a shared delivery outbox.
+
+Reminder notifications now use the first shared-scheduling slice: transactional outbox enqueue,
+append-only attempt history, leased random-token claims, bounded exponential retries, stale-claim
+recovery, and supervised transport-neutral delivery. Shared jobs, recurrence, automations, and
+proactive check-ins remain deferred until another scheduled domain establishes their common shape.
 
 ### Phase 10: Markdown Vault
 

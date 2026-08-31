@@ -33,8 +33,8 @@ Conversation commands are:
 - `/history_export [conversation-id|all]` sends a size-bounded JSON export; no target exports all.
 
 Model selection applies per turn, so changing `/model` affects subsequent messages without changing
-stored history. Responses are committed before Telegram delivery. Delivery retries remain deferred
-until the durable outbox milestone.
+stored history. Responses are committed before Telegram delivery. Conversation responses are still
+returned synchronously; the durable outbox currently covers reminder notifications only.
 
 ## Tools And Approvals
 
@@ -128,8 +128,8 @@ Due times are resolved to fixed UTC instants and do not move after a timezone ch
 notifications reuse ordinary reminders through an owner-scoped link rather than merging the two
 domains. Completing or cancelling a todo atomically cancels its pending notification. Reopening
 does not re-enable it. Natural-language mutations are bound to the reviewed todo revision, so an
-approval fails safely if another command changes the todo first. The existing reminder worker
-remains the only notification worker.
+approval fails safely if another command changes the todo first. A reminder queue worker creates
+durable outbox entries, and the shared delivery worker sends them.
 
 ## Reminders
 
@@ -140,14 +140,17 @@ immediately.
 
 - `/reminders` lists active reminders.
 - `/reminders all` includes bounded delivered and cancelled history.
-- `/reminder_cancel <reminder-id> confirm` directly cancels a pending reminder.
+- `/reminder_cancel <reminder-id> confirm` directly cancels a pending or retry-waiting reminder.
 - `/timezone` displays the current timezone.
 - `/timezone <IANA-name>` updates the timezone used for future reminders.
 
 Reminders for disabled users remain stored but are paused until the account becomes active again.
-Delivery is at least once: a process failure after Telegram accepts a reminder but before the local
-delivery record is committed can cause a duplicate notification. An interrupted approved write is
-not retried automatically; use `/reminders` to verify whether the reminder was created.
+Due reminders are atomically queued into an owner-scoped SQLite outbox. Delivery attempts survive
+restart, use random claim tokens and a five-minute claim lease, and retry transient failures at most
+five times with exponential backoff capped at one hour. Attempt history is retained. Delivery is at
+least once: a process failure after Telegram accepts a reminder but before the local delivery record
+is committed can cause a duplicate notification. An interrupted approved write is not retried
+automatically; use `/reminders` to verify whether the reminder was created.
 Reminder destinations are stored as neutral transport/address pairs and remain bound to the
 transport where the creating turn originated.
 
@@ -155,9 +158,14 @@ transport where the creating turn originated.
 
 Transport adapters authenticate principals and map input through the shared command parser and
 executor into `ApplicationServices`. The core owns authorization, shared conversation locking,
-approvals, models, memories, todos, and reminders. Telegram retains only onboarding, bot-target parsing,
-inline keyboards, document delivery, and provider errors; HTTP owns bearer authentication and
-versioned JSON; the CLI owns terminal output and local artifact writes.
+approvals, models, memories, todos, reminders, and durable reminder delivery. `App` supervises the
+reminder queue and outbox delivery workers with the other runtime components. Telegram retains only
+onboarding, bot-target parsing, inline keyboards, document delivery, and provider errors; HTTP owns
+bearer authentication and versioned JSON; the CLI owns terminal output and local artifact writes.
+
+The SQLite deployment model is one application process. Per-user delivery locks coordinate active
+sends with account disable operations inside that process; multiple application instances are not
+supported.
 
 Inbound operation IDs are namespaced by transport and identity. HTTP requires an
 `Idempotency-Key` on every execution. Reads may be replayed, conversation turns reuse their durable

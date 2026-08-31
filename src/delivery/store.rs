@@ -1,0 +1,1066 @@
+use chrono::{DateTime, Utc};
+use sqlx::{FromRow, SqlitePool};
+use thiserror::Error;
+use uuid::Uuid;
+
+use crate::{
+    identity::UserId,
+    transport::{DeliveryTarget, ExternalId, Transport},
+};
+
+use super::{DeliveryFailureKind, MAX_DELIVERY_ATTEMPTS};
+
+#[derive(Clone, Debug)]
+pub(crate) struct DeliveryStore {
+    pool: SqlitePool,
+}
+
+impl DeliveryStore {
+    pub(crate) fn new(pool: SqlitePool) -> Self {
+        Self { pool }
+    }
+
+    pub(crate) async fn queue_due_reminder(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<bool, DeliveryStoreError> {
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let candidate = sqlx::query_as::<_, DueReminderRow>(
+            r#"
+            SELECT reminders.id, reminders.user_id, reminders.delivery_transport,
+                reminders.delivery_address, reminders.content
+            FROM reminders
+            JOIN users ON users.id = reminders.user_id
+            WHERE reminders.status = 'pending'
+                AND reminders.due_at_unix <= ?
+                AND users.status = 'active'
+            ORDER BY reminders.due_at_unix, reminders.created_at_unix, reminders.id
+            LIMIT 1
+            "#,
+        )
+        .bind(now.timestamp())
+        .fetch_optional(&mut *transaction)
+        .await?;
+        let Some(candidate) = candidate else {
+            transaction.commit().await?;
+            return Ok(false);
+        };
+
+        let queued = sqlx::query(
+            "UPDATE reminders SET status = 'queued' WHERE id = ? AND user_id = ? AND status = 'pending'",
+        )
+        .bind(&candidate.id)
+        .bind(candidate.user_id)
+        .execute(&mut *transaction)
+        .await?;
+        ensure_one(queued.rows_affected(), "queue reminder")?;
+
+        let outbox_id = Uuid::new_v4().to_string();
+        let inserted = sqlx::query(
+            r#"
+            INSERT INTO delivery_outbox (
+                id, user_id, delivery_transport, delivery_address, payload_kind, text_content,
+                source_kind, source_id, purpose, status, available_at_unix, claim_token,
+                claimed_at_unix, created_at_unix, sent_at_unix, terminal_at_unix, failure_kind
+            ) VALUES (?, ?, ?, ?, 'text', ?, 'reminder', ?, 'notification', 'pending', ?,
+                NULL, NULL, ?, NULL, NULL, NULL)
+            ON CONFLICT (user_id, source_kind, source_id, purpose) DO UPDATE SET
+                delivery_transport = excluded.delivery_transport,
+                delivery_address = excluded.delivery_address,
+                text_content = excluded.text_content,
+                status = 'pending',
+                available_at_unix = excluded.available_at_unix,
+                claim_token = NULL,
+                claimed_at_unix = NULL,
+                sent_at_unix = NULL,
+                terminal_at_unix = NULL,
+                failure_kind = NULL
+            WHERE delivery_outbox.status = 'cancelled'
+            "#,
+        )
+        .bind(outbox_id)
+        .bind(candidate.user_id)
+        .bind(candidate.delivery_transport)
+        .bind(candidate.delivery_address)
+        .bind(candidate.content)
+        .bind(candidate.id)
+        .bind(now.timestamp())
+        .bind(now.timestamp())
+        .execute(&mut *transaction)
+        .await?;
+        ensure_one(inserted.rows_affected(), "enqueue reminder delivery")?;
+        transaction.commit().await?;
+        Ok(true)
+    }
+
+    pub(crate) async fn claim_next(
+        &self,
+        now: DateTime<Utc>,
+        stale_before: DateTime<Utc>,
+    ) -> Result<Option<DeliveryClaim>, DeliveryStoreError> {
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query(
+            r#"
+            UPDATE delivery_outbox
+            SET status = 'dead', claim_token = NULL, claimed_at_unix = NULL,
+                terminal_at_unix = ?, failure_kind = 'claim_expired'
+            WHERE status = 'sending' AND claimed_at_unix <= ? AND EXISTS (
+                SELECT 1 FROM delivery_attempts
+                WHERE delivery_attempts.outbox_id = delivery_outbox.id
+                    AND delivery_attempts.user_id = delivery_outbox.user_id
+                    AND delivery_attempts.claim_token = delivery_outbox.claim_token
+                    AND delivery_attempts.status = 'running'
+                    AND delivery_attempts.attempt_number >= ?
+            )
+            "#,
+        )
+        .bind(now.timestamp())
+        .bind(stale_before.timestamp())
+        .bind(i64::from(MAX_DELIVERY_ATTEMPTS))
+        .execute(&mut *transaction)
+        .await?;
+        sqlx::query(
+            r#"
+            UPDATE delivery_attempts
+            SET status = 'terminal_failed', finished_at_unix = ?, failure_kind = 'claim_expired'
+            WHERE status = 'running' AND started_at_unix <= ? AND EXISTS (
+                SELECT 1 FROM delivery_outbox
+                WHERE delivery_outbox.id = delivery_attempts.outbox_id
+                    AND delivery_outbox.user_id = delivery_attempts.user_id
+                    AND delivery_outbox.status = 'dead'
+                    AND delivery_outbox.failure_kind = 'claim_expired'
+            )
+            "#,
+        )
+        .bind(now.timestamp())
+        .bind(stale_before.timestamp())
+        .execute(&mut *transaction)
+        .await?;
+        sqlx::query(
+            r#"
+            UPDATE reminders
+            SET status = 'failed', failed_at_unix = ?
+            WHERE status = 'queued' AND EXISTS (
+                SELECT 1 FROM delivery_outbox
+                WHERE delivery_outbox.source_kind = 'reminder'
+                    AND delivery_outbox.source_id = reminders.id
+                    AND delivery_outbox.user_id = reminders.user_id
+                    AND delivery_outbox.status = 'dead'
+                    AND delivery_outbox.failure_kind = 'claim_expired'
+                    AND delivery_outbox.terminal_at_unix = ?
+            )
+            "#,
+        )
+        .bind(now.timestamp())
+        .bind(now.timestamp())
+        .execute(&mut *transaction)
+        .await?;
+        sqlx::query(
+            r#"
+            UPDATE delivery_outbox
+            SET status = 'pending', available_at_unix = MIN(available_at_unix, ?),
+                claim_token = NULL, claimed_at_unix = NULL
+            WHERE status = 'sending' AND claimed_at_unix <= ?
+            "#,
+        )
+        .bind(now.timestamp())
+        .bind(stale_before.timestamp())
+        .execute(&mut *transaction)
+        .await?;
+        sqlx::query(
+            r#"
+            UPDATE delivery_attempts
+            SET status = 'interrupted', finished_at_unix = ?, failure_kind = 'claim_expired'
+            WHERE status = 'running' AND started_at_unix <= ? AND EXISTS (
+                SELECT 1 FROM delivery_outbox
+                WHERE delivery_outbox.id = delivery_attempts.outbox_id
+                    AND delivery_outbox.user_id = delivery_attempts.user_id
+                    AND delivery_outbox.status = 'pending'
+            )
+            "#,
+        )
+        .bind(now.timestamp())
+        .bind(stale_before.timestamp())
+        .execute(&mut *transaction)
+        .await?;
+
+        sqlx::query(
+            r#"
+            UPDATE delivery_outbox
+            SET status = 'dead', claim_token = NULL, claimed_at_unix = NULL,
+                terminal_at_unix = ?, failure_kind = 'attempt_limit'
+            WHERE status = 'pending' AND EXISTS (
+                SELECT 1 FROM delivery_attempts
+                WHERE delivery_attempts.outbox_id = delivery_outbox.id
+                    AND delivery_attempts.user_id = delivery_outbox.user_id
+                    AND delivery_attempts.attempt_number >= ?
+            )
+            "#,
+        )
+        .bind(now.timestamp())
+        .bind(i64::from(MAX_DELIVERY_ATTEMPTS))
+        .execute(&mut *transaction)
+        .await?;
+        sqlx::query(
+            r#"
+            UPDATE reminders
+            SET status = 'failed', failed_at_unix = ?
+            WHERE status = 'queued' AND EXISTS (
+                SELECT 1 FROM delivery_outbox
+                WHERE delivery_outbox.source_kind = 'reminder'
+                    AND delivery_outbox.source_id = reminders.id
+                    AND delivery_outbox.user_id = reminders.user_id
+                    AND delivery_outbox.status = 'dead'
+                    AND delivery_outbox.failure_kind = 'attempt_limit'
+                    AND delivery_outbox.terminal_at_unix = ?
+            )
+            "#,
+        )
+        .bind(now.timestamp())
+        .bind(now.timestamp())
+        .execute(&mut *transaction)
+        .await?;
+
+        let candidate = sqlx::query_as::<_, OutboxRow>(
+            r#"
+            SELECT delivery_outbox.id, delivery_outbox.user_id,
+                delivery_outbox.delivery_transport, delivery_outbox.delivery_address,
+                delivery_outbox.text_content, delivery_outbox.source_kind,
+                delivery_outbox.source_id
+            FROM delivery_outbox
+            JOIN users ON users.id = delivery_outbox.user_id
+            WHERE delivery_outbox.status = 'pending'
+                AND delivery_outbox.available_at_unix <= ?
+                AND users.status = 'active'
+            ORDER BY delivery_outbox.available_at_unix,
+                delivery_outbox.created_at_unix, delivery_outbox.id
+            LIMIT 1
+            "#,
+        )
+        .bind(now.timestamp())
+        .fetch_optional(&mut *transaction)
+        .await?;
+        let Some(candidate) = candidate else {
+            transaction.commit().await?;
+            return Ok(None);
+        };
+
+        let attempt_number: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(attempt_number), 0) + 1 FROM delivery_attempts WHERE outbox_id = ?",
+        )
+        .bind(&candidate.id)
+        .fetch_one(&mut *transaction)
+        .await?;
+        let attempt_number = u32::try_from(attempt_number)
+            .map_err(|_| DeliveryStoreError::InvalidAttemptNumber(attempt_number))?;
+        let claim_token = Uuid::new_v4();
+        let claim = DeliveryClaim::from_row(candidate, claim_token, attempt_number)?;
+        let claimed = sqlx::query(
+            r#"
+            UPDATE delivery_outbox
+            SET status = 'sending', claim_token = ?, claimed_at_unix = ?
+            WHERE id = ? AND user_id = ? AND status = 'pending'
+            "#,
+        )
+        .bind(claim_token.to_string())
+        .bind(now.timestamp())
+        .bind(claim.outbox_id.to_string())
+        .bind(claim.user_id.as_i64())
+        .execute(&mut *transaction)
+        .await?;
+        ensure_one(claimed.rows_affected(), "claim outbox delivery")?;
+        sqlx::query(
+            r#"
+            INSERT INTO delivery_attempts (
+                id, outbox_id, user_id, attempt_number, claim_token, status,
+                started_at_unix, finished_at_unix, failure_kind
+            ) VALUES (?, ?, ?, ?, ?, 'running', ?, NULL, NULL)
+            "#,
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(claim.outbox_id.to_string())
+        .bind(claim.user_id.as_i64())
+        .bind(i64::from(attempt_number))
+        .bind(claim_token.to_string())
+        .bind(now.timestamp())
+        .execute(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
+        Ok(Some(claim))
+    }
+
+    pub(crate) async fn is_deliverable(
+        &self,
+        claim: &DeliveryClaim,
+    ) -> Result<bool, DeliveryStoreError> {
+        let deliverable = sqlx::query_scalar::<_, i64>(
+            r#"
+            SELECT EXISTS(
+                SELECT 1
+                FROM delivery_outbox
+                JOIN users ON users.id = delivery_outbox.user_id
+                JOIN reminders ON reminders.id = delivery_outbox.source_id
+                    AND reminders.user_id = delivery_outbox.user_id
+                WHERE delivery_outbox.id = ?
+                    AND delivery_outbox.user_id = ?
+                    AND delivery_outbox.status = 'sending'
+                    AND delivery_outbox.claim_token = ?
+                    AND users.status = 'active'
+                    AND delivery_outbox.source_kind = 'reminder'
+                    AND reminders.status = 'queued'
+            )
+            "#,
+        )
+        .bind(claim.outbox_id.to_string())
+        .bind(claim.user_id.as_i64())
+        .bind(claim.claim_token.to_string())
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(deliverable != 0)
+    }
+
+    pub(crate) async fn mark_sent(
+        &self,
+        claim: &DeliveryClaim,
+        sent_at: DateTime<Utc>,
+    ) -> Result<(), DeliveryStoreError> {
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let outbox = sqlx::query(
+            r#"
+            UPDATE delivery_outbox
+            SET status = 'sent', claim_token = NULL, claimed_at_unix = NULL,
+                sent_at_unix = ?, terminal_at_unix = ?, failure_kind = NULL
+            WHERE id = ? AND user_id = ? AND status = 'sending' AND claim_token = ?
+            "#,
+        )
+        .bind(sent_at.timestamp())
+        .bind(sent_at.timestamp())
+        .bind(claim.outbox_id.to_string())
+        .bind(claim.user_id.as_i64())
+        .bind(claim.claim_token.to_string())
+        .execute(&mut *transaction)
+        .await?;
+        ensure_one(outbox.rows_affected(), "complete outbox delivery")?;
+        finish_attempt(&mut transaction, claim, "succeeded", sent_at, None).await?;
+        let source = sqlx::query(
+            r#"
+            UPDATE reminders
+            SET status = 'delivered', delivered_at_unix = ?
+            WHERE id = ? AND user_id = ? AND status = 'queued'
+            "#,
+        )
+        .bind(sent_at.timestamp())
+        .bind(claim.source_id.to_string())
+        .bind(claim.user_id.as_i64())
+        .execute(&mut *transaction)
+        .await?;
+        ensure_one(source.rows_affected(), "complete reminder delivery")?;
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    pub(crate) async fn mark_failed(
+        &self,
+        claim: &DeliveryClaim,
+        failed_at: DateTime<Utc>,
+        failure: DeliveryFailureKind,
+        retry_at: Option<DateTime<Utc>>,
+    ) -> Result<(), DeliveryStoreError> {
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if let Some(retry_at) = retry_at {
+            let outbox = sqlx::query(
+                r#"
+                UPDATE delivery_outbox
+                SET status = 'pending', available_at_unix = ?, claim_token = NULL,
+                    claimed_at_unix = NULL
+                WHERE id = ? AND user_id = ? AND status = 'sending' AND claim_token = ?
+                "#,
+            )
+            .bind(retry_at.timestamp())
+            .bind(claim.outbox_id.to_string())
+            .bind(claim.user_id.as_i64())
+            .bind(claim.claim_token.to_string())
+            .execute(&mut *transaction)
+            .await?;
+            ensure_one(outbox.rows_affected(), "retry outbox delivery")?;
+            finish_attempt(
+                &mut transaction,
+                claim,
+                "retryable_failed",
+                failed_at,
+                Some(failure),
+            )
+            .await?;
+        } else {
+            let outbox = sqlx::query(
+                r#"
+                UPDATE delivery_outbox
+                SET status = 'dead', claim_token = NULL, claimed_at_unix = NULL,
+                    terminal_at_unix = ?, failure_kind = ?
+                WHERE id = ? AND user_id = ? AND status = 'sending' AND claim_token = ?
+                "#,
+            )
+            .bind(failed_at.timestamp())
+            .bind(failure.as_str())
+            .bind(claim.outbox_id.to_string())
+            .bind(claim.user_id.as_i64())
+            .bind(claim.claim_token.to_string())
+            .execute(&mut *transaction)
+            .await?;
+            ensure_one(outbox.rows_affected(), "fail outbox delivery")?;
+            finish_attempt(
+                &mut transaction,
+                claim,
+                "terminal_failed",
+                failed_at,
+                Some(failure),
+            )
+            .await?;
+            let source = sqlx::query(
+                r#"
+                UPDATE reminders
+                SET status = 'failed', failed_at_unix = ?
+                WHERE id = ? AND user_id = ? AND status = 'queued'
+                "#,
+            )
+            .bind(failed_at.timestamp())
+            .bind(claim.source_id.to_string())
+            .bind(claim.user_id.as_i64())
+            .execute(&mut *transaction)
+            .await?;
+            ensure_one(source.rows_affected(), "fail reminder delivery")?;
+        }
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    pub(crate) async fn interrupt(
+        &self,
+        claim: &DeliveryClaim,
+        interrupted_at: DateTime<Utc>,
+    ) -> Result<(), DeliveryStoreError> {
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if claim.attempt_number < MAX_DELIVERY_ATTEMPTS {
+            let outbox = sqlx::query(
+                r#"
+                UPDATE delivery_outbox
+                SET status = 'pending', available_at_unix = ?, claim_token = NULL,
+                    claimed_at_unix = NULL
+                WHERE id = ? AND user_id = ? AND status = 'sending' AND claim_token = ?
+                "#,
+            )
+            .bind(interrupted_at.timestamp())
+            .bind(claim.outbox_id.to_string())
+            .bind(claim.user_id.as_i64())
+            .bind(claim.claim_token.to_string())
+            .execute(&mut *transaction)
+            .await?;
+            ensure_one(outbox.rows_affected(), "interrupt outbox delivery")?;
+            finish_attempt(
+                &mut transaction,
+                claim,
+                "interrupted",
+                interrupted_at,
+                Some(DeliveryFailureKind::Shutdown),
+            )
+            .await?;
+        } else {
+            let outbox = sqlx::query(
+                r#"
+                UPDATE delivery_outbox
+                SET status = 'dead', claim_token = NULL, claimed_at_unix = NULL,
+                    terminal_at_unix = ?, failure_kind = 'shutdown'
+                WHERE id = ? AND user_id = ? AND status = 'sending' AND claim_token = ?
+                "#,
+            )
+            .bind(interrupted_at.timestamp())
+            .bind(claim.outbox_id.to_string())
+            .bind(claim.user_id.as_i64())
+            .bind(claim.claim_token.to_string())
+            .execute(&mut *transaction)
+            .await?;
+            ensure_one(outbox.rows_affected(), "expire interrupted outbox delivery")?;
+            finish_attempt(
+                &mut transaction,
+                claim,
+                "terminal_failed",
+                interrupted_at,
+                Some(DeliveryFailureKind::Shutdown),
+            )
+            .await?;
+            let source = sqlx::query(
+                r#"
+                UPDATE reminders
+                SET status = 'failed', failed_at_unix = ?
+                WHERE id = ? AND user_id = ? AND status = 'queued'
+                "#,
+            )
+            .bind(interrupted_at.timestamp())
+            .bind(claim.source_id.to_string())
+            .bind(claim.user_id.as_i64())
+            .execute(&mut *transaction)
+            .await?;
+            ensure_one(source.rows_affected(), "fail interrupted reminder delivery")?;
+        }
+        transaction.commit().await?;
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct DeliveryClaim {
+    pub(crate) outbox_id: Uuid,
+    pub(crate) user_id: UserId,
+    pub(crate) delivery_target: DeliveryTarget,
+    pub(crate) content: String,
+    pub(crate) source_id: Uuid,
+    pub(crate) claim_token: Uuid,
+    pub(crate) attempt_number: u32,
+}
+
+impl std::fmt::Debug for DeliveryClaim {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DeliveryClaim")
+            .field("outbox_id", &self.outbox_id)
+            .field("user_id", &self.user_id)
+            .field("delivery_transport", &self.delivery_target.transport)
+            .field("source_id", &self.source_id)
+            .field("claim_token", &self.claim_token)
+            .field("attempt_number", &self.attempt_number)
+            .field("content", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl DeliveryClaim {
+    fn from_row(
+        row: OutboxRow,
+        claim_token: Uuid,
+        attempt_number: u32,
+    ) -> Result<Self, DeliveryStoreError> {
+        if row.source_kind != "reminder" {
+            return Err(DeliveryStoreError::InvalidSourceKind(row.source_kind));
+        }
+        Ok(Self {
+            outbox_id: Uuid::parse_str(&row.id)?,
+            user_id: UserId::from_i64(row.user_id),
+            delivery_target: DeliveryTarget::new(
+                Transport::new(row.delivery_transport)?,
+                ExternalId::new(row.delivery_address)?,
+            ),
+            content: row.text_content,
+            source_id: Uuid::parse_str(&row.source_id)?,
+            claim_token,
+            attempt_number,
+        })
+    }
+}
+
+#[derive(FromRow)]
+struct DueReminderRow {
+    id: String,
+    user_id: i64,
+    delivery_transport: String,
+    delivery_address: String,
+    content: String,
+}
+
+#[derive(FromRow)]
+struct OutboxRow {
+    id: String,
+    user_id: i64,
+    delivery_transport: String,
+    delivery_address: String,
+    text_content: String,
+    source_kind: String,
+    source_id: String,
+}
+
+async fn finish_attempt(
+    connection: &mut sqlx::SqliteConnection,
+    claim: &DeliveryClaim,
+    status: &str,
+    finished_at: DateTime<Utc>,
+    failure: Option<DeliveryFailureKind>,
+) -> Result<(), DeliveryStoreError> {
+    let attempt = sqlx::query(
+        r#"
+        UPDATE delivery_attempts
+        SET status = ?, finished_at_unix = ?, failure_kind = ?
+        WHERE outbox_id = ? AND user_id = ? AND attempt_number = ?
+            AND claim_token = ? AND status = 'running'
+        "#,
+    )
+    .bind(status)
+    .bind(finished_at.timestamp())
+    .bind(failure.map(DeliveryFailureKind::as_str))
+    .bind(claim.outbox_id.to_string())
+    .bind(claim.user_id.as_i64())
+    .bind(i64::from(claim.attempt_number))
+    .bind(claim.claim_token.to_string())
+    .execute(connection)
+    .await?;
+    ensure_one(attempt.rows_affected(), "finish delivery attempt")
+}
+
+fn ensure_one(rows: u64, operation: &'static str) -> Result<(), DeliveryStoreError> {
+    if rows == 1 {
+        Ok(())
+    } else {
+        Err(DeliveryStoreError::TransitionConflict(operation))
+    }
+}
+
+#[derive(Debug, Error)]
+pub(crate) enum DeliveryStoreError {
+    #[error("delivery database operation failed")]
+    Database(#[from] sqlx::Error),
+    #[error("stored delivery ID is invalid")]
+    InvalidId(#[from] uuid::Error),
+    #[error("stored delivery target is invalid")]
+    InvalidDeliveryTarget(#[from] crate::transport::TransportValueError),
+    #[error("stored delivery source kind {0} is invalid")]
+    InvalidSourceKind(String),
+    #[error("stored delivery attempt number {0} is invalid")]
+    InvalidAttemptNumber(i64),
+    #[error("delivery state conflict while attempting to {0}")]
+    TransitionConflict(&'static str),
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration as StdDuration;
+
+    use chrono::{TimeDelta, TimeZone, Utc};
+    use sqlx::{
+        SqlitePool,
+        sqlite::{SqliteConnectOptions, SqliteJournalMode},
+    };
+    use tempfile::TempDir;
+
+    use crate::{
+        identity::{IdentityStore, UserId},
+        reminder::{NewReminder, ReminderStatus, store::ReminderStore},
+        storage::connect_with_options,
+        transport::{test_delivery_target, test_principal},
+    };
+
+    use super::DeliveryStore;
+    use crate::delivery::DeliveryFailureKind;
+
+    fn timestamp() -> chrono::DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 9, 1, 12, 0, 0).single().unwrap()
+    }
+
+    #[tokio::test]
+    async fn queues_due_reminder_once_and_claims_it_once() {
+        let (_directory, pool, user_id) = test_database().await;
+        let reminder_store = ReminderStore::new(pool.clone());
+        let delivery_store = DeliveryStore::new(pool.clone());
+        let reminder = reminder(user_id, "queue-once");
+        reminder_store.insert(&reminder).await.unwrap();
+
+        let (left, right) = tokio::join!(
+            delivery_store.queue_due_reminder(reminder.due_at),
+            delivery_store.queue_due_reminder(reminder.due_at),
+        );
+        assert_eq!(usize::from(left.unwrap()) + usize::from(right.unwrap()), 1);
+        assert_eq!(
+            reminder_store
+                .find(user_id, reminder.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            ReminderStatus::Queued
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM delivery_outbox")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            1
+        );
+
+        let claim = delivery_store
+            .claim_next(reminder.due_at, reminder.created_at)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.source_id, reminder.id);
+        assert_eq!(claim.attempt_number, 1);
+        assert!(
+            delivery_store
+                .claim_next(reminder.due_at, reminder.created_at)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let debug = format!("{claim:?}");
+        assert!(!debug.contains("Call Mom"));
+        assert!(!debug.contains("owner-address"));
+    }
+
+    #[tokio::test]
+    async fn sent_delivery_atomically_completes_attempt_and_reminder() {
+        let (_directory, pool, user_id) = test_database().await;
+        let reminder_store = ReminderStore::new(pool.clone());
+        let delivery_store = DeliveryStore::new(pool.clone());
+        let reminder = reminder(user_id, "send-once");
+        reminder_store.insert(&reminder).await.unwrap();
+        delivery_store
+            .queue_due_reminder(reminder.due_at)
+            .await
+            .unwrap();
+        let claim = delivery_store
+            .claim_next(reminder.due_at, reminder.created_at)
+            .await
+            .unwrap()
+            .unwrap();
+        let sent_at = reminder.due_at + TimeDelta::seconds(1);
+
+        delivery_store.mark_sent(&claim, sent_at).await.unwrap();
+
+        let reminder = reminder_store
+            .find(user_id, reminder.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reminder.status, ReminderStatus::Delivered);
+        assert_eq!(reminder.delivered_at, Some(sent_at));
+        let state: (String, String) = sqlx::query_as(
+            r#"
+            SELECT delivery_outbox.status, delivery_attempts.status
+            FROM delivery_outbox
+            JOIN delivery_attempts ON delivery_attempts.outbox_id = delivery_outbox.id
+            "#,
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(state, ("sent".to_owned(), "succeeded".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn preserves_retry_history_recovers_stale_claims_and_fails_terminally() {
+        let (_directory, pool, user_id) = test_database().await;
+        let reminder_store = ReminderStore::new(pool.clone());
+        let delivery_store = DeliveryStore::new(pool.clone());
+        let reminder = reminder(user_id, "retry-history");
+        reminder_store.insert(&reminder).await.unwrap();
+        delivery_store
+            .queue_due_reminder(reminder.due_at)
+            .await
+            .unwrap();
+        let first = delivery_store
+            .claim_next(reminder.due_at, reminder.created_at)
+            .await
+            .unwrap()
+            .unwrap();
+        let retry_at = reminder.due_at + TimeDelta::seconds(30);
+        delivery_store
+            .mark_failed(
+                &first,
+                reminder.due_at,
+                DeliveryFailureKind::Network,
+                Some(retry_at),
+            )
+            .await
+            .unwrap();
+        assert!(
+            delivery_store
+                .claim_next(retry_at - TimeDelta::seconds(1), reminder.created_at)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let second = delivery_store
+            .claim_next(retry_at, reminder.created_at)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.attempt_number, 2);
+
+        let recovered_at = retry_at + TimeDelta::minutes(6);
+        let third = delivery_store
+            .claim_next(recovered_at, retry_at + TimeDelta::minutes(1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(third.attempt_number, 3);
+        delivery_store
+            .mark_failed(
+                &third,
+                recovered_at,
+                DeliveryFailureKind::AddressChanged,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let attempts = sqlx::query_as::<_, (i64, String, Option<String>)>(
+            "SELECT attempt_number, status, failure_kind FROM delivery_attempts ORDER BY attempt_number",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(attempts.len(), 3);
+        assert_eq!(attempts[0].1, "retryable_failed");
+        assert_eq!(attempts[1].1, "interrupted");
+        assert_eq!(attempts[2].1, "terminal_failed");
+        assert_eq!(attempts[2].2.as_deref(), Some("address_changed"));
+        let reminder = reminder_store
+            .find(user_id, reminder.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reminder.status, ReminderStatus::Failed);
+        assert_eq!(reminder.failed_at, Some(recovered_at));
+    }
+
+    #[tokio::test]
+    async fn expires_the_final_stale_claim_without_exceeding_the_attempt_limit() {
+        let (_directory, pool, user_id) = test_database().await;
+        let reminder_store = ReminderStore::new(pool.clone());
+        let delivery_store = DeliveryStore::new(pool.clone());
+        let reminder = reminder(user_id, "stale-attempt-limit");
+        reminder_store.insert(&reminder).await.unwrap();
+        delivery_store
+            .queue_due_reminder(reminder.due_at)
+            .await
+            .unwrap();
+        let mut claimed_at = reminder.due_at;
+        let first_claim = delivery_store
+            .claim_next(claimed_at, reminder.created_at)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first_claim.attempt_number, 1);
+
+        for expected_attempt in 2..=crate::delivery::MAX_DELIVERY_ATTEMPTS {
+            claimed_at += TimeDelta::minutes(6);
+            let claim = delivery_store
+                .claim_next(claimed_at, claimed_at - TimeDelta::minutes(5))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(claim.attempt_number, expected_attempt);
+        }
+        let exhausted_at = claimed_at + TimeDelta::minutes(6);
+        assert!(
+            delivery_store
+                .claim_next(exhausted_at, exhausted_at - TimeDelta::minutes(5))
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM delivery_attempts")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            i64::from(crate::delivery::MAX_DELIVERY_ATTEMPTS)
+        );
+        let outbox: (String, Option<String>) =
+            sqlx::query_as("SELECT status, failure_kind FROM delivery_outbox")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            outbox,
+            ("dead".to_owned(), Some("claim_expired".to_owned()))
+        );
+        let stored = reminder_store
+            .find(user_id, reminder.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.status, ReminderStatus::Failed);
+        assert_eq!(stored.failed_at, Some(exhausted_at));
+    }
+
+    #[tokio::test]
+    async fn dead_letters_an_exhausted_outbox_reactivated_after_interruption() {
+        let (_directory, pool, user_id) = test_database().await;
+        let reminder_store = ReminderStore::new(pool.clone());
+        let delivery_store = DeliveryStore::new(pool.clone());
+        let reminder = reminder(user_id, "reactivated-attempt-limit");
+        reminder_store.insert(&reminder).await.unwrap();
+        delivery_store
+            .queue_due_reminder(reminder.due_at)
+            .await
+            .unwrap();
+        let mut claimed_at = reminder.due_at;
+        delivery_store
+            .claim_next(claimed_at, reminder.created_at)
+            .await
+            .unwrap()
+            .unwrap();
+        for _ in 2..=crate::delivery::MAX_DELIVERY_ATTEMPTS {
+            claimed_at += TimeDelta::minutes(6);
+            delivery_store
+                .claim_next(claimed_at, claimed_at - TimeDelta::minutes(5))
+                .await
+                .unwrap()
+                .unwrap();
+        }
+
+        let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        sqlx::query(
+            r#"
+            UPDATE delivery_outbox
+            SET status = 'cancelled', claim_token = NULL, claimed_at_unix = NULL,
+                terminal_at_unix = ?, failure_kind = NULL
+            WHERE user_id = ? AND status = 'sending'
+            "#,
+        )
+        .bind(claimed_at.timestamp())
+        .bind(user_id.as_i64())
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+        sqlx::query(
+            r#"
+            UPDATE delivery_attempts
+            SET status = 'interrupted', finished_at_unix = ?, failure_kind = 'account_disabled'
+            WHERE user_id = ? AND status = 'running'
+            "#,
+        )
+        .bind(claimed_at.timestamp())
+        .bind(user_id.as_i64())
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE reminders SET status = 'pending' WHERE id = ? AND user_id = ?")
+            .bind(reminder.id.to_string())
+            .bind(user_id.as_i64())
+            .execute(&mut *transaction)
+            .await
+            .unwrap();
+        transaction.commit().await.unwrap();
+
+        let reactivated_at = claimed_at + TimeDelta::minutes(1);
+        assert!(
+            delivery_store
+                .queue_due_reminder(reactivated_at)
+                .await
+                .unwrap()
+        );
+        assert!(
+            delivery_store
+                .claim_next(reactivated_at, claimed_at)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM delivery_attempts")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            i64::from(crate::delivery::MAX_DELIVERY_ATTEMPTS)
+        );
+        let outbox: (String, Option<String>) =
+            sqlx::query_as("SELECT status, failure_kind FROM delivery_outbox")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            outbox,
+            ("dead".to_owned(), Some("attempt_limit".to_owned()))
+        );
+        assert_eq!(
+            reminder_store
+                .find(user_id, reminder.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            ReminderStatus::Failed
+        );
+    }
+
+    #[tokio::test]
+    async fn excludes_disabled_users_and_rejects_cross_owner_sources() {
+        let (_directory, pool, user_id) = test_database().await;
+        let other = insert_user(&pool, "disabled").await;
+        let reminder_store = ReminderStore::new(pool.clone());
+        let delivery_store = DeliveryStore::new(pool.clone());
+        let owner_reminder = reminder(user_id, "owner");
+        let disabled_reminder = reminder(other, "disabled");
+        reminder_store.insert(&owner_reminder).await.unwrap();
+        reminder_store.insert(&disabled_reminder).await.unwrap();
+
+        assert!(
+            delivery_store
+                .queue_due_reminder(owner_reminder.due_at)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !delivery_store
+                .queue_due_reminder(disabled_reminder.due_at)
+                .await
+                .unwrap()
+        );
+        let result = sqlx::query(
+            r#"
+            INSERT INTO delivery_outbox (
+                id, user_id, delivery_transport, delivery_address, payload_kind, text_content,
+                source_kind, source_id, purpose, status, available_at_unix, created_at_unix
+            ) VALUES (?, ?, 'test', 'other', 'text', 'forged', 'reminder', ?,
+                'notification', 'pending', ?, ?)
+            "#,
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(other.as_i64())
+        .bind(owner_reminder.id.to_string())
+        .bind(owner_reminder.due_at.timestamp())
+        .bind(owner_reminder.due_at.timestamp())
+        .execute(&pool)
+        .await;
+        assert!(result.is_err());
+    }
+
+    fn reminder(user_id: UserId, key: &str) -> NewReminder {
+        let now = timestamp();
+        NewReminder::new(
+            user_id,
+            test_delivery_target("owner-address"),
+            "Call Mom",
+            now + TimeDelta::hours(1),
+            now,
+            key,
+        )
+        .unwrap()
+    }
+
+    async fn test_database() -> (TempDir, SqlitePool, UserId) {
+        let directory = tempfile::tempdir().unwrap();
+        let options = SqliteConnectOptions::new()
+            .filename(directory.path().join("assistant.db"))
+            .create_if_missing(true)
+            .foreign_keys(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .busy_timeout(StdDuration::from_secs(5));
+        let pool = connect_with_options(options).await.unwrap();
+        let user = IdentityStore::new(pool.clone())
+            .bootstrap_admin(&test_principal("owner"), chrono_tz::UTC, timestamp())
+            .await
+            .unwrap();
+        (directory, pool, user.id)
+    }
+
+    async fn insert_user(pool: &SqlitePool, status: &str) -> UserId {
+        let result = sqlx::query(
+            "INSERT INTO users (role, status, created_at_unix, updated_at_unix) VALUES ('member', ?, 1, 1)",
+        )
+        .bind(status)
+        .execute(pool)
+        .await
+        .unwrap();
+        UserId::from_i64(result.last_insert_rowid())
+    }
+}

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "\n                UPDATE delivery_attempts\n                SET status = 'interrupted', finished_at_unix = ?, failure_kind = 'account_disabled'\n                WHERE user_id = ? AND status = 'running'\n                ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "db947256b581ae12313dca450a6eab7d02e22aedc0f428d34d2da95c605d757e"
+}

@@ -780,7 +780,7 @@ async fn cancel_linked_notification(
     let status = ReminderStatus::try_from(status.as_str())
         .map_err(|_| TodoError::InvalidStoredValue("linked todo reminder status"))?;
     match status {
-        ReminderStatus::Pending => {
+        ReminderStatus::Pending | ReminderStatus::Queued => {
             // The enclosing todo mutation advances the revision after cancelling the reminder.
             sqlx::query("DELETE FROM todo_due_notifications WHERE todo_id = ? AND user_id = ?")
                 .bind(todo.id.to_string())
@@ -799,14 +799,15 @@ async fn cancel_linked_notification(
             {
                 CancelReminderOutcome::Cancelled => Ok(()),
                 CancelReminderOutcome::Processing => Err(TodoError::NotificationBusy),
-                CancelReminderOutcome::Delivered | CancelReminderOutcome::NotFound => Ok(()),
+                CancelReminderOutcome::Delivered
+                | CancelReminderOutcome::Failed
+                | CancelReminderOutcome::NotFound => Ok(()),
                 CancelReminderOutcome::IdempotencyConflict => {
                     Err(TodoError::InvalidStoredValue("todo reminder cancellation"))
                 }
             }
         }
-        ReminderStatus::Processing => Err(TodoError::NotificationBusy),
-        ReminderStatus::Delivered | ReminderStatus::Cancelled => Ok(()),
+        ReminderStatus::Delivered | ReminderStatus::Failed | ReminderStatus::Cancelled => Ok(()),
     }
 }
 
@@ -1033,6 +1034,7 @@ mod tests {
     use sqlx::{SqlitePool, sqlite::SqliteConnectOptions};
 
     use crate::{
+        delivery::store::DeliveryStore,
         identity::{IdentityStore, UserId},
         reminder::{ReminderStatus, store::ReminderStore},
         storage::connect_with_options,
@@ -1527,13 +1529,15 @@ mod tests {
                 .unwrap(),
         );
         let delivered_reminder_id = delivered_todo.notification.unwrap().reminder_id;
-        let claim = reminder_store
-            .claim_due(due_at, now())
+        let delivery_store = DeliveryStore::new(pool.clone());
+        delivery_store.queue_due_reminder(due_at).await.unwrap();
+        let claim = delivery_store
+            .claim_next(due_at, now())
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(claim.id, delivered_reminder_id);
-        reminder_store.mark_delivered(&claim, due_at).await.unwrap();
+        assert_eq!(claim.source_id, delivered_reminder_id);
+        delivery_store.mark_sent(&claim, due_at).await.unwrap();
         let delivered_after_cleanup = todo_store
             .show(user_id, delivered_todo.id)
             .await
@@ -1594,7 +1598,7 @@ mod tests {
     async fn enables_and_disables_an_existing_todos_notification() {
         let (pool, user_id) = test_database().await;
         let store = TodoStore::new(pool.clone());
-        let reminder_store = ReminderStore::new(pool);
+        let reminder_store = ReminderStore::new(pool.clone());
         let mut request = CreateTodoRequest::new("Enable later");
         request.due_at = Some(now() + TimeDelta::hours(1));
         let todo = applied(
@@ -1656,7 +1660,8 @@ mod tests {
     async fn rolls_back_terminal_transition_while_notification_is_processing() {
         let (pool, user_id) = test_database().await;
         let store = TodoStore::new(pool.clone());
-        let reminder_store = ReminderStore::new(pool);
+        let reminder_store = ReminderStore::new(pool.clone());
+        let delivery_store = DeliveryStore::new(pool);
         let mut request = CreateTodoRequest::new("In flight");
         request.due_at = Some(now() + TimeDelta::hours(1));
         request.notification_target = Some(test_delivery_target("owner"));
@@ -1667,8 +1672,12 @@ mod tests {
                 .unwrap(),
         );
         let reminder_id = todo.notification.as_ref().unwrap().reminder_id;
-        reminder_store
-            .claim_due(now() + TimeDelta::hours(2), now())
+        delivery_store
+            .queue_due_reminder(now() + TimeDelta::hours(2))
+            .await
+            .unwrap();
+        delivery_store
+            .claim_next(now() + TimeDelta::hours(2), now())
             .await
             .unwrap()
             .unwrap();
@@ -1690,7 +1699,60 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .status,
-            ReminderStatus::Processing
+            ReminderStatus::Queued
+        );
+    }
+
+    #[tokio::test]
+    async fn terminal_transition_cancels_a_notification_waiting_to_retry() {
+        let (pool, user_id) = test_database().await;
+        let store = TodoStore::new(pool.clone());
+        let reminder_store = ReminderStore::new(pool.clone());
+        let delivery_store = DeliveryStore::new(pool);
+        let mut request = CreateTodoRequest::new("Retrying");
+        request.due_at = Some(now() + TimeDelta::hours(1));
+        request.notification_target = Some(test_delivery_target("owner"));
+        let todo = applied(
+            store
+                .create(user_id, &request, "create-retrying", now())
+                .await
+                .unwrap(),
+        );
+        let reminder_id = todo.notification.as_ref().unwrap().reminder_id;
+        let due_at = now() + TimeDelta::hours(2);
+        delivery_store.queue_due_reminder(due_at).await.unwrap();
+        let claim = delivery_store
+            .claim_next(due_at, now())
+            .await
+            .unwrap()
+            .unwrap();
+        delivery_store
+            .mark_failed(
+                &claim,
+                due_at,
+                crate::delivery::DeliveryFailureKind::Network,
+                Some(due_at + TimeDelta::minutes(1)),
+            )
+            .await
+            .unwrap();
+
+        let completed = applied(
+            store
+                .complete(user_id, todo.id, "complete-retrying", due_at)
+                .await
+                .unwrap(),
+        );
+
+        assert_eq!(completed.status, TodoStatus::Completed);
+        assert!(completed.notification.is_none());
+        assert_eq!(
+            reminder_store
+                .find(user_id, reminder_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            ReminderStatus::Cancelled
         );
     }
 
@@ -1762,7 +1824,7 @@ mod tests {
     async fn schema_rejects_invalid_notification_lifecycle_states() {
         let (pool, user_id) = test_database().await;
         let store = TodoStore::new(pool.clone());
-        let reminder_store = ReminderStore::new(pool.clone());
+        let delivery_store = DeliveryStore::new(pool.clone());
         let due_at = now() + TimeDelta::hours(1);
         let mut request = CreateTodoRequest::new("Linked task");
         request.due_at = Some(due_at);
@@ -1792,12 +1854,7 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        let claim = reminder_store
-            .claim_due(due_at, now())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(claim.id, reminder_id);
+        delivery_store.queue_due_reminder(due_at).await.unwrap();
         assert!(
             sqlx::query(
                 "INSERT INTO todo_due_notifications (todo_id, user_id, reminder_id) VALUES (?, ?, ?)",
@@ -1810,10 +1867,6 @@ mod tests {
             .is_err()
         );
 
-        reminder_store
-            .mark_failed(&claim, due_at, "test retry")
-            .await
-            .unwrap();
         sqlx::query(
             "UPDATE todos SET status = 'completed', revision = revision + 1 WHERE id = ? AND user_id = ?",
         )

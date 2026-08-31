@@ -16,44 +16,43 @@ CREATE TABLE reminders (
         )),
     due_at_unix INTEGER NOT NULL,
     status TEXT NOT NULL DEFAULT 'pending'
-        CHECK (status IN ('pending', 'processing', 'delivered', 'cancelled')),
-    attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
-    next_attempt_at_unix INTEGER NOT NULL,
-    claimed_at_unix INTEGER,
-    last_error TEXT CHECK (last_error IS NULL OR length(trim(last_error)) > 0),
+        CHECK (status IN ('pending', 'queued', 'delivered', 'failed', 'cancelled')),
     created_at_unix INTEGER NOT NULL CHECK (created_at_unix >= 0),
     delivered_at_unix INTEGER,
+    failed_at_unix INTEGER,
     cancelled_at_unix INTEGER,
-    CHECK (next_attempt_at_unix >= due_at_unix),
     CHECK (due_at_unix > created_at_unix),
-    CHECK (claimed_at_unix IS NULL OR claimed_at_unix >= created_at_unix),
     CHECK (delivered_at_unix IS NULL OR (
         delivered_at_unix >= created_at_unix AND delivered_at_unix >= due_at_unix
+    )),
+    CHECK (failed_at_unix IS NULL OR (
+        failed_at_unix >= created_at_unix AND failed_at_unix >= due_at_unix
     )),
     CHECK (cancelled_at_unix IS NULL OR cancelled_at_unix >= created_at_unix),
     CHECK (
         (status = 'pending'
-            AND claimed_at_unix IS NULL
             AND delivered_at_unix IS NULL
+            AND failed_at_unix IS NULL
             AND cancelled_at_unix IS NULL
             AND cancellation_idempotency_key IS NULL)
-        OR (status = 'processing'
-            AND attempt_count > 0
-            AND claimed_at_unix IS NOT NULL
+        OR (status = 'queued'
             AND delivered_at_unix IS NULL
+            AND failed_at_unix IS NULL
             AND cancelled_at_unix IS NULL
             AND cancellation_idempotency_key IS NULL)
         OR (status = 'delivered'
-            AND attempt_count > 0
-            AND claimed_at_unix IS NULL
-            AND last_error IS NULL
             AND delivered_at_unix IS NOT NULL
+            AND failed_at_unix IS NULL
+            AND cancelled_at_unix IS NULL
+            AND cancellation_idempotency_key IS NULL)
+        OR (status = 'failed'
+            AND delivered_at_unix IS NULL
+            AND failed_at_unix IS NOT NULL
             AND cancelled_at_unix IS NULL
             AND cancellation_idempotency_key IS NULL)
         OR (status = 'cancelled'
-            AND claimed_at_unix IS NULL
-            AND last_error IS NULL
             AND delivered_at_unix IS NULL
+            AND failed_at_unix IS NULL
             AND cancelled_at_unix IS NOT NULL
             AND cancellation_idempotency_key IS NOT NULL)
     )
@@ -91,7 +90,7 @@ BEGIN
 END;
 
 CREATE INDEX reminders_due_idx
-    ON reminders (status, next_attempt_at_unix);
+    ON reminders (status, due_at_unix);
 
 CREATE INDEX reminders_user_idx
     ON reminders (user_id, due_at_unix, created_at_unix, id);

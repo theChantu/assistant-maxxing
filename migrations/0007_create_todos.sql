@@ -148,13 +148,18 @@ END;
 
 CREATE TRIGGER reminders_delete_finished_todo_notification
 AFTER UPDATE OF status ON reminders
-WHEN NEW.status != OLD.status AND NEW.status IN ('delivered', 'cancelled')
+WHEN NEW.status != OLD.status AND NEW.status IN ('delivered', 'failed', 'cancelled')
 BEGIN
     UPDATE todos
     SET revision = revision + 1,
         updated_at_unix = MAX(
             updated_at_unix,
-            COALESCE(NEW.delivered_at_unix, NEW.cancelled_at_unix, updated_at_unix)
+            COALESCE(
+                NEW.delivered_at_unix,
+                NEW.failed_at_unix,
+                NEW.cancelled_at_unix,
+                updated_at_unix
+            )
         )
     WHERE (id, user_id) IN (
         SELECT todo_id, user_id

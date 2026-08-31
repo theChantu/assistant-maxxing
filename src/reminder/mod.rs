@@ -1,8 +1,5 @@
-use std::{collections::HashMap, sync::Arc};
-
 use chrono::{DateTime, Utc};
 use thiserror::Error;
-use tokio::sync::{Mutex, OwnedMutexGuard};
 use uuid::Uuid;
 
 use crate::{identity::UserId, transport::DeliveryTarget};
@@ -12,25 +9,6 @@ pub(crate) mod worker;
 
 pub(crate) const MAX_REMINDER_CONTENT_BYTES: usize = 1500;
 pub(crate) const MAX_IDEMPOTENCY_KEY_BYTES: usize = 512;
-
-#[derive(Clone, Default)]
-pub(crate) struct ReminderOperationLocks {
-    locks: Arc<Mutex<HashMap<i64, Arc<Mutex<()>>>>>,
-}
-
-impl ReminderOperationLocks {
-    pub(crate) async fn guard(&self, user_id: UserId) -> OwnedMutexGuard<()> {
-        let lock = {
-            let mut locks = self.locks.lock().await;
-            Arc::clone(
-                locks
-                    .entry(user_id.as_i64())
-                    .or_insert_with(|| Arc::new(Mutex::new(()))),
-            )
-        };
-        lock.lock_owned().await
-    }
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Reminder {
@@ -42,12 +20,9 @@ pub(crate) struct Reminder {
     pub(crate) cancellation_idempotency_key: Option<String>,
     pub(crate) due_at: DateTime<Utc>,
     pub(crate) status: ReminderStatus,
-    pub(crate) attempt_count: u32,
-    pub(crate) next_attempt_at: DateTime<Utc>,
-    pub(crate) claimed_at: Option<DateTime<Utc>>,
-    pub(crate) last_error: Option<String>,
     pub(crate) created_at: DateTime<Utc>,
     pub(crate) delivered_at: Option<DateTime<Utc>>,
+    pub(crate) failed_at: Option<DateTime<Utc>>,
     pub(crate) cancelled_at: Option<DateTime<Utc>>,
 }
 
@@ -124,6 +99,7 @@ pub(crate) enum CancelReminderOutcome {
     Cancelled,
     Processing,
     Delivered,
+    Failed,
     NotFound,
     IdempotencyConflict,
 }
@@ -131,8 +107,9 @@ pub(crate) enum CancelReminderOutcome {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReminderStatus {
     Pending,
-    Processing,
+    Queued,
     Delivered,
+    Failed,
     Cancelled,
 }
 
@@ -140,8 +117,9 @@ impl ReminderStatus {
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Pending => "pending",
-            Self::Processing => "processing",
+            Self::Queued => "queued",
             Self::Delivered => "delivered",
+            Self::Failed => "failed",
             Self::Cancelled => "cancelled",
         }
     }
@@ -153,8 +131,9 @@ impl TryFrom<&str> for ReminderStatus {
     fn try_from(value: &str) -> Result<Self, Self::Error> {
         match value {
             "pending" => Ok(Self::Pending),
-            "processing" => Ok(Self::Processing),
+            "queued" => Ok(Self::Queued),
             "delivered" => Ok(Self::Delivered),
+            "failed" => Ok(Self::Failed),
             "cancelled" => Ok(Self::Cancelled),
             value => Err(ReminderStatusError(value.to_owned())),
         }
@@ -191,22 +170,11 @@ impl ReminderStatusError {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-        },
-        time::Duration,
-    };
-
     use chrono::Utc;
 
     use crate::{identity::UserId, transport::test_delivery_target};
 
-    use super::{
-        MAX_REMINDER_CONTENT_BYTES, NewReminder, ReminderOperationLocks, ReminderStatus,
-        ReminderValidationError,
-    };
+    use super::{MAX_REMINDER_CONTENT_BYTES, NewReminder, ReminderStatus, ReminderValidationError};
 
     #[test]
     fn rejects_blank_content() {
@@ -290,8 +258,8 @@ mod tests {
     #[test]
     fn converts_known_statuses() {
         assert_eq!(
-            ReminderStatus::try_from("processing").expect("status should parse"),
-            ReminderStatus::Processing
+            ReminderStatus::try_from("queued").expect("status should parse"),
+            ReminderStatus::Queued
         );
         assert_eq!(ReminderStatus::Delivered.as_str(), "delivered");
     }
@@ -299,25 +267,5 @@ mod tests {
     #[test]
     fn rejects_unknown_status() {
         assert!(ReminderStatus::try_from("unknown").is_err());
-    }
-
-    #[tokio::test]
-    async fn serializes_user_delivery_and_disable_operations() {
-        let locks = ReminderOperationLocks::default();
-        let user_id = UserId::from_i64(1);
-        let first = locks.guard(user_id).await;
-        let acquired = Arc::new(AtomicBool::new(false));
-        let task_locks = locks.clone();
-        let task_acquired = Arc::clone(&acquired);
-        let task = tokio::spawn(async move {
-            let _guard = task_locks.guard(user_id).await;
-            task_acquired.store(true, Ordering::SeqCst);
-        });
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        assert!(!acquired.load(Ordering::SeqCst));
-
-        drop(first);
-        task.await.unwrap();
-        assert!(acquired.load(Ordering::SeqCst));
     }
 }

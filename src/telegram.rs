@@ -1,5 +1,5 @@
 use teloxide::{
-    RequestError,
+    ApiError, RequestError,
     dispatching::{UpdateFilterExt, UpdateHandler},
     dptree,
     error_handlers::LoggingErrorHandler,
@@ -20,8 +20,8 @@ use crate::{
         parse,
     },
     conversation::{ApprovalDecision, InvocationOrigin},
+    delivery::{DeliveryAdapter, DeliveryFailure, DeliveryFailureKind},
     identity::{IdentityError, User},
-    reminder::worker::{DeliveryFailure, DeliveryFailureKind, ReminderSender},
     transport::{DeliveryTarget, ExternalId, OperationId, Principal, SourceEvent, Transport},
 };
 
@@ -520,10 +520,12 @@ fn telegram_principal(user_id: UserId) -> Principal {
     )
 }
 
-impl ReminderSender for Bot {
+impl DeliveryAdapter for Bot {
     async fn send(&self, target: &DeliveryTarget, content: &str) -> Result<(), DeliveryFailure> {
         if target.transport != Transport::telegram() {
-            return Err(DeliveryFailure::new(DeliveryFailureKind::Provider));
+            return Err(DeliveryFailure::new(
+                DeliveryFailureKind::UnsupportedTransport,
+            ));
         }
         let chat_id = target
             .address
@@ -546,7 +548,10 @@ fn telegram_delivery_failure(error: RequestError) -> DeliveryFailure {
             DeliveryFailure::new(DeliveryFailureKind::Timeout)
         }
         RequestError::Network(_) => DeliveryFailure::new(DeliveryFailureKind::Network),
-        RequestError::Api(_) => DeliveryFailure::new(DeliveryFailureKind::Provider),
+        RequestError::Api(ApiError::Unknown(_)) => {
+            DeliveryFailure::new(DeliveryFailureKind::Provider)
+        }
+        RequestError::Api(_) => DeliveryFailure::new(DeliveryFailureKind::Rejected),
         RequestError::MigrateToChatId(_) => {
             DeliveryFailure::new(DeliveryFailureKind::AddressChanged)
         }
@@ -568,6 +573,8 @@ pub(crate) enum TelegramError {
 
 #[cfg(test)]
 mod tests {
+    use teloxide::{ApiError, RequestError};
+
     use crate::{
         api_token::ApiTokenSecret,
         command::{
@@ -576,11 +583,13 @@ mod tests {
             parse,
         },
         conversation::ApprovalDecision,
+        delivery::DeliveryFailureKind,
     };
 
     use super::{
         command_targets_other_bot, parse_approval_callback, parse_start_token,
         render_telegram_display, split_message, strip_matching_command_target,
+        telegram_delivery_failure,
     };
 
     #[test]
@@ -601,6 +610,19 @@ mod tests {
             })
         );
         assert_eq!(parse_approval_callback("approve:not-a-uuid"), None);
+    }
+
+    #[test]
+    fn retries_unknown_telegram_api_errors_but_rejects_known_permanent_errors() {
+        assert_eq!(
+            telegram_delivery_failure(RequestError::Api(ApiError::Unknown("server error".into())))
+                .kind(),
+            DeliveryFailureKind::Provider
+        );
+        assert_eq!(
+            telegram_delivery_failure(RequestError::Api(ApiError::BotBlocked)).kind(),
+            DeliveryFailureKind::Rejected
+        );
     }
 
     #[test]

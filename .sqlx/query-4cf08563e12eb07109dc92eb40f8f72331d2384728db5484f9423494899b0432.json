@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "\n                UPDATE delivery_outbox\n                SET status = 'cancelled', claim_token = NULL, claimed_at_unix = NULL,\n                    terminal_at_unix = ?, failure_kind = NULL\n                WHERE user_id = ? AND status IN ('pending', 'sending')\n                ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "4cf08563e12eb07109dc92eb40f8f72331d2384728db5484f9423494899b0432"
+}

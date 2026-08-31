@@ -166,8 +166,9 @@ pub(crate) fn reminders(reminders: &[Reminder], timezone: Tz) -> String {
         .map(|reminder| {
             let status = match reminder.status {
                 ReminderStatus::Pending => "pending",
-                ReminderStatus::Processing => "delivery in progress",
+                ReminderStatus::Queued => "queued for delivery",
                 ReminderStatus::Delivered => "delivered",
+                ReminderStatus::Failed => "delivery failed",
                 ReminderStatus::Cancelled => "cancelled",
             };
             format!(
@@ -515,12 +516,9 @@ mod tests {
             cancellation_idempotency_key: None,
             due_at,
             status: ReminderStatus::Pending,
-            attempt_count: 0,
-            next_attempt_at: due_at,
-            claimed_at: None,
-            last_error: None,
             created_at: due_at,
             delivered_at: None,
+            failed_at: None,
             cancelled_at: None,
         };
 

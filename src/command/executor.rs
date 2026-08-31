@@ -480,6 +480,7 @@ pub(crate) async fn execute(
                 CancelReminderOutcome::Delivered => {
                     conflict("That reminder was already delivered.")
                 }
+                CancelReminderOutcome::Failed => conflict("That reminder delivery already failed."),
                 CancelReminderOutcome::NotFound => not_found("Reminder not found."),
                 CancelReminderOutcome::IdempotencyConflict => {
                     conflict("That cancellation conflicts with an earlier action.")
@@ -1171,6 +1172,7 @@ mod tests {
             ConversationError, InvocationOrigin, service::ConversationService,
             store::ConversationStore,
         },
+        delivery::DeliveryOperationLocks,
         identity::{IdentityStore, User},
         memory::store::MemoryStore,
         model::{
@@ -1178,7 +1180,7 @@ mod tests {
             catalog::{CatalogError, ModelCatalogStore},
             gateway::ModelGateway,
         },
-        reminder::{ReminderOperationLocks, store::ReminderStore},
+        reminder::store::ReminderStore,
         storage::connect_with_options,
         todo::{
             TodoDueFilter, TodoError, TodoMutationOutcome, TodoPriority, TodoStatusFilter,
@@ -1783,7 +1785,7 @@ mod tests {
                 memories.clone(),
                 inference_available.then(|| "default".to_owned()),
             ),
-            ApplicationProductivity::new(reminders, ReminderOperationLocks::default(), todos),
+            ApplicationProductivity::new(reminders, DeliveryOperationLocks::default(), todos),
         );
         (directory, services, user, memories, conversation_store)
     }

@@ -6,6 +6,7 @@ pub mod cli;
 mod command;
 mod config;
 mod conversation;
+mod delivery;
 pub mod http;
 mod identity;
 mod memory;

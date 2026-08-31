@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE reminders SET status = 'pending' WHERE user_id = ? AND status = 'queued'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "9940c3cce6d276d7d93c25737de15ecda154b65c395dacad0dda31fb37c7e77a"
+}
