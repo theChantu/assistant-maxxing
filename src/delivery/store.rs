@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use sqlx::{FromRow, SqlitePool};
+use sqlx::{FromRow, SqliteConnection, SqlitePool};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -60,11 +60,12 @@ impl DeliveryStore {
             r#"
             INSERT INTO delivery_outbox (
                 id, user_id, delivery_transport, delivery_address, payload_kind, text_content,
-                source_kind, source_id, purpose, status, available_at_unix, claim_token,
-                claimed_at_unix, created_at_unix, sent_at_unix, terminal_at_unix, failure_kind
-            ) VALUES (?, ?, ?, ?, 'text', ?, 'reminder', ?, 'notification', 'pending', ?,
-                NULL, NULL, ?, NULL, NULL, NULL)
-            ON CONFLICT (user_id, source_kind, source_id, purpose) DO UPDATE SET
+                source_kind, reminder_id, automation_occurrence_id, purpose, status,
+                available_at_unix, claim_token, claimed_at_unix, created_at_unix,
+                sent_at_unix, terminal_at_unix, failure_kind
+            ) VALUES (?, ?, ?, ?, 'text', ?, 'reminder', ?, NULL, 'notification',
+                'pending', ?, NULL, NULL, ?, NULL, NULL, NULL)
+            ON CONFLICT (user_id, reminder_id, purpose) WHERE reminder_id IS NOT NULL DO UPDATE SET
                 delivery_transport = excluded.delivery_transport,
                 delivery_address = excluded.delivery_address,
                 text_content = excluded.text_content,
@@ -136,25 +137,7 @@ impl DeliveryStore {
         .bind(stale_before.timestamp())
         .execute(&mut *transaction)
         .await?;
-        sqlx::query(
-            r#"
-            UPDATE reminders
-            SET status = 'failed', failed_at_unix = ?
-            WHERE status = 'queued' AND EXISTS (
-                SELECT 1 FROM delivery_outbox
-                WHERE delivery_outbox.source_kind = 'reminder'
-                    AND delivery_outbox.source_id = reminders.id
-                    AND delivery_outbox.user_id = reminders.user_id
-                    AND delivery_outbox.status = 'dead'
-                    AND delivery_outbox.failure_kind = 'claim_expired'
-                    AND delivery_outbox.terminal_at_unix = ?
-            )
-            "#,
-        )
-        .bind(now.timestamp())
-        .bind(now.timestamp())
-        .execute(&mut *transaction)
-        .await?;
+        fail_dead_sources(&mut transaction, now, "claim_expired").await?;
         sqlx::query(
             r#"
             UPDATE delivery_outbox
@@ -201,32 +184,14 @@ impl DeliveryStore {
         .bind(i64::from(MAX_DELIVERY_ATTEMPTS))
         .execute(&mut *transaction)
         .await?;
-        sqlx::query(
-            r#"
-            UPDATE reminders
-            SET status = 'failed', failed_at_unix = ?
-            WHERE status = 'queued' AND EXISTS (
-                SELECT 1 FROM delivery_outbox
-                WHERE delivery_outbox.source_kind = 'reminder'
-                    AND delivery_outbox.source_id = reminders.id
-                    AND delivery_outbox.user_id = reminders.user_id
-                    AND delivery_outbox.status = 'dead'
-                    AND delivery_outbox.failure_kind = 'attempt_limit'
-                    AND delivery_outbox.terminal_at_unix = ?
-            )
-            "#,
-        )
-        .bind(now.timestamp())
-        .bind(now.timestamp())
-        .execute(&mut *transaction)
-        .await?;
+        fail_dead_sources(&mut transaction, now, "attempt_limit").await?;
 
         let candidate = sqlx::query_as::<_, OutboxRow>(
             r#"
             SELECT delivery_outbox.id, delivery_outbox.user_id,
                 delivery_outbox.delivery_transport, delivery_outbox.delivery_address,
                 delivery_outbox.text_content, delivery_outbox.source_kind,
-                delivery_outbox.source_id
+                delivery_outbox.reminder_id, delivery_outbox.automation_occurrence_id
             FROM delivery_outbox
             JOIN users ON users.id = delivery_outbox.user_id
             WHERE delivery_outbox.status = 'pending'
@@ -299,15 +264,25 @@ impl DeliveryStore {
                 SELECT 1
                 FROM delivery_outbox
                 JOIN users ON users.id = delivery_outbox.user_id
-                JOIN reminders ON reminders.id = delivery_outbox.source_id
-                    AND reminders.user_id = delivery_outbox.user_id
                 WHERE delivery_outbox.id = ?
                     AND delivery_outbox.user_id = ?
                     AND delivery_outbox.status = 'sending'
                     AND delivery_outbox.claim_token = ?
                     AND users.status = 'active'
-                    AND delivery_outbox.source_kind = 'reminder'
-                    AND reminders.status = 'queued'
+                    AND (
+                        (delivery_outbox.source_kind = 'reminder' AND EXISTS (
+                            SELECT 1 FROM reminders
+                            WHERE reminders.id = delivery_outbox.reminder_id
+                                AND reminders.user_id = delivery_outbox.user_id
+                                AND reminders.status = 'queued'
+                        ))
+                        OR (delivery_outbox.source_kind = 'automation_occurrence' AND EXISTS (
+                            SELECT 1 FROM automation_occurrences
+                            WHERE automation_occurrences.id = delivery_outbox.automation_occurrence_id
+                                AND automation_occurrences.user_id = delivery_outbox.user_id
+                                AND automation_occurrences.status = 'queued'
+                        ))
+                    )
             )
             "#,
         )
@@ -342,19 +317,7 @@ impl DeliveryStore {
         .await?;
         ensure_one(outbox.rows_affected(), "complete outbox delivery")?;
         finish_attempt(&mut transaction, claim, "succeeded", sent_at, None).await?;
-        let source = sqlx::query(
-            r#"
-            UPDATE reminders
-            SET status = 'delivered', delivered_at_unix = ?
-            WHERE id = ? AND user_id = ? AND status = 'queued'
-            "#,
-        )
-        .bind(sent_at.timestamp())
-        .bind(claim.source_id.to_string())
-        .bind(claim.user_id.as_i64())
-        .execute(&mut *transaction)
-        .await?;
-        ensure_one(source.rows_affected(), "complete reminder delivery")?;
+        complete_source(&mut transaction, claim, sent_at).await?;
         transaction.commit().await?;
         Ok(())
     }
@@ -416,19 +379,7 @@ impl DeliveryStore {
                 Some(failure),
             )
             .await?;
-            let source = sqlx::query(
-                r#"
-                UPDATE reminders
-                SET status = 'failed', failed_at_unix = ?
-                WHERE id = ? AND user_id = ? AND status = 'queued'
-                "#,
-            )
-            .bind(failed_at.timestamp())
-            .bind(claim.source_id.to_string())
-            .bind(claim.user_id.as_i64())
-            .execute(&mut *transaction)
-            .await?;
-            ensure_one(source.rows_affected(), "fail reminder delivery")?;
+            fail_source(&mut transaction, claim, failed_at).await?;
         }
         transaction.commit().await?;
         Ok(())
@@ -488,19 +439,7 @@ impl DeliveryStore {
                 Some(DeliveryFailureKind::Shutdown),
             )
             .await?;
-            let source = sqlx::query(
-                r#"
-                UPDATE reminders
-                SET status = 'failed', failed_at_unix = ?
-                WHERE id = ? AND user_id = ? AND status = 'queued'
-                "#,
-            )
-            .bind(interrupted_at.timestamp())
-            .bind(claim.source_id.to_string())
-            .bind(claim.user_id.as_i64())
-            .execute(&mut *transaction)
-            .await?;
-            ensure_one(source.rows_affected(), "fail interrupted reminder delivery")?;
+            fail_source(&mut transaction, claim, interrupted_at).await?;
         }
         transaction.commit().await?;
         Ok(())
@@ -513,7 +452,7 @@ pub(crate) struct DeliveryClaim {
     pub(crate) user_id: UserId,
     pub(crate) delivery_target: DeliveryTarget,
     pub(crate) content: String,
-    pub(crate) source_id: Uuid,
+    pub(crate) source: DeliverySource,
     pub(crate) claim_token: Uuid,
     pub(crate) attempt_number: u32,
 }
@@ -525,7 +464,7 @@ impl std::fmt::Debug for DeliveryClaim {
             .field("outbox_id", &self.outbox_id)
             .field("user_id", &self.user_id)
             .field("delivery_transport", &self.delivery_target.transport)
-            .field("source_id", &self.source_id)
+            .field("source", &self.source)
             .field("claim_token", &self.claim_token)
             .field("attempt_number", &self.attempt_number)
             .field("content", &"[REDACTED]")
@@ -539,9 +478,19 @@ impl DeliveryClaim {
         claim_token: Uuid,
         attempt_number: u32,
     ) -> Result<Self, DeliveryStoreError> {
-        if row.source_kind != "reminder" {
-            return Err(DeliveryStoreError::InvalidSourceKind(row.source_kind));
-        }
+        let source = match row.source_kind.as_str() {
+            "reminder" => {
+                DeliverySource::Reminder(Uuid::parse_str(row.reminder_id.as_deref().ok_or(
+                    DeliveryStoreError::InvalidSourceKind(row.source_kind.clone()),
+                )?)?)
+            }
+            "automation_occurrence" => DeliverySource::AutomationOccurrence(Uuid::parse_str(
+                row.automation_occurrence_id.as_deref().ok_or(
+                    DeliveryStoreError::InvalidSourceKind(row.source_kind.clone()),
+                )?,
+            )?),
+            _ => return Err(DeliveryStoreError::InvalidSourceKind(row.source_kind)),
+        };
         Ok(Self {
             outbox_id: Uuid::parse_str(&row.id)?,
             user_id: UserId::from_i64(row.user_id),
@@ -550,7 +499,7 @@ impl DeliveryClaim {
                 ExternalId::new(row.delivery_address)?,
             ),
             content: row.text_content,
-            source_id: Uuid::parse_str(&row.source_id)?,
+            source,
             claim_token,
             attempt_number,
         })
@@ -574,7 +523,249 @@ struct OutboxRow {
     delivery_address: String,
     text_content: String,
     source_kind: String,
-    source_id: String,
+    reminder_id: Option<String>,
+    automation_occurrence_id: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeliverySource {
+    Reminder(Uuid),
+    AutomationOccurrence(Uuid),
+}
+
+async fn complete_source(
+    connection: &mut SqliteConnection,
+    claim: &DeliveryClaim,
+    completed_at: DateTime<Utc>,
+) -> Result<(), DeliveryStoreError> {
+    let (result, operation) = match claim.source {
+        DeliverySource::Reminder(id) => (
+            sqlx::query(
+                r#"
+                UPDATE reminders
+                SET status = 'delivered', delivered_at_unix = ?
+                WHERE id = ? AND user_id = ? AND status = 'queued'
+                "#,
+            )
+            .bind(completed_at.timestamp())
+            .bind(id.to_string())
+            .bind(claim.user_id.as_i64())
+            .execute(&mut *connection)
+            .await?,
+            "complete reminder delivery",
+        ),
+        DeliverySource::AutomationOccurrence(id) => (
+            sqlx::query(
+                r#"
+                UPDATE automation_occurrences
+                SET status = 'delivered', delivered_at_unix = ?
+                WHERE id = ? AND user_id = ? AND status = 'queued'
+                "#,
+            )
+            .bind(completed_at.timestamp())
+            .bind(id.to_string())
+            .bind(claim.user_id.as_i64())
+            .execute(&mut *connection)
+            .await?,
+            "complete automation delivery",
+        ),
+    };
+    ensure_one(result.rows_affected(), operation)
+}
+
+async fn fail_source(
+    connection: &mut SqliteConnection,
+    claim: &DeliveryClaim,
+    failed_at: DateTime<Utc>,
+) -> Result<(), DeliveryStoreError> {
+    match claim.source {
+        DeliverySource::Reminder(id) => {
+            let result = sqlx::query(
+                r#"
+                UPDATE reminders
+                SET status = 'failed', failed_at_unix = ?
+                WHERE id = ? AND user_id = ? AND status = 'queued'
+                "#,
+            )
+            .bind(failed_at.timestamp())
+            .bind(id.to_string())
+            .bind(claim.user_id.as_i64())
+            .execute(&mut *connection)
+            .await?;
+            ensure_one(result.rows_affected(), "fail reminder delivery")
+        }
+        DeliverySource::AutomationOccurrence(id) => {
+            let result = sqlx::query(
+                r#"
+                UPDATE automation_occurrences
+                SET status = 'failed', failed_at_unix = ?
+                WHERE id = ? AND user_id = ? AND status = 'queued'
+                "#,
+            )
+            .bind(failed_at.timestamp())
+            .bind(id.to_string())
+            .bind(claim.user_id.as_i64())
+            .execute(&mut *connection)
+            .await?;
+            ensure_one(result.rows_affected(), "fail automation delivery")?;
+            reconcile_failed_automations(connection, failed_at).await?;
+            let paused: i64 = sqlx::query_scalar(
+                r#"
+                SELECT EXISTS(
+                    SELECT 1 FROM automation_occurrences
+                    JOIN automations
+                        ON automations.id = automation_occurrences.automation_id
+                        AND automations.user_id = automation_occurrences.user_id
+                    WHERE automation_occurrences.id = ?
+                        AND automation_occurrences.user_id = ?
+                        AND automation_occurrences.status = 'failed'
+                        AND automations.status = 'paused'
+                )
+                "#,
+            )
+            .bind(id.to_string())
+            .bind(claim.user_id.as_i64())
+            .fetch_one(connection)
+            .await?;
+            ensure_one(paused as u64, "pause failed automation")
+        }
+    }
+}
+
+async fn fail_dead_sources(
+    connection: &mut SqliteConnection,
+    failed_at: DateTime<Utc>,
+    failure_kind: &str,
+) -> Result<(), DeliveryStoreError> {
+    sqlx::query(
+        r#"
+        UPDATE reminders
+        SET status = 'failed', failed_at_unix = ?
+        WHERE status = 'queued' AND EXISTS (
+            SELECT 1 FROM delivery_outbox
+            WHERE delivery_outbox.reminder_id = reminders.id
+                AND delivery_outbox.user_id = reminders.user_id
+                AND delivery_outbox.status = 'dead'
+                AND delivery_outbox.failure_kind = ?
+                AND delivery_outbox.terminal_at_unix = ?
+        )
+        "#,
+    )
+    .bind(failed_at.timestamp())
+    .bind(failure_kind)
+    .bind(failed_at.timestamp())
+    .execute(&mut *connection)
+    .await?;
+    sqlx::query(
+        r#"
+        UPDATE automation_occurrences
+        SET status = 'failed', failed_at_unix = ?
+        WHERE status = 'queued' AND EXISTS (
+            SELECT 1 FROM delivery_outbox
+            WHERE delivery_outbox.automation_occurrence_id = automation_occurrences.id
+                AND delivery_outbox.user_id = automation_occurrences.user_id
+                AND delivery_outbox.status = 'dead'
+                AND delivery_outbox.failure_kind = ?
+                AND delivery_outbox.terminal_at_unix = ?
+        )
+        "#,
+    )
+    .bind(failed_at.timestamp())
+    .bind(failure_kind)
+    .bind(failed_at.timestamp())
+    .execute(&mut *connection)
+    .await?;
+    reconcile_failed_automations(connection, failed_at).await
+}
+
+async fn reconcile_failed_automations(
+    connection: &mut SqliteConnection,
+    failed_at: DateTime<Utc>,
+) -> Result<(), DeliveryStoreError> {
+    sqlx::query(
+        r#"
+        UPDATE automations
+        SET status = 'paused', next_local_date = NULL, next_run_at_unix = NULL,
+            attention_local_date = NULL, attention_reason = NULL,
+            revision = revision + 1, updated_at_unix = MAX(updated_at_unix, ?),
+            paused_at_unix = ?, cancelled_at_unix = NULL
+        WHERE status IN ('active', 'needs_attention') AND EXISTS (
+            SELECT 1 FROM automation_occurrences
+            JOIN delivery_outbox
+                ON delivery_outbox.automation_occurrence_id = automation_occurrences.id
+                AND delivery_outbox.user_id = automation_occurrences.user_id
+            WHERE automation_occurrences.automation_id = automations.id
+                AND automation_occurrences.user_id = automations.user_id
+                AND automation_occurrences.status = 'failed'
+                AND automation_occurrences.failed_at_unix = ?
+                AND delivery_outbox.status = 'dead'
+                AND delivery_outbox.terminal_at_unix = ?
+        )
+        "#,
+    )
+    .bind(failed_at.timestamp())
+    .bind(failed_at.timestamp())
+    .bind(failed_at.timestamp())
+    .bind(failed_at.timestamp())
+    .execute(&mut *connection)
+    .await?;
+    sqlx::query(
+        r#"
+        UPDATE delivery_outbox
+        SET status = 'cancelled', terminal_at_unix = ?, failure_kind = NULL
+        WHERE status = 'pending' AND automation_occurrence_id IN (
+            SELECT queued.id
+            FROM automation_occurrences AS queued
+            JOIN automations
+                ON automations.id = queued.automation_id
+                AND automations.user_id = queued.user_id
+            WHERE queued.status = 'queued' AND automations.status = 'paused'
+                AND EXISTS (
+                    SELECT 1 FROM automation_occurrences AS failed
+                    JOIN delivery_outbox AS failed_outbox
+                        ON failed_outbox.automation_occurrence_id = failed.id
+                        AND failed_outbox.user_id = failed.user_id
+                    WHERE failed.automation_id = queued.automation_id
+                        AND failed.user_id = queued.user_id AND failed.status = 'failed'
+                        AND failed.failed_at_unix = ? AND failed_outbox.status = 'dead'
+                        AND failed_outbox.terminal_at_unix = ?
+                )
+        )
+        "#,
+    )
+    .bind(failed_at.timestamp())
+    .bind(failed_at.timestamp())
+    .bind(failed_at.timestamp())
+    .execute(&mut *connection)
+    .await?;
+    sqlx::query(
+        r#"
+        UPDATE automation_occurrences
+        SET status = 'cancelled', cancelled_at_unix = ?
+        WHERE status = 'queued' AND EXISTS (
+            SELECT 1 FROM automations
+            WHERE automations.id = automation_occurrences.automation_id
+                AND automations.user_id = automation_occurrences.user_id
+                AND automations.status = 'paused'
+                AND EXISTS (
+                    SELECT 1 FROM automation_occurrences AS failed
+                    JOIN delivery_outbox AS failed_outbox
+                        ON failed_outbox.automation_occurrence_id = failed.id
+                        AND failed_outbox.user_id = failed.user_id
+                    WHERE failed.automation_id = automations.id
+                        AND failed.user_id = automations.user_id AND failed.status = 'failed'
+                        AND failed.failed_at_unix = ? AND failed_outbox.status = 'dead'
+                        AND failed_outbox.terminal_at_unix = ?
+                )
+        )
+        "#,
+    )
+    .bind(failed_at.timestamp())
+    .bind(failed_at.timestamp())
+    .bind(failed_at.timestamp())
+    .execute(connection)
+    .await?;
+    Ok(())
 }
 
 async fn finish_attempt(
@@ -646,7 +837,7 @@ mod tests {
         transport::{test_delivery_target, test_principal},
     };
 
-    use super::DeliveryStore;
+    use super::{DeliverySource, DeliveryStore};
     use crate::delivery::DeliveryFailureKind;
 
     fn timestamp() -> chrono::DateTime<Utc> {
@@ -688,7 +879,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(claim.source_id, reminder.id);
+        assert_eq!(claim.source, DeliverySource::Reminder(reminder.id));
         assert_eq!(claim.attempt_number, 1);
         assert!(
             delivery_store
@@ -1009,8 +1200,9 @@ mod tests {
             r#"
             INSERT INTO delivery_outbox (
                 id, user_id, delivery_transport, delivery_address, payload_kind, text_content,
-                source_kind, source_id, purpose, status, available_at_unix, created_at_unix
-            ) VALUES (?, ?, 'test', 'other', 'text', 'forged', 'reminder', ?,
+                source_kind, reminder_id, automation_occurrence_id, purpose, status,
+                available_at_unix, created_at_unix
+            ) VALUES (?, ?, 'test', 'other', 'text', 'forged', 'reminder', ?, NULL,
                 'notification', 'pending', ?, ?)
             "#,
         )

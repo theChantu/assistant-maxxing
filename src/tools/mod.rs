@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::{
+    automation::service::AutomationService,
     identity::UserId,
     memory::{MemorySource, store::MemoryStore},
     model::types::{ToolCall, ToolDefinition},
@@ -16,6 +17,7 @@ use crate::{
     web::WebService,
 };
 
+mod automations;
 mod memory;
 mod reminders;
 mod todos;
@@ -153,11 +155,13 @@ impl ToolRegistry {
         reminder_store: ReminderStore,
         memory_store: MemoryStore,
         todo_service: TodoService,
+        automation_service: AutomationService,
     ) -> Result<Self, ToolError> {
         Self::new(application_tools(
             reminder_store,
             memory_store,
             todo_service,
+            automation_service,
         ))
     }
 
@@ -165,9 +169,15 @@ impl ToolRegistry {
         reminder_store: ReminderStore,
         memory_store: MemoryStore,
         todo_service: TodoService,
+        automation_service: AutomationService,
         web_service: WebService,
     ) -> Result<Self, ToolError> {
-        let mut tools = application_tools(reminder_store, memory_store, todo_service);
+        let mut tools = application_tools(
+            reminder_store,
+            memory_store,
+            todo_service,
+            automation_service,
+        );
         tools.push(Arc::new(web::WebSearchTool::new(web_service.clone())));
         tools.push(Arc::new(web::WebFetchTool::new(web_service)));
         Self::new(tools)
@@ -269,8 +279,9 @@ fn application_tools(
     reminder_store: ReminderStore,
     memory_store: MemoryStore,
     todo_service: TodoService,
+    automation_service: AutomationService,
 ) -> Vec<Arc<dyn Tool>> {
-    vec![
+    let tools: Vec<Arc<dyn Tool>> = vec![
         Arc::new(CurrentTimeTool),
         Arc::new(memory::RememberMemoryTool::new(memory_store)),
         Arc::new(reminders::ScheduleReminderTool::new(reminder_store.clone())),
@@ -283,7 +294,34 @@ fn application_tools(
         Arc::new(todos::TransitionTodoTool::complete(todo_service.clone())),
         Arc::new(todos::TransitionTodoTool::reopen(todo_service.clone())),
         Arc::new(todos::TransitionTodoTool::cancel(todo_service)),
-    ]
+        Arc::new(automations::ListAutomationsTool::new(
+            automation_service.clone(),
+        )),
+        Arc::new(automations::GetAutomationTool::new(
+            automation_service.clone(),
+        )),
+        Arc::new(automations::CreateAutomationTool::new(
+            automation_service.clone(),
+        )),
+        Arc::new(automations::MutateAutomationTool::pause(
+            automation_service.clone(),
+        )),
+        Arc::new(automations::MutateAutomationTool::resume(
+            automation_service.clone(),
+        )),
+        Arc::new(automations::MutateAutomationTool::cancel(
+            automation_service,
+        )),
+    ];
+    tools
+}
+
+#[cfg(test)]
+pub(crate) fn test_automation_service(pool: &sqlx::SqlitePool) -> AutomationService {
+    AutomationService::new(
+        crate::automation::store::AutomationStore::new(pool.clone()),
+        crate::delivery::DeliveryOperationLocks::default(),
+    )
 }
 
 #[derive(Clone)]

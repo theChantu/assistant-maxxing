@@ -717,6 +717,17 @@ impl IdentityStore {
             .await?;
             sqlx::query!(
                 r#"
+                UPDATE automation_occurrences
+                SET status = 'cancelled', cancelled_at_unix = ?
+                WHERE user_id = ? AND status = 'queued'
+                "#,
+                now_unix,
+                target_id,
+            )
+            .execute(&mut *transaction)
+            .await?;
+            sqlx::query!(
+                r#"
                 UPDATE memory_extraction_jobs
                 SET status = 'cancelled', claim_token = NULL, next_retry_at_unix = NULL,
                     terminal_at_unix = MAX(

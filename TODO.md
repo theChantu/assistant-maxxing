@@ -13,6 +13,7 @@ The full product and technical plan is in [ROADMAP.md](ROADMAP.md).
 - [x] Add owner-isolated todos with lifecycle history, filtering, approvals, and optional due notifications
 - [x] Add safe Tavily-backed web search and focused fetch with citations and per-user daily limits
 - [x] Route reminder notifications through a durable owner-scoped delivery outbox with bounded retries
+- [x] Add deterministic daily and selected-weekday notification automations on the durable delivery outbox
 
 ## Optional features
 - [ ] Add proactive check-ins with quiet hours, frequency limits, and adaptive backoff

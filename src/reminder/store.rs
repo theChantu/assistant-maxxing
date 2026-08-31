@@ -257,7 +257,7 @@ impl ReminderStore {
             UPDATE delivery_outbox
             SET status = 'cancelled', claim_token = NULL, claimed_at_unix = NULL,
                 terminal_at_unix = ?, failure_kind = NULL
-            WHERE user_id = ? AND source_kind = 'reminder' AND source_id = ?
+            WHERE user_id = ? AND source_kind = 'reminder' AND reminder_id = ?
                 AND status = 'pending'
             "#,
         )
@@ -282,7 +282,7 @@ impl ReminderStore {
                         SELECT 1 FROM delivery_outbox
                         WHERE delivery_outbox.user_id = reminders.user_id
                             AND delivery_outbox.source_kind = 'reminder'
-                            AND delivery_outbox.source_id = reminders.id
+                            AND delivery_outbox.reminder_id = reminders.id
                             AND delivery_outbox.status = 'cancelled'
                     ))
                 )
@@ -707,7 +707,7 @@ mod tests {
         );
         assert_eq!(
             sqlx::query_scalar::<_, String>(
-                "SELECT status FROM delivery_outbox WHERE source_id = ?"
+                "SELECT status FROM delivery_outbox WHERE reminder_id = ?"
             )
             .bind(retrying.id.to_string())
             .fetch_one(&pool)
@@ -727,7 +727,10 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(active_claim.source_id, active.id);
+        assert_eq!(
+            active_claim.source,
+            crate::delivery::store::DeliverySource::Reminder(active.id)
+        );
         assert_eq!(
             store
                 .cancel(user_id, active.id, "cancel-active", active.due_at)

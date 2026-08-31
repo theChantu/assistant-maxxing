@@ -1810,15 +1810,21 @@ mod tests {
         let todos = crate::todo::service::TodoService::new(crate::todo::store::TodoStore::new(
             pool.clone(),
         ));
+        let delivery_operation_locks = DeliveryOperationLocks::default();
+        let automations = crate::automation::service::AutomationService::new(
+            crate::automation::store::AutomationStore::new(pool.clone()),
+            delivery_operation_locks.clone(),
+        );
         let fixture_pool = pool.clone();
         let conversations = ConversationService::new(
-            ConversationStore::new(pool),
+            ConversationStore::new(pool.clone()),
             memories.clone(),
             Assistant::new(ModelGateway::new(catalog.clone())),
             ToolRegistry::with_application_tools(
                 reminders.clone(),
                 memories.clone(),
                 todos.clone(),
+                automations.clone(),
             )
             .unwrap(),
             None,
@@ -1829,7 +1835,7 @@ mod tests {
             identities,
             catalog,
             ApplicationMemory::new(memories, Some("default".to_owned())),
-            ApplicationProductivity::new(reminders, DeliveryOperationLocks::default(), todos),
+            ApplicationProductivity::new(reminders, delivery_operation_locks, todos, automations),
         );
 
         Fixture {

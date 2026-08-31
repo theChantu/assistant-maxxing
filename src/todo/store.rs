@@ -1536,7 +1536,10 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(claim.source_id, delivered_reminder_id);
+        assert_eq!(
+            claim.source,
+            crate::delivery::store::DeliverySource::Reminder(delivered_reminder_id)
+        );
         delivery_store.mark_sent(&claim, due_at).await.unwrap();
         let delivered_after_cleanup = todo_store
             .show(user_id, delivered_todo.id)

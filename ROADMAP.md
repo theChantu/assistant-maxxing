@@ -211,7 +211,7 @@ Productivity tables:
 - `todos`
 - `reminders`, extended with `user_id`
 - `automations`
-- `schedules`
+- `automation_occurrences`
 
 Execution and safety tables:
 
@@ -220,7 +220,8 @@ Execution and safety tables:
 - `approvals`
 - `tool_runs`
 - `model_invocations`
-- `outbox`
+- `delivery_outbox`
+- `delivery_attempts`
 
 Integration tables:
 
@@ -291,16 +292,21 @@ supervision. Rolling conversation summaries, contradiction handling, and expirat
 
 ## Scheduling And Proactivity
 
-Keep the existing reminder worker specialized until another scheduled domain exists. The shared
-model will then use:
+Reminders and deterministic recurring notifications remain separate domains while sharing the
+delivery outbox. Automations currently support daily and selected-weekday recurrence at one local
+wall time. They retain the creation timezone and local-time intent, coalesce downtime, and require
+explicit handling of ambiguous or nonexistent DST occurrences.
+
+Do not extract generic scheduling or execution tables until a model-driven recurring behavior or
+another executable scheduled domain establishes the common shape. That later shared model may use:
 
 - `schedules` for timing and recurrence definitions
 - `jobs` for concrete executable work
 - `job_attempts` for outcomes and retry history
 - `outbox` for durable channel delivery
 
-Recurring schedules retain the user's timezone and local-time intent while storing the next run
-as UTC. Ambiguous or nonexistent DST times require clarification.
+Generic jobs, cron/RRULE expressions, high-frequency schedules, automation editing, and proactive
+model-driven runs remain deferred.
 
 Proactive behavior is bounded by per-user quiet hours, daily initiation limits, relevance
 thresholds, and snooze or disable controls. Each proactive message should have an inspectable
@@ -440,10 +446,13 @@ remain part of the later outbox phase.
 - Add recurring automations and bounded proactive check-ins.
 - Add a shared delivery outbox.
 
-Reminder notifications now use the first shared-scheduling slice: transactional outbox enqueue,
-append-only attempt history, leased random-token claims, bounded exponential retries, stale-claim
-recovery, and supervised transport-neutral delivery. Shared jobs, recurrence, automations, and
-proactive check-ins remain deferred until another scheduled domain establishes their common shape.
+Reminder and deterministic recurring automation notifications now use the shared delivery slice:
+transactional outbox enqueue, append-only attempt history, leased random-token claims, bounded
+exponential retries, stale-claim recovery, and supervised transport-neutral delivery. Automations
+retain timezone and wall-time intent, materialize immutable occurrences, coalesce missed runs, and
+stop for explicit DST resolution or terminal delivery failure. Generic jobs and attempts, proactive
+model-driven check-ins, cron/RRULE expressions, editing, and high-frequency schedules remain
+deferred until another executable scheduled domain establishes their common shape.
 
 ### Phase 10: Markdown Vault
 

@@ -1,0 +1,106 @@
+use chrono::{DateTime, Utc};
+
+use crate::{delivery::DeliveryOperationLocks, identity::UserId};
+
+use super::{
+    Automation, AutomationError, AutomationId, AutomationListFilter, AutomationMutationOutcome,
+    CreateAutomationRequest, ResumeResolution, store::AutomationStore,
+};
+
+#[derive(Clone)]
+pub(crate) struct AutomationService {
+    store: AutomationStore,
+    delivery_operation_locks: DeliveryOperationLocks,
+}
+
+impl AutomationService {
+    pub(crate) fn new(
+        store: AutomationStore,
+        delivery_operation_locks: DeliveryOperationLocks,
+    ) -> Self {
+        Self {
+            store,
+            delivery_operation_locks,
+        }
+    }
+
+    pub(crate) async fn create(
+        &self,
+        user_id: UserId,
+        request: &CreateAutomationRequest,
+        idempotency_key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<AutomationMutationOutcome, AutomationError> {
+        let _guard = self.delivery_operation_locks.guard(user_id).await;
+        self.store
+            .create(user_id, request, idempotency_key, now)
+            .await
+    }
+
+    pub(crate) async fn list(
+        &self,
+        user_id: UserId,
+        filter: AutomationListFilter,
+        limit: u32,
+    ) -> Result<Vec<Automation>, AutomationError> {
+        self.store.list(user_id, filter, limit).await
+    }
+
+    pub(crate) async fn show(
+        &self,
+        user_id: UserId,
+        id: AutomationId,
+    ) -> Result<Automation, AutomationError> {
+        self.store.show(user_id, id).await
+    }
+
+    pub(crate) async fn pause(
+        &self,
+        user_id: UserId,
+        id: AutomationId,
+        expected_revision: Option<u64>,
+        idempotency_key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<AutomationMutationOutcome, AutomationError> {
+        let _guard = self.delivery_operation_locks.guard(user_id).await;
+        self.store
+            .pause(user_id, id, expected_revision, idempotency_key, now)
+            .await
+    }
+
+    pub(crate) async fn resume(
+        &self,
+        user_id: UserId,
+        id: AutomationId,
+        expected_revision: Option<u64>,
+        resolution: Option<ResumeResolution>,
+        idempotency_key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<AutomationMutationOutcome, AutomationError> {
+        let _guard = self.delivery_operation_locks.guard(user_id).await;
+        self.store
+            .resume(
+                user_id,
+                id,
+                expected_revision,
+                resolution,
+                idempotency_key,
+                now,
+            )
+            .await
+    }
+
+    pub(crate) async fn cancel(
+        &self,
+        user_id: UserId,
+        id: AutomationId,
+        expected_revision: Option<u64>,
+        idempotency_key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<AutomationMutationOutcome, AutomationError> {
+        let _guard = self.delivery_operation_locks.guard(user_id).await;
+        self.store
+            .cancel(user_id, id, expected_revision, idempotency_key, now)
+            .await
+    }
+}

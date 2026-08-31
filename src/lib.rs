@@ -2,6 +2,7 @@ mod api_token;
 mod app;
 mod application;
 mod assistant;
+mod automation;
 pub mod cli;
 mod command;
 mod config;

@@ -1722,6 +1722,7 @@ mod tests {
             ReminderStore::new(pool.clone()),
             MemoryStore::new(pool.clone()),
             TodoService::new(TodoStore::new(pool.clone())),
+            crate::tools::test_automation_service(&pool),
         )
         .unwrap();
         Fixture {

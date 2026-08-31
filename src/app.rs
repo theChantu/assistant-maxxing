@@ -12,6 +12,10 @@ use crate::{
     api_token::ApiTokenStore,
     application::{ApplicationMemory, ApplicationProductivity, ApplicationServices},
     assistant::Assistant,
+    automation::{
+        AutomationError, service::AutomationService, store::AutomationStore,
+        worker::AutomationWorker,
+    },
     config::Config,
     conversation::{ConversationError, service::ConversationService, store::ConversationStore},
     delivery::{
@@ -47,6 +51,7 @@ pub struct App {
     telegram_bot: TelegramBot,
     http_server: HttpServer,
     reminder_worker: ReminderWorker,
+    automation_worker: AutomationWorker,
     delivery_worker: DeliveryWorker<teloxide::Bot>,
     memory_worker: Option<MemoryWorker>,
 }
@@ -77,6 +82,9 @@ impl App {
         let memory_store = MemoryStore::new(pool.clone());
         let todo_service = TodoService::new(TodoStore::new(pool.clone()));
         let delivery_operation_locks = DeliveryOperationLocks::default();
+        let automation_store = AutomationStore::new(pool.clone());
+        let automation_service =
+            AutomationService::new(automation_store.clone(), delivery_operation_locks.clone());
         let model_gateway = ModelGateway::new(model_catalog.clone());
         let memory_alias =
             validated_memory_model_alias(&model_catalog, admin.id, config.memory.model_alias)
@@ -91,6 +99,7 @@ impl App {
                 reminder_store.clone(),
                 memory_store.clone(),
                 todo_service.clone(),
+                automation_service.clone(),
                 WebService::new(pool.clone(), web_settings),
             )?
         } else {
@@ -98,6 +107,7 @@ impl App {
                 reminder_store.clone(),
                 memory_store.clone(),
                 todo_service.clone(),
+                automation_service.clone(),
             )?
         };
         let conversations = ConversationService::new(
@@ -117,6 +127,7 @@ impl App {
                 reminder_store.clone(),
                 delivery_operation_locks.clone(),
                 todo_service,
+                automation_service,
             ),
         );
         let telegram_bot = TelegramBot::new(
@@ -125,6 +136,7 @@ impl App {
             config.user_defaults.timezone,
         );
         let reminder_worker = ReminderWorker::new(delivery_store.clone());
+        let automation_worker = AutomationWorker::new(automation_store);
         let delivery_worker = DeliveryWorker::with_operation_locks(
             delivery_store,
             telegram_bot.client(),
@@ -138,6 +150,7 @@ impl App {
             telegram_bot,
             http_server,
             reminder_worker,
+            automation_worker,
             delivery_worker,
             memory_worker,
         })
@@ -150,6 +163,7 @@ impl App {
             telegram_bot,
             http_server,
             reminder_worker,
+            automation_worker,
             delivery_worker,
             memory_worker,
         } = self;
@@ -193,6 +207,17 @@ impl App {
                 Component::Delivery,
                 delivery_worker
                     .run(delivery_shutdown)
+                    .await
+                    .map_err(AppError::from),
+            )
+        });
+
+        let automation_shutdown = shutdown_rx.clone();
+        tasks.spawn(async move {
+            (
+                Component::Automation,
+                automation_worker
+                    .run(automation_shutdown)
                     .await
                     .map_err(AppError::from),
             )
@@ -250,6 +275,7 @@ enum Component {
     Telegram,
     Http,
     Reminder,
+    Automation,
     Delivery,
     Memory,
 }
@@ -260,6 +286,7 @@ impl fmt::Display for Component {
             Self::Telegram => formatter.write_str("Telegram adapter"),
             Self::Http => formatter.write_str("HTTP server"),
             Self::Reminder => formatter.write_str("reminder worker"),
+            Self::Automation => formatter.write_str("automation worker"),
             Self::Delivery => formatter.write_str("delivery outbox worker"),
             Self::Memory => formatter.write_str("memory extraction worker"),
         }
@@ -379,6 +406,9 @@ enum AppErrorKind {
     MemoryWorker(#[from] MemoryWorkerError),
 
     #[error(transparent)]
+    Automation(#[from] AutomationError),
+
+    #[error(transparent)]
     DeliveryWorker(#[from] DeliveryStoreError),
 
     #[error("failed to listen for Ctrl-C")]
@@ -412,6 +442,12 @@ impl From<IdentityError> for AppError {
 impl From<DeliveryStoreError> for AppError {
     fn from(error: DeliveryStoreError) -> Self {
         Self(AppErrorKind::DeliveryWorker(error))
+    }
+}
+
+impl From<AutomationError> for AppError {
+    fn from(error: AutomationError) -> Self {
+        Self(AppErrorKind::Automation(error))
     }
 }
 

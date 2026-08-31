@@ -2845,7 +2845,7 @@ mod tests {
                     base_url: Url::parse(&format!("{}/v1", server.uri())).unwrap(),
                     api_key_env: None,
                     model: "local-model".to_owned(),
-                    context_window: 8_192,
+                    context_window: 32_768,
                     max_output_tokens: 2_048,
                     capabilities: crate::model::ModelCapabilities {
                         tools: true,
@@ -2863,6 +2863,7 @@ mod tests {
             reminders.clone(),
             memories.clone(),
             todos.clone(),
+            crate::tools::test_automation_service(&pool),
         )
         .unwrap();
         let assistant = Assistant::new(ModelGateway::new(catalog));

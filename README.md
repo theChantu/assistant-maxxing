@@ -34,12 +34,12 @@ Conversation commands are:
 
 Model selection applies per turn, so changing `/model` affects subsequent messages without changing
 stored history. Responses are committed before Telegram delivery. Conversation responses are still
-returned synchronously; the durable outbox currently covers reminder notifications only.
+returned synchronously; the durable outbox covers reminder and recurring automation notifications.
 
 ## Tools And Approvals
 
-The `current_time`, `list_reminders`, `list_todos`, `get_todo`, `web_search`, and `web_fetch` tools
-run automatically when configured.
+The `current_time`, reminder and automation list/get tools, todo list/get tools, `web_search`, and
+`web_fetch` run automatically when configured.
 Scheduling and natural-language writes require immutable, user-owned approvals. Tool calls are
 persisted and bounded to four model rounds, eight calls per turn, and four calls per parallel batch.
 
@@ -61,6 +61,10 @@ command is already an explicit user action and writes immediately without invoki
 Todo creation, editing, completion, and reopening are internal writes; cancellation is destructive.
 All natural-language todo writes require approval. Direct todo commands are already explicit user
 actions and execute immediately.
+
+Automation creation, pause, and resume are internal writes; cancellation is destructive. All
+natural-language automation writes require approval and bind lifecycle changes to the reviewed
+revision. Direct automation commands execute immediately.
 
 Web search returns at most five citation-bearing results. Web fetch extracts bounded text relevant
 to a required focus from one external HTTP(S) URL after rejecting malformed URLs, explicit local
@@ -154,12 +158,35 @@ automatically; use `/reminders` to verify whether the reminder was created.
 Reminder destinations are stored as neutral transport/address pairs and remain bound to the
 transport where the creating turn originated.
 
+## Automations
+
+Automations are deterministic recurring notifications, not unrestricted autonomous agent runs.
+They run once daily or on selected weekdays at one local wall time, retain the IANA timezone chosen
+at creation, and remain bound to the originating owned delivery target. At most 20 non-cancelled
+automations may exist per user.
+
+- `/automation_create daily <HH:MM> <text>` creates a daily notification.
+- `/automation_create weekly <mon,wed> <HH:MM> <text>` creates a selected-weekday notification.
+- `/automations [active|all]` lists automations.
+- `/automation_show <automation-id>` shows the schedule, state, and revision.
+- `/automation_pause <automation-id>` pauses an active or needs-attention automation.
+- `/automation_resume <automation-id> [earlier|later|skip]` resumes it.
+- `/automation_cancel <automation-id> confirm` permanently cancels it.
+
+Each run creates an immutable owner-scoped occurrence and a durable outbox entry. Downtime is
+coalesced into one late occurrence rather than replaying every missed notification. Ambiguous or
+nonexistent DST occurrences put the automation into `needs_attention`; ambiguous times require
+`earlier`, `later`, or `skip`, while nonexistent times require `skip`. A terminal delivery failure
+pauses the automation. Delivery is at least once under the same claim, retry, and attempt-history
+rules as reminders.
+
 ## Architecture
 
 Transport adapters authenticate principals and map input through the shared command parser and
 executor into `ApplicationServices`. The core owns authorization, shared conversation locking,
-approvals, models, memories, todos, reminders, and durable reminder delivery. `App` supervises the
-reminder queue and outbox delivery workers with the other runtime components. Telegram retains only
+approvals, models, memories, todos, reminders, automations, and durable notification delivery. `App`
+supervises the reminder queue, automation scheduler, and outbox delivery workers with the other
+runtime components. Telegram retains only
 onboarding, bot-target parsing, inline keyboards, document delivery, and provider errors; HTTP owns
 bearer authentication and versioned JSON; the CLI owns terminal output and local artifact writes.
 

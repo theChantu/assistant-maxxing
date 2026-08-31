@@ -39,6 +39,12 @@ pub(crate) enum CommandKind {
     TodoComplete,
     TodoReopen,
     TodoCancel,
+    AutomationCreate,
+    Automations,
+    AutomationShow,
+    AutomationPause,
+    AutomationResume,
+    AutomationCancel,
     Timezone,
 }
 
@@ -312,6 +318,42 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         "todo_cancel",
         "/todo_cancel <todo-id> confirm",
         CommandKind::TodoCancel,
+        ArgumentCount::AtMost(2),
+    ),
+    spec(
+        "automation_create",
+        "/automation_create <daily HH:MM|weekly mon,wed HH:MM> <text>",
+        CommandKind::AutomationCreate,
+        ArgumentCount::Any,
+    ),
+    spec(
+        "automations",
+        "/automations [active|all]",
+        CommandKind::Automations,
+        ArgumentCount::AtMost(1),
+    ),
+    spec(
+        "automation_show",
+        "/automation_show <automation-id>",
+        CommandKind::AutomationShow,
+        ArgumentCount::AtMost(1),
+    ),
+    spec(
+        "automation_pause",
+        "/automation_pause <automation-id>",
+        CommandKind::AutomationPause,
+        ArgumentCount::AtMost(1),
+    ),
+    spec(
+        "automation_resume",
+        "/automation_resume <automation-id> [earlier|later|skip]",
+        CommandKind::AutomationResume,
+        ArgumentCount::AtMost(2),
+    ),
+    spec(
+        "automation_cancel",
+        "/automation_cancel <automation-id> confirm",
+        CommandKind::AutomationCancel,
         ArgumentCount::AtMost(2),
     ),
     spec(

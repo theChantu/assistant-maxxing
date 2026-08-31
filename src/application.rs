@@ -6,6 +6,10 @@ use crate::{
     api_token::{
         ApiTokenError, ApiTokenId, ApiTokenMetadata, ApiTokenStore, CreatedApiToken, authenticate,
     },
+    automation::{
+        Automation, AutomationError, AutomationId, AutomationListFilter, AutomationMutationOutcome,
+        CreateAutomationRequest, ResumeResolution, service::AutomationService,
+    },
     conversation::{
         ApprovalDecision, ApprovalProvenance, ApprovalResult, ApprovalSummary, ConversationError,
         ConversationExport, ConversationSummary, InvocationOrigin, TurnOutcome,
@@ -40,6 +44,7 @@ pub(crate) struct ApplicationServices {
     model_catalog: ModelCatalogStore,
     memories: MemoryStore,
     reminders: ReminderStore,
+    automations: AutomationService,
     delivery_operation_locks: DeliveryOperationLocks,
     todos: TodoService,
     memory_model_alias: Option<String>,
@@ -54,6 +59,7 @@ pub(crate) struct ApplicationProductivity {
     reminders: ReminderStore,
     delivery_operation_locks: DeliveryOperationLocks,
     todos: TodoService,
+    automations: AutomationService,
 }
 
 impl ApplicationProductivity {
@@ -61,11 +67,13 @@ impl ApplicationProductivity {
         reminders: ReminderStore,
         delivery_operation_locks: DeliveryOperationLocks,
         todos: TodoService,
+        automations: AutomationService,
     ) -> Self {
         Self {
             reminders,
             delivery_operation_locks,
             todos,
+            automations,
         }
     }
 }
@@ -92,6 +100,7 @@ impl ApplicationServices {
             model_catalog,
             memories: memory.store,
             reminders: productivity.reminders,
+            automations: productivity.automations,
             delivery_operation_locks: productivity.delivery_operation_locks,
             todos: productivity.todos,
             memory_model_alias: memory.model_alias,
@@ -463,6 +472,82 @@ impl ApplicationServices {
     ) -> Result<CancelReminderOutcome, ReminderStoreError> {
         self.reminders
             .cancel(user.id, id, idempotency_key, now)
+            .await
+    }
+
+    pub(crate) async fn create_automation(
+        &self,
+        user: &User,
+        request: &CreateAutomationRequest,
+        idempotency_key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<AutomationMutationOutcome, AutomationError> {
+        self.automations
+            .create(user.id, request, idempotency_key, now)
+            .await
+    }
+
+    pub(crate) async fn list_automations(
+        &self,
+        user: &User,
+        filter: AutomationListFilter,
+        limit: u32,
+    ) -> Result<Vec<Automation>, AutomationError> {
+        self.automations.list(user.id, filter, limit).await
+    }
+
+    pub(crate) async fn show_automation(
+        &self,
+        user: &User,
+        id: AutomationId,
+    ) -> Result<Automation, AutomationError> {
+        self.automations.show(user.id, id).await
+    }
+
+    pub(crate) async fn pause_automation(
+        &self,
+        user: &User,
+        id: AutomationId,
+        expected_revision: Option<u64>,
+        idempotency_key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<AutomationMutationOutcome, AutomationError> {
+        self.automations
+            .pause(user.id, id, expected_revision, idempotency_key, now)
+            .await
+    }
+
+    pub(crate) async fn resume_automation(
+        &self,
+        user: &User,
+        id: AutomationId,
+        expected_revision: Option<u64>,
+        resolution: Option<ResumeResolution>,
+        idempotency_key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<AutomationMutationOutcome, AutomationError> {
+        self.automations
+            .resume(
+                user.id,
+                id,
+                expected_revision,
+                resolution,
+                idempotency_key,
+                now,
+            )
+            .await
+    }
+
+    pub(crate) async fn cancel_automation(
+        &self,
+        user: &User,
+        id: AutomationId,
+        expected_revision: Option<u64>,
+        idempotency_key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<AutomationMutationOutcome, AutomationError> {
+        self.automations
+            .cancel(user.id, id, expected_revision, idempotency_key, now)
             .await
     }
 

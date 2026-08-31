@@ -110,6 +110,24 @@ pub(crate) enum Command {
     CancelTodo {
         arguments: String,
     },
+    CreateAutomation {
+        arguments: String,
+    },
+    ListAutomations {
+        filter: Option<String>,
+    },
+    ShowAutomation {
+        id: Option<String>,
+    },
+    PauseAutomation {
+        id: Option<String>,
+    },
+    ResumeAutomation {
+        arguments: String,
+    },
+    CancelAutomation {
+        arguments: String,
+    },
     Timezone {
         value: Option<String>,
     },
@@ -159,6 +177,12 @@ impl fmt::Debug for Command {
             Self::CompleteTodo { .. } => "CompleteTodo",
             Self::ReopenTodo { .. } => "ReopenTodo",
             Self::CancelTodo { .. } => "CancelTodo",
+            Self::CreateAutomation { .. } => "CreateAutomation",
+            Self::ListAutomations { .. } => "ListAutomations",
+            Self::ShowAutomation { .. } => "ShowAutomation",
+            Self::PauseAutomation { .. } => "PauseAutomation",
+            Self::ResumeAutomation { .. } => "ResumeAutomation",
+            Self::CancelAutomation { .. } => "CancelAutomation",
             Self::Timezone { .. } => "Timezone",
             Self::SubmitText { .. } => "SubmitText",
         })
@@ -200,6 +224,8 @@ impl Command {
             | Self::MemoryInference { value: None }
             | Self::ListTodos { .. }
             | Self::ShowTodo { .. }
+            | Self::ListAutomations { .. }
+            | Self::ShowAutomation { .. }
             | Self::Timezone { value: None } => CommandClass::Read,
             _ => CommandClass::Mutation,
         }
@@ -299,6 +325,18 @@ pub(crate) fn parse(input: &str) -> ParsedInput {
         CommandKind::TodoComplete => Command::CompleteTodo { id: first },
         CommandKind::TodoReopen => Command::ReopenTodo { id: first },
         CommandKind::TodoCancel => Command::CancelTodo {
+            arguments: arguments.to_owned(),
+        },
+        CommandKind::AutomationCreate => Command::CreateAutomation {
+            arguments: arguments.to_owned(),
+        },
+        CommandKind::Automations => Command::ListAutomations { filter: first },
+        CommandKind::AutomationShow => Command::ShowAutomation { id: first },
+        CommandKind::AutomationPause => Command::PauseAutomation { id: first },
+        CommandKind::AutomationResume => Command::ResumeAutomation {
+            arguments: arguments.to_owned(),
+        },
+        CommandKind::AutomationCancel => Command::CancelAutomation {
             arguments: arguments.to_owned(),
         },
         CommandKind::Timezone => Command::Timezone { value: first },

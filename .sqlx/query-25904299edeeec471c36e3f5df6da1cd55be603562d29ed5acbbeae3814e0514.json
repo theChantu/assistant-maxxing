@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "\n                UPDATE automation_occurrences\n                SET status = 'cancelled', cancelled_at_unix = ?\n                WHERE user_id = ? AND status = 'queued'\n                ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "25904299edeeec471c36e3f5df6da1cd55be603562d29ed5acbbeae3814e0514"
+}

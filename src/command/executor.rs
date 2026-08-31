@@ -1,12 +1,16 @@
 use std::io::{self, Write};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveTime, Utc};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{
     api_token::{ApiTokenError, ApiTokenId},
     application::ApplicationServices,
+    automation::{
+        AutomationError, AutomationId, AutomationListFilter, AutomationMutationOutcome,
+        CreateAutomationRequest, RecurrenceRule, ResumeResolution,
+    },
     conversation::{ApprovalProvenance, ConversationError, InvocationOrigin, TurnOutcome},
     identity::{IdentityError, User},
     memory::{CreateMemoryOutcome, EditMemoryOutcome, MemoryError, MemoryFilter, MemoryId},
@@ -35,6 +39,7 @@ const HISTORY_LIMIT: u32 = 10;
 const REMINDER_LIST_LIMIT: u32 = 20;
 const MEMORY_LIST_LIMIT: u32 = 20;
 const TODO_LIST_LIMIT: u32 = 20;
+const AUTOMATION_LIST_LIMIT: u32 = 20;
 const MAX_EXPORT_BYTES: usize = 10 * 1024 * 1024;
 const ASSISTANT_FAILURE_MESSAGE: &str = "I couldn't reach the model just now. Please try again.";
 
@@ -799,6 +804,112 @@ pub(crate) async fn execute(
             };
             Ok(todo_mutation_outcome(outcome, "Todo cancelled"))
         }
+        Command::CreateAutomation { arguments } => {
+            let Some(recurrence_and_content) = parse_automation_create(&arguments) else {
+                return Ok(automation_create_usage());
+            };
+            let request = CreateAutomationRequest {
+                content: recurrence_and_content.1,
+                delivery_target: context.origin.delivery_target.clone(),
+                timezone: user.timezone,
+                recurrence: recurrence_and_content.0,
+            };
+            let key = automation_idempotency_key(&context.origin.source, "create");
+            let outcome = match services
+                .create_automation(user, &request, &key, context.now)
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(error) => return automation_failure(error),
+            };
+            Ok(automation_mutation_outcome(outcome, "Automation created"))
+        }
+        Command::ListAutomations { filter } => {
+            let filter = match filter.as_deref().unwrap_or("active") {
+                "active" => AutomationListFilter::Active,
+                "all" => AutomationListFilter::All,
+                _ => return Ok(validation("Usage: /automations [active|all]")),
+            };
+            let automations = match services
+                .list_automations(user, filter, AUTOMATION_LIST_LIMIT)
+                .await
+            {
+                Ok(automations) => automations,
+                Err(error) => return automation_failure(error),
+            };
+            Ok(display(presentation::automations(&automations)))
+        }
+        Command::ShowAutomation { id } => {
+            let Some(id) = id.and_then(|value| value.parse::<AutomationId>().ok()) else {
+                return Ok(validation("Usage: /automation_show <automation-id>"));
+            };
+            let automation = match services.show_automation(user, id).await {
+                Ok(automation) => automation,
+                Err(error) => return automation_failure(error),
+            };
+            Ok(display(presentation::automation(&automation)))
+        }
+        Command::PauseAutomation { id } => {
+            let Some(id) = id.and_then(|value| value.parse::<AutomationId>().ok()) else {
+                return Ok(validation("Usage: /automation_pause <automation-id>"));
+            };
+            let key = automation_idempotency_key(&context.origin.source, "pause");
+            let outcome = match services
+                .pause_automation(user, id, None, &key, context.now)
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(error) => return automation_failure(error),
+            };
+            Ok(automation_mutation_outcome(outcome, "Automation paused"))
+        }
+        Command::ResumeAutomation { arguments } => {
+            let fields = arguments.split_whitespace().collect::<Vec<_>>();
+            let (id, resolution) = match fields.as_slice() {
+                [id] => (*id, None),
+                [id, resolution] => {
+                    let Ok(resolution) = resolution.parse::<ResumeResolution>() else {
+                        return Ok(automation_resume_usage());
+                    };
+                    (*id, Some(resolution))
+                }
+                _ => return Ok(automation_resume_usage()),
+            };
+            let Ok(id) = id.parse::<AutomationId>() else {
+                return Ok(automation_resume_usage());
+            };
+            let key = automation_idempotency_key(&context.origin.source, "resume");
+            let outcome = match services
+                .resume_automation(user, id, None, resolution, &key, context.now)
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(error) => return automation_failure(error),
+            };
+            Ok(automation_mutation_outcome(outcome, "Automation resumed"))
+        }
+        Command::CancelAutomation { arguments } => {
+            let fields = arguments.split_whitespace().collect::<Vec<_>>();
+            let [id, "confirm"] = fields.as_slice() else {
+                return Ok(validation(
+                    "Usage: /automation_cancel <automation-id> confirm",
+                ));
+            };
+            let Ok(id) = id.parse::<AutomationId>() else {
+                return Ok(validation(
+                    "Usage: /automation_cancel <automation-id> confirm",
+                ));
+            };
+            let key = automation_idempotency_key(&context.origin.source, "cancel");
+            let outcome = match services
+                .cancel_automation(user, id, None, &key, context.now)
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(error) => return automation_failure(error),
+            };
+            Ok(automation_mutation_outcome(outcome, "Automation cancelled"))
+        }
         Command::Timezone { value } => {
             let Some(value) = value else {
                 return Ok(display(format!(
@@ -959,6 +1070,108 @@ fn todo_mutation_outcome(outcome: TodoMutationOutcome, message: &str) -> Command
     }
 }
 
+fn automation_failure(error: AutomationError) -> Result<CommandOutcome, CommandError> {
+    match error {
+        AutomationError::InvalidContent
+        | AutomationError::InvalidRecurrence
+        | AutomationError::InvalidIdempotencyKey
+        | AutomationError::InvalidListLimit => Ok(validation(
+            "Automation input is invalid or exceeds its limit.",
+        )),
+        AutomationError::AmbiguousLocalTime => Ok(conflict(
+            "That local time is ambiguous because of daylight saving time. Choose an unambiguous creation time.",
+        )),
+        AutomationError::NonexistentLocalTime => Ok(conflict(
+            "That local time does not exist because of daylight saving time. Choose another creation time.",
+        )),
+        AutomationError::ActiveLimit => {
+            Ok(conflict("The active automation limit has been reached."))
+        }
+        AutomationError::NotFound => Ok(not_found("Automation not found.")),
+        AutomationError::Forbidden => Ok(forbidden("This automation operation is not permitted.")),
+        AutomationError::InvalidTransition
+        | AutomationError::DeliveryBusy
+        | AutomationError::InvalidResolution
+        | AutomationError::StaleRevision { .. } => Ok(conflict(
+            "The automation operation conflicts with its current state.",
+        )),
+        AutomationError::Database(_)
+        | AutomationError::InvalidStoredValue(_)
+        | AutomationError::InvalidTimestamp
+        | AutomationError::InvalidId(_) => Err(CommandError::internal(error)),
+    }
+}
+
+fn automation_mutation_outcome(
+    outcome: AutomationMutationOutcome,
+    message: &str,
+) -> CommandOutcome {
+    match outcome {
+        AutomationMutationOutcome::Applied(automation)
+        | AutomationMutationOutcome::Replayed(automation) => {
+            mutated(format!("{message}: {}", automation.id))
+        }
+        AutomationMutationOutcome::PreviouslyHandled(id) => {
+            mutated(format!("Automation request was previously handled: {id}"))
+        }
+        AutomationMutationOutcome::IdempotencyConflict => {
+            conflict("This automation request conflicts with an earlier request.")
+        }
+    }
+}
+
+fn parse_automation_create(arguments: &str) -> Option<(RecurrenceRule, String)> {
+    let (cadence, remainder) = split_argument(arguments)?;
+    let (time, content, weekdays) = match cadence {
+        "daily" => {
+            let (time, content) = split_argument(remainder)?;
+            (time, content, None)
+        }
+        "weekly" => {
+            let (weekdays, remainder) = split_argument(remainder)?;
+            let (time, content) = split_argument(remainder)?;
+            (time, content, Some(weekdays))
+        }
+        _ => return None,
+    };
+    let content = content.trim().to_owned();
+    if content.is_empty() {
+        return None;
+    }
+    let time = NaiveTime::parse_from_str(time, "%H:%M")
+        .or_else(|_| NaiveTime::parse_from_str(time, "%H:%M:%S"))
+        .ok()?;
+    let recurrence = if let Some(weekdays) = weekdays {
+        let mut mask = 0_u8;
+        for weekday in weekdays.split(',') {
+            mask |= match weekday.to_ascii_lowercase().as_str() {
+                "mon" | "monday" => 1,
+                "tue" | "tuesday" => 1 << 1,
+                "wed" | "wednesday" => 1 << 2,
+                "thu" | "thursday" => 1 << 3,
+                "fri" | "friday" => 1 << 4,
+                "sat" | "saturday" => 1 << 5,
+                "sun" | "sunday" => 1 << 6,
+                _ => return None,
+            };
+        }
+        RecurrenceRule::weekly(time, mask).ok()?
+    } else {
+        RecurrenceRule::daily(time)
+    };
+    Some((recurrence, content))
+}
+
+fn automation_create_usage() -> CommandOutcome {
+    validation(
+        "Usage: /automation_create daily <HH:MM> <text> or /automation_create weekly <mon,wed> <HH:MM> <text>",
+    )
+}
+
+fn automation_resume_usage() -> CommandOutcome {
+    validation("Usage: /automation_resume <automation-id> [earlier|later|skip]")
+}
+
 fn parse_todo_filter(arguments: &str) -> Option<TodoListFilter> {
     let fields = arguments.split_whitespace().collect::<Vec<_>>();
     if fields.len() > 3 {
@@ -1005,6 +1218,14 @@ fn todo_update_usage() -> CommandOutcome {
 }
 
 fn todo_idempotency_key(source: &SourceEvent, action: &str) -> String {
+    productivity_idempotency_key("todo", source, action)
+}
+
+fn automation_idempotency_key(source: &SourceEvent, action: &str) -> String {
+    productivity_idempotency_key("automation", source, action)
+}
+
+fn productivity_idempotency_key(domain: &str, source: &SourceEvent, action: &str) -> String {
     let mut hash = Sha256::new();
     for field in [
         action.as_bytes(),
@@ -1016,7 +1237,7 @@ fn todo_idempotency_key(source: &SourceEvent, action: &str) -> String {
         hash.update(field);
     }
     let digest = format!("{:x}", hash.finalize());
-    format!("todo:v1:{}", &digest[..32])
+    format!("{domain}:v1:{}", &digest[..32])
 }
 
 fn inference_status(enabled: bool) -> &'static str {
@@ -1194,8 +1415,8 @@ mod tests {
 
     use super::{
         Command, CommandContext, LimitedWriter, MAX_EXPORT_BYTES, catalog_failure,
-        conversation_error, execute, memory_failure, parse_todo_filter, positive_u32, todo_failure,
-        todo_idempotency_key, todo_mutation_outcome, valid_uuid,
+        conversation_error, execute, memory_failure, parse_automation_create, parse_todo_filter,
+        positive_u32, todo_failure, todo_idempotency_key, todo_mutation_outcome, valid_uuid,
     };
 
     #[test]
@@ -1219,6 +1440,22 @@ mod tests {
         assert_eq!(filtered.priority, Some(TodoPriority::High));
         assert_eq!(filtered.due, TodoDueFilter::None);
         assert!(parse_todo_filter("open urgent any").is_none());
+    }
+
+    #[test]
+    fn parses_daily_and_weekly_automation_schedules_without_losing_text() {
+        let (daily, content) =
+            parse_automation_create("daily 09:30 Prepare the full report").unwrap();
+        assert_eq!(daily.kind, crate::automation::RecurrenceKind::Daily);
+        assert_eq!(daily.local_time.to_string(), "09:30:00");
+        assert_eq!(content, "Prepare the full report");
+
+        let (weekly, content) =
+            parse_automation_create("weekly mon,wednesday,fri 17:05 End of week review").unwrap();
+        assert_eq!(weekly.kind, crate::automation::RecurrenceKind::Weekly);
+        assert_eq!(weekly.weekdays_mask, 0b001_0101);
+        assert_eq!(content, "End of week review");
+        assert!(parse_automation_create("weekly funday 09:00 Test").is_none());
     }
 
     #[test]
@@ -1763,7 +2000,12 @@ mod tests {
         let reminders = ReminderStore::new(pool.clone());
         let memories = MemoryStore::new(pool.clone());
         let todos = TodoService::new(TodoStore::new(pool.clone()));
-        let conversation_store = ConversationStore::new(pool);
+        let delivery_operation_locks = DeliveryOperationLocks::default();
+        let automations = crate::automation::service::AutomationService::new(
+            crate::automation::store::AutomationStore::new(pool.clone()),
+            delivery_operation_locks.clone(),
+        );
+        let conversation_store = ConversationStore::new(pool.clone());
         let conversations = ConversationService::new(
             conversation_store.clone(),
             memories.clone(),
@@ -1772,6 +2014,7 @@ mod tests {
                 reminders.clone(),
                 memories.clone(),
                 todos.clone(),
+                automations.clone(),
             )
             .unwrap(),
             None,
@@ -1785,7 +2028,7 @@ mod tests {
                 memories.clone(),
                 inference_available.then(|| "default".to_owned()),
             ),
-            ApplicationProductivity::new(reminders, DeliveryOperationLocks::default(), todos),
+            ApplicationProductivity::new(reminders, delivery_operation_locks, todos, automations),
         );
         (directory, services, user, memories, conversation_store)
     }

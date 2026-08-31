@@ -3,6 +3,7 @@ use chrono_tz::Tz;
 
 use crate::{
     api_token::ApiTokenMetadata,
+    automation::{Automation, AutomationStatus, RecurrenceKind},
     conversation::{ApprovalSummary, ConversationStatus, ConversationSummary},
     memory::{MemoryOrigin, MemoryRecord},
     model::{ModelProfile, ModelProvider, catalog::SelectableModels},
@@ -18,6 +19,7 @@ const MAX_MEMORY_LIST_BYTES: usize = 8 * 1024;
 const TODO_PREVIEW_CHARS: usize = 96;
 const MAX_TODO_LIST_BYTES: usize = 8 * 1024;
 const MAX_TODO_DETAILS_BYTES: usize = 12 * 1024;
+const AUTOMATION_PREVIEW_CHARS: usize = 96;
 
 pub(crate) fn api_tokens(tokens: &[ApiTokenMetadata], now: DateTime<Utc>) -> String {
     if tokens.is_empty() {
@@ -181,6 +183,81 @@ pub(crate) fn reminders(reminders: &[Reminder], timezone: Tz) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+pub(crate) fn automations(automations: &[Automation]) -> String {
+    if automations.is_empty() {
+        return "No matching automations.".to_owned();
+    }
+    automations
+        .iter()
+        .map(|automation| {
+            format!(
+                "{} | r{} | {} | {} | {} | {}",
+                automation.id,
+                automation.revision,
+                automation.status.as_str(),
+                recurrence(automation),
+                automation
+                    .next_run_at
+                    .map(|value| value.to_rfc3339())
+                    .unwrap_or_else(|| "no next run".to_owned()),
+                safe_metadata(&truncate_chars(
+                    &automation.content,
+                    AUTOMATION_PREVIEW_CHARS,
+                ))
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub(crate) fn automation(automation: &Automation) -> String {
+    let attention = if automation.status == AutomationStatus::NeedsAttention {
+        format!(
+            "\nAttention: {} on {}. Resume with earlier, later, or skip.",
+            automation
+                .attention_reason
+                .map(|reason| reason.as_str())
+                .unwrap_or("unknown"),
+            automation
+                .attention_local_date
+                .map(|date| date.to_string())
+                .unwrap_or_else(|| "unknown date".to_owned())
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "{}\nRevision: {}\nStatus: {}\nSchedule: {}\nNext run: {}\nText: {}{}",
+        automation.id,
+        automation.revision,
+        automation.status.as_str(),
+        recurrence(automation),
+        automation
+            .next_run_at
+            .map(|value| value.to_rfc3339())
+            .unwrap_or_else(|| "none".to_owned()),
+        safe_content(&automation.content),
+        attention
+    )
+}
+
+fn recurrence(automation: &Automation) -> String {
+    let time = automation.recurrence.local_time.format("%H:%M");
+    match automation.recurrence.kind {
+        RecurrenceKind::Daily => format!("daily at {time} {}", automation.timezone.name()),
+        RecurrenceKind::Weekly => {
+            let names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+                .into_iter()
+                .enumerate()
+                .filter(|(index, _)| automation.recurrence.weekdays_mask & (1 << index) != 0)
+                .map(|(_, name)| name)
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("{names} at {time} {}", automation.timezone.name())
+        }
+    }
 }
 
 pub(crate) fn memories(memories: &[MemoryRecord]) -> String {

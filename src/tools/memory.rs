@@ -413,7 +413,10 @@ mod tests {
             registry: ToolRegistry::with_application_tools(
                 ReminderStore::new(pool.clone()),
                 store.clone(),
-                crate::todo::service::TodoService::new(crate::todo::store::TodoStore::new(pool)),
+                crate::todo::service::TodoService::new(crate::todo::store::TodoStore::new(
+                    pool.clone(),
+                )),
+                crate::tools::test_automation_service(&pool),
             )
             .unwrap(),
             store,
