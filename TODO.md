@@ -14,9 +14,9 @@ The full product and technical plan is in [ROADMAP.md](ROADMAP.md).
 - [x] Add safe Tavily-backed web search and focused fetch with citations and per-user daily limits
 - [x] Route reminder notifications through a durable owner-scoped delivery outbox with bounded retries
 - [x] Add deterministic daily and selected-weekday notification automations on the durable delivery outbox
+- [x] Add opt-in bounded proactive todo check-ins with quiet hours, local-day limits, snooze, strict model leases, and durable delivery
 
 ## Optional features
-- [ ] Add proactive check-ins with quiet hours, frequency limits, and adaptive backoff
 - [ ] Add rolling conversation summaries and explicit per-user state
 - [ ] Add memory provenance, confidence, contradiction handling, and expiration
 - [ ] Add scheduled autonomous agent runs beyond simple reminders

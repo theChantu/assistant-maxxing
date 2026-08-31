@@ -46,6 +46,7 @@ pub(crate) enum CommandKind {
     AutomationResume,
     AutomationCancel,
     Timezone,
+    Proactive,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -362,6 +363,12 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         CommandKind::Timezone,
         ArgumentCount::AtMost(1),
     ),
+    spec(
+        "proactive",
+        "/proactive [show|on|off|quiet <start> <end>|limit <1-3>|snooze <duration|off>]",
+        CommandKind::Proactive,
+        ArgumentCount::AtMost(3),
+    ),
 ];
 
 const fn spec(
@@ -426,6 +433,10 @@ mod tests {
         assert_eq!(
             find("todo_cancel").unwrap().arguments,
             ArgumentCount::AtMost(2)
+        );
+        assert_eq!(
+            find("proactive").unwrap().arguments,
+            ArgumentCount::AtMost(3)
         );
     }
 }

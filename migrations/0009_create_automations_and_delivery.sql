@@ -157,6 +157,179 @@ CREATE TABLE automation_mutation_receipts (
     FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
 ) STRICT;
 
+CREATE UNIQUE INDEX user_identities_owner_target_idx
+    ON user_identities (user_id, transport, external_id);
+
+CREATE TABLE proactive_settings (
+    user_id INTEGER PRIMARY KEY REFERENCES users (id) ON DELETE CASCADE,
+    enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+    quiet_start_local TEXT NOT NULL DEFAULT '22:00:00' CHECK (
+        quiet_start_local GLOB '[0-2][0-9]:[0-5][0-9]:[0-5][0-9]'
+        AND substr(quiet_start_local, 1, 2) BETWEEN '00' AND '23'
+    ),
+    quiet_end_local TEXT NOT NULL DEFAULT '08:00:00' CHECK (
+        quiet_end_local GLOB '[0-2][0-9]:[0-5][0-9]:[0-5][0-9]'
+        AND substr(quiet_end_local, 1, 2) BETWEEN '00' AND '23'
+    ),
+    daily_limit INTEGER NOT NULL DEFAULT 1 CHECK (daily_limit BETWEEN 1 AND 3),
+    snoozed_until_unix INTEGER,
+    delivery_transport TEXT CHECK (
+        delivery_transport IS NULL OR (
+            length(delivery_transport) BETWEEN 1 AND 64
+            AND delivery_transport NOT GLOB '*[^a-z0-9_]*'
+        )
+    ),
+    delivery_address TEXT CHECK (
+        delivery_address IS NULL OR (
+            length(trim(delivery_address)) > 0
+            AND length(CAST(delivery_address AS BLOB)) <= 512
+        )
+    ),
+    last_policy_event_at_unix INTEGER NOT NULL DEFAULT 0,
+    last_policy_event_source_rank INTEGER NOT NULL DEFAULT 0 CHECK (
+        last_policy_event_source_rank IN (0, 1)
+    ),
+    last_telegram_event_at_unix INTEGER NOT NULL DEFAULT 0,
+    last_telegram_event_sequence INTEGER NOT NULL DEFAULT 0 CHECK (last_telegram_event_sequence >= 0),
+    changed_at_unix INTEGER NOT NULL,
+    FOREIGN KEY (user_id, delivery_transport, delivery_address)
+        REFERENCES user_identities (user_id, transport, external_id) ON DELETE RESTRICT,
+    CHECK (quiet_start_local != quiet_end_local),
+    CHECK ((delivery_transport IS NULL) = (delivery_address IS NULL)),
+    CHECK (enabled = 0 OR delivery_transport IS NOT NULL)
+) STRICT;
+
+INSERT INTO proactive_settings (user_id, changed_at_unix)
+SELECT user_id, created_at_unix FROM user_settings;
+
+CREATE TRIGGER user_settings_create_proactive_settings
+AFTER INSERT ON user_settings
+BEGIN
+    INSERT INTO proactive_settings (user_id, changed_at_unix)
+    VALUES (NEW.user_id, NEW.created_at_unix);
+END;
+
+CREATE TABLE proactive_runs (
+    id TEXT PRIMARY KEY NOT NULL CHECK (length(id) = 36),
+    user_id INTEGER NOT NULL,
+    todo_id TEXT NOT NULL CHECK (length(todo_id) = 36),
+    todo_revision INTEGER NOT NULL CHECK (todo_revision >= 1),
+    todo_title_snapshot TEXT NOT NULL CHECK (
+        length(trim(todo_title_snapshot, char(9) || char(10) || char(11) || char(12) || char(13) || ' ')) > 0
+        AND length(CAST(todo_title_snapshot AS BLOB)) <= 512
+    ),
+    todo_priority_snapshot TEXT NOT NULL CHECK (
+        todo_priority_snapshot IN ('medium', 'high')
+    ),
+    todo_due_at_unix_snapshot INTEGER NOT NULL,
+    reason_kind TEXT NOT NULL CHECK (reason_kind IN ('overdue', 'high_due_soon')),
+    reason_detail TEXT NOT NULL CHECK (
+        length(trim(reason_detail)) > 0 AND length(CAST(reason_detail AS BLOB)) <= 256
+    ),
+    local_date TEXT NOT NULL CHECK (
+        local_date GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]'
+        AND substr(local_date, 6, 2) BETWEEN '01' AND '12'
+        AND substr(local_date, 9, 2) BETWEEN '01' AND '31'
+        AND date(local_date, '+0 days') = local_date
+    ),
+    timezone TEXT NOT NULL CHECK (length(trim(timezone)) > 0),
+    model_alias TEXT NOT NULL CHECK (
+        length(trim(model_alias)) > 0 AND length(CAST(model_alias AS BLOB)) <= 128
+    ),
+    requested_model_id TEXT CHECK (
+        requested_model_id IS NULL OR (
+            length(trim(requested_model_id)) > 0
+            AND length(CAST(requested_model_id AS BLOB)) <= 512
+        )
+    ),
+    status TEXT NOT NULL CHECK (
+        status IN ('pending', 'running', 'queued', 'delivered', 'failed', 'cancelled', 'suppressed')
+    ),
+    attempt_count INTEGER NOT NULL CHECK (attempt_count BETWEEN 1 AND 5),
+    next_retry_at_unix INTEGER,
+    claim_token TEXT CHECK (claim_token IS NULL OR length(claim_token) = 36),
+    claimed_at_unix INTEGER,
+    created_at_unix INTEGER NOT NULL,
+    queued_at_unix INTEGER,
+    terminal_at_unix INTEGER,
+    failure_kind TEXT CHECK (
+        failure_kind IS NULL OR (
+            length(trim(failure_kind)) > 0 AND length(CAST(failure_kind AS BLOB)) <= 64
+        )
+    ),
+    UNIQUE (id, user_id),
+    UNIQUE (user_id, todo_id, todo_revision),
+    FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE,
+    FOREIGN KEY (todo_id, user_id) REFERENCES todos (id, user_id) ON DELETE CASCADE,
+    CHECK (claimed_at_unix IS NULL OR claimed_at_unix >= created_at_unix),
+    CHECK (queued_at_unix IS NULL OR queued_at_unix >= created_at_unix),
+    CHECK (terminal_at_unix IS NULL OR terminal_at_unix >= created_at_unix),
+    CHECK (
+        (reason_kind = 'overdue' AND todo_priority_snapshot IN ('medium', 'high')
+            AND todo_due_at_unix_snapshot < created_at_unix)
+        OR (reason_kind = 'high_due_soon' AND todo_priority_snapshot = 'high'
+            AND todo_due_at_unix_snapshot >= created_at_unix
+            AND todo_due_at_unix_snapshot <= created_at_unix + 86400)
+    ),
+    CHECK (
+        (status = 'pending' AND claim_token IS NULL AND claimed_at_unix IS NULL
+            AND next_retry_at_unix IS NOT NULL AND queued_at_unix IS NULL
+            AND terminal_at_unix IS NULL AND failure_kind IS NOT NULL)
+        OR (status = 'running' AND claim_token IS NOT NULL AND claimed_at_unix IS NOT NULL
+            AND next_retry_at_unix IS NULL AND queued_at_unix IS NULL
+            AND terminal_at_unix IS NULL AND failure_kind IS NULL)
+        OR (status = 'queued' AND claim_token IS NULL AND claimed_at_unix IS NULL
+            AND next_retry_at_unix IS NULL AND queued_at_unix IS NOT NULL
+            AND terminal_at_unix IS NULL AND failure_kind IS NULL)
+        OR (status = 'delivered' AND claim_token IS NULL
+            AND claimed_at_unix IS NULL AND next_retry_at_unix IS NULL
+            AND queued_at_unix IS NOT NULL AND terminal_at_unix IS NOT NULL
+            AND failure_kind IS NULL)
+        OR (status = 'cancelled' AND claim_token IS NULL
+            AND claimed_at_unix IS NULL AND next_retry_at_unix IS NULL
+            AND terminal_at_unix IS NOT NULL AND failure_kind IS NULL)
+        OR (status IN ('failed', 'suppressed') AND claim_token IS NULL
+            AND claimed_at_unix IS NULL AND next_retry_at_unix IS NULL
+            AND terminal_at_unix IS NOT NULL AND failure_kind IS NOT NULL)
+    )
+) STRICT;
+
+CREATE INDEX proactive_runs_claim_idx
+    ON proactive_runs (status, next_retry_at_unix, created_at_unix, id);
+
+CREATE INDEX proactive_runs_user_day_idx
+    ON proactive_runs (user_id, local_date, created_at_unix);
+
+CREATE UNIQUE INDEX proactive_runs_one_nonterminal_idx
+    ON proactive_runs (user_id)
+    WHERE status IN ('pending', 'running', 'queued');
+
+CREATE TRIGGER proactive_runs_identity_immutable
+BEFORE UPDATE OF id, user_id, todo_id, todo_revision, todo_title_snapshot,
+    todo_priority_snapshot, todo_due_at_unix_snapshot, reason_kind, reason_detail,
+    local_date, timezone, model_alias, created_at_unix ON proactive_runs
+BEGIN
+    SELECT RAISE(ABORT, 'proactive run identity is immutable');
+END;
+
+CREATE TRIGGER proactive_runs_terminal_immutable
+BEFORE UPDATE ON proactive_runs
+WHEN OLD.status IN ('delivered', 'failed', 'cancelled', 'suppressed')
+BEGIN
+    SELECT RAISE(ABORT, 'terminal proactive run is immutable');
+END;
+
+CREATE TRIGGER proactive_runs_validate_transition
+BEFORE UPDATE OF status ON proactive_runs
+WHEN NEW.status != OLD.status AND NOT (
+    (OLD.status = 'pending' AND NEW.status IN ('running', 'failed', 'cancelled', 'suppressed'))
+    OR (OLD.status = 'running' AND NEW.status IN ('pending', 'queued', 'failed', 'cancelled', 'suppressed'))
+    OR (OLD.status = 'queued' AND NEW.status IN ('delivered', 'failed', 'cancelled', 'suppressed'))
+)
+BEGIN
+    SELECT RAISE(ABORT, 'invalid proactive run transition');
+END;
+
 CREATE TABLE delivery_outbox (
     id TEXT PRIMARY KEY NOT NULL CHECK (length(id) = 36),
     user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
@@ -173,11 +346,14 @@ CREATE TABLE delivery_outbox (
         length(trim(text_content, char(9) || char(10) || char(11) || char(12) || char(13) || ' ')) > 0
         AND length(CAST(text_content AS BLOB)) <= 4096
     ),
-    source_kind TEXT NOT NULL CHECK (source_kind IN ('reminder', 'automation_occurrence')),
+    source_kind TEXT NOT NULL CHECK (
+        source_kind IN ('reminder', 'automation_occurrence', 'proactive_run')
+    ),
     reminder_id TEXT CHECK (reminder_id IS NULL OR length(reminder_id) = 36),
     automation_occurrence_id TEXT CHECK (
         automation_occurrence_id IS NULL OR length(automation_occurrence_id) = 36
     ),
+    proactive_run_id TEXT CHECK (proactive_run_id IS NULL OR length(proactive_run_id) = 36),
     purpose TEXT NOT NULL CHECK (purpose = 'notification'),
     status TEXT NOT NULL CHECK (status IN ('pending', 'sending', 'sent', 'dead', 'cancelled')),
     available_at_unix INTEGER NOT NULL,
@@ -191,11 +367,15 @@ CREATE TABLE delivery_outbox (
     FOREIGN KEY (reminder_id, user_id) REFERENCES reminders (id, user_id) ON DELETE CASCADE,
     FOREIGN KEY (automation_occurrence_id, user_id)
         REFERENCES automation_occurrences (id, user_id) ON DELETE CASCADE,
+    FOREIGN KEY (proactive_run_id, user_id)
+        REFERENCES proactive_runs (id, user_id) ON DELETE CASCADE,
     CHECK (
         (source_kind = 'reminder' AND reminder_id IS NOT NULL
-            AND automation_occurrence_id IS NULL)
+            AND automation_occurrence_id IS NULL AND proactive_run_id IS NULL)
         OR (source_kind = 'automation_occurrence' AND reminder_id IS NULL
-            AND automation_occurrence_id IS NOT NULL)
+            AND automation_occurrence_id IS NOT NULL AND proactive_run_id IS NULL)
+        OR (source_kind = 'proactive_run' AND reminder_id IS NULL
+            AND automation_occurrence_id IS NULL AND proactive_run_id IS NOT NULL)
     ),
     CHECK (available_at_unix >= created_at_unix),
     CHECK (claimed_at_unix IS NULL OR claimed_at_unix >= created_at_unix),
@@ -228,6 +408,22 @@ CREATE UNIQUE INDEX delivery_outbox_reminder_source_idx
 CREATE UNIQUE INDEX delivery_outbox_automation_source_idx
     ON delivery_outbox (user_id, automation_occurrence_id, purpose)
     WHERE automation_occurrence_id IS NOT NULL;
+
+CREATE UNIQUE INDEX delivery_outbox_proactive_source_idx
+    ON delivery_outbox (user_id, proactive_run_id, purpose)
+    WHERE proactive_run_id IS NOT NULL;
+
+CREATE TRIGGER delivery_outbox_source_immutable
+BEFORE UPDATE OF user_id, source_kind, reminder_id, automation_occurrence_id, proactive_run_id,
+    purpose, created_at_unix ON delivery_outbox
+WHEN NEW.user_id != OLD.user_id OR NEW.source_kind != OLD.source_kind
+    OR NEW.reminder_id IS NOT OLD.reminder_id
+    OR NEW.automation_occurrence_id IS NOT OLD.automation_occurrence_id
+    OR NEW.proactive_run_id IS NOT OLD.proactive_run_id
+    OR NEW.purpose != OLD.purpose OR NEW.created_at_unix != OLD.created_at_unix
+BEGIN
+    SELECT RAISE(ABORT, 'delivery outbox source is immutable');
+END;
 
 CREATE TABLE delivery_attempts (
     id TEXT PRIMARY KEY NOT NULL CHECK (length(id) = 36),
@@ -267,7 +463,8 @@ BEGIN
 END;
 
 CREATE TRIGGER delivery_outbox_validate_reminder_update
-BEFORE UPDATE OF user_id, source_kind, reminder_id, automation_occurrence_id, purpose, status
+BEFORE UPDATE OF user_id, source_kind, reminder_id, automation_occurrence_id, proactive_run_id,
+    purpose, status
 ON delivery_outbox
 WHEN NEW.source_kind = 'reminder' AND NEW.status = 'pending' AND NOT EXISTS (
     SELECT 1 FROM reminders
@@ -288,7 +485,8 @@ BEGIN
 END;
 
 CREATE TRIGGER delivery_outbox_validate_automation_update
-BEFORE UPDATE OF user_id, source_kind, reminder_id, automation_occurrence_id, purpose, status
+BEFORE UPDATE OF user_id, source_kind, reminder_id, automation_occurrence_id, proactive_run_id,
+    purpose, status
 ON delivery_outbox
 WHEN NEW.source_kind = 'automation_occurrence' AND NEW.status = 'pending' AND NOT EXISTS (
     SELECT 1 FROM automation_occurrences
@@ -296,6 +494,36 @@ WHEN NEW.source_kind = 'automation_occurrence' AND NEW.status = 'pending' AND NO
 )
 BEGIN
     SELECT RAISE(ABORT, 'outbox automation occurrence source is invalid');
+END;
+
+CREATE TRIGGER delivery_outbox_validate_proactive_insert
+BEFORE INSERT ON delivery_outbox
+WHEN NEW.source_kind = 'proactive_run' AND NOT EXISTS (
+    SELECT 1 FROM proactive_runs
+    JOIN user_identities ON user_identities.user_id = proactive_runs.user_id
+        AND user_identities.transport = NEW.delivery_transport
+        AND user_identities.external_id = NEW.delivery_address
+    WHERE proactive_runs.id = NEW.proactive_run_id
+        AND proactive_runs.user_id = NEW.user_id AND proactive_runs.status = 'queued'
+)
+BEGIN
+    SELECT RAISE(ABORT, 'outbox proactive run source is invalid');
+END;
+
+CREATE TRIGGER delivery_outbox_validate_proactive_update
+BEFORE UPDATE OF user_id, source_kind, reminder_id, automation_occurrence_id, proactive_run_id,
+    purpose, status
+ON delivery_outbox
+WHEN NEW.source_kind = 'proactive_run' AND NEW.status = 'pending' AND NOT EXISTS (
+    SELECT 1 FROM proactive_runs
+    JOIN user_identities ON user_identities.user_id = proactive_runs.user_id
+        AND user_identities.transport = NEW.delivery_transport
+        AND user_identities.external_id = NEW.delivery_address
+    WHERE proactive_runs.id = NEW.proactive_run_id
+        AND proactive_runs.user_id = NEW.user_id AND proactive_runs.status = 'queued'
+)
+BEGIN
+    SELECT RAISE(ABORT, 'outbox proactive run source is invalid');
 END;
 
 CREATE TRIGGER delivery_attempts_terminal_immutable

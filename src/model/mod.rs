@@ -170,6 +170,7 @@ impl NewModelProfile {
         validate_name(&alias)?;
         validate_name(&provider_name)?;
         if model_id.trim().is_empty()
+            || model_id.len() > 512
             || context_window == 0
             || max_output_tokens == 0
             || max_output_tokens >= context_window

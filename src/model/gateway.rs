@@ -18,6 +18,7 @@ use super::{
 };
 
 type SecretLookup = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+const MAX_MODEL_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Clone)]
 pub(crate) struct ModelGateway {
@@ -147,11 +148,23 @@ impl PreparedModel {
             request_builder = request_builder.header("X-OpenRouter-Title", "Assistant Maxxing");
         }
 
-        let response = request_builder.send().await?;
+        let mut response = request_builder.send().await?;
         let status = response.status();
-        let body = response.bytes().await?;
         if !status.is_success() {
             return Err(ModelError::Api { status });
+        }
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_MODEL_RESPONSE_BYTES as u64)
+        {
+            return Err(ModelError::ResponseTooLarge);
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if body.len().saturating_add(chunk.len()) > MAX_MODEL_RESPONSE_BYTES {
+                return Err(ModelError::ResponseTooLarge);
+            }
+            body.extend_from_slice(&chunk);
         }
 
         parse_response(&body)
@@ -474,6 +487,9 @@ pub(crate) enum ModelError {
     #[error("model API returned invalid JSON")]
     InvalidResponse(#[source] serde_json::Error),
 
+    #[error("model API response exceeded the size limit")]
+    ResponseTooLarge,
+
     #[error("model API returned invalid tool arguments")]
     InvalidToolArguments(#[source] serde_json::Error),
 
@@ -502,12 +518,17 @@ impl ModelError {
             Self::Request(error) if error.is_timeout() => ModelFailureKind::Timeout,
             Self::Request(_) => ModelFailureKind::Network,
             Self::Api { status }
-                if *status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() =>
+                if matches!(
+                    *status,
+                    StatusCode::REQUEST_TIMEOUT
+                        | StatusCode::TOO_EARLY
+                        | StatusCode::TOO_MANY_REQUESTS
+                ) || status.is_server_error() =>
             {
                 ModelFailureKind::Unavailable
             }
             Self::Api { .. } => ModelFailureKind::Rejected,
-            Self::InvalidResponse(_) | Self::InvalidToolArguments(_) => {
+            Self::InvalidResponse(_) | Self::InvalidToolArguments(_) | Self::ResponseTooLarge => {
                 ModelFailureKind::InvalidResponse
             }
             Self::MissingChoice | Self::EmptyResponse => ModelFailureKind::EmptyResponse,
@@ -581,7 +602,10 @@ mod tests {
         transport::test_principal,
     };
 
-    use super::{ContentPart, MessageRole, ModelError, ModelGateway, ModelMessage, ModelRequest};
+    use super::{
+        ContentPart, MAX_MODEL_RESPONSE_BYTES, MessageRole, ModelError, ModelGateway, ModelMessage,
+        ModelRequest,
+    };
     use crate::model::{
         catalog::{CatalogError, ModelCatalogStore},
         types::{ImageContent, ToolDefinition},
@@ -618,6 +642,29 @@ mod tests {
 
         assert_eq!(response.text.as_deref(), Some("Hello back"));
         assert_eq!(response.usage.expect("usage should exist").total_tokens, 7);
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_provider_responses_before_parsing() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![
+                b'x';
+                MAX_MODEL_RESPONSE_BYTES
+                    + 1
+            ]))
+            .mount(&server)
+            .await;
+        let (gateway, user_id, _pool) =
+            gateway(&server, ProviderKind::OpenAiCompatible, false).await;
+
+        let error = gateway
+            .complete(user_id, text_request())
+            .await
+            .expect_err("oversized responses must be rejected");
+
+        assert!(matches!(error, ModelError::ResponseTooLarge));
     }
 
     #[tokio::test]

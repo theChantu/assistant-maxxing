@@ -34,6 +34,11 @@ use crate::{
         catalog::{CatalogError, ModelCatalogStore},
         gateway::ModelGateway,
     },
+    proactive::{
+        ProactiveError,
+        store::ProactiveStore,
+        worker::{ProactiveWorker, ProactiveWorkerError},
+    },
     reminder::{store::ReminderStore, worker::ReminderWorker},
     storage::{self, StorageError},
     telegram::{TelegramBot, TelegramError},
@@ -54,6 +59,7 @@ pub struct App {
     automation_worker: AutomationWorker,
     delivery_worker: DeliveryWorker<teloxide::Bot>,
     memory_worker: Option<MemoryWorker>,
+    proactive_worker: Option<ProactiveWorker>,
 }
 
 impl App {
@@ -80,9 +86,13 @@ impl App {
         let reminder_store = ReminderStore::new(pool.clone());
         let delivery_store = DeliveryStore::new(pool.clone());
         let memory_store = MemoryStore::new(pool.clone());
-        let todo_service = TodoService::new(TodoStore::new(pool.clone()));
         let delivery_operation_locks = DeliveryOperationLocks::default();
+        let todo_service = TodoService::with_operation_locks(
+            TodoStore::new(pool.clone()),
+            delivery_operation_locks.clone(),
+        );
         let automation_store = AutomationStore::new(pool.clone());
+        let proactive_store = ProactiveStore::new(pool.clone());
         let automation_service =
             AutomationService::new(automation_store.clone(), delivery_operation_locks.clone());
         let model_gateway = ModelGateway::new(model_catalog.clone());
@@ -91,6 +101,16 @@ impl App {
                 .await?;
         let memory_worker = memory_alias.as_ref().map(|alias| {
             MemoryWorker::new(memory_store.clone(), model_gateway.clone(), alias.clone())
+        });
+        let proactive_alias =
+            validated_proactive_model_alias(&model_catalog, admin.id, config.proactive.model_alias)
+                .await?;
+        let proactive_worker = proactive_alias.as_ref().map(|alias| {
+            ProactiveWorker::new(
+                proactive_store.clone(),
+                model_gateway.clone(),
+                alias.clone(),
+            )
         });
         let inference_available = memory_alias.is_some();
         let assistant = Assistant::new(model_gateway);
@@ -128,6 +148,8 @@ impl App {
                 delivery_operation_locks.clone(),
                 todo_service,
                 automation_service,
+                proactive_store,
+                proactive_alias,
             ),
         );
         let telegram_bot = TelegramBot::new(
@@ -153,6 +175,7 @@ impl App {
             automation_worker,
             delivery_worker,
             memory_worker,
+            proactive_worker,
         })
     }
 
@@ -166,6 +189,7 @@ impl App {
             automation_worker,
             delivery_worker,
             memory_worker,
+            proactive_worker,
         } = self;
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let mut tasks = JoinSet::new();
@@ -224,10 +248,27 @@ impl App {
         });
 
         if let Some(memory_worker) = memory_worker {
+            let memory_shutdown = shutdown_rx.clone();
             tasks.spawn(async move {
                 (
                     Component::Memory,
-                    memory_worker.run(shutdown_rx).await.map_err(AppError::from),
+                    memory_worker
+                        .run(memory_shutdown)
+                        .await
+                        .map_err(AppError::from),
+                )
+            });
+        }
+
+        if let Some(proactive_worker) = proactive_worker {
+            let proactive_shutdown = shutdown_rx.clone();
+            tasks.spawn(async move {
+                (
+                    Component::Proactive,
+                    proactive_worker
+                        .run(proactive_shutdown)
+                        .await
+                        .map_err(AppError::from),
                 )
             });
         }
@@ -270,6 +311,30 @@ async fn validated_memory_model_alias(
     Ok(Some(alias))
 }
 
+async fn validated_proactive_model_alias(
+    catalog: &ModelCatalogStore,
+    admin_id: crate::identity::UserId,
+    alias: Option<String>,
+) -> Result<Option<String>, AppError> {
+    let Some(alias) = alias else {
+        return Ok(None);
+    };
+    let profile = match catalog.model_for_alias(admin_id, &alias).await {
+        Ok(profile) => profile,
+        Err(source @ CatalogError::ModelUnavailable) => {
+            return Err(AppError(AppErrorKind::ProactiveModelUnavailable {
+                alias,
+                source,
+            }));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if !profile.capabilities.structured_output {
+        return Err(AppError(AppErrorKind::ProactiveModelUnsupported(alias)));
+    }
+    Ok(Some(alias))
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Component {
     Telegram,
@@ -278,6 +343,7 @@ enum Component {
     Automation,
     Delivery,
     Memory,
+    Proactive,
 }
 
 impl fmt::Display for Component {
@@ -289,6 +355,7 @@ impl fmt::Display for Component {
             Self::Automation => formatter.write_str("automation worker"),
             Self::Delivery => formatter.write_str("delivery outbox worker"),
             Self::Memory => formatter.write_str("memory extraction worker"),
+            Self::Proactive => formatter.write_str("proactive check-in worker"),
         }
     }
 }
@@ -405,6 +472,22 @@ enum AppErrorKind {
     #[error(transparent)]
     MemoryWorker(#[from] MemoryWorkerError),
 
+    #[error("configured proactive model alias '{alias}' is missing or disabled")]
+    ProactiveModelUnavailable {
+        alias: String,
+        #[source]
+        source: CatalogError,
+    },
+
+    #[error("configured proactive model alias '{0}' does not support structured output")]
+    ProactiveModelUnsupported(String),
+
+    #[error(transparent)]
+    ProactiveWorker(#[from] ProactiveWorkerError),
+
+    #[error(transparent)]
+    Proactive(#[from] ProactiveError),
+
     #[error(transparent)]
     Automation(#[from] AutomationError),
 
@@ -487,6 +570,18 @@ impl From<MemoryWorkerError> for AppError {
     }
 }
 
+impl From<ProactiveWorkerError> for AppError {
+    fn from(error: ProactiveWorkerError) -> Self {
+        Self(AppErrorKind::ProactiveWorker(error))
+    }
+}
+
+impl From<ProactiveError> for AppError {
+    fn from(error: ProactiveError) -> Self {
+        Self(AppErrorKind::Proactive(error))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{
@@ -538,12 +633,28 @@ mod tests {
                 .unwrap(),
             None
         );
+        assert_eq!(
+            validated_proactive_model_alias(&catalog, admin.id, None)
+                .await
+                .unwrap(),
+            None
+        );
         let missing = validated_memory_model_alias(&catalog, admin.id, Some("missing".to_owned()))
             .await
             .unwrap_err();
         assert!(missing.to_string().contains("missing or disabled"));
+        let missing =
+            validated_proactive_model_alias(&catalog, admin.id, Some("missing".to_owned()))
+                .await
+                .unwrap_err();
+        assert!(missing.to_string().contains("missing or disabled"));
         let unsupported =
             validated_memory_model_alias(&catalog, admin.id, Some("default".to_owned()))
+                .await
+                .unwrap_err();
+        assert!(unsupported.to_string().contains("structured output"));
+        let unsupported =
+            validated_proactive_model_alias(&catalog, admin.id, Some("default".to_owned()))
                 .await
                 .unwrap_err();
         assert!(unsupported.to_string().contains("structured output"));
@@ -559,6 +670,13 @@ mod tests {
                 .as_deref(),
             Some("default")
         );
+        assert_eq!(
+            validated_proactive_model_alias(&catalog, admin.id, Some("default".to_owned()))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("default")
+        );
         sqlx::query("UPDATE model_profiles SET enabled = 0")
             .execute(&pool)
             .await
@@ -567,11 +685,20 @@ mod tests {
             .await
             .unwrap_err();
         assert!(disabled.to_string().contains("missing or disabled"));
+        let disabled =
+            validated_proactive_model_alias(&catalog, admin.id, Some("default".to_owned()))
+                .await
+                .unwrap_err();
+        assert!(disabled.to_string().contains("missing or disabled"));
     }
 
     #[test]
     fn memory_component_has_supervision_identity() {
         assert_eq!(Component::Memory.to_string(), "memory extraction worker");
+        assert_eq!(
+            Component::Proactive.to_string(),
+            "proactive check-in worker"
+        );
     }
 
     #[tokio::test]

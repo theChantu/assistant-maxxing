@@ -281,6 +281,8 @@ async fn execute_command(
                 timezone: user.timezone,
             },
             approval_method: ExternalId::new("bearer").expect("bearer method is valid"),
+            occurred_at: now,
+            event_sequence: -1,
             now,
         },
     )
@@ -1729,6 +1731,8 @@ mod tests {
                         timezone: self.telegram_user.timezone,
                     },
                     approval_method: ExternalId::new("command").unwrap(),
+                    occurred_at: Utc::now(),
+                    event_sequence: -1,
                     now: Utc::now(),
                 },
             )
@@ -1835,7 +1839,14 @@ mod tests {
             identities,
             catalog,
             ApplicationMemory::new(memories, Some("default".to_owned())),
-            ApplicationProductivity::new(reminders, delivery_operation_locks, todos, automations),
+            ApplicationProductivity::new(
+                reminders,
+                delivery_operation_locks,
+                todos,
+                automations,
+                crate::proactive::store::ProactiveStore::new(pool.clone()),
+                Some("default".to_owned()),
+            ),
         );
 
         Fixture {

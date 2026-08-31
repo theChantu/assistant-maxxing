@@ -131,6 +131,9 @@ pub(crate) enum Command {
     Timezone {
         value: Option<String>,
     },
+    Proactive {
+        arguments: String,
+    },
     SubmitText {
         content: String,
     },
@@ -184,6 +187,7 @@ impl fmt::Debug for Command {
             Self::ResumeAutomation { .. } => "ResumeAutomation",
             Self::CancelAutomation { .. } => "CancelAutomation",
             Self::Timezone { .. } => "Timezone",
+            Self::Proactive { .. } => "Proactive",
             Self::SubmitText { .. } => "SubmitText",
         })
     }
@@ -207,7 +211,7 @@ impl CommandClass {
 }
 
 impl Command {
-    pub(crate) const fn class(&self) -> CommandClass {
+    pub(crate) fn class(&self) -> CommandClass {
         match self {
             Self::SubmitText { .. } => CommandClass::Turn,
             Self::ListApiTokens
@@ -227,6 +231,11 @@ impl Command {
             | Self::ListAutomations { .. }
             | Self::ShowAutomation { .. }
             | Self::Timezone { value: None } => CommandClass::Read,
+            Self::Proactive { arguments }
+                if arguments.is_empty() || arguments.as_str() == "show" =>
+            {
+                CommandClass::Read
+            }
             _ => CommandClass::Mutation,
         }
     }
@@ -340,6 +349,9 @@ pub(crate) fn parse(input: &str) -> ParsedInput {
             arguments: arguments.to_owned(),
         },
         CommandKind::Timezone => Command::Timezone { value: first },
+        CommandKind::Proactive => Command::Proactive {
+            arguments: arguments.to_owned(),
+        },
     };
     ParsedInput::Command(command)
 }
@@ -387,6 +399,20 @@ mod tests {
         assert_eq!(
             Command::Timezone {
                 value: Some("UTC".into())
+            }
+            .class(),
+            CommandClass::Mutation
+        );
+        assert_eq!(
+            Command::Proactive {
+                arguments: "show".into()
+            }
+            .class(),
+            CommandClass::Read
+        );
+        assert_eq!(
+            Command::Proactive {
+                arguments: "on".into()
             }
             .class(),
             CommandClass::Mutation
@@ -609,6 +635,25 @@ mod tests {
         assert_eq!(
             parse("/model@any_transport_target companion"),
             ParsedInput::UnknownCommand
+        );
+    }
+
+    #[test]
+    fn parses_proactive_policy_commands_without_exposing_arguments_in_debug() {
+        assert_eq!(
+            parse("/proactive quiet 22:00 08:00"),
+            ParsedInput::Command(Command::Proactive {
+                arguments: "quiet 22:00 08:00".into()
+            })
+        );
+        assert_eq!(
+            format!(
+                "{:?}",
+                Command::Proactive {
+                    arguments: "private value".into()
+                }
+            ),
+            "Proactive"
         );
     }
 

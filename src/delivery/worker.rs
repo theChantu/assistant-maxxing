@@ -91,6 +91,9 @@ where
         };
         let _guard = self.operation_locks.guard(claim.user_id).await;
         if !self.store.is_deliverable(&claim).await? {
+            self.store
+                .cancel_undeliverable(&claim, (self.clock)())
+                .await?;
             return Ok(true);
         }
         info!(

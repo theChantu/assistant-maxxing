@@ -25,6 +25,7 @@ use crate::{
         ModelProfile, ModelProvider, NewModelProfile, NewProvider,
         catalog::{CatalogError, ModelCatalogStore, SelectableModels},
     },
+    proactive::{ProactiveError, ProactiveSettings, store::ProactiveStore},
     reminder::{
         CancelReminderOutcome, Reminder, ReminderListFilter,
         store::{ReminderStore, StoreError as ReminderStoreError},
@@ -48,6 +49,8 @@ pub(crate) struct ApplicationServices {
     delivery_operation_locks: DeliveryOperationLocks,
     todos: TodoService,
     memory_model_alias: Option<String>,
+    proactive: ProactiveStore,
+    proactive_model_alias: Option<String>,
 }
 
 pub(crate) struct ApplicationMemory {
@@ -60,6 +63,8 @@ pub(crate) struct ApplicationProductivity {
     delivery_operation_locks: DeliveryOperationLocks,
     todos: TodoService,
     automations: AutomationService,
+    proactive: ProactiveStore,
+    proactive_model_alias: Option<String>,
 }
 
 impl ApplicationProductivity {
@@ -68,12 +73,16 @@ impl ApplicationProductivity {
         delivery_operation_locks: DeliveryOperationLocks,
         todos: TodoService,
         automations: AutomationService,
+        proactive: ProactiveStore,
+        proactive_model_alias: Option<String>,
     ) -> Self {
         Self {
             reminders,
             delivery_operation_locks,
             todos,
             automations,
+            proactive,
+            proactive_model_alias,
         }
     }
 }
@@ -104,6 +113,8 @@ impl ApplicationServices {
             delivery_operation_locks: productivity.delivery_operation_locks,
             todos: productivity.todos,
             memory_model_alias: memory.model_alias,
+            proactive: productivity.proactive,
+            proactive_model_alias: productivity.proactive_model_alias,
         }
     }
 
@@ -263,6 +274,101 @@ impl ApplicationServices {
     ) -> Result<(), IdentityError> {
         self.identities
             .update_timezone(user.id, timezone, now)
+            .await
+    }
+
+    pub(crate) async fn proactive_settings(
+        &self,
+        user: &User,
+    ) -> Result<ProactiveSettings, ProactiveError> {
+        self.proactive.settings(user.id).await
+    }
+
+    pub(crate) async fn set_proactive_enabled(
+        &self,
+        user: &User,
+        enabled: bool,
+        target: &DeliveryTarget,
+        occurred_at: DateTime<Utc>,
+        event_sequence: i64,
+        now: DateTime<Utc>,
+    ) -> Result<bool, ProactiveError> {
+        if enabled {
+            let alias = self
+                .proactive_model_alias
+                .as_deref()
+                .ok_or(ProactiveError::Unavailable)?;
+            let profile = match self.model_catalog.model_for_alias(user.id, alias).await {
+                Ok(profile) => profile,
+                Err(CatalogError::ModelUnavailable) => return Err(ProactiveError::Unavailable),
+                Err(error) => return Err(ProactiveError::Catalog(error)),
+            };
+            if !profile.capabilities.structured_output
+                || !self
+                    .identities
+                    .owns_delivery_target(user.id, target)
+                    .await
+                    .map_err(|error| match error {
+                        IdentityError::Database(error) => ProactiveError::Database(error),
+                        _ => ProactiveError::Forbidden,
+                    })?
+            {
+                return Err(ProactiveError::Unavailable);
+            }
+        }
+        let _guard = self.delivery_operation_locks.guard(user.id).await;
+        self.proactive
+            .set_enabled_for_event(
+                user.id,
+                enabled,
+                enabled.then_some(target),
+                occurred_at,
+                event_sequence,
+                now,
+            )
+            .await
+    }
+
+    pub(crate) async fn set_proactive_quiet_hours(
+        &self,
+        user: &User,
+        start: chrono::NaiveTime,
+        end: chrono::NaiveTime,
+        occurred_at: DateTime<Utc>,
+        event_sequence: i64,
+        now: DateTime<Utc>,
+    ) -> Result<bool, ProactiveError> {
+        let _guard = self.delivery_operation_locks.guard(user.id).await;
+        self.proactive
+            .set_quiet_hours_for_event(user.id, start, end, occurred_at, event_sequence, now)
+            .await
+    }
+
+    pub(crate) async fn set_proactive_daily_limit(
+        &self,
+        user: &User,
+        limit: u8,
+        occurred_at: DateTime<Utc>,
+        event_sequence: i64,
+        now: DateTime<Utc>,
+    ) -> Result<bool, ProactiveError> {
+        let _guard = self.delivery_operation_locks.guard(user.id).await;
+        self.proactive
+            .set_daily_limit_for_event(user.id, limit, occurred_at, event_sequence, now)
+            .await
+    }
+
+    pub(crate) async fn set_proactive_snoozed_until(
+        &self,
+        user: &User,
+        until: Option<DateTime<Utc>>,
+        occurred_at: DateTime<Utc>,
+        event_sequence: i64,
+        now: DateTime<Utc>,
+    ) -> Result<bool, ProactiveError> {
+        let _guard = self.delivery_operation_locks.guard(user.id).await;
+        self.proactive
+            .set_snoozed_until_for_event(user.id, until, occurred_at, event_sequence, now)
             .await
     }
 

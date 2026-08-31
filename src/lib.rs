@@ -12,6 +12,7 @@ pub mod http;
 mod identity;
 mod memory;
 mod model;
+mod proactive;
 #[allow(
     dead_code,
     reason = "reminder creation is staged for the natural-language scheduling milestone"

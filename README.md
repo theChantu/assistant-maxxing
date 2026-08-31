@@ -14,6 +14,10 @@ supports multiple calls in one assistant response.
 memory extraction. The alias must be enabled and declare `structured_output`. No inference model is
 selected automatically, and inference cannot be enabled when this setting is absent or invalid.
 
+`PROACTIVE_MODEL_ALIAS` optionally selects the exact administrator-approved model used for opted-in
+proactive check-ins. The alias must be enabled and declare `structured_output`; there is no fallback
+to the user's conversational model, and check-ins cannot be enabled when it is absent or invalid.
+
 `TAVILY_API_KEY` optionally enables the read-only `web_search` and `web_fetch` tools. Per-user
 UTC-day quotas default to 50 searches and 100 fetches and may be changed with
 `WEB_SEARCH_DAILY_LIMIT` and `WEB_FETCH_DAILY_LIMIT`.
@@ -34,7 +38,8 @@ Conversation commands are:
 
 Model selection applies per turn, so changing `/model` affects subsequent messages without changing
 stored history. Responses are committed before Telegram delivery. Conversation responses are still
-returned synchronously; the durable outbox covers reminder and recurring automation notifications.
+returned synchronously; the durable outbox covers reminder, recurring automation, and proactive
+check-in notifications.
 
 ## Tools And Approvals
 
@@ -135,6 +140,35 @@ does not re-enable it. Natural-language mutations are bound to the reviewed todo
 approval fails safely if another command changes the todo first. A reminder queue worker creates
 durable outbox entries, and the shared delivery worker sends them.
 
+## Proactive Check-Ins
+
+Proactive check-ins are a separate, opt-in model-driven behavior, not recurring automations or
+unrestricted autonomous agent runs. They are off by default and use the current user timezone plus
+the owned delivery target captured when enabled.
+
+- `/proactive` or `/proactive show` displays the current policy.
+- `/proactive on` enables check-ins when `PROACTIVE_MODEL_ALIAS` is available.
+- `/proactive off` disables check-ins and cancels pending generation or delivery.
+- `/proactive quiet <HH:MM> <HH:MM>` sets local quiet hours; overnight intervals are supported.
+- `/proactive limit <1-3>` sets the local-calendar-day initiation limit.
+- `/proactive snooze <Nh|Nd>` snoozes for 1-720 hours or 1-30 days.
+- `/proactive snooze off` clears the snooze.
+
+Eligibility is deterministic: an unchanged open todo must either be overdue with medium or high
+priority, or be high priority and due within 24 hours. A todo revision can initiate at most one
+check-in. Initiations are also separated by at least six hours, limited by the user's local calendar
+day, excluded during quiet hours or snooze, and blocked while another check-in is nonterminal.
+
+Each durable run records its todo revision, deterministic reason, timezone/local date, configured
+alias, requested provider model ID, and bounded attempt state. The specialized worker sends a static,
+tool-free request with strict structured output and at most 256 output tokens. It rechecks account
+status, policy, quiet hours, delivery ownership, and the exact todo revision after generation before
+atomically queueing delivery. Immediately before dispatch, delivery rechecks the account, enabled
+policy, delivery ownership, and exact open todo revision; `/proactive off` also cancels queued
+delivery. Quiet hours and snooze gate initiation and enqueueing rather than retries for an already
+queued message. Generation and delivery each allow at most five attempts. Delivery is at least once
+under the same duplicate caveat documented for reminders.
+
 ## Reminders
 
 Reminder times use the user's configured IANA timezone. Ambiguous daylight-saving transitions must
@@ -184,9 +218,9 @@ rules as reminders.
 
 Transport adapters authenticate principals and map input through the shared command parser and
 executor into `ApplicationServices`. The core owns authorization, shared conversation locking,
-approvals, models, memories, todos, reminders, automations, and durable notification delivery. `App`
-supervises the reminder queue, automation scheduler, and outbox delivery workers with the other
-runtime components. Telegram retains only
+approvals, models, memories, todos, reminders, automations, proactivity, and durable notification
+delivery. `App` supervises the reminder queue, automation scheduler, proactive generation, memory
+extraction, and outbox delivery workers with the other runtime components. Telegram retains only
 onboarding, bot-target parsing, inline keyboards, document delivery, and provider errors; HTTP owns
 bearer authentication and versioned JSON; the CLI owns terminal output and local artifact writes.
 

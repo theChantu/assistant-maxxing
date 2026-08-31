@@ -225,6 +225,8 @@ async fn receive_message(
         message.id.0.to_string(),
         text.as_bytes(),
         "command",
+        message.date,
+        i64::from(message.id.0),
     );
     execute_and_send(
         &bot,
@@ -268,6 +270,8 @@ async fn receive_callback(
         query.id.to_string(),
         payload.as_bytes(),
         "callback",
+        chrono::Utc::now(),
+        -1,
     );
     execute_and_send(&bot, chat.id, &services, command, context, &bot_username).await
 }
@@ -278,6 +282,8 @@ fn telegram_context<'a>(
     operation_id: String,
     payload: &[u8],
     approval_method: &str,
+    occurred_at: chrono::DateTime<chrono::Utc>,
+    event_sequence: i64,
 ) -> CommandContext<'a> {
     let transport = Transport::telegram();
     CommandContext {
@@ -297,6 +303,8 @@ fn telegram_context<'a>(
         },
         approval_method: ExternalId::new(approval_method)
             .expect("Telegram approval method is valid"),
+        occurred_at,
+        event_sequence,
         now: chrono::Utc::now(),
     }
 }

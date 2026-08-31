@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 
-use crate::identity::UserId;
+use crate::{delivery::DeliveryOperationLocks, identity::UserId};
 
 use super::{
     CreateTodoRequest, Todo, TodoDetails, TodoError, TodoId, TodoListFilter, TodoMutationOutcome,
@@ -10,11 +10,26 @@ use super::{
 #[derive(Clone, Debug)]
 pub(crate) struct TodoService {
     store: TodoStore,
+    operation_locks: DeliveryOperationLocks,
 }
 
 impl TodoService {
+    #[cfg(test)]
     pub(crate) fn new(store: TodoStore) -> Self {
-        Self { store }
+        Self {
+            store,
+            operation_locks: DeliveryOperationLocks::default(),
+        }
+    }
+
+    pub(crate) fn with_operation_locks(
+        store: TodoStore,
+        operation_locks: DeliveryOperationLocks,
+    ) -> Self {
+        Self {
+            store,
+            operation_locks,
+        }
     }
 
     pub(crate) async fn create(
@@ -24,6 +39,7 @@ impl TodoService {
         idempotency_key: &str,
         now: DateTime<Utc>,
     ) -> Result<TodoMutationOutcome, TodoError> {
+        let _guard = self.operation_locks.guard(user_id).await;
         self.store
             .create(user_id, request, idempotency_key, now)
             .await
@@ -51,6 +67,7 @@ impl TodoService {
         idempotency_key: &str,
         now: DateTime<Utc>,
     ) -> Result<TodoMutationOutcome, TodoError> {
+        let _guard = self.operation_locks.guard(user_id).await;
         self.store
             .update(user_id, id, patch, idempotency_key, now)
             .await
@@ -65,6 +82,7 @@ impl TodoService {
         idempotency_key: &str,
         now: DateTime<Utc>,
     ) -> Result<TodoMutationOutcome, TodoError> {
+        let _guard = self.operation_locks.guard(user_id).await;
         self.store
             .update_if_revision(user_id, id, expected_revision, patch, idempotency_key, now)
             .await
@@ -77,6 +95,7 @@ impl TodoService {
         idempotency_key: &str,
         now: DateTime<Utc>,
     ) -> Result<TodoMutationOutcome, TodoError> {
+        let _guard = self.operation_locks.guard(user_id).await;
         self.store.complete(user_id, id, idempotency_key, now).await
     }
 
@@ -88,6 +107,7 @@ impl TodoService {
         idempotency_key: &str,
         now: DateTime<Utc>,
     ) -> Result<TodoMutationOutcome, TodoError> {
+        let _guard = self.operation_locks.guard(user_id).await;
         self.store
             .complete_if_revision(user_id, id, expected_revision, idempotency_key, now)
             .await
@@ -100,6 +120,7 @@ impl TodoService {
         idempotency_key: &str,
         now: DateTime<Utc>,
     ) -> Result<TodoMutationOutcome, TodoError> {
+        let _guard = self.operation_locks.guard(user_id).await;
         self.store.reopen(user_id, id, idempotency_key, now).await
     }
 
@@ -111,6 +132,7 @@ impl TodoService {
         idempotency_key: &str,
         now: DateTime<Utc>,
     ) -> Result<TodoMutationOutcome, TodoError> {
+        let _guard = self.operation_locks.guard(user_id).await;
         self.store
             .reopen_if_revision(user_id, id, expected_revision, idempotency_key, now)
             .await
@@ -123,6 +145,7 @@ impl TodoService {
         idempotency_key: &str,
         now: DateTime<Utc>,
     ) -> Result<TodoMutationOutcome, TodoError> {
+        let _guard = self.operation_locks.guard(user_id).await;
         self.store.cancel(user_id, id, idempotency_key, now).await
     }
 
@@ -134,6 +157,7 @@ impl TodoService {
         idempotency_key: &str,
         now: DateTime<Utc>,
     ) -> Result<TodoMutationOutcome, TodoError> {
+        let _guard = self.operation_locks.guard(user_id).await;
         self.store
             .cancel_if_revision(user_id, id, expected_revision, idempotency_key, now)
             .await

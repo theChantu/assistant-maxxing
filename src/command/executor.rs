@@ -18,6 +18,7 @@ use crate::{
         ModelCapabilities, NewModelProfile, NewProvider, ProviderKind, catalog::CatalogError,
         gateway::ModelFailureKind,
     },
+    proactive::ProactiveError,
     reminder::{CancelReminderOutcome, ReminderListFilter},
     todo::{
         CreateTodoRequest, NotificationUpdate, TodoDueFilter, TodoError, TodoId, TodoListFilter,
@@ -47,6 +48,8 @@ pub(crate) struct CommandContext<'a> {
     pub(crate) user: &'a User,
     pub(crate) origin: InvocationOrigin,
     pub(crate) approval_method: ExternalId,
+    pub(crate) occurred_at: DateTime<Utc>,
+    pub(crate) event_sequence: i64,
     pub(crate) now: DateTime<Utc>,
 }
 
@@ -928,6 +931,162 @@ pub(crate) async fn execute(
                 .map_err(identity_error)?;
             Ok(mutated(format!("Timezone updated to {}.", timezone.name())))
         }
+        Command::Proactive { arguments } => {
+            let fields = arguments.split_whitespace().collect::<Vec<_>>();
+            match fields.as_slice() {
+                [] | ["show"] => {
+                    let settings = match services.proactive_settings(user).await {
+                        Ok(settings) => settings,
+                        Err(error) => return proactive_failure(error),
+                    };
+                    Ok(display(presentation::proactive(
+                        &settings,
+                        user.timezone,
+                        context.now,
+                    )))
+                }
+                ["on"] => {
+                    let applied = match services
+                        .set_proactive_enabled(
+                            user,
+                            true,
+                            &context.origin.delivery_target,
+                            context.occurred_at,
+                            context.event_sequence,
+                            context.now,
+                        )
+                        .await
+                    {
+                        Ok(applied) => applied,
+                        Err(error) => return proactive_failure(error),
+                    };
+                    Ok(proactive_mutation_outcome(
+                        applied,
+                        "Proactive check-ins enabled.",
+                    ))
+                }
+                ["off"] => {
+                    let applied = match services
+                        .set_proactive_enabled(
+                            user,
+                            false,
+                            &context.origin.delivery_target,
+                            context.occurred_at,
+                            context.event_sequence,
+                            context.now,
+                        )
+                        .await
+                    {
+                        Ok(applied) => applied,
+                        Err(error) => return proactive_failure(error),
+                    };
+                    Ok(proactive_mutation_outcome(
+                        applied,
+                        "Proactive check-ins disabled.",
+                    ))
+                }
+                ["quiet", start, end] => {
+                    let Some((start, end)) = parse_quiet_hours(start, end) else {
+                        return Ok(proactive_usage());
+                    };
+                    let applied = match services
+                        .set_proactive_quiet_hours(
+                            user,
+                            start,
+                            end,
+                            context.occurred_at,
+                            context.event_sequence,
+                            context.now,
+                        )
+                        .await
+                    {
+                        Ok(applied) => applied,
+                        Err(error) => return proactive_failure(error),
+                    };
+                    Ok(proactive_mutation_outcome(
+                        applied,
+                        format!(
+                            "Proactive quiet hours updated to {}-{} {}.",
+                            start.format("%H:%M"),
+                            end.format("%H:%M"),
+                            user.timezone.name()
+                        ),
+                    ))
+                }
+                ["limit", limit] => {
+                    let Some(limit) = limit
+                        .parse::<u8>()
+                        .ok()
+                        .filter(|value| (1..=3).contains(value))
+                    else {
+                        return Ok(proactive_usage());
+                    };
+                    let applied = match services
+                        .set_proactive_daily_limit(
+                            user,
+                            limit,
+                            context.occurred_at,
+                            context.event_sequence,
+                            context.now,
+                        )
+                        .await
+                    {
+                        Ok(applied) => applied,
+                        Err(error) => return proactive_failure(error),
+                    };
+                    Ok(proactive_mutation_outcome(
+                        applied,
+                        format!("Proactive daily limit updated to {limit}."),
+                    ))
+                }
+                ["snooze", "off"] => {
+                    let applied = match services
+                        .set_proactive_snoozed_until(
+                            user,
+                            None,
+                            context.occurred_at,
+                            context.event_sequence,
+                            context.now,
+                        )
+                        .await
+                    {
+                        Ok(applied) => applied,
+                        Err(error) => return proactive_failure(error),
+                    };
+                    Ok(proactive_mutation_outcome(
+                        applied,
+                        "Proactive snooze cleared.",
+                    ))
+                }
+                ["snooze", duration] => {
+                    let Some(duration) = parse_snooze_duration(duration) else {
+                        return Ok(proactive_usage());
+                    };
+                    let until = context.occurred_at + duration;
+                    let applied = match services
+                        .set_proactive_snoozed_until(
+                            user,
+                            Some(until),
+                            context.occurred_at,
+                            context.event_sequence,
+                            context.now,
+                        )
+                        .await
+                    {
+                        Ok(applied) => applied,
+                        Err(error) => return proactive_failure(error),
+                    };
+                    Ok(proactive_mutation_outcome(
+                        applied,
+                        format!(
+                            "Proactive check-ins snoozed until {}.",
+                            until.with_timezone(&user.timezone).to_rfc3339()
+                        ),
+                    ))
+                }
+                _ => Ok(proactive_usage()),
+            }
+        }
         Command::SubmitText { content } => {
             if content.trim().is_empty() {
                 return Ok(validation("Message text cannot be blank."));
@@ -1029,6 +1188,59 @@ fn memory_failure(error: MemoryError) -> Result<CommandOutcome, CommandError> {
         | MemoryError::InvalidTimestamp
         | MemoryError::InvalidId(_) => Err(CommandError::internal(error)),
     }
+}
+
+fn proactive_failure(error: ProactiveError) -> Result<CommandOutcome, CommandError> {
+    match error {
+        ProactiveError::Unavailable => Ok(conflict(
+            "Proactive check-ins are unavailable because their configured model is missing, disabled, or unsupported.",
+        )),
+        ProactiveError::InvalidSetting => Ok(proactive_usage()),
+        ProactiveError::Forbidden => Ok(forbidden("This proactive operation is not permitted.")),
+        ProactiveError::TransitionConflict => Ok(conflict(
+            "The proactive operation conflicts with its current state.",
+        )),
+        ProactiveError::Database(_)
+        | ProactiveError::Catalog(_)
+        | ProactiveError::InvalidStoredValue(_)
+        | ProactiveError::InvalidTimestamp
+        | ProactiveError::InvalidId(_)
+        | ProactiveError::InvalidDeliveryTarget(_) => Err(CommandError::internal(error)),
+    }
+}
+
+fn proactive_mutation_outcome(applied: bool, message: impl Into<String>) -> CommandOutcome {
+    if applied {
+        mutated(message)
+    } else {
+        display("Ignored because a newer proactive policy change is already in effect.")
+    }
+}
+
+fn proactive_usage() -> CommandOutcome {
+    validation(
+        "Usage: /proactive [show|on|off|quiet <HH:MM> <HH:MM>|limit <1-3>|snooze <Nh|Nd|off>]",
+    )
+}
+
+fn parse_quiet_hours(start: &str, end: &str) -> Option<(NaiveTime, NaiveTime)> {
+    let parse = |value| NaiveTime::parse_from_str(value, "%H:%M").ok();
+    let start = parse(start)?;
+    let end = parse(end)?;
+    (start != end).then_some((start, end))
+}
+
+fn parse_snooze_duration(value: &str) -> Option<chrono::TimeDelta> {
+    if let Some(number) = value.strip_suffix('h') {
+        let number = number.parse::<i64>().ok()?;
+        return (1..=720)
+            .contains(&number)
+            .then(|| chrono::TimeDelta::hours(number));
+    }
+    let number = value.strip_suffix('d')?.parse::<i64>().ok()?;
+    (1..=30)
+        .contains(&number)
+        .then(|| chrono::TimeDelta::days(number))
 }
 
 fn todo_failure(error: TodoError) -> Result<CommandOutcome, CommandError> {
@@ -1851,6 +2063,132 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn configures_proactive_policy_through_shared_commands() {
+        let (_directory, services, user, _, _) = test_services(true).await;
+        let shown = execute(
+            &services,
+            Command::Proactive {
+                arguments: "show".into(),
+            },
+            context(&user, "proactive-show"),
+        )
+        .await
+        .unwrap();
+        assert!(shown.display.render().contains("Proactive check-ins: off"));
+        assert!(!shown.mutation_performed);
+
+        for (operation, arguments) in [
+            ("proactive-on", "on"),
+            ("proactive-quiet", "quiet 21:30 07:15"),
+            ("proactive-limit", "limit 3"),
+            ("proactive-snooze", "snooze 6h"),
+        ] {
+            let outcome = execute(
+                &services,
+                Command::Proactive {
+                    arguments: arguments.into(),
+                },
+                context(&user, operation),
+            )
+            .await
+            .unwrap();
+            assert!(outcome.mutation_performed, "{arguments}");
+        }
+        let settings = services.proactive_settings(&user).await.unwrap();
+        assert!(settings.enabled);
+        assert_eq!(settings.daily_limit, 3);
+        assert_eq!(settings.quiet_start.format("%H:%M").to_string(), "21:30");
+        assert_eq!(settings.quiet_end.format("%H:%M").to_string(), "07:15");
+        assert_eq!(
+            settings.snoozed_until,
+            Some(timestamp() + chrono::TimeDelta::hours(6))
+        );
+
+        let mut replay_context = context(&user, "proactive-snooze");
+        replay_context.now += chrono::TimeDelta::hours(1);
+        execute(
+            &services,
+            Command::Proactive {
+                arguments: "snooze 6h".into(),
+            },
+            replay_context,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            services
+                .proactive_settings(&user)
+                .await
+                .unwrap()
+                .snoozed_until,
+            Some(timestamp() + chrono::TimeDelta::hours(6))
+        );
+
+        let mut off_context = context(&user, "proactive-off");
+        off_context.occurred_at += chrono::TimeDelta::seconds(1);
+        off_context.event_sequence = 2;
+        off_context.now += chrono::TimeDelta::seconds(1);
+        let off = execute(
+            &services,
+            Command::Proactive {
+                arguments: "off".into(),
+            },
+            off_context,
+        )
+        .await
+        .unwrap();
+        assert!(off.mutation_performed);
+        assert!(!services.proactive_settings(&user).await.unwrap().enabled);
+
+        let mut stale_on = context(&user, "proactive-on-replay");
+        stale_on.event_sequence = 1;
+        stale_on.now += chrono::TimeDelta::seconds(2);
+        let stale = execute(
+            &services,
+            Command::Proactive {
+                arguments: "on".into(),
+            },
+            stale_on,
+        )
+        .await
+        .unwrap();
+        assert!(!stale.mutation_performed);
+        assert!(stale.display.render().contains("newer"));
+        assert!(!services.proactive_settings(&user).await.unwrap().enabled);
+
+        let mut cross_transport_on = context(&user, "proactive-http-on");
+        cross_transport_on.occurred_at = timestamp() + chrono::TimeDelta::seconds(1);
+        cross_transport_on.now += chrono::TimeDelta::seconds(3);
+        let cross_transport = execute(
+            &services,
+            Command::Proactive {
+                arguments: "on".into(),
+            },
+            cross_transport_on,
+        )
+        .await
+        .unwrap();
+        assert!(cross_transport.mutation_performed);
+        assert!(services.proactive_settings(&user).await.unwrap().enabled);
+
+        let mut same_second_telegram = context(&user, "proactive-telegram-off");
+        same_second_telegram.occurred_at = timestamp() + chrono::TimeDelta::seconds(1);
+        same_second_telegram.event_sequence = 3;
+        same_second_telegram.now += chrono::TimeDelta::seconds(4);
+        let lower_rank = execute(
+            &services,
+            Command::Proactive {
+                arguments: "off".into(),
+            },
+            same_second_telegram,
+        )
+        .await
+        .unwrap();
+        assert!(!lower_rank.mutation_performed);
+        assert!(services.proactive_settings(&user).await.unwrap().enabled);
+    }
+
+    #[tokio::test]
     async fn executes_direct_todo_lifecycle_and_preserves_fixed_due_instants() {
         let (_directory, services, user, _, _) = test_services(true).await;
         let created = execute(
@@ -2028,7 +2366,14 @@ mod tests {
                 memories.clone(),
                 inference_available.then(|| "default".to_owned()),
             ),
-            ApplicationProductivity::new(reminders, delivery_operation_locks, todos, automations),
+            ApplicationProductivity::new(
+                reminders,
+                delivery_operation_locks,
+                todos,
+                automations,
+                crate::proactive::store::ProactiveStore::new(pool.clone()),
+                Some("default".to_owned()),
+            ),
         );
         (directory, services, user, memories, conversation_store)
     }
@@ -2051,6 +2396,8 @@ mod tests {
                 timezone: user.timezone,
             },
             approval_method: ExternalId::new("test").unwrap(),
+            occurred_at: timestamp(),
+            event_sequence: -1,
             now: timestamp(),
         }
     }

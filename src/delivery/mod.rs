@@ -10,7 +10,7 @@ pub(crate) mod worker;
 
 pub(crate) const MAX_DELIVERY_ATTEMPTS: u32 = 5;
 
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct DeliveryOperationLocks {
     locks: Arc<Mutex<HashMap<i64, Arc<Mutex<()>>>>>,
 }

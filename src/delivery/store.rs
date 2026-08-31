@@ -191,7 +191,8 @@ impl DeliveryStore {
             SELECT delivery_outbox.id, delivery_outbox.user_id,
                 delivery_outbox.delivery_transport, delivery_outbox.delivery_address,
                 delivery_outbox.text_content, delivery_outbox.source_kind,
-                delivery_outbox.reminder_id, delivery_outbox.automation_occurrence_id
+                delivery_outbox.reminder_id, delivery_outbox.automation_occurrence_id,
+                delivery_outbox.proactive_run_id
             FROM delivery_outbox
             JOIN users ON users.id = delivery_outbox.user_id
             WHERE delivery_outbox.status = 'pending'
@@ -282,6 +283,30 @@ impl DeliveryStore {
                                 AND automation_occurrences.user_id = delivery_outbox.user_id
                                 AND automation_occurrences.status = 'queued'
                         ))
+                        OR (delivery_outbox.source_kind = 'proactive_run' AND EXISTS (
+                            SELECT 1 FROM proactive_runs
+                            WHERE proactive_runs.id = delivery_outbox.proactive_run_id
+                                AND proactive_runs.user_id = delivery_outbox.user_id
+                                AND proactive_runs.status = 'queued'
+                                AND EXISTS (
+                                    SELECT 1 FROM todos
+                                    WHERE todos.id = proactive_runs.todo_id
+                                        AND todos.user_id = proactive_runs.user_id
+                                        AND todos.status = 'open'
+                                        AND todos.revision = proactive_runs.todo_revision
+                                )
+                                AND EXISTS (
+                                    SELECT 1 FROM proactive_settings
+                                    WHERE proactive_settings.user_id = proactive_runs.user_id
+                                        AND proactive_settings.enabled = 1
+                                )
+                                AND EXISTS (
+                                    SELECT 1 FROM user_identities
+                                    WHERE user_identities.user_id = proactive_runs.user_id
+                                        AND user_identities.transport = delivery_outbox.delivery_transport
+                                        AND user_identities.external_id = delivery_outbox.delivery_address
+                                )
+                        ))
                     )
             )
             "#,
@@ -292,6 +317,96 @@ impl DeliveryStore {
         .fetch_one(&self.pool)
         .await?;
         Ok(deliverable != 0)
+    }
+
+    pub(crate) async fn cancel_undeliverable(
+        &self,
+        claim: &DeliveryClaim,
+        cancelled_at: DateTime<Utc>,
+    ) -> Result<(), DeliveryStoreError> {
+        let DeliverySource::ProactiveRun(run_id) = claim.source else {
+            return Ok(());
+        };
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let outbox = sqlx::query(
+            r#"
+            UPDATE delivery_outbox
+            SET status = 'cancelled', claim_token = NULL, claimed_at_unix = NULL,
+                terminal_at_unix = ?, failure_kind = NULL
+            WHERE id = ? AND user_id = ? AND status = 'sending' AND claim_token = ?
+                AND source_kind = 'proactive_run' AND proactive_run_id = ?
+                AND NOT (
+                    EXISTS (
+                        SELECT 1 FROM users
+                        WHERE users.id = delivery_outbox.user_id AND users.status = 'active'
+                    )
+                    AND EXISTS (
+                        SELECT 1 FROM proactive_runs
+                        JOIN todos ON todos.id = proactive_runs.todo_id
+                            AND todos.user_id = proactive_runs.user_id
+                        JOIN proactive_settings
+                            ON proactive_settings.user_id = proactive_runs.user_id
+                        WHERE proactive_runs.id = delivery_outbox.proactive_run_id
+                            AND proactive_runs.user_id = delivery_outbox.user_id
+                            AND proactive_runs.status = 'queued'
+                            AND todos.status = 'open'
+                            AND todos.revision = proactive_runs.todo_revision
+                            AND proactive_settings.enabled = 1
+                    )
+                    AND EXISTS (
+                        SELECT 1 FROM user_identities
+                        WHERE user_identities.user_id = delivery_outbox.user_id
+                            AND user_identities.transport = delivery_outbox.delivery_transport
+                            AND user_identities.external_id = delivery_outbox.delivery_address
+                    )
+                )
+            "#,
+        )
+        .bind(cancelled_at.timestamp())
+        .bind(claim.outbox_id.to_string())
+        .bind(claim.user_id.as_i64())
+        .bind(claim.claim_token.to_string())
+        .bind(run_id.to_string())
+        .execute(&mut *transaction)
+        .await?;
+        if outbox.rows_affected() == 0 {
+            transaction.commit().await?;
+            return Ok(());
+        }
+        let attempt = sqlx::query(
+            r#"
+            UPDATE delivery_attempts
+            SET status = 'interrupted', finished_at_unix = ?, failure_kind = 'source_invalid'
+            WHERE outbox_id = ? AND user_id = ? AND attempt_number = ?
+                AND claim_token = ? AND status = 'running'
+            "#,
+        )
+        .bind(cancelled_at.timestamp())
+        .bind(claim.outbox_id.to_string())
+        .bind(claim.user_id.as_i64())
+        .bind(i64::from(claim.attempt_number))
+        .bind(claim.claim_token.to_string())
+        .execute(&mut *transaction)
+        .await?;
+        ensure_one(attempt.rows_affected(), "cancel undeliverable attempt")?;
+        let source = sqlx::query(
+            r#"
+            UPDATE proactive_runs
+            SET status = 'suppressed', terminal_at_unix = ?, failure_kind = 'source_invalid'
+            WHERE id = ? AND user_id = ? AND status = 'queued'
+            "#,
+        )
+        .bind(cancelled_at.timestamp())
+        .bind(run_id.to_string())
+        .bind(claim.user_id.as_i64())
+        .execute(&mut *transaction)
+        .await?;
+        ensure_one(
+            source.rows_affected(),
+            "suppress undeliverable proactive run",
+        )?;
+        transaction.commit().await?;
+        Ok(())
     }
 
     pub(crate) async fn mark_sent(
@@ -478,19 +593,25 @@ impl DeliveryClaim {
         claim_token: Uuid,
         attempt_number: u32,
     ) -> Result<Self, DeliveryStoreError> {
-        let source = match row.source_kind.as_str() {
-            "reminder" => {
-                DeliverySource::Reminder(Uuid::parse_str(row.reminder_id.as_deref().ok_or(
-                    DeliveryStoreError::InvalidSourceKind(row.source_kind.clone()),
-                )?)?)
-            }
-            "automation_occurrence" => DeliverySource::AutomationOccurrence(Uuid::parse_str(
-                row.automation_occurrence_id.as_deref().ok_or(
-                    DeliveryStoreError::InvalidSourceKind(row.source_kind.clone()),
-                )?,
-            )?),
-            _ => return Err(DeliveryStoreError::InvalidSourceKind(row.source_kind)),
-        };
+        let source =
+            match row.source_kind.as_str() {
+                "reminder" => {
+                    DeliverySource::Reminder(Uuid::parse_str(row.reminder_id.as_deref().ok_or(
+                        DeliveryStoreError::InvalidSourceKind(row.source_kind.clone()),
+                    )?)?)
+                }
+                "automation_occurrence" => DeliverySource::AutomationOccurrence(Uuid::parse_str(
+                    row.automation_occurrence_id.as_deref().ok_or(
+                        DeliveryStoreError::InvalidSourceKind(row.source_kind.clone()),
+                    )?,
+                )?),
+                "proactive_run" => DeliverySource::ProactiveRun(Uuid::parse_str(
+                    row.proactive_run_id.as_deref().ok_or(
+                        DeliveryStoreError::InvalidSourceKind(row.source_kind.clone()),
+                    )?,
+                )?),
+                _ => return Err(DeliveryStoreError::InvalidSourceKind(row.source_kind)),
+            };
         Ok(Self {
             outbox_id: Uuid::parse_str(&row.id)?,
             user_id: UserId::from_i64(row.user_id),
@@ -525,12 +646,14 @@ struct OutboxRow {
     source_kind: String,
     reminder_id: Option<String>,
     automation_occurrence_id: Option<String>,
+    proactive_run_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DeliverySource {
     Reminder(Uuid),
     AutomationOccurrence(Uuid),
+    ProactiveRun(Uuid),
 }
 
 async fn complete_source(
@@ -568,6 +691,21 @@ async fn complete_source(
             .execute(&mut *connection)
             .await?,
             "complete automation delivery",
+        ),
+        DeliverySource::ProactiveRun(id) => (
+            sqlx::query(
+                r#"
+                UPDATE proactive_runs
+                SET status = 'delivered', terminal_at_unix = ?
+                WHERE id = ? AND user_id = ? AND status = 'queued'
+                "#,
+            )
+            .bind(completed_at.timestamp())
+            .bind(id.to_string())
+            .bind(claim.user_id.as_i64())
+            .execute(&mut *connection)
+            .await?,
+            "complete proactive delivery",
         ),
     };
     ensure_one(result.rows_affected(), operation)
@@ -629,6 +767,21 @@ async fn fail_source(
             .await?;
             ensure_one(paused as u64, "pause failed automation")
         }
+        DeliverySource::ProactiveRun(id) => {
+            let result = sqlx::query(
+                r#"
+                UPDATE proactive_runs
+                SET status = 'failed', terminal_at_unix = ?, failure_kind = 'delivery_failed'
+                WHERE id = ? AND user_id = ? AND status = 'queued'
+                "#,
+            )
+            .bind(failed_at.timestamp())
+            .bind(id.to_string())
+            .bind(claim.user_id.as_i64())
+            .execute(&mut *connection)
+            .await?;
+            ensure_one(result.rows_affected(), "fail proactive delivery")
+        }
     }
 }
 
@@ -664,6 +817,25 @@ async fn fail_dead_sources(
             SELECT 1 FROM delivery_outbox
             WHERE delivery_outbox.automation_occurrence_id = automation_occurrences.id
                 AND delivery_outbox.user_id = automation_occurrences.user_id
+                AND delivery_outbox.status = 'dead'
+                AND delivery_outbox.failure_kind = ?
+                AND delivery_outbox.terminal_at_unix = ?
+        )
+        "#,
+    )
+    .bind(failed_at.timestamp())
+    .bind(failure_kind)
+    .bind(failed_at.timestamp())
+    .execute(&mut *connection)
+    .await?;
+    sqlx::query(
+        r#"
+        UPDATE proactive_runs
+        SET status = 'failed', terminal_at_unix = ?, failure_kind = 'delivery_failed'
+        WHERE status = 'queued' AND EXISTS (
+            SELECT 1 FROM delivery_outbox
+            WHERE delivery_outbox.proactive_run_id = proactive_runs.id
+                AND delivery_outbox.user_id = proactive_runs.user_id
                 AND delivery_outbox.status = 'dead'
                 AND delivery_outbox.failure_kind = ?
                 AND delivery_outbox.terminal_at_unix = ?

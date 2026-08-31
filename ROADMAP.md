@@ -68,7 +68,8 @@ Recommended module boundaries:
 | `approval` | Immutable pending actions and confirmation lifecycle |
 | `todo` | User-facing tasks and state transitions |
 | `reminder` | One-time scheduled notifications |
-| `automation` | Recurring schedules and proactive behavior |
+| `automation` | Deterministic recurring schedules and occurrences |
+| `proactive` | Opt-in bounded check-in policy, generation runs, and model worker |
 | `jobs` | Durable execution queue, claims, retries, and run history |
 | `delivery` | Transport-neutral outbox and retryable outbound messages |
 | `integrations` | Web, Markdown vault, and calendar adapters |
@@ -297,20 +298,24 @@ delivery outbox. Automations currently support daily and selected-weekday recurr
 wall time. They retain the creation timezone and local-time intent, coalesce downtime, and require
 explicit handling of ambiguous or nonexistent DST occurrences.
 
-Do not extract generic scheduling or execution tables until a model-driven recurring behavior or
-another executable scheduled domain establishes the common shape. That later shared model may use:
+The proactive run domain now provides a second executable shape, but its model leases and policy
+gates differ enough from deterministic recurrence that no generic job table has been extracted. A
+later shared model may use:
 
 - `schedules` for timing and recurrence definitions
 - `jobs` for concrete executable work
 - `job_attempts` for outcomes and retry history
 - `outbox` for durable channel delivery
 
-Generic jobs, cron/RRULE expressions, high-frequency schedules, automation editing, and proactive
+Generic jobs, cron/RRULE expressions, high-frequency schedules, automation editing, and unrestricted
 model-driven runs remain deferred.
 
-Proactive behavior is bounded by per-user quiet hours, daily initiation limits, relevance
-thresholds, and snooze or disable controls. Each proactive message should have an inspectable
-reason. The model cannot create unrestricted high-frequency schedules.
+Proactive check-ins are opt-in and bounded by per-user overnight-capable quiet hours, local-day
+initiation limits, six-hour minimum spacing, snooze or disable controls, one nonterminal run per user,
+and one initiation per todo revision. Deterministic relevance admits only overdue medium/high todos
+or high-priority todos due within 24 hours. Runs retain an inspectable reason and invocation metadata;
+the static tool-free generation request cannot create schedules or authorize delivery. Policy and
+the exact todo revision are rechecked before durable enqueue.
 
 ## Initial Integrations
 
@@ -338,8 +343,9 @@ reason. The model cannot create unrestricted high-frequency schedules.
 
 ## Runtime
 
-`App` is the central supervisor for Telegram, HTTP, reminder queuing, outbox delivery, memory
-extraction, and coordinated shutdown. As workers are added, it should also supervise:
+`App` is the central supervisor for Telegram, HTTP, reminder queuing, automation materialization,
+proactive generation, outbox delivery, memory extraction, and coordinated shutdown. As workers are
+added, it should also supervise:
 
 - Telegram dispatch
 - HTTP ingress
@@ -446,13 +452,16 @@ remain part of the later outbox phase.
 - Add recurring automations and bounded proactive check-ins.
 - Add a shared delivery outbox.
 
-Reminder and deterministic recurring automation notifications now use the shared delivery slice:
+Reminder, deterministic recurring automation, and proactive check-in notifications now use the
+shared delivery slice:
 transactional outbox enqueue, append-only attempt history, leased random-token claims, bounded
 exponential retries, stale-claim recovery, and supervised transport-neutral delivery. Automations
 retain timezone and wall-time intent, materialize immutable occurrences, coalesce missed runs, and
-stop for explicit DST resolution or terminal delivery failure. Generic jobs and attempts, proactive
-model-driven check-ins, cron/RRULE expressions, editing, and high-frequency schedules remain
-deferred until another executable scheduled domain establishes their common shape.
+stop for explicit DST resolution or terminal delivery failure. Proactive runs use separate strict
+five-attempt model leases, deterministic todo eligibility, per-user policy controls, revision
+rechecks, structured tool-free generation, and the same typed outbox. Generic jobs and attempts,
+cron/RRULE expressions, editing, high-frequency schedules, and unrestricted autonomous runs remain
+deferred until their common shape is demonstrated.
 
 ### Phase 10: Markdown Vault
 

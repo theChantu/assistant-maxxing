@@ -13,6 +13,7 @@ pub struct Config {
     pub(crate) telegram: TelegramSettings,
     pub(crate) initial_model: Option<InitialModelSettings>,
     pub(crate) memory: MemorySettings,
+    pub(crate) proactive: ProactiveModelSettings,
     pub(crate) user_defaults: UserDefaults,
     pub(crate) storage: StorageSettings,
     pub(crate) http: HttpSettings,
@@ -21,6 +22,11 @@ pub struct Config {
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct MemorySettings {
+    pub(crate) model_alias: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct ProactiveModelSettings {
     pub(crate) model_alias: Option<String>,
 }
 
@@ -80,6 +86,9 @@ impl Config {
             memory: MemorySettings {
                 model_alias: optional_bounded_value(&mut lookup, ConfigKey::MemoryModelAlias, 128)?,
             },
+            proactive: ProactiveModelSettings {
+                model_alias: optional_model_alias(&mut lookup, ConfigKey::ProactiveModelAlias)?,
+            },
             user_defaults: UserDefaults {
                 timezone: required_timezone(&mut lookup, ConfigKey::Timezone)?,
             },
@@ -102,6 +111,7 @@ impl fmt::Debug for Config {
             .field("telegram", &self.telegram)
             .field("initial_model", &self.initial_model)
             .field("memory", &self.memory)
+            .field("proactive", &self.proactive)
             .field("user_defaults", &self.user_defaults)
             .field("storage", &self.storage)
             .field("http", &self.http)
@@ -114,6 +124,18 @@ impl fmt::Debug for MemorySettings {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("MemorySettings")
+            .field(
+                "model_alias",
+                &self.model_alias.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+impl fmt::Debug for ProactiveModelSettings {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ProactiveModelSettings")
             .field(
                 "model_alias",
                 &self.model_alias.as_ref().map(|_| "[REDACTED]"),
@@ -170,6 +192,7 @@ pub enum ConfigKey {
     LlmMaxOutputTokens,
     LlmCapabilities,
     MemoryModelAlias,
+    ProactiveModelAlias,
     Timezone,
     DatabaseUrl,
     HttpBindAddress,
@@ -191,6 +214,7 @@ impl ConfigKey {
             Self::LlmMaxOutputTokens => "LLM_MAX_OUTPUT_TOKENS",
             Self::LlmCapabilities => "LLM_CAPABILITIES",
             Self::MemoryModelAlias => "MEMORY_MODEL_ALIAS",
+            Self::ProactiveModelAlias => "PROACTIVE_MODEL_ALIAS",
             Self::Timezone => "TIMEZONE",
             Self::DatabaseUrl => "DATABASE_URL",
             Self::HttpBindAddress => "HTTP_BIND_ADDRESS",
@@ -248,13 +272,29 @@ fn optional_bounded_value(
     }
 }
 
+fn optional_model_alias(
+    lookup: &mut impl FnMut(&str) -> Option<String>,
+    key: ConfigKey,
+) -> Result<Option<String>, ConfigError> {
+    let value = optional_bounded_value(lookup, key, 128)?;
+    if value.as_ref().is_some_and(|value| {
+        !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+    }) {
+        Err(ConfigError::Invalid(key))
+    } else {
+        Ok(value)
+    }
+}
+
 fn optional_initial_model_settings(
     lookup: &mut impl FnMut(&str) -> Option<String>,
 ) -> Result<Option<InitialModelSettings>, ConfigError> {
     let provider = optional_value(lookup, ConfigKey::LlmProvider);
     let base_url = optional_value(lookup, ConfigKey::LlmBaseUrl);
     let api_key = optional_value(lookup, ConfigKey::LlmApiKey);
-    let model = optional_value(lookup, ConfigKey::LlmModel);
+    let model = optional_bounded_value(lookup, ConfigKey::LlmModel, 512)?;
     let context_window = optional_value(lookup, ConfigKey::LlmContextWindow);
     let max_output_tokens = optional_value(lookup, ConfigKey::LlmMaxOutputTokens);
     let capabilities = optional_value(lookup, ConfigKey::LlmCapabilities);
@@ -530,6 +570,7 @@ mod tests {
 
         assert_eq!(config.initial_model, None);
         assert_eq!(config.memory.model_alias, None);
+        assert_eq!(config.proactive.model_alias, None);
         assert_eq!(config.web, None);
     }
 
@@ -635,6 +676,43 @@ mod tests {
     }
 
     #[test]
+    fn loads_trims_and_bounds_optional_proactive_model_alias() {
+        let base = HashMap::from([
+            ("TELEGRAM_BOT_TOKEN", "telegram-token".to_owned()),
+            ("TELEGRAM_OWNER_ID", "123456789".to_owned()),
+            ("TIMEZONE", "UTC".to_owned()),
+            ("PROACTIVE_MODEL_ALIAS", "  check-in-model  ".to_owned()),
+        ]);
+        let config = Config::from_lookup(|key| base.get(key).cloned()).unwrap();
+        assert_eq!(
+            config.proactive.model_alias.as_deref(),
+            Some("check-in-model")
+        );
+
+        let too_long = HashMap::from([
+            ("TELEGRAM_BOT_TOKEN", "telegram-token".to_owned()),
+            ("TELEGRAM_OWNER_ID", "123456789".to_owned()),
+            ("TIMEZONE", "UTC".to_owned()),
+            ("PROACTIVE_MODEL_ALIAS", "x".repeat(129)),
+        ]);
+        assert_eq!(
+            Config::from_lookup(|key| too_long.get(key).cloned()).unwrap_err(),
+            ConfigError::Invalid(ConfigKey::ProactiveModelAlias)
+        );
+
+        let unsafe_alias = HashMap::from([
+            ("TELEGRAM_BOT_TOKEN", "telegram-token".to_owned()),
+            ("TELEGRAM_OWNER_ID", "123456789".to_owned()),
+            ("TIMEZONE", "UTC".to_owned()),
+            ("PROACTIVE_MODEL_ALIAS", "check-in\nmodel".to_owned()),
+        ]);
+        assert_eq!(
+            Config::from_lookup(|key| unsafe_alias.get(key).cloned()).unwrap_err(),
+            ConfigError::Invalid(ConfigKey::ProactiveModelAlias)
+        );
+    }
+
+    #[test]
     fn treats_blank_api_key_as_missing() {
         let values = HashMap::from([
             ("TELEGRAM_BOT_TOKEN", "telegram-token"),
@@ -679,6 +757,7 @@ mod tests {
             ("LLM_MAX_OUTPUT_TOKENS", "2048"),
             ("TIMEZONE", "UTC"),
             ("MEMORY_MODEL_ALIAS", "private-memory-alias"),
+            ("PROACTIVE_MODEL_ALIAS", "private-proactive-alias"),
             ("TAVILY_API_KEY", "tavily-secret"),
         ]);
         let config = Config::from_lookup(|key| values.get(key).map(|value| value.to_string()))
@@ -689,6 +768,7 @@ mod tests {
         assert!(!debug_output.contains("telegram-secret"));
         assert!(!debug_output.contains("llm-secret"));
         assert!(!debug_output.contains("private-memory-alias"));
+        assert!(!debug_output.contains("private-proactive-alias"));
         assert!(!debug_output.contains("tavily-secret"));
         assert!(debug_output.contains("[REDACTED]"));
     }
@@ -842,6 +922,24 @@ mod tests {
         assert_eq!(
             invalid_error,
             ConfigError::Invalid(ConfigKey::LlmMaxOutputTokens)
+        );
+    }
+
+    #[test]
+    fn bounds_the_initial_model_id() {
+        let values = HashMap::from([
+            ("TELEGRAM_BOT_TOKEN", "telegram-token".to_owned()),
+            ("TELEGRAM_OWNER_ID", "123456789".to_owned()),
+            ("LLM_BASE_URL", "http://localhost:8080/v1".to_owned()),
+            ("LLM_MODEL", "x".repeat(513)),
+            ("LLM_CONTEXT_WINDOW", "8192".to_owned()),
+            ("LLM_MAX_OUTPUT_TOKENS", "2048".to_owned()),
+            ("TIMEZONE", "UTC".to_owned()),
+        ]);
+
+        assert_eq!(
+            Config::from_lookup(|key| values.get(key).cloned()).unwrap_err(),
+            ConfigError::Invalid(ConfigKey::LlmModel)
         );
     }
 }

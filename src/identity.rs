@@ -740,6 +740,18 @@ impl IdentityStore {
             )
             .execute(&mut *transaction)
             .await?;
+            sqlx::query(
+                r#"
+                UPDATE proactive_runs
+                SET status = 'cancelled', next_retry_at_unix = NULL, claim_token = NULL,
+                    claimed_at_unix = NULL, terminal_at_unix = ?, failure_kind = NULL
+                WHERE user_id = ? AND status IN ('pending', 'running', 'queued')
+                "#,
+            )
+            .bind(now_unix)
+            .bind(target_id)
+            .execute(&mut *transaction)
+            .await?;
             transaction.commit().await?;
             Ok(())
         } else {
