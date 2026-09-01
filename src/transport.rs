@@ -26,6 +26,10 @@ impl Transport {
         Self("telegram".to_owned())
     }
 
+    pub(crate) fn terminal() -> Self {
+        Self("terminal".to_owned())
+    }
+
     pub(crate) fn as_str(&self) -> &str {
         &self.0
     }

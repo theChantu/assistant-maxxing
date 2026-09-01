@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "\n            SELECT payload_sha256, command_class\n            FROM http_execute_receipts\n            WHERE identity_id = ? AND idempotency_key_sha256 = ?\n            ",
+  "query": "\n            SELECT payload_sha256, command_class\n            FROM execution_receipts\n            WHERE identity_id = ? AND idempotency_key_sha256 = ?\n            ",
   "describe": {
     "columns": [
       {
@@ -9,7 +9,7 @@
         "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "http_execute_receipts",
+            "table": "execution_receipts",
             "name": "payload_sha256"
           }
         }
@@ -20,7 +20,7 @@
         "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "http_execute_receipts",
+            "table": "execution_receipts",
             "name": "command_class"
           }
         }
@@ -34,5 +34,5 @@
       false
     ]
   },
-  "hash": "bb532ae63ca5d8995c2616d7d4cf312fac631f940647c4ba58add78ada24a96e"
+  "hash": "10e64fe2d252d9dc78fed6e94b3f1ad890f8486824116fe64016065972a01882"
 }

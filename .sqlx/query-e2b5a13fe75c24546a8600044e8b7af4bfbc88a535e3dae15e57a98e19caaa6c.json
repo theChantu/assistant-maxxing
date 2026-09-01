@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "\n                INSERT INTO execution_receipts (\n                    identity_id, identity_transport, idempotency_key_sha256,\n                    payload_sha256, command_class, status, started_at_unix, terminal_at_unix\n                )\n                SELECT ?, user_identities.transport, ?, ?, ?, 'running', ?, NULL\n                FROM user_identities\n                JOIN users ON users.id = user_identities.user_id\n                WHERE user_identities.id = ?\n                    AND user_identities.user_id = ?\n                    AND users.status = 'active'\n                ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 7
+    },
+    "nullable": []
+  },
+  "hash": "e2b5a13fe75c24546a8600044e8b7af4bfbc88a535e3dae15e57a98e19caaa6c"
+}

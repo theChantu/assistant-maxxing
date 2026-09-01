@@ -37,9 +37,9 @@ CREATE TABLE api_tokens (
 CREATE INDEX api_tokens_user_active_idx
     ON api_tokens (user_id, revoked_at_unix, expires_at_unix);
 
-CREATE TABLE http_execute_receipts (
+CREATE TABLE execution_receipts (
     identity_id TEXT NOT NULL,
-    identity_transport TEXT NOT NULL DEFAULT 'http' CHECK (identity_transport = 'http'),
+    identity_transport TEXT NOT NULL CHECK (length(trim(identity_transport)) > 0),
     idempotency_key_sha256 TEXT NOT NULL CHECK (
         length(idempotency_key_sha256) = 64
         AND idempotency_key_sha256 NOT GLOB '*[^0-9a-f]*'

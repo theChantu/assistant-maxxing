@@ -2,7 +2,8 @@
 
 ## Product Direction
 
-Build an invitation-only, multi-user companion with Telegram, HTTP, and CLI access, plus:
+Build an invitation-only, multi-user companion with an integrated terminal workspace plus Telegram,
+HTTP, and standalone CLI access, along with:
 
 - Strict isolation between users
 - Administrator-approved OpenRouter and local model choices
@@ -36,7 +37,7 @@ abstraction.
 ## Architecture
 
 ```text
-Telegram / HTTP / CLI Adapters
+Terminal TUI / Telegram / HTTP / CLI Adapters
       |
 Identity and Authorization
       |
@@ -75,6 +76,7 @@ Recommended module boundaries:
 | `integrations` | Web, Markdown vault, and calendar adapters |
 | `telegram` | Transport-specific updates and callbacks |
 | `http` | Versioned bearer-authenticated JSON API and health endpoints |
+| `terminal` | Full-screen workspace, authenticated local attachment, and durable notification inbox |
 | `cli` | Standalone HTTP client, terminal presentation, and local artifact writes |
 | `storage` | Database setup and migrations |
 | `app` | Worker supervision and coordinated shutdown |
@@ -230,9 +232,10 @@ Integration tables:
 - `vaults`
 - `documents`
 
-`TELEGRAM_OWNER_ID` becomes the initial administrator identity. The administrator creates
-hashed, expiring, one-time invitation codes for additional users. Private Telegram chats provide
-onboarding and token bootstrap; linked users may then use personal expiring HTTP bearer tokens.
+The local terminal identity becomes the initial administrator. If configured, `TELEGRAM_OWNER_ID`
+is linked to that same account. The administrator creates hashed, expiring, one-time invitation
+codes for additional users. Private Telegram chats provide remote onboarding; linked users may use
+personal expiring HTTP bearer tokens.
 
 ## Assistant Turn
 
@@ -476,7 +479,9 @@ deferred until their common shape is demonstrated.
 
 ### Phase 12: Operational Interfaces
 
-- Add a TUI for conversations, jobs, approvals, memories, and reminders.
+- Add a default full-screen TUI for conversations, todos, schedules, approvals, memory, status, and
+  a durable terminal notification inbox.
+- Support headless operation and authenticated single-client local TUI reattachment.
 - Add metrics, audit views, retention controls, and account administration.
 
 ## Deferred Decisions

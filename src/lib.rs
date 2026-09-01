@@ -20,6 +20,7 @@ mod proactive;
 mod reminder;
 mod storage;
 mod telegram;
+mod terminal;
 mod todo;
 mod tools;
 mod transport;
@@ -27,3 +28,41 @@ mod web;
 
 pub use app::{App, AppError};
 pub use config::{Config, ConfigError, ConfigKey};
+
+use std::{net::SocketAddr, sync::Arc};
+
+use thiserror::Error;
+
+pub async fn local_runtime_available(address: SocketAddr) -> bool {
+    terminal::control::LocalControlClient::is_available(address).await
+}
+
+pub async fn attach_tui(address: SocketAddr, attach_code: String) -> Result<(), AttachError> {
+    let client = terminal::control::LocalControlClient::new(address, Arc::from(attach_code))?;
+    terminal::tui::run(client).await?;
+    Ok(())
+}
+
+#[derive(Debug, Error)]
+#[error(transparent)]
+pub struct AttachError(#[from] AttachErrorKind);
+
+#[derive(Debug, Error)]
+enum AttachErrorKind {
+    #[error(transparent)]
+    Control(#[from] terminal::control::LocalControlError),
+    #[error(transparent)]
+    Tui(#[from] terminal::tui::TuiError),
+}
+
+impl From<terminal::control::LocalControlError> for AttachError {
+    fn from(error: terminal::control::LocalControlError) -> Self {
+        Self(AttachErrorKind::Control(error))
+    }
+}
+
+impl From<terminal::tui::TuiError> for AttachError {
+    fn from(error: terminal::tui::TuiError) -> Self {
+        Self(AttachErrorKind::Tui(error))
+    }
+}

@@ -2373,6 +2373,7 @@ mod tests {
                 automations,
                 crate::proactive::store::ProactiveStore::new(pool.clone()),
                 Some("default".to_owned()),
+                crate::terminal::TerminalInboxStore::new(pool.clone()),
             ),
         );
         (directory, services, user, memories, conversation_store)

@@ -5,6 +5,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use crate::identity::UserId;
 
+pub(crate) mod router;
 pub(crate) mod store;
 pub(crate) mod worker;
 
@@ -30,11 +31,15 @@ impl DeliveryOperationLocks {
 }
 
 pub(crate) trait DeliveryAdapter: Clone + Send + Sync + 'static {
-    async fn send(
-        &self,
-        target: &crate::transport::DeliveryTarget,
-        content: &str,
-    ) -> Result<(), DeliveryFailure>;
+    async fn send(&self, delivery: DeliveryEnvelope<'_>) -> Result<(), DeliveryFailure>;
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DeliveryEnvelope<'a> {
+    pub(crate) id: uuid::Uuid,
+    pub(crate) user_id: UserId,
+    pub(crate) target: &'a crate::transport::DeliveryTarget,
+    pub(crate) content: &'a str,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

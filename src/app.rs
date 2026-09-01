@@ -3,7 +3,7 @@ use std::{fmt, future::Future, io, time::Duration};
 use sqlx::SqlitePool;
 use thiserror::Error;
 use tokio::{
-    sync::watch,
+    sync::{mpsc, watch},
     task::{JoinError, JoinSet},
     time::timeout,
 };
@@ -20,11 +20,12 @@ use crate::{
     conversation::{ConversationError, service::ConversationService, store::ConversationStore},
     delivery::{
         DeliveryOperationLocks,
+        router::DeliveryRouter,
         store::{DeliveryStore, DeliveryStoreError},
         worker::DeliveryWorker,
     },
     http::{HttpServer, HttpServerError},
-    identity::{IdentityError, IdentityStore},
+    identity::{IdentityError, IdentityStore, User},
     memory::{
         EXTRACTOR_VERSION,
         store::MemoryStore,
@@ -42,6 +43,11 @@ use crate::{
     reminder::{store::ReminderStore, worker::ReminderWorker},
     storage::{self, StorageError},
     telegram::{TelegramBot, TelegramError},
+    terminal::{
+        TerminalDelivery, TerminalInboxStore,
+        control::{LocalControlClient, LocalControlError, LocalControlServer},
+        tui::TuiError,
+    },
     todo::{service::TodoService, store::TodoStore},
     tools::{ToolError, ToolRegistry},
     transport::{ExternalId, Principal, Transport},
@@ -53,13 +59,17 @@ const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(30);
 pub struct App {
     pool: SqlitePool,
     services: ApplicationServices,
-    telegram_bot: TelegramBot,
+    telegram_bot: Option<TelegramBot>,
     http_server: HttpServer,
     reminder_worker: ReminderWorker,
     automation_worker: AutomationWorker,
-    delivery_worker: DeliveryWorker<teloxide::Bot>,
+    delivery_worker: DeliveryWorker<DeliveryRouter>,
     memory_worker: Option<MemoryWorker>,
     proactive_worker: Option<ProactiveWorker>,
+    local_control_server: LocalControlServer,
+    local_control_client: LocalControlClient,
+    shutdown_request_tx: mpsc::Sender<()>,
+    shutdown_request_rx: mpsc::Receiver<()>,
 }
 
 impl App {
@@ -67,14 +77,20 @@ impl App {
         let pool = storage::connect(&config.storage).await?;
         let api_tokens = ApiTokenStore::new(pool.clone());
         let identities = IdentityStore::new(pool.clone());
-        let owner = Principal::new(
-            Transport::telegram(),
-            ExternalId::new(config.telegram.owner_id.to_string())
-                .expect("configured Telegram owner ID is valid"),
-        );
-        let admin = identities
-            .bootstrap_admin(&owner, config.user_defaults.timezone, chrono::Utc::now())
-            .await?;
+        let telegram_owner = config.telegram.as_ref().map(|telegram| {
+            Principal::new(
+                Transport::telegram(),
+                ExternalId::new(telegram.owner_id.to_string())
+                    .expect("configured Telegram owner ID is valid"),
+            )
+        });
+        let admin = bootstrap_owner(
+            &identities,
+            telegram_owner.as_ref(),
+            config.user_defaults.timezone,
+            chrono::Utc::now(),
+        )
+        .await?;
         let model_catalog = ModelCatalogStore::new(pool.clone());
         model_catalog
             .initialize(config.initial_model.as_ref(), chrono::Utc::now())
@@ -85,6 +101,7 @@ impl App {
             .await?;
         let reminder_store = ReminderStore::new(pool.clone());
         let delivery_store = DeliveryStore::new(pool.clone());
+        let terminal_inbox = TerminalInboxStore::new(pool.clone());
         let memory_store = MemoryStore::new(pool.clone());
         let delivery_operation_locks = DeliveryOperationLocks::default();
         let todo_service = TodoService::with_operation_locks(
@@ -150,21 +167,36 @@ impl App {
                 automation_service,
                 proactive_store,
                 proactive_alias,
+                terminal_inbox.clone(),
             ),
         );
-        let telegram_bot = TelegramBot::new(
-            config.telegram.bot_token,
-            services.clone(),
-            config.user_defaults.timezone,
-        );
+        let telegram_bot = config.telegram.map(|telegram| {
+            TelegramBot::new(
+                telegram.bot_token,
+                services.clone(),
+                config.user_defaults.timezone,
+            )
+        });
         let reminder_worker = ReminderWorker::new(delivery_store.clone());
         let automation_worker = AutomationWorker::new(automation_store);
+        let delivery_router = DeliveryRouter::new(
+            telegram_bot.as_ref().map(TelegramBot::client),
+            TerminalDelivery::new(terminal_inbox),
+        );
         let delivery_worker = DeliveryWorker::with_operation_locks(
             delivery_store,
-            telegram_bot.client(),
+            delivery_router,
             delivery_operation_locks,
         );
         let http_server = HttpServer::bind(services.clone(), config.http.bind_address).await?;
+        let (shutdown_request_tx, shutdown_request_rx) = mpsc::channel(1);
+        let (local_control_server, local_control_client) = LocalControlServer::bind(
+            services.clone(),
+            admin,
+            config.local_ui.bind_address,
+            shutdown_request_tx.clone(),
+        )
+        .await?;
 
         Ok(Self {
             pool,
@@ -176,10 +208,22 @@ impl App {
             delivery_worker,
             memory_worker,
             proactive_worker,
+            local_control_server,
+            local_control_client,
+            shutdown_request_tx,
+            shutdown_request_rx,
         })
     }
 
     pub async fn run(self) -> Result<(), AppError> {
+        self.run_inner(false).await
+    }
+
+    pub async fn run_with_tui(self) -> Result<(), AppError> {
+        self.run_inner(true).await
+    }
+
+    async fn run_inner(self, show_tui: bool) -> Result<(), AppError> {
         let Self {
             pool,
             services,
@@ -190,20 +234,63 @@ impl App {
             delivery_worker,
             memory_worker,
             proactive_worker,
+            local_control_server,
+            local_control_client,
+            shutdown_request_tx,
+            mut shutdown_request_rx,
         } = self;
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let mut tasks = JoinSet::new();
 
-        let telegram_shutdown = shutdown_rx.clone();
+        eprintln!(
+            "Local TUI attach: {}  code: {}",
+            local_control_client.address(),
+            local_control_client.attach_code()
+        );
+
+        let mut tui_task = if show_tui {
+            let tui_client = local_control_client.clone();
+            Some(tokio::spawn(async move {
+                let inner = tokio::spawn(crate::terminal::tui::run(tui_client));
+                let result = match inner.await {
+                    Ok(result) => result.map_err(AppError::from),
+                    Err(error) => Err(AppError(AppErrorKind::ComponentTask(error))),
+                };
+                let attachment_lost = matches!(
+                    &result,
+                    Err(AppError(AppErrorKind::TerminalUi(error)))
+                        if error.attachment_was_lost()
+                );
+                if result.is_err() && !attachment_lost {
+                    let _ = shutdown_request_tx.send(()).await;
+                }
+                if attachment_lost { Ok(()) } else { result }
+            }))
+        } else {
+            None
+        };
+
+        let mut control_shutdown = shutdown_rx.clone();
         tasks.spawn(async move {
-            (
-                Component::Telegram,
-                telegram_bot
-                    .run(telegram_shutdown)
-                    .await
-                    .map_err(AppError::from),
-            )
+            let result = local_control_server
+                .run(async move { shutdown_requested(&mut control_shutdown).await })
+                .await
+                .map_err(AppError::from);
+            (Component::LocalControl, result)
         });
+
+        if let Some(telegram_bot) = telegram_bot {
+            let telegram_shutdown = shutdown_rx.clone();
+            tasks.spawn(async move {
+                (
+                    Component::Telegram,
+                    telegram_bot
+                        .run(telegram_shutdown)
+                        .await
+                        .map_err(AppError::from),
+                )
+            });
+        }
 
         let mut http_shutdown = shutdown_rx.clone();
         tasks.spawn(async move {
@@ -273,18 +360,62 @@ impl App {
             });
         }
 
-        let result = supervise(
-            tasks,
-            shutdown_tx,
-            tokio::signal::ctrl_c(),
-            SHUTDOWN_GRACE_PERIOD,
-        )
-        .await;
+        let shutdown = async move {
+            tokio::select! {
+                signal = tokio::signal::ctrl_c() => signal,
+                request = shutdown_request_rx.recv() => {
+                    request.ok_or_else(|| io::Error::other("local shutdown channel closed"))
+                }
+            }
+        };
+        let runtime_result = supervise(tasks, shutdown_tx, shutdown, SHUTDOWN_GRACE_PERIOD).await;
+        let tui_result = if let Some(task) = tui_task.as_mut() {
+            let aborted = !task.is_finished();
+            if aborted {
+                task.abort();
+            }
+            match (&mut *task).await {
+                Ok(result) => result,
+                Err(error) if aborted && error.is_cancelled() => Ok(()),
+                Err(error) => Err(AppError(AppErrorKind::ComponentTask(error))),
+            }
+        } else {
+            Ok(())
+        };
 
         drop(services);
         pool.close().await;
-        result
+        runtime_result.and(tui_result)
     }
+}
+
+async fn bootstrap_owner(
+    identities: &IdentityStore,
+    telegram: Option<&Principal>,
+    timezone: chrono_tz::Tz,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<User, IdentityError> {
+    let terminal = Principal::new(
+        Transport::terminal(),
+        ExternalId::new("local_owner").expect("static terminal owner ID is valid"),
+    );
+    let owner = if identities.resolve_principal(&terminal).await?.is_some() {
+        identities.bootstrap_admin(&terminal, timezone, now).await?
+    } else if let Some(telegram) = telegram
+        && identities.resolve_principal(telegram).await?.is_some()
+    {
+        let owner = identities.bootstrap_admin(telegram, timezone, now).await?;
+        identities.link_principal(owner.id, &terminal, now).await?
+    } else {
+        identities.bootstrap_admin(&terminal, timezone, now).await?
+    };
+    if let Some(telegram) = telegram {
+        identities.link_principal(owner.id, telegram, now).await?;
+    }
+    identities
+        .resolve_principal(&terminal)
+        .await?
+        .ok_or(IdentityError::Forbidden)
 }
 
 async fn validated_memory_model_alias(
@@ -344,6 +475,7 @@ enum Component {
     Delivery,
     Memory,
     Proactive,
+    LocalControl,
 }
 
 impl fmt::Display for Component {
@@ -356,6 +488,7 @@ impl fmt::Display for Component {
             Self::Delivery => formatter.write_str("delivery outbox worker"),
             Self::Memory => formatter.write_str("memory extraction worker"),
             Self::Proactive => formatter.write_str("proactive check-in worker"),
+            Self::LocalControl => formatter.write_str("local UI control server"),
         }
     }
 }
@@ -458,6 +591,12 @@ enum AppErrorKind {
 
     #[error(transparent)]
     Http(#[from] HttpServerError),
+
+    #[error(transparent)]
+    LocalControl(#[from] LocalControlError),
+
+    #[error(transparent)]
+    TerminalUi(#[from] TuiError),
 
     #[error("configured memory model alias '{alias}' is missing or disabled")]
     MemoryModelUnavailable {
@@ -582,6 +721,18 @@ impl From<ProactiveError> for AppError {
     }
 }
 
+impl From<LocalControlError> for AppError {
+    fn from(error: LocalControlError) -> Self {
+        Self(AppErrorKind::LocalControl(error))
+    }
+}
+
+impl From<TuiError> for AppError {
+    fn from(error: TuiError) -> Self {
+        Self(AppErrorKind::TerminalUi(error))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{
@@ -590,6 +741,47 @@ mod tests {
     };
 
     use super::*;
+
+    #[tokio::test]
+    async fn terminal_only_bootstrap_links_a_later_telegram_principal() {
+        let directory = tempfile::tempdir().unwrap();
+        let pool = crate::storage::connect_with_options(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(directory.path().join("assistant.db"))
+                .create_if_missing(true)
+                .foreign_keys(true),
+        )
+        .await
+        .unwrap();
+        let identities = IdentityStore::new(pool);
+        let now = chrono::Utc::now();
+
+        let terminal_owner = bootstrap_owner(&identities, None, chrono_tz::UTC, now)
+            .await
+            .unwrap();
+        assert_eq!(terminal_owner.principal.transport, Transport::terminal());
+
+        let telegram = Principal::new(Transport::telegram(), ExternalId::new("123456789").unwrap());
+        let linked_owner = bootstrap_owner(
+            &identities,
+            Some(&telegram),
+            chrono_tz::UTC,
+            now + chrono::TimeDelta::seconds(1),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(linked_owner.id, terminal_owner.id);
+        assert_eq!(
+            identities
+                .resolve_principal(&telegram)
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            terminal_owner.id
+        );
+    }
 
     #[tokio::test]
     async fn memory_model_startup_validation_is_local_exact_and_capability_checked() {

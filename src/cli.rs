@@ -46,8 +46,8 @@ pub struct ExecArgs {
     #[arg(long, value_parser = parse_idempotency_key)]
     pub idempotency_key: Option<String>,
 
-    /// Transport used for asynchronous delivery.
-    #[arg(long, default_value = "telegram")]
+    /// Transport used for asynchronous delivery, or auto to use an owned transport.
+    #[arg(long, default_value = "auto")]
     pub delivery_transport: String,
 
     /// Write a returned artifact to this path instead of its sanitized server filename.
@@ -65,8 +65,8 @@ pub struct ExecArgs {
 
 #[derive(Args)]
 pub struct ChatArgs {
-    /// Transport used for asynchronous delivery.
-    #[arg(long, default_value = "telegram")]
+    /// Transport used for asynchronous delivery, or auto to use an owned transport.
+    #[arg(long, default_value = "auto")]
     pub delivery_transport: String,
 
     /// Write returned artifacts to this path instead of their sanitized server filename.
@@ -212,7 +212,7 @@ impl ApiClient {
         parse_idempotency_key(idempotency_key).map_err(CliError::local)?;
         let request = ExecuteRequest {
             input,
-            delivery_transport: Some(delivery_transport),
+            delivery_transport: (delivery_transport != "auto").then_some(delivery_transport),
         };
         let response = self
             .authorized(self.client.post(self.endpoint("api/v1/execute")?))

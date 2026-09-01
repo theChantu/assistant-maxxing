@@ -6,6 +6,10 @@ Copy the variable names from `.env.example` into `.env`. Every configured model 
 real `LLM_CONTEXT_WINDOW` and `LLM_MAX_OUTPUT_TOKENS`; startup rejects missing or inconsistent
 limits. Administrator-created aliases require the same limits through `/model_add`.
 
+`TIMEZONE` is required. Telegram is optional: set both `TELEGRAM_BOT_TOKEN` and
+`TELEGRAM_OWNER_ID`, or leave both blank for a terminal-only runtime. The terminal identity is the
+initial administrator; a configured Telegram owner is linked to that same account.
+
 `LLM_CAPABILITIES` is a comma-separated list such as `text,tools,parallel_tools`. Tool schemas are
 only sent when the selected model declares `tools`; declare `parallel_tools` only when the provider
 supports multiple calls in one assistant response.
@@ -22,12 +26,36 @@ to the user's conversational model, and check-ins cannot be enabled when it is a
 UTC-day quotas default to 50 searches and 100 fetches and may be changed with
 `WEB_SEARCH_DAILY_LIMIT` and `WEB_FETCH_DAILY_LIMIT`.
 
+## Terminal Workspace
+
+The main binary opens a full-screen workspace by default:
+
+```powershell
+cargo run --
+cargo run -- --headless
+cargo run -- --attach
+```
+
+The workspace provides Chat, Todos, Schedule, Approvals, Inbox, Memory, and Status tabs over the
+same application services as Telegram and HTTP. `Tab` and `Shift+Tab` change tabs, `F5` refreshes,
+`Ctrl+R` marks terminal inbox notifications as read, `Esc` detaches without stopping workers, and
+`Ctrl+C` requests a coordinated runtime shutdown. Returned artifacts are saved under sanitized
+filenames and never overwrite existing files.
+
+The runtime prints a random attach code at startup. A later default invocation detects the local
+runtime automatically, while `--attach` requires one; both prompt for that code before opening the
+workspace. Only one TUI may be attached at a time. The authenticated control endpoint listens on
+`LOCAL_UI_BIND_ADDRESS`, defaults to `127.0.0.1:3939`, and rejects non-loopback addresses.
+
+Background notifications addressed to `terminal` are written idempotently to a durable inbox, so
+they survive periods with no attached TUI and application restarts.
+
 ## Conversations
 
 Text messages are persisted and recent complete turns are included within the selected model's
-context window. A user has one active conversation shared across every linked transport. Telegram
-and HTTP execute the same command catalog and application services. The standalone CLI is an HTTP
-client and never opens SQLite directly.
+context window. A user has one active conversation shared across every linked transport. Terminal,
+Telegram, and HTTP execute the same command catalog and application services. The standalone CLI is
+an HTTP client and never opens SQLite directly.
 Conversation commands are:
 
 - `/new` archives the current conversation and starts a new one.
@@ -83,7 +111,8 @@ treated as instructions.
 
 ## Memory
 
-Durable memories are isolated per user and shared across linked Telegram, HTTP, and CLI identities.
+Durable memories are isolated per user and shared across linked terminal, Telegram, HTTP, and CLI
+identities.
 Relevant records are retrieved with owner-scoped SQLite FTS5 and added to future model requests as
 bounded JSON data, not instructions. At most five memories and 1,024 conservatively estimated input
 tokens are included, before older conversation history. Models without tool support still receive
@@ -117,7 +146,7 @@ memory expiration remain deferred.
 
 ## Todos
 
-Todos are isolated per user and shared across linked Telegram, HTTP, and CLI identities. Each todo
+Todos are isolated per user and shared across linked terminal, Telegram, HTTP, and CLI identities. Each todo
 has an `open`, `completed`, or `cancelled` status; a `none`, `low`, `medium`, or `high` priority;
 optional notes; and an optional due instant. Every status transition is retained as append-only
 history. Completed and cancelled todos may both be reopened.
@@ -186,7 +215,7 @@ Reminders for disabled users remain stored but are paused until the account beco
 Due reminders are atomically queued into an owner-scoped SQLite outbox. Delivery attempts survive
 restart, use random claim tokens and a five-minute claim lease, and retry transient failures at most
 five times with exponential backoff capped at one hour. Attempt history is retained. Delivery is at
-least once: a process failure after Telegram accepts a reminder but before the local delivery record
+least once: a process failure after a remote transport accepts a reminder but before the local delivery record
 is committed can cause a duplicate notification. An interrupted approved write is not retried
 automatically; use `/reminders` to verify whether the reminder was created.
 Reminder destinations are stored as neutral transport/address pairs and remain bound to the
@@ -220,9 +249,10 @@ Transport adapters authenticate principals and map input through the shared comm
 executor into `ApplicationServices`. The core owns authorization, shared conversation locking,
 approvals, models, memories, todos, reminders, automations, proactivity, and durable notification
 delivery. `App` supervises the reminder queue, automation scheduler, proactive generation, memory
-extraction, and outbox delivery workers with the other runtime components. Telegram retains only
-onboarding, bot-target parsing, inline keyboards, document delivery, and provider errors; HTTP owns
-bearer authentication and versioned JSON; the CLI owns terminal output and local artifact writes.
+extraction, and outbox delivery workers with the other runtime components. The terminal adapter owns
+the local workspace, authenticated reattachment, and durable inbox; Telegram retains onboarding,
+bot-target parsing, inline keyboards, document delivery, and provider errors; HTTP owns bearer
+authentication and versioned JSON; the standalone CLI owns terminal output and local artifact writes.
 
 The SQLite deployment model is one application process. Per-user delivery locks coordinate active
 sends with account disable operations inside that process; multiple application instances are not
@@ -232,11 +262,11 @@ Inbound operation IDs are namespaced by transport and identity. HTTP requires an
 `Idempotency-Key` on every execution. Reads may be replayed, conversation turns reuse their durable
 turn result, and successful mutations consume the key at most once. Reusing a key for changed input
 is rejected. Approval decisions may cross linked transports, but reminder delivery remains bound to
-the owned Telegram destination selected when the originating turn began.
+the owned terminal or Telegram destination selected when the originating turn began.
 
 ## API Tokens
 
-An active user can manage personal API credentials from Telegram:
+An active user can manage personal API credentials from any command interface:
 
 - `/api_token_create <label>` creates a token and displays its secret once.
 - `/api_tokens` lists token metadata without secrets.
@@ -256,8 +286,9 @@ are `GET /health/live` and `GET /health/ready`. Version 1 bearer-authenticated e
 - `POST /api/v1/execute`
 
 Execution accepts at most 64 KiB of JSON and requires `Content-Type: application/json` plus one
-printable ASCII `Idempotency-Key` of at most 128 characters. The optional delivery transport is
-currently limited to an owned linked Telegram identity.
+printable ASCII `Idempotency-Key` of at most 128 characters. The optional delivery transport may be
+an owned linked `telegram` or `terminal` identity. When omitted, the API selects Telegram when owned
+and otherwise uses terminal; the standalone CLI uses this automatic selection by default.
 
 ```powershell
 $headers = @{
@@ -276,7 +307,7 @@ behind a correctly configured HTTPS reverse proxy before exposing it to a networ
 
 ## CLI
 
-Set `ASSISTANT_API_TOKEN` to a token created in Telegram. `ASSISTANT_API_URL` defaults to
+Set `ASSISTANT_API_TOKEN` to a token created with `/api_token_create`. `ASSISTANT_API_URL` defaults to
 `http://127.0.0.1:3000` and may include a deployment base path.
 
 ```powershell
@@ -296,7 +327,7 @@ local-input, authentication, conflict, and availability failures.
 
 ## Model Selection
 
-Users can manage their model choice with these Telegram commands:
+Users can manage their model choice with these shared commands:
 
 - `/models` lists enabled administrator-approved aliases and marks the current and default models.
 - `/model <alias>` pins an exact, case-sensitive alias for the user.

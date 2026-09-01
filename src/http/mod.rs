@@ -177,21 +177,42 @@ async fn execute_command(
         }
     };
 
-    let delivery_transport = request
-        .delivery_transport
-        .as_deref()
-        .unwrap_or(DEFAULT_DELIVERY_TRANSPORT);
-    if delivery_transport != DEFAULT_DELIVERY_TRANSPORT {
+    let requested_delivery_transport = request.delivery_transport.as_deref();
+    let delivery_transport = requested_delivery_transport.unwrap_or(DEFAULT_DELIVERY_TRANSPORT);
+    if delivery_transport != DEFAULT_DELIVERY_TRANSPORT && delivery_transport != "terminal" {
         return ApiError::invalid_delivery_target()
             .with_request_id(request_id)
             .into_response();
     }
-    let delivery_transport = Transport::telegram();
+    let mut delivery_transport = if delivery_transport == DEFAULT_DELIVERY_TRANSPORT {
+        Transport::telegram()
+    } else {
+        Transport::terminal()
+    };
     let delivery_target = match services
         .resolve_delivery_target(&user, &delivery_transport)
         .await
     {
         Ok(Some(target)) => target,
+        Ok(None) if requested_delivery_transport.is_none() => {
+            delivery_transport = Transport::terminal();
+            match services
+                .resolve_delivery_target(&user, &delivery_transport)
+                .await
+            {
+                Ok(Some(target)) => target,
+                Ok(None) => {
+                    return ApiError::invalid_delivery_target()
+                        .with_request_id(request_id)
+                        .into_response();
+                }
+                Err(_) => {
+                    return ApiError::internal()
+                        .with_request_id(request_id)
+                        .into_response();
+                }
+            }
+        }
         Ok(None) => {
             return ApiError::invalid_delivery_target()
                 .with_request_id(request_id)
@@ -241,7 +262,7 @@ async fn execute_command(
     };
     let class = command.class();
     match services
-        .claim_http_execution(
+        .claim_execution(
             &user,
             &idempotency_key,
             &payload_sha256,
@@ -296,7 +317,7 @@ async fn execute_command(
                 && !outcome.mutation_performed
     ) {
         let _ = services
-            .fail_http_execution(&user, &idempotency_key, Utc::now())
+            .fail_execution(&user, &idempotency_key, Utc::now())
             .await;
         return ApiError::internal()
             .with_request_id(request_id)
@@ -309,18 +330,16 @@ async fn execute_command(
                 && !outcome.mutation_performed
                 && outcome.status.permits_mutation_retry() =>
         {
-            services
-                .release_http_execution(&user, &idempotency_key)
-                .await
+            services.release_execution(&user, &idempotency_key).await
         }
         Ok(_) => {
             services
-                .complete_http_execution(&user, &idempotency_key, Utc::now())
+                .complete_execution(&user, &idempotency_key, Utc::now())
                 .await
         }
         Err(_) => {
             services
-                .fail_http_execution(&user, &idempotency_key, Utc::now())
+                .fail_execution(&user, &idempotency_key, Utc::now())
                 .await
         }
     };
@@ -1288,6 +1307,23 @@ mod tests {
         let error: ErrorResponse = json_from_response(response).await;
         assert_eq!(error.error.code, "invalid_delivery_target");
 
+        unlinked
+            .services
+            .link_principal(
+                &unlinked.telegram_user,
+                &Principal::new(
+                    Transport::terminal(),
+                    ExternalId::new("local_owner").unwrap(),
+                ),
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+        let response = unlinked
+            .execute("automatic-terminal", json!({"input": "/timezone"}))
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+
         let linked = fixture(true).await;
         let response = linked
             .execute(
@@ -1298,6 +1334,26 @@ mod tests {
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
         let error: ErrorResponse = json_from_response(response).await;
         assert_eq!(error.error.code, "invalid_delivery_target");
+
+        linked
+            .services
+            .link_principal(
+                &linked.telegram_user,
+                &Principal::new(
+                    Transport::terminal(),
+                    ExternalId::new("local_owner").unwrap(),
+                ),
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+        let response = linked
+            .execute(
+                "terminal-delivery",
+                json!({"input": "/timezone", "delivery_transport": "terminal"}),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[tokio::test]
@@ -1846,6 +1902,7 @@ mod tests {
                 automations,
                 crate::proactive::store::ProactiveStore::new(pool.clone()),
                 Some("default".to_owned()),
+                crate::terminal::TerminalInboxStore::new(pool.clone()),
             ),
         );
 

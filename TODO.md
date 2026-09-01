@@ -15,6 +15,7 @@ The full product and technical plan is in [ROADMAP.md](ROADMAP.md).
 - [x] Route reminder notifications through a durable owner-scoped delivery outbox with bounded retries
 - [x] Add deterministic daily and selected-weekday notification automations on the durable delivery outbox
 - [x] Add opt-in bounded proactive todo check-ins with quiet hours, local-day limits, snooze, strict model leases, and durable delivery
+- [x] Add a default Ratatui workspace, terminal-only owner bootstrap, durable terminal inbox, headless mode, and authenticated local reattachment
 
 ## Optional features
 - [ ] Add rolling conversation summaries and explicit per-user state

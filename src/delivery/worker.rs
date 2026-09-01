@@ -5,7 +5,7 @@ use tokio::{sync::watch, time::sleep};
 use tracing::{info, warn};
 
 use super::{
-    DeliveryAdapter, DeliveryOperationLocks, MAX_DELIVERY_ATTEMPTS,
+    DeliveryAdapter, DeliveryEnvelope, DeliveryOperationLocks, MAX_DELIVERY_ATTEMPTS,
     store::{DeliveryStore, DeliveryStoreError},
 };
 
@@ -102,6 +102,12 @@ where
             attempt = claim.attempt_number,
             "sending outbox delivery"
         );
+        let delivery = DeliveryEnvelope {
+            id: claim.outbox_id,
+            user_id: claim.user_id,
+            target: &claim.delivery_target,
+            content: &claim.content,
+        };
         let send_result = if let Some(shutdown) = shutdown {
             tokio::select! {
                 biased;
@@ -110,14 +116,12 @@ where
                         self.store.interrupt(&claim, (self.clock)()).await?;
                         return Ok(true);
                     }
-                    self.adapter.send(&claim.delivery_target, &claim.content).await
+                    self.adapter.send(delivery).await
                 }
-                result = self.adapter.send(&claim.delivery_target, &claim.content) => result,
+                result = self.adapter.send(delivery) => result,
             }
         } else {
-            self.adapter
-                .send(&claim.delivery_target, &claim.content)
-                .await
+            self.adapter.send(delivery).await
         };
         match send_result {
             Ok(()) => {
@@ -185,7 +189,10 @@ mod tests {
     use tokio::sync::{Notify, watch};
 
     use crate::{
-        delivery::{DeliveryAdapter, DeliveryFailure, DeliveryFailureKind, store::DeliveryStore},
+        delivery::{
+            DeliveryAdapter, DeliveryEnvelope, DeliveryFailure, DeliveryFailureKind,
+            store::DeliveryStore,
+        },
         identity::{IdentityStore, UserId},
         reminder::{NewReminder, ReminderStatus, store::ReminderStore},
         storage::connect_with_options,
@@ -337,15 +344,11 @@ mod tests {
     }
 
     impl DeliveryAdapter for FakeAdapter {
-        async fn send(
-            &self,
-            target: &DeliveryTarget,
-            content: &str,
-        ) -> Result<(), DeliveryFailure> {
+        async fn send(&self, delivery: DeliveryEnvelope<'_>) -> Result<(), DeliveryFailure> {
             self.sent
                 .lock()
                 .unwrap()
-                .push((target.clone(), content.to_owned()));
+                .push((delivery.target.clone(), delivery.content.to_owned()));
             self.outcomes.lock().unwrap().pop_front().unwrap_or(Ok(()))
         }
     }
@@ -356,11 +359,7 @@ mod tests {
     }
 
     impl DeliveryAdapter for BlockingAdapter {
-        async fn send(
-            &self,
-            _target: &DeliveryTarget,
-            _content: &str,
-        ) -> Result<(), DeliveryFailure> {
+        async fn send(&self, _delivery: DeliveryEnvelope<'_>) -> Result<(), DeliveryFailure> {
             self.started.notify_one();
             pending().await
         }

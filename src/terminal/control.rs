@@ -1,0 +1,794 @@
+use std::{
+    future::Future,
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use axum::{
+    Json, Router,
+    body::Body,
+    extract::{DefaultBodyLimit, Path, State},
+    http::{HeaderMap, Request, StatusCode},
+    middleware::{self, Next},
+    response::Response,
+    routing::{get, post},
+};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use chrono::Utc;
+use reqwest::Url;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::{net::TcpListener, sync::mpsc};
+use uuid::Uuid;
+
+use crate::{
+    application::ApplicationServices,
+    command::{
+        CommandClass, CommandContext, ParsedInput, execute,
+        outcome::{CommandOutcome, CommandStatus},
+        parse,
+    },
+    conversation::InvocationOrigin,
+    identity::{ExecutionClaim, User},
+    transport::{DeliveryTarget, ExternalId, OperationId, SourceEvent, Transport},
+};
+
+const MAX_CONTROL_BODY_BYTES: usize = 64 * 1024;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(130);
+const ATTACHMENT_LEASE: Duration = Duration::from_secs(5);
+const HEALTH_MARKER: &str = "assistant-maxxing-local-v1";
+const SESSION_HEADER: &str = "x-assistant-session";
+
+#[derive(Clone)]
+struct ControlState {
+    services: ApplicationServices,
+    principal: crate::transport::Principal,
+    token: Arc<str>,
+    shutdown: mpsc::Sender<()>,
+    tui_attachment: AttachmentLease,
+}
+
+#[derive(Clone, Default)]
+struct AttachmentLease(Arc<Mutex<Option<AttachedSession>>>);
+
+struct AttachedSession {
+    id: Arc<str>,
+    touched_at: Instant,
+}
+
+impl AttachmentLease {
+    fn attach(&self, now: Instant) -> Option<Arc<str>> {
+        let mut attached = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        if attached
+            .as_ref()
+            .is_some_and(|session| now.duration_since(session.touched_at) < ATTACHMENT_LEASE)
+        {
+            return None;
+        }
+        let id: Arc<str> = Uuid::new_v4().simple().to_string().into();
+        *attached = Some(AttachedSession {
+            id: Arc::clone(&id),
+            touched_at: now,
+        });
+        Some(id)
+    }
+
+    fn touch(&self, id: &str, now: Instant) -> bool {
+        let mut attached = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(session) = attached.as_mut() else {
+            return false;
+        };
+        if now.duration_since(session.touched_at) >= ATTACHMENT_LEASE {
+            *attached = None;
+            return false;
+        }
+        if session.id.as_ref() != id {
+            return false;
+        }
+        session.touched_at = now;
+        true
+    }
+
+    fn detach(&self, id: &str) -> bool {
+        let mut attached = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        if attached
+            .as_ref()
+            .is_none_or(|session| session.id.as_ref() != id)
+        {
+            return false;
+        }
+        *attached = None;
+        true
+    }
+}
+
+pub(crate) struct LocalControlServer {
+    listener: TcpListener,
+    state: ControlState,
+}
+
+impl LocalControlServer {
+    pub(crate) async fn bind(
+        services: ApplicationServices,
+        user: User,
+        address: SocketAddr,
+        shutdown: mpsc::Sender<()>,
+    ) -> Result<(Self, LocalControlClient), LocalControlError> {
+        if !address.ip().is_loopback() {
+            return Err(LocalControlError::NonLoopbackAddress);
+        }
+        let listener = TcpListener::bind(address).await?;
+        let address = listener.local_addr()?;
+        let token: Arc<str> =
+            format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()).into();
+        let state = ControlState {
+            services,
+            principal: user.principal,
+            token: Arc::clone(&token),
+            shutdown,
+            tui_attachment: AttachmentLease::default(),
+        };
+        let client = LocalControlClient::new(address, token)?;
+        Ok((Self { listener, state }, client))
+    }
+
+    pub(crate) async fn run(
+        self,
+        shutdown: impl Future<Output = ()> + Send + 'static,
+    ) -> Result<(), LocalControlError> {
+        let active_session = Router::new()
+            .route("/execute", post(execute_input))
+            .route("/inbox", get(inbox))
+            .route("/inbox/{id}/read", post(mark_inbox_read))
+            .route("/shutdown", post(request_shutdown))
+            .route_layer(middleware::from_fn_with_state(
+                self.state.clone(),
+                authenticate_session,
+            ));
+        let protected = Router::new()
+            .route(
+                "/session",
+                post(attach_session)
+                    .get(heartbeat_session)
+                    .delete(detach_session),
+            )
+            .merge(active_session)
+            .route_layer(middleware::from_fn_with_state(
+                self.state.clone(),
+                authenticate,
+            ));
+        let router = Router::new()
+            .route("/health", get(health))
+            .nest("/control/v1", protected)
+            .layer(DefaultBodyLimit::max(MAX_CONTROL_BODY_BYTES))
+            .with_state(self.state);
+        axum::serve(self.listener, router)
+            .with_graceful_shutdown(shutdown)
+            .await?;
+        Ok(())
+    }
+}
+
+async fn health() -> &'static str {
+    HEALTH_MARKER
+}
+
+async fn authenticate(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    request: Request<Body>,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    if !has_valid_credential(&headers, &state.token) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(next.run(request).await)
+}
+
+fn has_valid_credential(headers: &HeaderMap, token: &str) -> bool {
+    let credential = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "));
+    credential == Some(token)
+}
+
+async fn authenticate_session(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    request: Request<Body>,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    if !touch_session(&state, &headers) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(next.run(request).await)
+}
+
+async fn attach_session(
+    State(state): State<ControlState>,
+) -> Result<Json<SessionControlResponse>, StatusCode> {
+    state
+        .tui_attachment
+        .attach(Instant::now())
+        .map(|session_id| {
+            Json(SessionControlResponse {
+                session_id: session_id.to_string(),
+            })
+        })
+        .ok_or(StatusCode::CONFLICT)
+}
+
+async fn heartbeat_session(State(state): State<ControlState>, headers: HeaderMap) -> StatusCode {
+    if touch_session(&state, &headers) {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::UNAUTHORIZED
+    }
+}
+
+async fn detach_session(State(state): State<ControlState>, headers: HeaderMap) -> StatusCode {
+    let Some(session_id) = session_id(&headers) else {
+        return StatusCode::UNAUTHORIZED;
+    };
+    if state.tui_attachment.detach(session_id) {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::UNAUTHORIZED
+    }
+}
+
+fn touch_session(state: &ControlState, headers: &HeaderMap) -> bool {
+    session_id(headers)
+        .is_some_and(|session_id| state.tui_attachment.touch(session_id, Instant::now()))
+}
+
+fn session_id(headers: &HeaderMap) -> Option<&str> {
+    headers.get(SESSION_HEADER)?.to_str().ok()
+}
+
+async fn execute_input(
+    State(state): State<ControlState>,
+    Json(request): Json<ExecuteControlRequest>,
+) -> Json<ExecuteControlResponse> {
+    if request.input.len() > 64 * 1024 {
+        return Json(ExecuteControlResponse::error("Input is too large."));
+    }
+    let command = match parse(&request.input) {
+        ParsedInput::Command(command) | ParsedInput::Text(command) => command,
+        ParsedInput::UnknownCommand => {
+            return Json(ExecuteControlResponse::error("Unknown command."));
+        }
+    };
+    let idempotency_key = request.operation_id;
+    let operation_id = match OperationId::new(idempotency_key.clone()) {
+        Ok(operation_id) => operation_id,
+        Err(_) => {
+            return Json(ExecuteControlResponse::error(
+                "The terminal operation ID is invalid.",
+            ));
+        }
+    };
+    let user = match state.services.resolve_principal(&state.principal).await {
+        Ok(Some(user)) => user,
+        Ok(None) | Err(_) => {
+            return Json(ExecuteControlResponse::error(
+                "The local terminal identity is unavailable.",
+            ));
+        }
+    };
+    let now = Utc::now();
+    let transport = Transport::terminal();
+    let scope = user.principal.external_id.clone();
+    let source = SourceEvent::new(
+        transport.clone(),
+        scope.clone(),
+        operation_id,
+        request.input.as_bytes(),
+    );
+    let payload_sha256 = source.payload_sha256().to_owned();
+    let class = command.class();
+    match state
+        .services
+        .claim_execution(
+            &user,
+            &idempotency_key,
+            &payload_sha256,
+            class.as_str(),
+            now,
+        )
+        .await
+    {
+        Ok(ExecutionClaim::Claimed) => {}
+        Ok(ExecutionClaim::Replay) if class == CommandClass::Mutation => {
+            return Json(ExecuteControlResponse::error(
+                "This mutation was already completed. Refresh the workspace before continuing.",
+            ));
+        }
+        Ok(ExecutionClaim::Replay) => {}
+        Ok(ExecutionClaim::Conflict) => {
+            return Json(ExecuteControlResponse::error(
+                "That operation ID was already used for different input.",
+            ));
+        }
+        Err(_) => {
+            return Json(ExecuteControlResponse::error(
+                "Unable to reserve the terminal operation.",
+            ));
+        }
+    }
+    let context = CommandContext {
+        user: &user,
+        origin: InvocationOrigin {
+            source,
+            delivery_target: DeliveryTarget::new(transport, scope),
+            timezone: user.timezone,
+        },
+        approval_method: ExternalId::new("terminal_command")
+            .expect("static terminal approval method is valid"),
+        occurred_at: now,
+        event_sequence: -1,
+        now,
+    };
+    let result = execute(&state.services, command, context).await;
+    if matches!(
+        &result,
+        Ok(outcome)
+            if class == CommandClass::Mutation
+                && outcome.status == CommandStatus::Success
+                && !outcome.mutation_performed
+    ) {
+        let _ = state
+            .services
+            .fail_execution(&user, &idempotency_key, Utc::now())
+            .await;
+        return Json(ExecuteControlResponse::error(
+            "The terminal mutation did not produce a durable result.",
+        ));
+    }
+    let receipt_result = match &result {
+        Ok(outcome)
+            if class == CommandClass::Mutation
+                && !outcome.mutation_performed
+                && outcome.status.permits_mutation_retry() =>
+        {
+            state
+                .services
+                .release_execution(&user, &idempotency_key)
+                .await
+        }
+        Ok(_) => {
+            state
+                .services
+                .complete_execution(&user, &idempotency_key, Utc::now())
+                .await
+        }
+        Err(_) => {
+            state
+                .services
+                .fail_execution(&user, &idempotency_key, Utc::now())
+                .await
+        }
+    };
+    if receipt_result.is_err() {
+        return Json(ExecuteControlResponse::error(
+            "Unable to finalize the terminal operation.",
+        ));
+    }
+    match result {
+        Ok(outcome) => Json(ExecuteControlResponse::from_outcome(outcome)),
+        Err(error) => Json(ExecuteControlResponse::error(error.safe_message())),
+    }
+}
+
+async fn inbox(State(state): State<ControlState>) -> Json<InboxControlResponse> {
+    let user = match state.services.resolve_principal(&state.principal).await {
+        Ok(Some(user)) => user,
+        Ok(None) | Err(_) => {
+            return Json(InboxControlResponse {
+                error: Some("The local terminal identity is unavailable.".to_owned()),
+                items: Vec::new(),
+            });
+        }
+    };
+    match state.services.terminal_inbox(&user, 100).await {
+        Ok(items) => Json(InboxControlResponse {
+            error: None,
+            items: items
+                .into_iter()
+                .map(|item| InboxControlItem {
+                    id: item.id.to_string(),
+                    content: item.content,
+                    unread: item.unread,
+                    created_at: item.created_at.to_rfc3339(),
+                })
+                .collect(),
+        }),
+        Err(_) => Json(InboxControlResponse {
+            error: Some("Unable to load the terminal inbox.".to_owned()),
+            items: Vec::new(),
+        }),
+    }
+}
+
+async fn mark_inbox_read(State(state): State<ControlState>, Path(id): Path<String>) -> StatusCode {
+    let Ok(id) = id.parse() else {
+        return StatusCode::BAD_REQUEST;
+    };
+    let Ok(Some(user)) = state.services.resolve_principal(&state.principal).await else {
+        return StatusCode::UNAUTHORIZED;
+    };
+    match state
+        .services
+        .mark_terminal_inbox_read(&user, id, Utc::now())
+        .await
+    {
+        Ok(true) => StatusCode::NO_CONTENT,
+        Ok(false) => StatusCode::NOT_FOUND,
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+async fn request_shutdown(State(state): State<ControlState>) -> StatusCode {
+    match state.shutdown.try_send(()) {
+        Ok(()) | Err(mpsc::error::TrySendError::Full(())) => StatusCode::ACCEPTED,
+        Err(mpsc::error::TrySendError::Closed(())) => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct LocalControlClient {
+    client: reqwest::Client,
+    base_url: Url,
+    token: Arc<str>,
+    session: Arc<Mutex<Option<Arc<str>>>>,
+}
+
+impl LocalControlClient {
+    pub(crate) fn new(address: SocketAddr, token: Arc<str>) -> Result<Self, LocalControlError> {
+        let base_url = Url::parse(&format!("http://{address}/control/v1/"))
+            .map_err(|_| LocalControlError::InvalidUrl)?;
+        let client = reqwest::Client::builder()
+            .timeout(REQUEST_TIMEOUT)
+            .build()?;
+        Ok(Self {
+            client,
+            base_url,
+            token,
+            session: Arc::new(Mutex::new(None)),
+        })
+    }
+
+    pub(crate) fn attach_code(&self) -> &str {
+        &self.token
+    }
+
+    pub(crate) fn address(&self) -> SocketAddr {
+        self.base_url
+            .socket_addrs(|| None)
+            .expect("local control URL has a socket address")[0]
+    }
+
+    pub(crate) async fn is_available(address: SocketAddr) -> bool {
+        let Ok(client) = reqwest::Client::builder()
+            .timeout(Duration::from_millis(500))
+            .build()
+        else {
+            return false;
+        };
+        let Ok(response) = client.get(format!("http://{address}/health")).send().await else {
+            return false;
+        };
+        response.status().is_success()
+            && response
+                .text()
+                .await
+                .is_ok_and(|body| body == HEALTH_MARKER)
+    }
+
+    pub(crate) async fn attach(&self) -> Result<(), LocalControlError> {
+        let response = self
+            .client
+            .post(self.url("session")?)
+            .bearer_auth(self.token.as_ref())
+            .send()
+            .await?;
+        if response.status() == reqwest::StatusCode::CONFLICT {
+            return Err(LocalControlError::AlreadyAttached);
+        }
+        let attached: SessionControlResponse = decode(response).await?;
+        *self
+            .session
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(attached.session_id.into());
+        Ok(())
+    }
+
+    pub(crate) async fn detach(&self) -> Result<(), LocalControlError> {
+        let response = self
+            .authenticated(self.client.delete(self.url("session")?))?
+            .send()
+            .await?;
+        require_success(response)?;
+        *self
+            .session
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
+        Ok(())
+    }
+
+    pub(crate) async fn heartbeat(&self) -> Result<(), LocalControlError> {
+        let response = self
+            .authenticated(self.client.get(self.url("session")?))?
+            .send()
+            .await?;
+        match require_success(response) {
+            Ok(_) => Ok(()),
+            Err(LocalControlError::Unauthorized) => {
+                *self
+                    .session
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) = None;
+                self.attach().await
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) async fn execute(
+        &self,
+        input: impl Into<String>,
+    ) -> Result<ExecuteControlResponse, LocalControlError> {
+        self.execute_with_operation_id(input, Uuid::new_v4().to_string())
+            .await
+    }
+
+    pub(crate) async fn execute_with_operation_id(
+        &self,
+        input: impl Into<String>,
+        operation_id: String,
+    ) -> Result<ExecuteControlResponse, LocalControlError> {
+        self.post_json(
+            "execute",
+            &ExecuteControlRequest {
+                input: input.into(),
+                operation_id,
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn inbox(&self) -> Result<InboxControlResponse, LocalControlError> {
+        let response = self
+            .authenticated(self.client.get(self.url("inbox")?))?
+            .send()
+            .await?;
+        decode(response).await
+    }
+
+    pub(crate) async fn mark_inbox_read(&self, id: &str) -> Result<(), LocalControlError> {
+        let response = self
+            .authenticated(self.client.post(self.url(&format!("inbox/{id}/read"))?))?
+            .send()
+            .await?;
+        require_success(response).map(|_| ())
+    }
+
+    pub(crate) async fn shutdown(&self) -> Result<(), LocalControlError> {
+        let response = self
+            .authenticated(self.client.post(self.url("shutdown")?))?
+            .send()
+            .await?;
+        require_success(response).map(|_| ())
+    }
+
+    async fn post_json<T: Serialize + ?Sized, R: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &T,
+    ) -> Result<R, LocalControlError> {
+        let response = self
+            .authenticated(self.client.post(self.url(path)?))?
+            .json(body)
+            .send()
+            .await?;
+        decode(response).await
+    }
+
+    fn authenticated(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<reqwest::RequestBuilder, LocalControlError> {
+        let session = self
+            .session
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+            .ok_or(LocalControlError::NotAttached)?;
+        Ok(request
+            .bearer_auth(self.token.as_ref())
+            .header(SESSION_HEADER, session.as_ref()))
+    }
+
+    fn url(&self, path: &str) -> Result<Url, LocalControlError> {
+        self.base_url
+            .join(path)
+            .map_err(|_| LocalControlError::InvalidUrl)
+    }
+}
+
+async fn decode<T: serde::de::DeserializeOwned>(
+    response: reqwest::Response,
+) -> Result<T, LocalControlError> {
+    let response = require_success(response)?;
+    Ok(response.json().await?)
+}
+
+fn require_success(response: reqwest::Response) -> Result<reqwest::Response, LocalControlError> {
+    if response.status().is_success() {
+        Ok(response)
+    } else if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+        Err(LocalControlError::Unauthorized)
+    } else {
+        Err(LocalControlError::Http(response.status()))
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct SessionControlResponse {
+    session_id: String,
+}
+
+#[derive(Deserialize, Serialize)]
+struct ExecuteControlRequest {
+    input: String,
+    operation_id: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct ExecuteControlResponse {
+    pub(crate) ok: bool,
+    pub(crate) text: String,
+    pub(crate) approvals: Vec<ControlApproval>,
+    pub(crate) artifact: Option<ControlArtifact>,
+}
+
+impl ExecuteControlResponse {
+    fn error(message: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            text: message.into(),
+            approvals: Vec::new(),
+            artifact: None,
+        }
+    }
+
+    fn from_outcome(outcome: CommandOutcome) -> Self {
+        Self {
+            ok: true,
+            text: outcome.display.render(),
+            approvals: outcome
+                .approvals
+                .into_iter()
+                .map(|approval| ControlApproval {
+                    id: approval.id,
+                    text: approval.display.render(),
+                })
+                .collect(),
+            artifact: outcome.artifact.map(|artifact| ControlArtifact {
+                file_name: artifact.file_name,
+                media_type: artifact.media_type,
+                size_bytes: artifact.bytes.len(),
+                data_base64: STANDARD.encode(artifact.bytes),
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct ControlApproval {
+    pub(crate) id: String,
+    pub(crate) text: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct ControlArtifact {
+    pub(crate) file_name: String,
+    pub(crate) media_type: String,
+    pub(crate) size_bytes: usize,
+    pub(crate) data_base64: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct InboxControlResponse {
+    pub(crate) error: Option<String>,
+    pub(crate) items: Vec<InboxControlItem>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct InboxControlItem {
+    pub(crate) id: String,
+    pub(crate) content: String,
+    pub(crate) unread: bool,
+    pub(crate) created_at: String,
+}
+
+#[derive(Debug, Error)]
+pub(crate) enum LocalControlError {
+    #[error("local control listener must use a loopback address")]
+    NonLoopbackAddress,
+    #[error("local control I/O failed")]
+    Io(#[from] std::io::Error),
+    #[error("local control URL is invalid")]
+    InvalidUrl,
+    #[error("local control request failed")]
+    Request(#[from] reqwest::Error),
+    #[error("local control authentication failed")]
+    Unauthorized,
+    #[error("another terminal UI is already attached")]
+    AlreadyAttached,
+    #[error("the terminal UI is not attached")]
+    NotAttached,
+    #[error("local control returned HTTP {0}")]
+    Http(reqwest::StatusCode),
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use axum::http::{HeaderMap, HeaderValue, header};
+
+    use super::{AttachmentLease, has_valid_credential};
+
+    #[test]
+    fn attach_lease_allows_one_ui_and_can_be_released() {
+        let lease = AttachmentLease::default();
+        let now = Instant::now();
+
+        let session = lease.attach(now).unwrap();
+        assert!(lease.clone().attach(now + Duration::from_secs(1)).is_none());
+        assert!(!lease.detach("another-session"));
+        assert!(lease.touch(&session, now + Duration::from_secs(2)));
+        assert!(lease.detach(&session));
+        assert!(lease.attach(now + Duration::from_secs(3)).is_some());
+    }
+
+    #[test]
+    fn expired_attach_lease_can_be_reclaimed() {
+        let lease = AttachmentLease::default();
+        let now = Instant::now();
+        let expired = lease.attach(now).unwrap();
+
+        let replacement = lease.attach(now + Duration::from_secs(6)).unwrap();
+
+        assert_ne!(replacement, expired);
+        assert!(!lease.touch(&expired, now + Duration::from_secs(6)));
+        assert!(lease.touch(&replacement, now + Duration::from_secs(7)));
+    }
+
+    #[test]
+    fn attach_auth_rejects_missing_malformed_and_wrong_credentials() {
+        let mut headers = HeaderMap::new();
+        assert!(!has_valid_credential(&headers, "secret"));
+
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Basic secret"),
+        );
+        assert!(!has_valid_credential(&headers, "secret"));
+
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer wrong"),
+        );
+        assert!(!has_valid_credential(&headers, "secret"));
+
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer secret"),
+        );
+        assert!(has_valid_credential(&headers, "secret"));
+    }
+}

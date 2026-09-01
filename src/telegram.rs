@@ -20,7 +20,7 @@ use crate::{
         parse,
     },
     conversation::{ApprovalDecision, InvocationOrigin},
-    delivery::{DeliveryAdapter, DeliveryFailure, DeliveryFailureKind},
+    delivery::{DeliveryAdapter, DeliveryEnvelope, DeliveryFailure, DeliveryFailureKind},
     identity::{IdentityError, User},
     transport::{DeliveryTarget, ExternalId, OperationId, Principal, SourceEvent, Transport},
 };
@@ -529,7 +529,8 @@ fn telegram_principal(user_id: UserId) -> Principal {
 }
 
 impl DeliveryAdapter for Bot {
-    async fn send(&self, target: &DeliveryTarget, content: &str) -> Result<(), DeliveryFailure> {
+    async fn send(&self, delivery: DeliveryEnvelope<'_>) -> Result<(), DeliveryFailure> {
+        let target = delivery.target;
         if target.transport != Transport::telegram() {
             return Err(DeliveryFailure::new(
                 DeliveryFailureKind::UnsupportedTransport,
@@ -540,7 +541,7 @@ impl DeliveryAdapter for Bot {
             .as_str()
             .parse::<i64>()
             .map_err(|_| DeliveryFailure::new(DeliveryFailureKind::AddressChanged))?;
-        self.send_message(ChatId(chat_id), content)
+        self.send_message(ChatId(chat_id), delivery.content)
             .await
             .map(|_| ())
             .map_err(telegram_delivery_failure)

@@ -30,6 +30,7 @@ use crate::{
         CancelReminderOutcome, Reminder, ReminderListFilter,
         store::{ReminderStore, StoreError as ReminderStoreError},
     },
+    terminal::{TerminalInboxError, TerminalInboxItem, TerminalInboxStore},
     todo::{
         CreateTodoRequest, Todo, TodoDetails, TodoError, TodoId, TodoListFilter,
         TodoMutationOutcome, TodoPatch, service::TodoService,
@@ -51,6 +52,7 @@ pub(crate) struct ApplicationServices {
     memory_model_alias: Option<String>,
     proactive: ProactiveStore,
     proactive_model_alias: Option<String>,
+    terminal_inbox: TerminalInboxStore,
 }
 
 pub(crate) struct ApplicationMemory {
@@ -65,6 +67,7 @@ pub(crate) struct ApplicationProductivity {
     automations: AutomationService,
     proactive: ProactiveStore,
     proactive_model_alias: Option<String>,
+    terminal_inbox: TerminalInboxStore,
 }
 
 impl ApplicationProductivity {
@@ -75,6 +78,7 @@ impl ApplicationProductivity {
         automations: AutomationService,
         proactive: ProactiveStore,
         proactive_model_alias: Option<String>,
+        terminal_inbox: TerminalInboxStore,
     ) -> Self {
         Self {
             reminders,
@@ -83,6 +87,7 @@ impl ApplicationProductivity {
             automations,
             proactive,
             proactive_model_alias,
+            terminal_inbox,
         }
     }
 }
@@ -115,6 +120,7 @@ impl ApplicationServices {
             memory_model_alias: memory.model_alias,
             proactive: productivity.proactive,
             proactive_model_alias: productivity.proactive_model_alias,
+            terminal_inbox: productivity.terminal_inbox,
         }
     }
 
@@ -172,7 +178,7 @@ impl ApplicationServices {
             .await
     }
 
-    pub(crate) async fn claim_http_execution(
+    pub(crate) async fn claim_execution(
         &self,
         user: &User,
         idempotency_key: &str,
@@ -181,39 +187,39 @@ impl ApplicationServices {
         now: DateTime<Utc>,
     ) -> Result<ExecutionClaim, IdentityError> {
         self.identities
-            .claim_http_execution(user, idempotency_key, payload_sha256, command_class, now)
+            .claim_execution(user, idempotency_key, payload_sha256, command_class, now)
             .await
     }
 
-    pub(crate) async fn complete_http_execution(
+    pub(crate) async fn complete_execution(
         &self,
         user: &User,
         idempotency_key: &str,
         now: DateTime<Utc>,
     ) -> Result<(), IdentityError> {
         self.identities
-            .complete_http_execution(user, idempotency_key, now)
+            .complete_execution(user, idempotency_key, now)
             .await
     }
 
-    pub(crate) async fn fail_http_execution(
+    pub(crate) async fn fail_execution(
         &self,
         user: &User,
         idempotency_key: &str,
         now: DateTime<Utc>,
     ) -> Result<(), IdentityError> {
         self.identities
-            .fail_http_execution(user, idempotency_key, now)
+            .fail_execution(user, idempotency_key, now)
             .await
     }
 
-    pub(crate) async fn release_http_execution(
+    pub(crate) async fn release_execution(
         &self,
         user: &User,
         idempotency_key: &str,
     ) -> Result<(), IdentityError> {
         self.identities
-            .release_http_execution(user, idempotency_key)
+            .release_execution(user, idempotency_key)
             .await
     }
 
@@ -282,6 +288,23 @@ impl ApplicationServices {
         user: &User,
     ) -> Result<ProactiveSettings, ProactiveError> {
         self.proactive.settings(user.id).await
+    }
+
+    pub(crate) async fn terminal_inbox(
+        &self,
+        user: &User,
+        limit: u32,
+    ) -> Result<Vec<TerminalInboxItem>, TerminalInboxError> {
+        self.terminal_inbox.list(user.id, limit).await
+    }
+
+    pub(crate) async fn mark_terminal_inbox_read(
+        &self,
+        user: &User,
+        id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<bool, TerminalInboxError> {
+        self.terminal_inbox.mark_read(user.id, id, now).await
     }
 
     pub(crate) async fn set_proactive_enabled(

@@ -10,13 +10,14 @@ const TELEGRAM_USER_ID_MAX: u64 = (1_u64 << 40) - 1;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Config {
-    pub(crate) telegram: TelegramSettings,
+    pub(crate) telegram: Option<TelegramSettings>,
     pub(crate) initial_model: Option<InitialModelSettings>,
     pub(crate) memory: MemorySettings,
     pub(crate) proactive: ProactiveModelSettings,
     pub(crate) user_defaults: UserDefaults,
     pub(crate) storage: StorageSettings,
     pub(crate) http: HttpSettings,
+    pub(crate) local_ui: LocalUiSettings,
     pub(crate) web: Option<WebSettings>,
 }
 
@@ -62,6 +63,11 @@ pub(crate) struct HttpSettings {
     pub(crate) bind_address: SocketAddr,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LocalUiSettings {
+    pub(crate) bind_address: SocketAddr,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct WebSettings {
     pub(crate) tavily_api_key: String,
@@ -78,10 +84,7 @@ impl Config {
         mut lookup: impl FnMut(&str) -> Option<String>,
     ) -> Result<Self, ConfigError> {
         Ok(Self {
-            telegram: TelegramSettings {
-                bot_token: required_value(&mut lookup, ConfigKey::TelegramBotToken)?,
-                owner_id: required_user_id(&mut lookup, ConfigKey::TelegramOwnerId)?,
-            },
+            telegram: optional_telegram_settings(&mut lookup)?,
             initial_model: optional_initial_model_settings(&mut lookup)?,
             memory: MemorySettings {
                 model_alias: optional_bounded_value(&mut lookup, ConfigKey::MemoryModelAlias, 128)?,
@@ -99,8 +102,19 @@ impl Config {
             http: HttpSettings {
                 bind_address: optional_bind_address(&mut lookup)?,
             },
+            local_ui: LocalUiSettings {
+                bind_address: optional_local_ui_bind_address(&mut lookup)?,
+            },
             web: optional_web_settings(&mut lookup)?,
         })
+    }
+
+    pub fn local_ui_bind_address(&self) -> SocketAddr {
+        self.local_ui.bind_address
+    }
+
+    pub fn local_ui_bind_address_from_env() -> Result<SocketAddr, ConfigError> {
+        optional_local_ui_bind_address(&mut |key| env::var(key).ok())
     }
 }
 
@@ -115,6 +129,7 @@ impl fmt::Debug for Config {
             .field("user_defaults", &self.user_defaults)
             .field("storage", &self.storage)
             .field("http", &self.http)
+            .field("local_ui", &self.local_ui)
             .field("web", &self.web)
             .finish()
     }
@@ -196,6 +211,7 @@ pub enum ConfigKey {
     Timezone,
     DatabaseUrl,
     HttpBindAddress,
+    LocalUiBindAddress,
     TavilyApiKey,
     WebSearchDailyLimit,
     WebFetchDailyLimit,
@@ -218,6 +234,7 @@ impl ConfigKey {
             Self::Timezone => "TIMEZONE",
             Self::DatabaseUrl => "DATABASE_URL",
             Self::HttpBindAddress => "HTTP_BIND_ADDRESS",
+            Self::LocalUiBindAddress => "LOCAL_UI_BIND_ADDRESS",
             Self::TavilyApiKey => "TAVILY_API_KEY",
             Self::WebSearchDailyLimit => "WEB_SEARCH_DAILY_LIMIT",
             Self::WebFetchDailyLimit => "WEB_FETCH_DAILY_LIMIT",
@@ -285,6 +302,22 @@ fn optional_model_alias(
         Err(ConfigError::Invalid(key))
     } else {
         Ok(value)
+    }
+}
+
+fn optional_telegram_settings(
+    lookup: &mut impl FnMut(&str) -> Option<String>,
+) -> Result<Option<TelegramSettings>, ConfigError> {
+    let bot_token = optional_value(lookup, ConfigKey::TelegramBotToken);
+    let owner_id = optional_value(lookup, ConfigKey::TelegramOwnerId);
+    match (bot_token, owner_id) {
+        (None, None) => Ok(None),
+        (Some(_), None) => Err(ConfigError::Missing(ConfigKey::TelegramOwnerId)),
+        (None, Some(_)) => Err(ConfigError::Missing(ConfigKey::TelegramBotToken)),
+        (Some(bot_token), Some(owner_id)) => Ok(Some(TelegramSettings {
+            bot_token,
+            owner_id: parse_user_id(&owner_id, ConfigKey::TelegramOwnerId)?,
+        })),
     }
 }
 
@@ -362,11 +395,7 @@ fn required_u32(value: Option<String>, key: ConfigKey) -> Result<u32, ConfigErro
         .ok_or(ConfigError::Invalid(key))
 }
 
-fn required_user_id(
-    lookup: &mut impl FnMut(&str) -> Option<String>,
-    key: ConfigKey,
-) -> Result<u64, ConfigError> {
-    let value = required_value(lookup, key)?;
+fn parse_user_id(value: &str, key: ConfigKey) -> Result<u64, ConfigError> {
     let user_id = value
         .parse::<u64>()
         .map_err(|_| ConfigError::Invalid(key))?;
@@ -394,6 +423,19 @@ fn optional_bind_address(
         .unwrap_or_else(|| "127.0.0.1:3000".to_owned())
         .parse()
         .map_err(|_| ConfigError::Invalid(ConfigKey::HttpBindAddress))
+}
+
+fn optional_local_ui_bind_address(
+    lookup: &mut impl FnMut(&str) -> Option<String>,
+) -> Result<SocketAddr, ConfigError> {
+    let address = optional_value(lookup, ConfigKey::LocalUiBindAddress)
+        .unwrap_or_else(|| "127.0.0.1:3939".to_owned())
+        .parse::<SocketAddr>()
+        .map_err(|_| ConfigError::Invalid(ConfigKey::LocalUiBindAddress))?;
+    if !address.ip().is_loopback() {
+        return Err(ConfigError::Invalid(ConfigKey::LocalUiBindAddress));
+    }
+    Ok(address)
 }
 
 fn optional_web_settings(
@@ -462,8 +504,9 @@ mod tests {
         let config = Config::from_lookup(|key| values.get(key).map(|value| value.to_string()))
             .expect("config should load");
 
-        assert_eq!(config.telegram.bot_token, "telegram-token");
-        assert_eq!(config.telegram.owner_id, 123456789);
+        let telegram = config.telegram.expect("Telegram settings should load");
+        assert_eq!(telegram.bot_token, "telegram-token");
+        assert_eq!(telegram.owner_id, 123456789);
         let llm = config
             .initial_model
             .expect("initial model settings should load");
@@ -482,12 +525,38 @@ mod tests {
     fn rejects_missing_values() {
         let error = Config::from_lookup(|_| None).expect_err("config should fail");
 
-        assert_eq!(error, ConfigError::Missing(ConfigKey::TelegramBotToken));
+        assert_eq!(error, ConfigError::Missing(ConfigKey::Timezone));
+    }
+
+    #[test]
+    fn loads_terminal_only_settings_and_requires_loopback_local_ui() {
+        let values = HashMap::from([("TIMEZONE", "UTC")]);
+        let config = Config::from_lookup(|key| values.get(key).map(|value| value.to_string()))
+            .expect("terminal-only configuration should load");
+
+        assert!(config.telegram.is_none());
+        assert_eq!(
+            config.local_ui.bind_address,
+            "127.0.0.1:3939".parse().unwrap()
+        );
+
+        let values = HashMap::from([
+            ("TIMEZONE", "UTC"),
+            ("LOCAL_UI_BIND_ADDRESS", "0.0.0.0:3939"),
+        ]);
+        assert_eq!(
+            Config::from_lookup(|key| values.get(key).map(|value| value.to_string())).unwrap_err(),
+            ConfigError::Invalid(ConfigKey::LocalUiBindAddress)
+        );
     }
 
     #[test]
     fn rejects_blank_values() {
-        let values = HashMap::from([("TELEGRAM_BOT_TOKEN", "   ")]);
+        let values = HashMap::from([
+            ("TELEGRAM_BOT_TOKEN", "   "),
+            ("TELEGRAM_OWNER_ID", "123456789"),
+            ("TIMEZONE", "UTC"),
+        ]);
 
         let error = Config::from_lookup(|key| values.get(key).map(|value| value.to_string()))
             .expect_err("config should fail");

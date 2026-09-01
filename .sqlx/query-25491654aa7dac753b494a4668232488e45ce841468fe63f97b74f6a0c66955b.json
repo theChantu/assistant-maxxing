@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            UPDATE execution_receipts\n            SET status = ?, terminal_at_unix = MAX(started_at_unix, ?)\n            WHERE identity_id = ? AND idempotency_key_sha256 = ?\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "25491654aa7dac753b494a4668232488e45ce841468fe63f97b74f6a0c66955b"
+}

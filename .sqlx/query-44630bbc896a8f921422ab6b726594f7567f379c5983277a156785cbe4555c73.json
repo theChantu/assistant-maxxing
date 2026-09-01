@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            DELETE FROM execution_receipts\n            WHERE identity_id = ? AND idempotency_key_sha256 = ? AND status = 'running'\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "44630bbc896a8f921422ab6b726594f7567f379c5983277a156785cbe4555c73"
+}
