@@ -411,6 +411,13 @@ modules. No other application code should depend directly on SQLx after the migr
 - Back up SQLite consistently and test restoration.
 - Support user data export, retention controls, and account deletion.
 
+Portable user archives now cover settings, conversations and summaries, memories, reminders, todos,
+and automations with strict size/schema validation, destination-owner ID remapping, atomic
+replace-on-restore semantics, and durable idempotency receipts. Confirmed account deletion revokes
+credentials through complete ownership cascades while preserving the last administrator. Separate
+operator commands create consistent SQLite snapshots and validate integrity and exact migrations
+before atomic restoration.
+
 ## Delivery Phases
 
 ### Phase 1: Multi-User Identity

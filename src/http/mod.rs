@@ -8,7 +8,9 @@ use axum::{
     extract::{Extension, Request, State},
     http::{
         HeaderMap, HeaderValue, StatusCode,
-        header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, WWW_AUTHENTICATE},
+        header::{
+            AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, WWW_AUTHENTICATE,
+        },
     },
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -28,11 +30,13 @@ use crate::{
     },
     identity::{ExecutionClaim, User, UserRole},
     transport::{ExternalId, OperationId, SourceEvent, Transport},
+    user_data::{MAX_ARCHIVE_BYTES, UserDataArchive, UserDataError},
 };
 
 use self::v1::{
-    API_VERSION, Approval, Artifact, Command, CommandsResponse, Error as ErrorBody, ErrorResponse,
-    ExecuteRequest, ExecuteResponse, HealthResponse, Identity, MeResponse,
+    API_VERSION, Approval, Artifact, Command, CommandsResponse, DeleteAccountRequest,
+    Error as ErrorBody, ErrorResponse, ExecuteRequest, ExecuteResponse, HealthResponse, Identity,
+    MeResponse, UserDataRestoreResponse,
 };
 
 const MAX_BODY_BYTES: usize = 64 * 1024;
@@ -77,6 +81,11 @@ pub(crate) fn router(services: ApplicationServices) -> Router {
         .route("/api/v1/me", get(me))
         .route("/api/v1/commands", get(commands))
         .route("/api/v1/execute", post(execute_command))
+        .route(
+            "/api/v1/user-data",
+            get(export_user_data).put(restore_user_data),
+        )
+        .route("/api/v1/account", axum::routing::delete(delete_account))
         .route_layer(middleware::from_fn_with_state(
             services.clone(),
             authenticate,
@@ -142,6 +151,158 @@ async fn commands() -> axum::Json<CommandsResponse> {
             })
             .collect(),
     })
+}
+
+async fn export_user_data(
+    State(services): State<ApplicationServices>,
+    Extension(user): Extension<User>,
+) -> Response {
+    let request_id = request_id();
+    let archive = match services.export_user_data(&user, Utc::now()).await {
+        Ok(archive) => archive,
+        Err(error) => {
+            return ApiError::from_user_data(error)
+                .with_request_id(request_id)
+                .into_response();
+        }
+    };
+    let body = match serde_json::to_vec(&archive) {
+        Ok(body) if body.len() <= MAX_ARCHIVE_BYTES => body,
+        Ok(_) => {
+            return ApiError::archive_too_large()
+                .with_request_id(request_id)
+                .into_response();
+        }
+        Err(_) => {
+            return ApiError::internal()
+                .with_request_id(request_id)
+                .into_response();
+        }
+    };
+    let mut response = body.into_response();
+    response.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    response.headers_mut().insert(
+        CONTENT_DISPOSITION,
+        HeaderValue::from_static("attachment; filename=assistant-maxxing-user-data.json"),
+    );
+    response
+}
+
+async fn restore_user_data(
+    State(services): State<ApplicationServices>,
+    Extension(user): Extension<User>,
+    headers: HeaderMap,
+    request: Request<Body>,
+) -> Response {
+    let request_id = request_id();
+    let idempotency_key = match idempotency_key(&headers) {
+        Ok(key) => key,
+        Err(error) => return error.with_request_id(request_id).into_response(),
+    };
+    if !is_json(&headers) {
+        return ApiError::unsupported_media_type()
+            .with_request_id(request_id)
+            .into_response();
+    }
+    let body = match to_bytes(request.into_body(), MAX_ARCHIVE_BYTES).await {
+        Ok(body) => body,
+        Err(_) => {
+            return ApiError::archive_too_large()
+                .with_request_id(request_id)
+                .into_response();
+        }
+    };
+    let archive: UserDataArchive = match serde_json::from_slice(&body) {
+        Ok(archive) => archive,
+        Err(_) => {
+            return ApiError::malformed_request()
+                .with_request_id(request_id)
+                .into_response();
+        }
+    };
+    match services
+        .restore_user_data(&user, &archive, &idempotency_key, Utc::now())
+        .await
+    {
+        Ok(summary) => axum::Json(UserDataRestoreResponse {
+            api_version: API_VERSION.to_owned(),
+            request_id,
+            conversations: summary.conversations,
+            memories: summary.memories,
+            reminders: summary.reminders,
+            todos: summary.todos,
+            automations: summary.automations,
+        })
+        .into_response(),
+        Err(error) => ApiError::from_user_data(error)
+            .with_request_id(request_id)
+            .into_response(),
+    }
+}
+
+async fn delete_account(
+    State(services): State<ApplicationServices>,
+    Extension(user): Extension<User>,
+    headers: HeaderMap,
+    request: Request<Body>,
+) -> Response {
+    let request_id = request_id();
+    if !is_json(&headers) {
+        return ApiError::unsupported_media_type()
+            .with_request_id(request_id)
+            .into_response();
+    }
+    let body = match to_bytes(request.into_body(), MAX_BODY_BYTES).await {
+        Ok(body) => body,
+        Err(_) => {
+            return ApiError::body_too_large()
+                .with_request_id(request_id)
+                .into_response();
+        }
+    };
+    let confirmation: DeleteAccountRequest = match serde_json::from_slice(&body) {
+        Ok(confirmation) => confirmation,
+        Err(_) => {
+            return ApiError::malformed_request()
+                .with_request_id(request_id)
+                .into_response();
+        }
+    };
+    if confirmation.confirmation != "DELETE MY ACCOUNT" {
+        return ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "confirmation_required",
+            "validation",
+            "Set confirmation to DELETE MY ACCOUNT.",
+        )
+        .with_request_id(request_id)
+        .into_response();
+    }
+    match services.delete_account(&user).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(crate::identity::IdentityError::LastAdministrator) => ApiError::new(
+            StatusCode::CONFLICT,
+            "last_administrator",
+            "conflict",
+            "The last active administrator cannot delete their account.",
+        )
+        .with_request_id(request_id)
+        .into_response(),
+        Err(crate::identity::IdentityError::Forbidden) => ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "authorization",
+            "Account deletion is not allowed.",
+        )
+        .with_request_id(request_id)
+        .into_response(),
+        Err(_) => ApiError::internal()
+            .with_request_id(request_id)
+            .into_response(),
+    }
 }
 
 async fn execute_command(
@@ -514,6 +675,15 @@ impl ApiError {
         )
     }
 
+    fn archive_too_large() -> Self {
+        Self::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "archive_too_large",
+            "validation",
+            "The user data archive exceeds 10485760 bytes.",
+        )
+    }
+
     fn invalid_idempotency_key() -> Self {
         Self::new(
             StatusCode::BAD_REQUEST,
@@ -630,6 +800,27 @@ impl ApiError {
         }
     }
 
+    fn from_user_data(error: UserDataError) -> Self {
+        match error {
+            UserDataError::UnsupportedSchema | UserDataError::InvalidArchive(_) => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_archive",
+                "validation",
+                "The user data archive is invalid or unsupported.",
+            ),
+            UserDataError::ArchiveTooLarge => Self::archive_too_large(),
+            UserDataError::InvalidIdempotencyKey => Self::invalid_idempotency_key(),
+            UserDataError::IdempotencyConflict => Self::idempotency_conflict(),
+            UserDataError::NotFound => Self::new(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "request",
+                "The user was not found.",
+            ),
+            UserDataError::Database(_) => Self::internal(),
+        }
+    }
+
     fn from_outcome(outcome: CommandOutcome) -> Self {
         let message = outcome.display.render();
         match outcome.status {
@@ -727,10 +918,11 @@ mod tests {
         storage::connect_with_options,
         tools::ToolRegistry,
         transport::{DeliveryTarget, ExternalId, OperationId, Principal, SourceEvent, Transport},
+        user_data::MAX_ARCHIVE_BYTES,
     };
 
     use super::{ApiError, outcome_response, router};
-    use crate::http::v1::{Artifact, ErrorResponse, ExecuteResponse};
+    use crate::http::v1::{Artifact, ErrorResponse, ExecuteResponse, UserDataRestoreResponse};
 
     #[tokio::test]
     async fn health_endpoints_are_public_and_cors_free() {
@@ -1733,6 +1925,76 @@ mod tests {
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
+    #[tokio::test]
+    async fn user_data_export_and_restore_are_authenticated_and_idempotent() {
+        let fixture = fixture(true).await;
+        let response = fixture
+            .router()
+            .oneshot(fixture.get("/api/v1/user-data"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_DISPOSITION],
+            "attachment; filename=assistant-maxxing-user-data.json"
+        );
+        let body = to_bytes(response.into_body(), MAX_ARCHIVE_BYTES)
+            .await
+            .unwrap();
+        let mut archive: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(archive["schema"], "assistant-maxxing.user-data.v1");
+
+        let restore = |value: &Value| {
+            Request::put("/api/v1/user-data")
+                .header(header::AUTHORIZATION, format!("Bearer {}", fixture.token))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("idempotency-key", "restore-key")
+                .body(Body::from(serde_json::to_vec(value).unwrap()))
+                .unwrap()
+        };
+        let response = fixture.router().oneshot(restore(&archive)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let restored: UserDataRestoreResponse = json_from_response(response).await;
+        assert_eq!(restored.conversations, 0);
+
+        let response = fixture.router().oneshot(restore(&archive)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        archive["exported_at_unix"] = json!(archive["exported_at_unix"].as_i64().unwrap() + 1);
+        let response = fixture.router().oneshot(restore(&archive)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let error: ErrorResponse = json_from_response(response).await;
+        assert_eq!(error.error.code, "idempotency_conflict");
+    }
+
+    #[tokio::test]
+    async fn account_deletion_requires_exact_confirmation_and_preserves_last_admin() {
+        let fixture = fixture(true).await;
+        let request = |confirmation: &str| {
+            Request::delete("/api/v1/account")
+                .header(header::AUTHORIZATION, format!("Bearer {}", fixture.token))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({"confirmation": confirmation})).unwrap(),
+                ))
+                .unwrap()
+        };
+
+        let response = fixture.router().oneshot(request("delete")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let error: ErrorResponse = json_from_response(response).await;
+        assert_eq!(error.error.code, "confirmation_required");
+
+        let response = fixture
+            .router()
+            .oneshot(request("DELETE MY ACCOUNT"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let error: ErrorResponse = json_from_response(response).await;
+        assert_eq!(error.error.code, "last_administrator");
+    }
+
     struct Fixture {
         _directory: tempfile::TempDir,
         services: ApplicationServices,
@@ -1899,7 +2161,12 @@ mod tests {
         let services = ApplicationServices::new(
             api_tokens,
             conversations,
-            ApplicationUserServices::new(identities, behaviors, observability),
+            ApplicationUserServices::new(
+                identities,
+                behaviors,
+                observability,
+                crate::user_data::UserDataStore::new(pool.clone()),
+            ),
             catalog,
             ApplicationMemory::new(memories, Some("default".to_owned())),
             ApplicationProductivity::new(

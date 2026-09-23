@@ -26,14 +26,15 @@ foreach ($path in @($databasePath, "$databasePath-shm", "$databasePath-wal")) {
     Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
 }
 
-& cargo sqlx database create --database-url $DatabaseUrl
-if ($LASTEXITCODE -ne 0) {
-    throw "Failed to create the database. Is cargo-sqlx installed?"
-}
-
-& cargo sqlx migrate run --database-url $DatabaseUrl
-if ($LASTEXITCODE -ne 0) {
-    throw "Failed to apply database migrations."
+$previousDatabaseUrl = $env:DATABASE_URL
+try {
+    $env:DATABASE_URL = $DatabaseUrl
+    & cargo run --quiet -- --migrate-database
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to create and migrate the database."
+    }
+} finally {
+    $env:DATABASE_URL = $previousDatabaseUrl
 }
 
 "Reset database at $relativePath"

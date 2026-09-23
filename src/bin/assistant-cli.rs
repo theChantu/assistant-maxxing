@@ -4,8 +4,8 @@ use std::{
 };
 
 use assistant_maxxing::cli::{
-    ApiClient, ChatArgs, Cli, CliCommand, CliConfig, CliError, ExitClass, write_commands,
-    write_execute_response, write_me,
+    ApiClient, ChatArgs, Cli, CliCommand, CliConfig, CliError, ExitClass, read_user_data_archive,
+    write_commands, write_execute_response, write_me, write_user_data_archive,
 };
 use clap::Parser;
 use uuid::Uuid;
@@ -58,6 +58,35 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         CliCommand::Me => {
             let response = client.me().await?;
             write_me(&response, &mut output)
+        }
+        CliCommand::DataExport(args) => {
+            let archive = client.export_user_data().await?;
+            write_user_data_archive(&archive, &args.output, args.force)?;
+            writeln!(output, "Exported user data to {}", args.output.display())
+                .map_err(|_| CliError::unexpected("failed to write command output"))
+        }
+        CliCommand::DataRestore(args) => {
+            let archive = read_user_data_archive(&args.input)?;
+            let key = args
+                .idempotency_key
+                .unwrap_or_else(|| Uuid::new_v4().to_string());
+            let response = client.restore_user_data(archive, &key).await?;
+            writeln!(
+                output,
+                "Restored {} conversations, {} memories, {} reminders, {} todos, and {} automations.",
+                response.conversations,
+                response.memories,
+                response.reminders,
+                response.todos,
+                response.automations
+            )
+            .map_err(|_| CliError::unexpected("failed to write command output"))
+        }
+        CliCommand::AccountDelete(args) => {
+            debug_assert!(args.confirm_delete_my_account);
+            client.delete_account().await?;
+            writeln!(output, "Account permanently deleted.")
+                .map_err(|_| CliError::unexpected("failed to write command output"))
         }
     }
 }

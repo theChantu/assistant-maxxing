@@ -2778,7 +2778,12 @@ mod tests {
         let services = ApplicationServices::new(
             api_tokens,
             conversations,
-            ApplicationUserServices::new(identities, behaviors, observability),
+            ApplicationUserServices::new(
+                identities,
+                behaviors,
+                observability,
+                crate::user_data::UserDataStore::new(pool.clone()),
+            ),
             catalog,
             ApplicationMemory::new(
                 memories.clone(),

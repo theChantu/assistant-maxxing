@@ -47,5 +47,5 @@ The full product and technical plan is in [ROADMAP.md](ROADMAP.md).
 - [ ] Add resumable tool approvals, idempotency, and execution audit logs
 - [x] Add configurable companion behavior profiles and low-energy reply flows
 - [x] Add content-free owner usage and administrator reliability observability with bounded windows
-- [ ] Add user data export, backup, restore, and deletion
+- [x] Add schema-versioned portable user export, atomic idempotent restore, confirmed account deletion, and tested SQLite backup/restore
 - [x] Add an evaluation harness for memory, tool use, proactivity, and tone

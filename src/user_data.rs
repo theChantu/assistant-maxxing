@@ -1,0 +1,2268 @@
+use std::{collections::HashMap, fmt};
+
+use chrono::{DateTime, Utc};
+use chrono_tz::Tz;
+#[cfg(test)]
+use sea_orm::SqlxSqliteConnector;
+use sea_orm::{
+    ConnectionTrait, DatabaseConnection, DbBackend, FromQueryResult, SqliteTransactionMode,
+    Statement, TransactionOptions, TransactionTrait,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+use uuid::Uuid;
+
+use crate::identity::UserId;
+
+pub(crate) const ARCHIVE_SCHEMA: &str = "assistant-maxxing.user-data.v1";
+pub(crate) const MAX_ARCHIVE_BYTES: usize = 10 * 1024 * 1024;
+const MAX_RECORDS_PER_SECTION: usize = 10_000;
+
+#[derive(Clone, Debug)]
+pub(crate) struct UserDataStore {
+    db: DatabaseConnection,
+}
+
+impl UserDataStore {
+    pub(crate) fn from_connection(db: DatabaseConnection) -> Self {
+        Self { db }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new(pool: sqlx::SqlitePool) -> Self {
+        Self {
+            db: SqlxSqliteConnector::from_sqlx_sqlite_pool(pool),
+        }
+    }
+
+    pub(crate) async fn export(
+        &self,
+        user_id: UserId,
+        now: DateTime<Utc>,
+    ) -> Result<UserDataArchive, UserDataError> {
+        let transaction = self.db.begin().await?;
+        let user_id = user_id.as_i64();
+        let settings = SettingsRow::find_by_statement(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            r#"
+            SELECT settings.timezone, profiles.alias AS selected_model_alias,
+                settings.memory_inference_enabled, settings.memory_inference_changed_at_unix,
+                settings.companion_profile, settings.low_energy_until_unix,
+                proactive.enabled AS proactive_enabled,
+                proactive.quiet_start_local, proactive.quiet_end_local,
+                proactive.daily_limit, proactive.snoozed_until_unix,
+                proactive.delivery_transport AS proactive_delivery_transport
+            FROM user_settings AS settings
+            JOIN users ON users.id = settings.user_id AND users.status = 'active'
+            LEFT JOIN model_profiles AS profiles ON profiles.id = settings.selected_model_profile_id
+            JOIN proactive_settings AS proactive ON proactive.user_id = settings.user_id
+            WHERE settings.user_id = ?
+            "#,
+            [user_id.into()],
+        ))
+        .one(&transaction)
+        .await?
+        .ok_or(UserDataError::NotFound)?;
+
+        let conversation_rows = ConversationRow::find_by_statement(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "SELECT id, status, created_at_unix, updated_at_unix FROM conversations WHERE user_id = ? ORDER BY created_at_unix, id LIMIT ?",
+            [user_id.into(), limit_value()],
+        )).all(&transaction).await?;
+        ensure_bounded(&conversation_rows)?;
+        let mut conversations = Vec::with_capacity(conversation_rows.len());
+        for conversation in conversation_rows {
+            let messages = PortableMessageRow::find_by_statement(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                r#"
+                SELECT messages.id, messages.sequence, messages.role, messages.content,
+                    messages.created_at_unix, invocations.input_message_id AS reply_to_message_id
+                FROM messages
+                LEFT JOIN model_invocations AS invocations
+                    ON invocations.output_message_id = messages.id
+                    AND invocations.user_id = messages.user_id
+                    AND invocations.conversation_id = messages.conversation_id
+                    AND invocations.status = 'succeeded'
+                WHERE messages.user_id = ? AND messages.conversation_id = ?
+                    AND (messages.role = 'user' OR invocations.id IS NOT NULL)
+                ORDER BY messages.sequence
+                LIMIT ?
+                "#,
+                [
+                    user_id.into(),
+                    conversation.id.clone().into(),
+                    limit_value(),
+                ],
+            ))
+            .all(&transaction)
+            .await?;
+            ensure_bounded(&messages)?;
+            let summary = SummaryRow::find_by_statement(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "SELECT version, through_sequence, content, model_alias, requested_model_id, created_at_unix, updated_at_unix FROM conversation_summaries WHERE user_id = ? AND conversation_id = ?",
+                [user_id.into(), conversation.id.clone().into()],
+            )).one(&transaction).await?;
+            conversations.push(ArchivedConversation {
+                archive_id: conversation.id,
+                status: conversation.status,
+                created_at_unix: conversation.created_at_unix,
+                updated_at_unix: conversation.updated_at_unix,
+                summary: summary.map(ArchivedSummary::from),
+                messages: messages.into_iter().map(ArchivedMessage::from).collect(),
+            });
+        }
+
+        let memories = MemoryRow::find_by_statement(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            r#"
+            SELECT memories.id AS archive_id, memories.current_origin, memories.created_origin,
+                memories.category, memories.content, memories.lifecycle_status,
+                memories.confidence_millis, memories.extractor_version,
+                memories.extractor_model_alias, memories.superseded_by_memory_id,
+                memories.expires_at_unix, memories.created_at_unix, memories.updated_at_unix,
+                sources.conversation_id AS source_conversation_id,
+                sources.message_id AS source_message_id
+            FROM memories
+            LEFT JOIN memory_sources AS sources ON sources.memory_id = memories.id
+                AND sources.user_id = memories.user_id
+            WHERE memories.user_id = ?
+            ORDER BY memories.created_at_unix, memories.id
+            LIMIT ?
+            "#,
+            [user_id.into(), limit_value()],
+        ))
+        .all(&transaction)
+        .await?;
+        ensure_bounded(&memories)?;
+
+        let reminders = ReminderRow::find_by_statement(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "SELECT id AS archive_id, delivery_transport, content, due_at_unix, status, created_at_unix, delivered_at_unix, failed_at_unix, cancelled_at_unix FROM reminders WHERE user_id = ? ORDER BY created_at_unix, id LIMIT ?",
+            [user_id.into(), limit_value()],
+        )).all(&transaction).await?;
+        ensure_bounded(&reminders)?;
+
+        let todo_rows = TodoRow::find_by_statement(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "SELECT id AS archive_id, title, notes, status, priority, due_at_unix, created_at_unix, updated_at_unix FROM todos WHERE user_id = ? ORDER BY created_at_unix, id LIMIT ?",
+            [user_id.into(), limit_value()],
+        )).all(&transaction).await?;
+        ensure_bounded(&todo_rows)?;
+        let mut todos = Vec::with_capacity(todo_rows.len());
+        for todo in todo_rows {
+            let transitions = TodoTransitionRow::find_by_statement(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "SELECT from_status, to_status, changed_at_unix FROM todo_status_history WHERE user_id = ? AND todo_id = ? ORDER BY sequence LIMIT ?",
+                [user_id.into(), todo.archive_id.clone().into(), limit_value()],
+            )).all(&transaction).await?;
+            ensure_bounded(&transitions)?;
+            let notification_reminder_id = NotificationRow::find_by_statement(
+                Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    "SELECT reminder_id FROM todo_due_notifications WHERE user_id = ? AND todo_id = ?",
+                    [user_id.into(), todo.archive_id.clone().into()],
+                ),
+            ).one(&transaction).await?.map(|row| row.reminder_id);
+            todos.push(ArchivedTodo {
+                archive_id: todo.archive_id,
+                title: todo.title,
+                notes: todo.notes,
+                status: todo.status,
+                priority: todo.priority,
+                due_at_unix: todo.due_at_unix,
+                created_at_unix: todo.created_at_unix,
+                updated_at_unix: todo.updated_at_unix,
+                transitions: transitions
+                    .into_iter()
+                    .map(ArchivedTodoTransition::from)
+                    .collect(),
+                notification_reminder_id,
+            });
+        }
+
+        let automations = AutomationRow::find_by_statement(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            r#"
+            SELECT id AS archive_id, revision, content, delivery_transport, timezone,
+                recurrence_kind, local_time, weekdays_mask, status, next_local_date,
+                next_run_at_unix, attention_local_date, attention_reason,
+                created_at_unix, updated_at_unix, paused_at_unix, cancelled_at_unix
+            FROM automations WHERE user_id = ? ORDER BY created_at_unix, id LIMIT ?
+            "#,
+            [user_id.into(), limit_value()],
+        ))
+        .all(&transaction)
+        .await?;
+        ensure_bounded(&automations)?;
+        transaction.commit().await?;
+
+        let archive = UserDataArchive {
+            schema: ARCHIVE_SCHEMA.to_owned(),
+            exported_at_unix: now.timestamp(),
+            settings: ArchivedSettings::from(settings),
+            conversations,
+            memories: memories.into_iter().map(ArchivedMemory::from).collect(),
+            reminders: reminders.into_iter().map(ArchivedReminder::from).collect(),
+            todos,
+            automations: automations
+                .into_iter()
+                .map(ArchivedAutomation::from)
+                .collect(),
+        };
+        let encoded = serde_json::to_vec(&archive)
+            .map_err(|_| UserDataError::InvalidArchive("serialization"))?;
+        if encoded.len() > MAX_ARCHIVE_BYTES {
+            return Err(UserDataError::ArchiveTooLarge);
+        }
+        Ok(archive)
+    }
+
+    pub(crate) async fn restore(
+        &self,
+        user_id: UserId,
+        archive: &UserDataArchive,
+        idempotency_key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<RestoreSummary, UserDataError> {
+        archive.validate()?;
+        if idempotency_key.is_empty() || idempotency_key.len() > 128 {
+            return Err(UserDataError::InvalidIdempotencyKey);
+        }
+        let archive_bytes = serde_json::to_vec(archive)
+            .map_err(|_| UserDataError::InvalidArchive("serialization"))?;
+        if archive_bytes.len() > MAX_ARCHIVE_BYTES {
+            return Err(UserDataError::ArchiveTooLarge);
+        }
+        let archive_sha256 = hash_hex(&archive_bytes);
+        let idempotency_key_sha256 = hash_hex(idempotency_key.as_bytes());
+        let transaction = self
+            .db
+            .begin_with_options(TransactionOptions {
+                sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+                ..Default::default()
+            })
+            .await?;
+        transaction
+            .execute_unprepared("PRAGMA defer_foreign_keys = ON")
+            .await?;
+        let user_id_value = user_id.as_i64();
+        if let Some(receipt) = RestoreReceiptRow::find_by_statement(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            r#"
+                SELECT archive_sha256, conversation_count, memory_count, reminder_count,
+                    todo_count, automation_count
+                FROM user_data_restore_receipts
+                WHERE user_id = ? AND idempotency_key_sha256 = ?
+                "#,
+            [user_id_value.into(), idempotency_key_sha256.clone().into()],
+        ))
+        .one(&transaction)
+        .await?
+        {
+            if receipt.archive_sha256 != archive_sha256 {
+                return Err(UserDataError::IdempotencyConflict);
+            }
+            transaction.commit().await?;
+            return receipt.try_into();
+        }
+        let identities = IdentityRow::find_by_statement(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "SELECT transport, external_id FROM user_identities WHERE user_id = ? ORDER BY created_at_unix",
+            [user_id_value.into()],
+        )).all(&transaction).await?;
+        if identities.is_empty() {
+            return Err(UserDataError::NotFound);
+        }
+        let delivery_targets = identities
+            .into_iter()
+            .map(|row| (row.transport, row.external_id))
+            .collect::<HashMap<_, _>>();
+        require_active_user(&transaction, user_id_value).await?;
+        clear_portable_state(&transaction, user_id_value).await?;
+
+        let timezone: Tz = archive
+            .settings
+            .timezone
+            .parse()
+            .map_err(|_| UserDataError::InvalidArchive("timezone"))?;
+        let selected_model_id =
+            if let Some(alias) = archive.settings.selected_model_alias.as_deref() {
+                ScalarI64::find_by_statement(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    "SELECT id AS value FROM model_profiles WHERE alias = ? AND enabled = 1",
+                    [alias.into()],
+                ))
+                .one(&transaction)
+                .await?
+                .map(|row| row.value)
+            } else {
+                None
+            };
+        transaction
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                r#"
+            UPDATE user_settings SET timezone = ?, selected_model_profile_id = ?,
+                memory_inference_enabled = ?, memory_inference_changed_at_unix = ?,
+                companion_profile = ?, low_energy_until_unix = ?, updated_at_unix = ?
+            WHERE user_id = ?
+            "#,
+                [
+                    timezone.name().into(),
+                    selected_model_id.into(),
+                    i64::from(archive.settings.memory_inference_enabled).into(),
+                    archive.settings.memory_inference_changed_at_unix.into(),
+                    archive.settings.companion_profile.clone().into(),
+                    archive
+                        .settings
+                        .low_energy_until_unix
+                        .filter(|until| *until > now.timestamp())
+                        .into(),
+                    now.timestamp().into(),
+                    user_id_value.into(),
+                ],
+            ))
+            .await?;
+
+        let archive_instance = Uuid::new_v4().to_string();
+        let (conversation_map, message_map) = restore_conversations(
+            &transaction,
+            user_id_value,
+            archive,
+            &archive_instance,
+            timezone,
+        )
+        .await?;
+        restore_memories(
+            &transaction,
+            user_id_value,
+            &archive.memories,
+            &conversation_map,
+            &message_map,
+        )
+        .await?;
+        let reminder_map = restore_reminders(
+            &transaction,
+            user_id_value,
+            &archive.reminders,
+            &delivery_targets,
+            &archive_instance,
+        )
+        .await?;
+        restore_todos(&transaction, user_id_value, &archive.todos, &reminder_map).await?;
+        restore_automations(
+            &transaction,
+            user_id_value,
+            &archive.automations,
+            &delivery_targets,
+        )
+        .await?;
+        restore_proactive(
+            &transaction,
+            user_id_value,
+            &archive.settings,
+            &delivery_targets,
+            now,
+        )
+        .await?;
+        let summary = RestoreSummary {
+            conversations: archive.conversations.len(),
+            memories: archive.memories.len(),
+            reminders: archive.reminders.len(),
+            todos: archive.todos.len(),
+            automations: archive.automations.len(),
+        };
+        transaction
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                r#"
+            INSERT INTO user_data_restore_receipts (
+                user_id, idempotency_key_sha256, archive_sha256, conversation_count,
+                memory_count, reminder_count, todo_count, automation_count, restored_at_unix
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "#,
+                [
+                    user_id_value.into(),
+                    idempotency_key_sha256.into(),
+                    archive_sha256.into(),
+                    count_value(summary.conversations)?,
+                    count_value(summary.memories)?,
+                    count_value(summary.reminders)?,
+                    count_value(summary.todos)?,
+                    count_value(summary.automations)?,
+                    now.timestamp().into(),
+                ],
+            ))
+            .await?;
+        transaction.commit().await?;
+        Ok(summary)
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct UserDataArchive {
+    pub(crate) schema: String,
+    pub(crate) exported_at_unix: i64,
+    pub(crate) settings: ArchivedSettings,
+    pub(crate) conversations: Vec<ArchivedConversation>,
+    pub(crate) memories: Vec<ArchivedMemory>,
+    pub(crate) reminders: Vec<ArchivedReminder>,
+    pub(crate) todos: Vec<ArchivedTodo>,
+    pub(crate) automations: Vec<ArchivedAutomation>,
+}
+
+impl fmt::Debug for UserDataArchive {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("UserDataArchive")
+            .field("schema", &self.schema)
+            .field("exported_at_unix", &self.exported_at_unix)
+            .field("conversation_count", &self.conversations.len())
+            .field("memory_count", &self.memories.len())
+            .field("reminder_count", &self.reminders.len())
+            .field("todo_count", &self.todos.len())
+            .field("automation_count", &self.automations.len())
+            .finish()
+    }
+}
+
+impl UserDataArchive {
+    fn validate(&self) -> Result<(), UserDataError> {
+        if self.schema != ARCHIVE_SCHEMA {
+            return Err(UserDataError::UnsupportedSchema);
+        }
+        for count in [
+            self.conversations.len(),
+            self.memories.len(),
+            self.reminders.len(),
+            self.todos.len(),
+            self.automations.len(),
+        ] {
+            if count > MAX_RECORDS_PER_SECTION {
+                return Err(UserDataError::ArchiveTooLarge);
+            }
+        }
+        let active = self
+            .conversations
+            .iter()
+            .filter(|conversation| conversation.status == "active")
+            .count();
+        if active > 1 {
+            return Err(UserDataError::InvalidArchive("active conversations"));
+        }
+        if !matches!(
+            self.settings.companion_profile.as_str(),
+            "balanced" | "warm" | "direct"
+        ) || self.settings.timezone.parse::<Tz>().is_err()
+            || !(1..=3).contains(&self.settings.daily_limit)
+            || !valid_local_time(&self.settings.quiet_start_local)
+            || !valid_local_time(&self.settings.quiet_end_local)
+            || self.settings.quiet_start_local == self.settings.quiet_end_local
+            || self
+                .settings
+                .proactive_delivery_transport
+                .as_deref()
+                .is_some_and(|value| !valid_transport(value))
+        {
+            return Err(UserDataError::InvalidArchive("settings"));
+        }
+        let mut conversation_ids = std::collections::HashSet::new();
+        let mut message_ids = std::collections::HashSet::new();
+        let mut message_conversations = HashMap::new();
+        for conversation in &self.conversations {
+            conversation.validate()?;
+            if !conversation_ids.insert(conversation.archive_id.as_str()) {
+                return Err(UserDataError::InvalidArchive("duplicate conversation"));
+            }
+            for message in &conversation.messages {
+                if !message_ids.insert(message.archive_id.as_str()) {
+                    return Err(UserDataError::InvalidArchive("duplicate message"));
+                }
+                message_conversations.insert(
+                    message.archive_id.as_str(),
+                    conversation.archive_id.as_str(),
+                );
+            }
+        }
+        let mut memory_ids = std::collections::HashSet::new();
+        for memory in &self.memories {
+            memory.validate()?;
+            if !memory_ids.insert(memory.archive_id.as_str()) {
+                return Err(UserDataError::InvalidArchive("duplicate memory"));
+            }
+            if let (Some(conversation_id), Some(message_id)) = (
+                memory.source_conversation_id.as_deref(),
+                memory.source_message_id.as_deref(),
+            ) && (!conversation_ids.contains(conversation_id)
+                || message_conversations.get(message_id).copied() != Some(conversation_id))
+            {
+                return Err(UserDataError::InvalidArchive("memory source"));
+            }
+        }
+        for memory in &self.memories {
+            if memory
+                .superseded_by_memory_id
+                .as_deref()
+                .is_some_and(|id| !memory_ids.contains(id))
+            {
+                return Err(UserDataError::InvalidArchive("memory supersession"));
+            }
+        }
+        let mut reminder_ids = std::collections::HashSet::new();
+        let mut reminders_by_id = HashMap::new();
+        for reminder in &self.reminders {
+            reminder.validate()?;
+            if !reminder_ids.insert(reminder.archive_id.as_str()) {
+                return Err(UserDataError::InvalidArchive("duplicate reminder"));
+            }
+            reminders_by_id.insert(reminder.archive_id.as_str(), reminder);
+        }
+        let mut todo_ids = std::collections::HashSet::new();
+        for todo in &self.todos {
+            todo.validate()?;
+            if !todo_ids.insert(todo.archive_id.as_str())
+                || todo
+                    .notification_reminder_id
+                    .as_deref()
+                    .is_some_and(|id| !reminder_ids.contains(id))
+            {
+                return Err(UserDataError::InvalidArchive("todo relationship"));
+            }
+            if let Some(reminder_id) = todo.notification_reminder_id.as_deref() {
+                let reminder = reminders_by_id
+                    .get(reminder_id)
+                    .expect("validated reminder relationship exists");
+                if todo.status != "open"
+                    || todo.due_at_unix != Some(reminder.due_at_unix)
+                    || reminder.status != "pending"
+                {
+                    return Err(UserDataError::InvalidArchive("todo notification"));
+                }
+            }
+        }
+        let mut automation_ids = std::collections::HashSet::new();
+        for automation in &self.automations {
+            automation.validate()?;
+            if !automation_ids.insert(automation.archive_id.as_str()) {
+                return Err(UserDataError::InvalidArchive("duplicate automation"));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RestoreSummary {
+    pub(crate) conversations: usize,
+    pub(crate) memories: usize,
+    pub(crate) reminders: usize,
+    pub(crate) todos: usize,
+    pub(crate) automations: usize,
+}
+
+#[derive(Debug, Error)]
+pub(crate) enum UserDataError {
+    #[error("user data database operation failed")]
+    Database(#[from] sea_orm::DbErr),
+    #[error("user data archive schema is unsupported")]
+    UnsupportedSchema,
+    #[error("user data archive is invalid: {0}")]
+    InvalidArchive(&'static str),
+    #[error("user data archive exceeds the configured limit")]
+    ArchiveTooLarge,
+    #[error("idempotency key is invalid")]
+    InvalidIdempotencyKey,
+    #[error("idempotency key was already used for different user data")]
+    IdempotencyConflict,
+    #[error("user was not found")]
+    NotFound,
+}
+
+fn limit_value() -> sea_orm::Value {
+    i64::try_from(MAX_RECORDS_PER_SECTION + 1)
+        .expect("record limit fits i64")
+        .into()
+}
+fn ensure_bounded<T>(rows: &[T]) -> Result<(), UserDataError> {
+    if rows.len() > MAX_RECORDS_PER_SECTION {
+        Err(UserDataError::ArchiveTooLarge)
+    } else {
+        Ok(())
+    }
+}
+
+fn count_value(value: usize) -> Result<sea_orm::Value, UserDataError> {
+    i64::try_from(value)
+        .map(Into::into)
+        .map_err(|_| UserDataError::ArchiveTooLarge)
+}
+
+fn hash_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn valid_text(value: &str, max_bytes: usize) -> bool {
+    !value.trim().is_empty()
+        && value.len() <= max_bytes
+        && !value
+            .chars()
+            .any(|character| character.is_control() && !matches!(character, '\n' | '\r' | '\t'))
+}
+
+fn valid_local_time(value: &str) -> bool {
+    chrono::NaiveTime::parse_from_str(value, "%H:%M:%S").is_ok()
+}
+
+fn valid_local_date(value: &str) -> bool {
+    chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").is_ok()
+}
+
+fn valid_transport(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ArchivedSettings {
+    pub(crate) timezone: String,
+    pub(crate) selected_model_alias: Option<String>,
+    pub(crate) memory_inference_enabled: bool,
+    pub(crate) memory_inference_changed_at_unix: i64,
+    pub(crate) companion_profile: String,
+    pub(crate) low_energy_until_unix: Option<i64>,
+    pub(crate) proactive_enabled: bool,
+    pub(crate) quiet_start_local: String,
+    pub(crate) quiet_end_local: String,
+    pub(crate) daily_limit: u8,
+    pub(crate) snoozed_until_unix: Option<i64>,
+    pub(crate) proactive_delivery_transport: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ArchivedConversation {
+    pub(crate) archive_id: String,
+    pub(crate) status: String,
+    pub(crate) created_at_unix: i64,
+    pub(crate) updated_at_unix: i64,
+    pub(crate) summary: Option<ArchivedSummary>,
+    pub(crate) messages: Vec<ArchivedMessage>,
+}
+
+impl fmt::Debug for ArchivedConversation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ArchivedConversation")
+            .field("archive_id", &self.archive_id)
+            .field("status", &self.status)
+            .field("has_summary", &self.summary.is_some())
+            .field("message_count", &self.messages.len())
+            .finish()
+    }
+}
+
+impl ArchivedConversation {
+    fn validate(&self) -> Result<(), UserDataError> {
+        if Uuid::parse_str(&self.archive_id).is_err()
+            || !matches!(self.status.as_str(), "active" | "archived")
+            || self.updated_at_unix < self.created_at_unix
+            || self.messages.len() > MAX_RECORDS_PER_SECTION
+        {
+            return Err(UserDataError::InvalidArchive("conversation"));
+        }
+        let mut last_sequence = 0_u32;
+        let mut user_ids = std::collections::HashSet::new();
+        for message in &self.messages {
+            if message.sequence <= last_sequence
+                || Uuid::parse_str(&message.archive_id).is_err()
+                || !valid_text(&message.content, 1024 * 1024)
+            {
+                return Err(UserDataError::InvalidArchive("conversation message"));
+            }
+            last_sequence = message.sequence;
+            match message.role.as_str() {
+                "user" if message.reply_to_message_id.is_none() => {
+                    user_ids.insert(message.archive_id.as_str());
+                }
+                "assistant"
+                    if message
+                        .reply_to_message_id
+                        .as_deref()
+                        .is_some_and(|id| user_ids.contains(id)) => {}
+                _ => {
+                    return Err(UserDataError::InvalidArchive(
+                        "conversation message relationship",
+                    ));
+                }
+            }
+        }
+        if let Some(summary) = &self.summary {
+            summary.validate()?;
+            if !self
+                .messages
+                .iter()
+                .any(|message| message.sequence <= summary.through_sequence)
+            {
+                return Err(UserDataError::InvalidArchive("summary boundary"));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ArchivedSummary {
+    pub(crate) version: u32,
+    pub(crate) through_sequence: u32,
+    pub(crate) content: String,
+    pub(crate) model_alias: String,
+    pub(crate) requested_model_id: String,
+    pub(crate) created_at_unix: i64,
+    pub(crate) updated_at_unix: i64,
+}
+
+impl fmt::Debug for ArchivedSummary {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ArchivedSummary")
+            .field("version", &self.version)
+            .field("through_sequence", &self.through_sequence)
+            .field("content", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl ArchivedSummary {
+    fn validate(&self) -> Result<(), UserDataError> {
+        if self.version == 0
+            || self.through_sequence == 0
+            || !valid_text(&self.content, 8192)
+            || !valid_text(&self.model_alias, 128)
+            || !valid_text(&self.requested_model_id, 512)
+            || self.updated_at_unix < self.created_at_unix
+        {
+            Err(UserDataError::InvalidArchive("conversation summary"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ArchivedMessage {
+    pub(crate) archive_id: String,
+    pub(crate) sequence: u32,
+    pub(crate) role: String,
+    pub(crate) content: String,
+    pub(crate) reply_to_message_id: Option<String>,
+    pub(crate) created_at_unix: i64,
+}
+
+impl fmt::Debug for ArchivedMessage {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ArchivedMessage")
+            .field("archive_id", &self.archive_id)
+            .field("sequence", &self.sequence)
+            .field("role", &self.role)
+            .field("content", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ArchivedMemory {
+    pub(crate) archive_id: String,
+    pub(crate) current_origin: String,
+    pub(crate) created_origin: String,
+    pub(crate) category: String,
+    pub(crate) content: String,
+    pub(crate) lifecycle_status: String,
+    pub(crate) confidence_millis: Option<u16>,
+    pub(crate) extractor_version: Option<String>,
+    pub(crate) extractor_model_alias: Option<String>,
+    pub(crate) superseded_by_memory_id: Option<String>,
+    pub(crate) expires_at_unix: Option<i64>,
+    pub(crate) created_at_unix: i64,
+    pub(crate) updated_at_unix: i64,
+    pub(crate) source_conversation_id: Option<String>,
+    pub(crate) source_message_id: Option<String>,
+}
+
+impl fmt::Debug for ArchivedMemory {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ArchivedMemory")
+            .field("archive_id", &self.archive_id)
+            .field("current_origin", &self.current_origin)
+            .field("category", &self.category)
+            .field("content", &"[REDACTED]")
+            .field("lifecycle_status", &self.lifecycle_status)
+            .finish()
+    }
+}
+
+impl ArchivedMemory {
+    fn validate(&self) -> Result<(), UserDataError> {
+        let origins = matches!(self.current_origin.as_str(), "explicit" | "inferred")
+            && matches!(self.created_origin.as_str(), "explicit" | "inferred");
+        let source_pair = self.source_conversation_id.is_some() == self.source_message_id.is_some();
+        let inferred_source =
+            self.current_origin != "inferred" || source_pair && self.source_message_id.is_some();
+        let extractor_metadata = match self.created_origin.as_str() {
+            "inferred" => {
+                self.confidence_millis.is_some_and(|value| value <= 1000)
+                    && self
+                        .extractor_version
+                        .as_deref()
+                        .is_some_and(|value| valid_text(value, 128))
+                    && self
+                        .extractor_model_alias
+                        .as_deref()
+                        .is_some_and(|value| valid_text(value, 128))
+            }
+            "explicit" => {
+                self.confidence_millis.is_none()
+                    && self.extractor_version.is_none()
+                    && self.extractor_model_alias.is_none()
+            }
+            _ => false,
+        };
+        let supersession = match self.lifecycle_status.as_str() {
+            "active" => self.superseded_by_memory_id.is_none(),
+            "superseded" => self
+                .superseded_by_memory_id
+                .as_deref()
+                .is_some_and(|id| id != self.archive_id),
+            _ => false,
+        };
+        if Uuid::parse_str(&self.archive_id).is_err()
+            || !origins
+            || !matches!(
+                self.category.as_str(),
+                "preference" | "relationship" | "goal" | "fact" | "other"
+            )
+            || !valid_text(&self.content, 4096)
+            || !matches!(self.lifecycle_status.as_str(), "active" | "superseded")
+            || !source_pair
+            || !inferred_source
+            || !extractor_metadata
+            || !supersession
+            || self
+                .expires_at_unix
+                .is_some_and(|expires| expires <= self.created_at_unix)
+            || self.updated_at_unix < self.created_at_unix
+        {
+            return Err(UserDataError::InvalidArchive("memory"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ArchivedReminder {
+    pub(crate) archive_id: String,
+    pub(crate) delivery_transport: String,
+    pub(crate) content: String,
+    pub(crate) due_at_unix: i64,
+    pub(crate) status: String,
+    pub(crate) created_at_unix: i64,
+    pub(crate) delivered_at_unix: Option<i64>,
+    pub(crate) failed_at_unix: Option<i64>,
+    pub(crate) cancelled_at_unix: Option<i64>,
+}
+
+impl fmt::Debug for ArchivedReminder {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ArchivedReminder")
+            .field("archive_id", &self.archive_id)
+            .field("delivery_transport", &self.delivery_transport)
+            .field("content", &"[REDACTED]")
+            .field("status", &self.status)
+            .finish()
+    }
+}
+
+impl ArchivedReminder {
+    fn validate(&self) -> Result<(), UserDataError> {
+        let timestamps_match = match self.status.as_str() {
+            "pending" | "queued" => {
+                self.delivered_at_unix.is_none()
+                    && self.failed_at_unix.is_none()
+                    && self.cancelled_at_unix.is_none()
+            }
+            "delivered" => {
+                self.delivered_at_unix
+                    .is_some_and(|at| at >= self.due_at_unix)
+                    && self.failed_at_unix.is_none()
+                    && self.cancelled_at_unix.is_none()
+            }
+            "failed" => {
+                self.failed_at_unix.is_some_and(|at| at >= self.due_at_unix)
+                    && self.delivered_at_unix.is_none()
+                    && self.cancelled_at_unix.is_none()
+            }
+            "cancelled" => {
+                self.cancelled_at_unix
+                    .is_some_and(|at| at >= self.created_at_unix)
+                    && self.delivered_at_unix.is_none()
+                    && self.failed_at_unix.is_none()
+            }
+            _ => false,
+        };
+        if Uuid::parse_str(&self.archive_id).is_err()
+            || !valid_transport(&self.delivery_transport)
+            || !valid_text(&self.content, 1500)
+            || self.due_at_unix <= self.created_at_unix
+            || !matches!(
+                self.status.as_str(),
+                "pending" | "queued" | "delivered" | "failed" | "cancelled"
+            )
+            || !timestamps_match
+        {
+            Err(UserDataError::InvalidArchive("reminder"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ArchivedTodo {
+    pub(crate) archive_id: String,
+    pub(crate) title: String,
+    pub(crate) notes: Option<String>,
+    pub(crate) status: String,
+    pub(crate) priority: String,
+    pub(crate) due_at_unix: Option<i64>,
+    pub(crate) created_at_unix: i64,
+    pub(crate) updated_at_unix: i64,
+    pub(crate) transitions: Vec<ArchivedTodoTransition>,
+    pub(crate) notification_reminder_id: Option<String>,
+}
+
+impl fmt::Debug for ArchivedTodo {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ArchivedTodo")
+            .field("archive_id", &self.archive_id)
+            .field("title", &"[REDACTED]")
+            .field("status", &self.status)
+            .field("transition_count", &self.transitions.len())
+            .finish()
+    }
+}
+
+impl ArchivedTodo {
+    fn validate(&self) -> Result<(), UserDataError> {
+        if Uuid::parse_str(&self.archive_id).is_err()
+            || !valid_text(&self.title, 512)
+            || self
+                .notes
+                .as_deref()
+                .is_some_and(|value| !valid_text(value, 4096))
+            || !matches!(self.status.as_str(), "open" | "completed" | "cancelled")
+            || !matches!(self.priority.as_str(), "none" | "low" | "medium" | "high")
+            || self.updated_at_unix < self.created_at_unix
+            || self.transitions.len() > MAX_RECORDS_PER_SECTION
+        {
+            return Err(UserDataError::InvalidArchive("todo"));
+        }
+        let mut status = None;
+        let mut changed_at = None;
+        for transition in &self.transitions {
+            if !matches!(
+                transition.to_status.as_str(),
+                "open" | "completed" | "cancelled"
+            ) || transition
+                .from_status
+                .as_deref()
+                .is_some_and(|value| !matches!(value, "open" | "completed" | "cancelled"))
+                || changed_at.is_some_and(|previous| transition.changed_at_unix < previous)
+                || transition.changed_at_unix < self.created_at_unix
+                || transition.changed_at_unix > self.updated_at_unix
+                || transition.from_status.as_deref() != status.as_deref()
+            {
+                return Err(UserDataError::InvalidArchive("todo transitions"));
+            }
+            status = Some(transition.to_status.clone());
+            changed_at = Some(transition.changed_at_unix);
+        }
+        if status.as_deref() != Some(self.status.as_str()) {
+            return Err(UserDataError::InvalidArchive("todo status"));
+        }
+        if self.transitions.first().is_none_or(|transition| {
+            transition.from_status.is_some() || transition.to_status != "open"
+        }) {
+            return Err(UserDataError::InvalidArchive("todo initial status"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ArchivedTodoTransition {
+    pub(crate) from_status: Option<String>,
+    pub(crate) to_status: String,
+    pub(crate) changed_at_unix: i64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ArchivedAutomation {
+    pub(crate) archive_id: String,
+    pub(crate) revision: u32,
+    pub(crate) content: String,
+    pub(crate) delivery_transport: String,
+    pub(crate) timezone: String,
+    pub(crate) recurrence_kind: String,
+    pub(crate) local_time: String,
+    pub(crate) weekdays_mask: u8,
+    pub(crate) status: String,
+    pub(crate) next_local_date: Option<String>,
+    pub(crate) next_run_at_unix: Option<i64>,
+    pub(crate) attention_local_date: Option<String>,
+    pub(crate) attention_reason: Option<String>,
+    pub(crate) created_at_unix: i64,
+    pub(crate) updated_at_unix: i64,
+    pub(crate) paused_at_unix: Option<i64>,
+    pub(crate) cancelled_at_unix: Option<i64>,
+}
+
+impl fmt::Debug for ArchivedAutomation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ArchivedAutomation")
+            .field("archive_id", &self.archive_id)
+            .field("revision", &self.revision)
+            .field("content", &"[REDACTED]")
+            .field("status", &self.status)
+            .finish()
+    }
+}
+
+impl ArchivedAutomation {
+    fn validate(&self) -> Result<(), UserDataError> {
+        let state_matches = match self.status.as_str() {
+            "active" => {
+                self.next_local_date.is_some()
+                    && self.next_run_at_unix.is_some()
+                    && self.attention_local_date.is_none()
+                    && self.attention_reason.is_none()
+                    && self.paused_at_unix.is_none()
+                    && self.cancelled_at_unix.is_none()
+            }
+            "needs_attention" => {
+                self.next_local_date.is_none()
+                    && self.next_run_at_unix.is_none()
+                    && self.attention_local_date.is_some()
+                    && matches!(
+                        self.attention_reason.as_deref(),
+                        Some("ambiguous" | "nonexistent")
+                    )
+                    && self.paused_at_unix.is_none()
+                    && self.cancelled_at_unix.is_none()
+            }
+            "paused" => {
+                self.next_local_date.is_none()
+                    && self.next_run_at_unix.is_none()
+                    && self.attention_local_date.is_none()
+                    && self.attention_reason.is_none()
+                    && self.paused_at_unix.is_some()
+                    && self.cancelled_at_unix.is_none()
+            }
+            "cancelled" => {
+                self.next_local_date.is_none()
+                    && self.next_run_at_unix.is_none()
+                    && self.attention_local_date.is_none()
+                    && self.attention_reason.is_none()
+                    && self.paused_at_unix.is_none()
+                    && self.cancelled_at_unix.is_some()
+            }
+            _ => false,
+        };
+        if Uuid::parse_str(&self.archive_id).is_err()
+            || self.revision == 0
+            || !valid_text(&self.content, 1500)
+            || !valid_transport(&self.delivery_transport)
+            || self.timezone.parse::<Tz>().is_err()
+            || !matches!(self.recurrence_kind.as_str(), "daily" | "weekly")
+            || !valid_local_time(&self.local_time)
+            || (self.recurrence_kind == "daily" && self.weekdays_mask != 127)
+            || self
+                .next_local_date
+                .as_deref()
+                .is_some_and(|value| !valid_local_date(value))
+            || self
+                .attention_local_date
+                .as_deref()
+                .is_some_and(|value| !valid_local_date(value))
+            || self.weekdays_mask == 0
+            || self.weekdays_mask > 127
+            || !matches!(
+                self.status.as_str(),
+                "active" | "paused" | "needs_attention" | "cancelled"
+            )
+            || !state_matches
+            || self.updated_at_unix < self.created_at_unix
+        {
+            Err(UserDataError::InvalidArchive("automation"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[derive(FromQueryResult)]
+struct SettingsRow {
+    timezone: String,
+    selected_model_alias: Option<String>,
+    memory_inference_enabled: i64,
+    memory_inference_changed_at_unix: i64,
+    companion_profile: String,
+    low_energy_until_unix: Option<i64>,
+    proactive_enabled: i64,
+    quiet_start_local: String,
+    quiet_end_local: String,
+    daily_limit: i64,
+    snoozed_until_unix: Option<i64>,
+    proactive_delivery_transport: Option<String>,
+}
+
+impl From<SettingsRow> for ArchivedSettings {
+    fn from(row: SettingsRow) -> Self {
+        Self {
+            timezone: row.timezone,
+            selected_model_alias: row.selected_model_alias,
+            memory_inference_enabled: row.memory_inference_enabled != 0,
+            memory_inference_changed_at_unix: row.memory_inference_changed_at_unix,
+            companion_profile: row.companion_profile,
+            low_energy_until_unix: row.low_energy_until_unix,
+            proactive_enabled: row.proactive_enabled != 0,
+            quiet_start_local: row.quiet_start_local,
+            quiet_end_local: row.quiet_end_local,
+            daily_limit: u8::try_from(row.daily_limit).unwrap_or_default(),
+            snoozed_until_unix: row.snoozed_until_unix,
+            proactive_delivery_transport: row.proactive_delivery_transport,
+        }
+    }
+}
+
+#[derive(FromQueryResult)]
+struct ConversationRow {
+    id: String,
+    status: String,
+    created_at_unix: i64,
+    updated_at_unix: i64,
+}
+
+#[derive(FromQueryResult)]
+struct PortableMessageRow {
+    id: String,
+    sequence: i64,
+    role: String,
+    content: String,
+    created_at_unix: i64,
+    reply_to_message_id: Option<String>,
+}
+
+impl From<PortableMessageRow> for ArchivedMessage {
+    fn from(row: PortableMessageRow) -> Self {
+        Self {
+            archive_id: row.id,
+            sequence: u32::try_from(row.sequence).unwrap_or_default(),
+            role: row.role,
+            content: row.content,
+            reply_to_message_id: row.reply_to_message_id,
+            created_at_unix: row.created_at_unix,
+        }
+    }
+}
+
+#[derive(FromQueryResult)]
+struct SummaryRow {
+    version: i64,
+    through_sequence: i64,
+    content: String,
+    model_alias: String,
+    requested_model_id: String,
+    created_at_unix: i64,
+    updated_at_unix: i64,
+}
+impl From<SummaryRow> for ArchivedSummary {
+    fn from(row: SummaryRow) -> Self {
+        Self {
+            version: u32::try_from(row.version).unwrap_or_default(),
+            through_sequence: u32::try_from(row.through_sequence).unwrap_or_default(),
+            content: row.content,
+            model_alias: row.model_alias,
+            requested_model_id: row.requested_model_id,
+            created_at_unix: row.created_at_unix,
+            updated_at_unix: row.updated_at_unix,
+        }
+    }
+}
+
+#[derive(FromQueryResult)]
+struct MemoryRow {
+    archive_id: String,
+    current_origin: String,
+    created_origin: String,
+    category: String,
+    content: String,
+    lifecycle_status: String,
+    confidence_millis: Option<i64>,
+    extractor_version: Option<String>,
+    extractor_model_alias: Option<String>,
+    superseded_by_memory_id: Option<String>,
+    expires_at_unix: Option<i64>,
+    created_at_unix: i64,
+    updated_at_unix: i64,
+    source_conversation_id: Option<String>,
+    source_message_id: Option<String>,
+}
+impl From<MemoryRow> for ArchivedMemory {
+    fn from(row: MemoryRow) -> Self {
+        Self {
+            archive_id: row.archive_id,
+            current_origin: row.current_origin,
+            created_origin: row.created_origin,
+            category: row.category,
+            content: row.content,
+            lifecycle_status: row.lifecycle_status,
+            confidence_millis: row
+                .confidence_millis
+                .and_then(|value| u16::try_from(value).ok()),
+            extractor_version: row.extractor_version,
+            extractor_model_alias: row.extractor_model_alias,
+            superseded_by_memory_id: row.superseded_by_memory_id,
+            expires_at_unix: row.expires_at_unix,
+            created_at_unix: row.created_at_unix,
+            updated_at_unix: row.updated_at_unix,
+            source_conversation_id: row.source_conversation_id,
+            source_message_id: row.source_message_id,
+        }
+    }
+}
+
+#[derive(FromQueryResult)]
+struct ReminderRow {
+    archive_id: String,
+    delivery_transport: String,
+    content: String,
+    due_at_unix: i64,
+    status: String,
+    created_at_unix: i64,
+    delivered_at_unix: Option<i64>,
+    failed_at_unix: Option<i64>,
+    cancelled_at_unix: Option<i64>,
+}
+impl From<ReminderRow> for ArchivedReminder {
+    fn from(row: ReminderRow) -> Self {
+        Self {
+            archive_id: row.archive_id,
+            delivery_transport: row.delivery_transport,
+            content: row.content,
+            due_at_unix: row.due_at_unix,
+            status: row.status,
+            created_at_unix: row.created_at_unix,
+            delivered_at_unix: row.delivered_at_unix,
+            failed_at_unix: row.failed_at_unix,
+            cancelled_at_unix: row.cancelled_at_unix,
+        }
+    }
+}
+
+#[derive(FromQueryResult)]
+struct TodoRow {
+    archive_id: String,
+    title: String,
+    notes: Option<String>,
+    status: String,
+    priority: String,
+    due_at_unix: Option<i64>,
+    created_at_unix: i64,
+    updated_at_unix: i64,
+}
+#[derive(FromQueryResult)]
+struct TodoTransitionRow {
+    from_status: Option<String>,
+    to_status: String,
+    changed_at_unix: i64,
+}
+impl From<TodoTransitionRow> for ArchivedTodoTransition {
+    fn from(row: TodoTransitionRow) -> Self {
+        Self {
+            from_status: row.from_status,
+            to_status: row.to_status,
+            changed_at_unix: row.changed_at_unix,
+        }
+    }
+}
+#[derive(FromQueryResult)]
+struct NotificationRow {
+    reminder_id: String,
+}
+
+#[derive(FromQueryResult)]
+struct AutomationRow {
+    archive_id: String,
+    revision: i64,
+    content: String,
+    delivery_transport: String,
+    timezone: String,
+    recurrence_kind: String,
+    local_time: String,
+    weekdays_mask: i64,
+    status: String,
+    next_local_date: Option<String>,
+    next_run_at_unix: Option<i64>,
+    attention_local_date: Option<String>,
+    attention_reason: Option<String>,
+    created_at_unix: i64,
+    updated_at_unix: i64,
+    paused_at_unix: Option<i64>,
+    cancelled_at_unix: Option<i64>,
+}
+impl From<AutomationRow> for ArchivedAutomation {
+    fn from(row: AutomationRow) -> Self {
+        Self {
+            archive_id: row.archive_id,
+            revision: u32::try_from(row.revision).unwrap_or_default(),
+            content: row.content,
+            delivery_transport: row.delivery_transport,
+            timezone: row.timezone,
+            recurrence_kind: row.recurrence_kind,
+            local_time: row.local_time,
+            weekdays_mask: u8::try_from(row.weekdays_mask).unwrap_or_default(),
+            status: row.status,
+            next_local_date: row.next_local_date,
+            next_run_at_unix: row.next_run_at_unix,
+            attention_local_date: row.attention_local_date,
+            attention_reason: row.attention_reason,
+            created_at_unix: row.created_at_unix,
+            updated_at_unix: row.updated_at_unix,
+            paused_at_unix: row.paused_at_unix,
+            cancelled_at_unix: row.cancelled_at_unix,
+        }
+    }
+}
+
+#[derive(FromQueryResult)]
+struct IdentityRow {
+    transport: String,
+    external_id: String,
+}
+#[derive(FromQueryResult)]
+struct ScalarI64 {
+    value: i64,
+}
+
+#[derive(FromQueryResult)]
+struct RestoreReceiptRow {
+    archive_sha256: String,
+    conversation_count: i64,
+    memory_count: i64,
+    reminder_count: i64,
+    todo_count: i64,
+    automation_count: i64,
+}
+
+impl TryFrom<RestoreReceiptRow> for RestoreSummary {
+    type Error = UserDataError;
+
+    fn try_from(row: RestoreReceiptRow) -> Result<Self, Self::Error> {
+        Ok(Self {
+            conversations: usize::try_from(row.conversation_count)
+                .map_err(|_| UserDataError::InvalidArchive("restore receipt"))?,
+            memories: usize::try_from(row.memory_count)
+                .map_err(|_| UserDataError::InvalidArchive("restore receipt"))?,
+            reminders: usize::try_from(row.reminder_count)
+                .map_err(|_| UserDataError::InvalidArchive("restore receipt"))?,
+            todos: usize::try_from(row.todo_count)
+                .map_err(|_| UserDataError::InvalidArchive("restore receipt"))?,
+            automations: usize::try_from(row.automation_count)
+                .map_err(|_| UserDataError::InvalidArchive("restore receipt"))?,
+        })
+    }
+}
+
+async fn require_active_user<C: ConnectionTrait>(
+    connection: &C,
+    user_id: i64,
+) -> Result<(), UserDataError> {
+    let row = ScalarI64::find_by_statement(Statement::from_sql_and_values(
+        DbBackend::Sqlite,
+        "SELECT id AS value FROM users WHERE id = ? AND status = 'active'",
+        [user_id.into()],
+    ))
+    .one(connection)
+    .await?;
+    if row.is_some() {
+        Ok(())
+    } else {
+        Err(UserDataError::NotFound)
+    }
+}
+
+async fn clear_portable_state<C: ConnectionTrait>(
+    connection: &C,
+    user_id: i64,
+) -> Result<(), UserDataError> {
+    for table in [
+        "automations",
+        "todos",
+        "reminders",
+        "conversations",
+        "memories",
+    ] {
+        connection
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                format!("DELETE FROM {table} WHERE user_id = ?"),
+                [user_id.into()],
+            ))
+            .await?;
+    }
+    Ok(())
+}
+
+async fn restore_conversations<C: ConnectionTrait>(
+    connection: &C,
+    user_id: i64,
+    archive: &UserDataArchive,
+    archive_instance: &str,
+    timezone: Tz,
+) -> Result<(HashMap<String, String>, HashMap<String, String>), UserDataError> {
+    let mut conversation_map: HashMap<String, String> = HashMap::new();
+    let mut message_map: HashMap<String, String> = HashMap::new();
+    for conversation in &archive.conversations {
+        let conversation_id = Uuid::new_v4().to_string();
+        connection.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "INSERT INTO conversations (id, user_id, status, created_at_unix, updated_at_unix) VALUES (?, ?, ?, ?, ?)",
+            [conversation_id.clone().into(), user_id.into(), conversation.status.clone().into(), conversation.created_at_unix.into(), conversation.updated_at_unix.into()],
+        )).await?;
+        conversation_map.insert(conversation.archive_id.clone(), conversation_id.clone());
+        let mut attempts: HashMap<&str, i64> = HashMap::new();
+        let mut sequence_map = Vec::new();
+        for (next_sequence, message) in (1_i64..).zip(&conversation.messages) {
+            let message_id = Uuid::new_v4().to_string();
+            match message.role.as_str() {
+                "user" => {
+                    connection
+                        .execute_raw(Statement::from_sql_and_values(
+                            DbBackend::Sqlite,
+                            r#"
+                        INSERT INTO messages (
+                            id, user_id, conversation_id, model_invocation_id, sequence, role,
+                            content, tool_call_id, source_transport, source_scope,
+                            source_operation_id, source_payload_sha256, created_at_unix
+                        ) VALUES (?, ?, ?, NULL, ?, 'user', ?, NULL, 'restore', ?, ?, ?, ?)
+                        "#,
+                            [
+                                message_id.clone().into(),
+                                user_id.into(),
+                                conversation_id.clone().into(),
+                                next_sequence.into(),
+                                message.content.clone().into(),
+                                archive_instance.into(),
+                                message.archive_id.clone().into(),
+                                hash_hex(message.content.as_bytes()).into(),
+                                message.created_at_unix.into(),
+                            ],
+                        ))
+                        .await?;
+                }
+                "assistant" => {
+                    let reply_to = message
+                        .reply_to_message_id
+                        .as_deref()
+                        .ok_or(UserDataError::InvalidArchive("assistant reply"))?;
+                    let input_message_id = message_map
+                        .get(reply_to)
+                        .ok_or(UserDataError::InvalidArchive("assistant reply"))?
+                        .clone();
+                    let attempt = attempts.entry(reply_to).or_default();
+                    *attempt += 1;
+                    let invocation_id = Uuid::new_v4().to_string();
+                    connection
+                        .execute_raw(Statement::from_sql_and_values(
+                            DbBackend::Sqlite,
+                            r#"
+                        INSERT INTO model_invocations (
+                            id, user_id, conversation_id, input_message_id, output_message_id,
+                            attempt_number, status, selected_model_alias, requested_model_id,
+                            context_window_tokens, estimated_input_tokens, requested_output_tokens,
+                            included_message_count, origin_transport, origin_scope,
+                            origin_operation_id, origin_payload_sha256, delivery_transport,
+                            delivery_address, timezone, total_rounds, total_tool_calls,
+                            failure_kind, started_at_unix, completed_at_unix
+                        ) VALUES (?, ?, ?, ?, NULL, ?, 'running', 'archive', 'archive',
+                            1, 1, 1, 1, 'restore', ?, ?, ?, 'restore', ?, ?, 0, 0, NULL, ?, NULL)
+                        "#,
+                            [
+                                invocation_id.clone().into(),
+                                user_id.into(),
+                                conversation_id.clone().into(),
+                                input_message_id.into(),
+                                (*attempt).into(),
+                                archive_instance.into(),
+                                message.archive_id.clone().into(),
+                                hash_hex(message.content.as_bytes()).into(),
+                                archive_instance.into(),
+                                timezone.name().into(),
+                                message.created_at_unix.into(),
+                            ],
+                        ))
+                        .await?;
+                    connection
+                        .execute_raw(Statement::from_sql_and_values(
+                            DbBackend::Sqlite,
+                            r#"
+                        INSERT INTO messages (
+                            id, user_id, conversation_id, model_invocation_id, sequence, role,
+                            content, tool_call_id, source_transport, source_scope,
+                            source_operation_id, source_payload_sha256, created_at_unix
+                        ) VALUES (?, ?, ?, ?, ?, 'assistant', ?, NULL, NULL, NULL, NULL, NULL, ?)
+                        "#,
+                            [
+                                message_id.clone().into(),
+                                user_id.into(),
+                                conversation_id.clone().into(),
+                                invocation_id.clone().into(),
+                                next_sequence.into(),
+                                message.content.clone().into(),
+                                message.created_at_unix.into(),
+                            ],
+                        ))
+                        .await?;
+                    connection.execute_raw(Statement::from_sql_and_values(
+                        DbBackend::Sqlite,
+                        "UPDATE model_invocations SET output_message_id = ?, status = 'succeeded', completed_at_unix = ? WHERE id = ? AND user_id = ?",
+                        [message_id.clone().into(), message.created_at_unix.into(), invocation_id.into(), user_id.into()],
+                    )).await?;
+                }
+                _ => return Err(UserDataError::InvalidArchive("message role")),
+            }
+            message_map.insert(message.archive_id.clone(), message_id);
+            sequence_map.push((message.sequence, next_sequence));
+        }
+        if let Some(summary) = &conversation.summary
+            && let Some((_, through_sequence)) = sequence_map
+                .iter()
+                .rev()
+                .find(|(old, _)| *old <= summary.through_sequence)
+        {
+            connection
+                .execute_raw(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    r#"
+                    INSERT INTO conversation_summaries (
+                        conversation_id, user_id, version, through_sequence, content,
+                        model_alias, requested_model_id, created_at_unix, updated_at_unix
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    "#,
+                    [
+                        conversation_id.clone().into(),
+                        user_id.into(),
+                        i64::from(summary.version).into(),
+                        (*through_sequence).into(),
+                        summary.content.clone().into(),
+                        summary.model_alias.clone().into(),
+                        summary.requested_model_id.clone().into(),
+                        summary.created_at_unix.into(),
+                        summary.updated_at_unix.into(),
+                    ],
+                ))
+                .await?;
+        }
+    }
+    Ok((conversation_map, message_map))
+}
+
+async fn restore_memories<C: ConnectionTrait>(
+    connection: &C,
+    user_id: i64,
+    memories: &[ArchivedMemory],
+    conversation_map: &HashMap<String, String>,
+    message_map: &HashMap<String, String>,
+) -> Result<(), UserDataError> {
+    let memory_map = memories
+        .iter()
+        .map(|memory| (memory.archive_id.clone(), Uuid::new_v4().to_string()))
+        .collect::<HashMap<_, _>>();
+    for memory in memories {
+        if let (Some(source_conversation), Some(source_message)) =
+            (&memory.source_conversation_id, &memory.source_message_id)
+        {
+            let memory_id = memory_map
+                .get(&memory.archive_id)
+                .expect("memory map is complete");
+            let conversation_id = conversation_map
+                .get(source_conversation)
+                .ok_or(UserDataError::InvalidArchive("memory source conversation"))?;
+            let message_id = message_map
+                .get(source_message)
+                .ok_or(UserDataError::InvalidArchive("memory source message"))?;
+            connection.execute_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "INSERT INTO memory_sources (memory_id, user_id, conversation_id, message_id, created_at_unix) VALUES (?, ?, ?, ?, ?)",
+                [memory_id.clone().into(), user_id.into(), conversation_id.clone().into(), message_id.clone().into(), memory.created_at_unix.into()],
+            )).await?;
+        }
+    }
+    for memory in memories {
+        let memory_id = memory_map
+            .get(&memory.archive_id)
+            .expect("memory map is complete");
+        let has_source = memory.source_message_id.is_some();
+        let superseded_by = memory
+            .superseded_by_memory_id
+            .as_ref()
+            .map(|id| {
+                memory_map
+                    .get(id)
+                    .cloned()
+                    .ok_or(UserDataError::InvalidArchive("memory supersession"))
+            })
+            .transpose()?;
+        let normalized = memory
+            .content
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        connection
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                r#"
+            INSERT INTO memories (
+                id, user_id, current_origin, created_origin, category, content,
+                normalized_content_sha256, lifecycle_status, confidence_millis,
+                extractor_version, extractor_model_alias, source_memory_id,
+                superseded_by_memory_id, expires_at_unix, created_at_unix, updated_at_unix
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "#,
+                [
+                    memory_id.clone().into(),
+                    user_id.into(),
+                    memory.current_origin.clone().into(),
+                    memory.created_origin.clone().into(),
+                    memory.category.clone().into(),
+                    memory.content.clone().into(),
+                    hash_hex(normalized.as_bytes()).into(),
+                    memory.lifecycle_status.clone().into(),
+                    memory.confidence_millis.map(i64::from).into(),
+                    memory.extractor_version.clone().into(),
+                    memory.extractor_model_alias.clone().into(),
+                    has_source.then(|| memory_id.clone()).into(),
+                    superseded_by.into(),
+                    memory.expires_at_unix.into(),
+                    memory.created_at_unix.into(),
+                    memory.updated_at_unix.into(),
+                ],
+            ))
+            .await?;
+    }
+    Ok(())
+}
+
+async fn restore_reminders<C: ConnectionTrait>(
+    connection: &C,
+    user_id: i64,
+    reminders: &[ArchivedReminder],
+    delivery_targets: &HashMap<String, String>,
+    archive_instance: &str,
+) -> Result<HashMap<String, String>, UserDataError> {
+    let mut reminder_map = HashMap::new();
+    for reminder in reminders {
+        let address = delivery_targets
+            .get(&reminder.delivery_transport)
+            .ok_or(UserDataError::InvalidArchive("reminder delivery transport"))?;
+        let reminder_id = Uuid::new_v4().to_string();
+        let status = if reminder.status == "queued" {
+            "pending"
+        } else {
+            reminder.status.as_str()
+        };
+        let cancellation_key = (status == "cancelled")
+            .then(|| format!("restore-cancel:{archive_instance}:{}", reminder.archive_id));
+        connection
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                r#"
+            INSERT INTO reminders (
+                id, user_id, delivery_transport, delivery_address, content,
+                creation_idempotency_key, cancellation_idempotency_key, due_at_unix,
+                status, created_at_unix, delivered_at_unix, failed_at_unix, cancelled_at_unix
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "#,
+                [
+                    reminder_id.clone().into(),
+                    user_id.into(),
+                    reminder.delivery_transport.clone().into(),
+                    address.clone().into(),
+                    reminder.content.clone().into(),
+                    format!("restore:{archive_instance}:{}", reminder.archive_id).into(),
+                    cancellation_key.into(),
+                    reminder.due_at_unix.into(),
+                    status.into(),
+                    reminder.created_at_unix.into(),
+                    reminder.delivered_at_unix.into(),
+                    reminder.failed_at_unix.into(),
+                    reminder.cancelled_at_unix.into(),
+                ],
+            ))
+            .await?;
+        reminder_map.insert(reminder.archive_id.clone(), reminder_id);
+    }
+    Ok(reminder_map)
+}
+
+async fn restore_todos<C: ConnectionTrait>(
+    connection: &C,
+    user_id: i64,
+    todos: &[ArchivedTodo],
+    reminder_map: &HashMap<String, String>,
+) -> Result<(), UserDataError> {
+    let todo_map = todos
+        .iter()
+        .map(|todo| (todo.archive_id.clone(), Uuid::new_v4().to_string()))
+        .collect::<HashMap<_, _>>();
+    for todo in todos {
+        let todo_id = todo_map
+            .get(&todo.archive_id)
+            .expect("todo map is complete");
+        connection
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                r#"
+            INSERT INTO todos (
+                id, user_id, title, notes, status, revision, priority,
+                due_at_unix, created_at_unix, updated_at_unix
+            ) VALUES (?, ?, ?, ?, 'open', 1, ?, ?, ?, ?)
+            "#,
+                [
+                    todo_id.clone().into(),
+                    user_id.into(),
+                    todo.title.clone().into(),
+                    todo.notes.clone().into(),
+                    todo.priority.clone().into(),
+                    todo.due_at_unix.into(),
+                    todo.created_at_unix.into(),
+                    todo.created_at_unix.into(),
+                ],
+            ))
+            .await?;
+        let mut last_changed = todo.created_at_unix;
+        for transition in todo.transitions.iter().skip(1) {
+            connection.execute_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "UPDATE todos SET status = ?, revision = revision + 1, updated_at_unix = ? WHERE id = ? AND user_id = ?",
+                [transition.to_status.clone().into(), transition.changed_at_unix.into(), todo_id.clone().into(), user_id.into()],
+            )).await?;
+            last_changed = transition.changed_at_unix;
+        }
+        if todo.updated_at_unix > last_changed {
+            connection.execute_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "UPDATE todos SET revision = revision + 1, updated_at_unix = ? WHERE id = ? AND user_id = ?",
+                [todo.updated_at_unix.into(), todo_id.clone().into(), user_id.into()],
+            )).await?;
+        }
+    }
+    for todo in todos {
+        let Some(archive_reminder_id) = todo.notification_reminder_id.as_ref() else {
+            continue;
+        };
+        let todo_id = todo_map
+            .get(&todo.archive_id)
+            .expect("todo map is complete");
+        let reminder_id = reminder_map
+            .get(archive_reminder_id)
+            .ok_or(UserDataError::InvalidArchive("todo notification reminder"))?;
+        connection.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "INSERT INTO todo_due_notifications (todo_id, user_id, reminder_id) VALUES (?, ?, ?)",
+            [todo_id.clone().into(), user_id.into(), reminder_id.clone().into()],
+        )).await?;
+    }
+    Ok(())
+}
+
+async fn restore_automations<C: ConnectionTrait>(
+    connection: &C,
+    user_id: i64,
+    automations: &[ArchivedAutomation],
+    delivery_targets: &HashMap<String, String>,
+) -> Result<(), UserDataError> {
+    for automation in automations {
+        let address = delivery_targets.get(&automation.delivery_transport).ok_or(
+            UserDataError::InvalidArchive("automation delivery transport"),
+        )?;
+        connection
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                r#"
+            INSERT INTO automations (
+                id, user_id, revision, content, delivery_transport, delivery_address,
+                timezone, recurrence_kind, local_time, weekdays_mask, status,
+                next_local_date, next_run_at_unix, attention_local_date, attention_reason,
+                created_at_unix, updated_at_unix, paused_at_unix, cancelled_at_unix
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "#,
+                [
+                    Uuid::new_v4().to_string().into(),
+                    user_id.into(),
+                    i64::from(automation.revision).into(),
+                    automation.content.clone().into(),
+                    automation.delivery_transport.clone().into(),
+                    address.clone().into(),
+                    automation.timezone.clone().into(),
+                    automation.recurrence_kind.clone().into(),
+                    automation.local_time.clone().into(),
+                    i64::from(automation.weekdays_mask).into(),
+                    automation.status.clone().into(),
+                    automation.next_local_date.clone().into(),
+                    automation.next_run_at_unix.into(),
+                    automation.attention_local_date.clone().into(),
+                    automation.attention_reason.clone().into(),
+                    automation.created_at_unix.into(),
+                    automation.updated_at_unix.into(),
+                    automation.paused_at_unix.into(),
+                    automation.cancelled_at_unix.into(),
+                ],
+            ))
+            .await?;
+    }
+    Ok(())
+}
+
+async fn restore_proactive<C: ConnectionTrait>(
+    connection: &C,
+    user_id: i64,
+    settings: &ArchivedSettings,
+    delivery_targets: &HashMap<String, String>,
+    now: DateTime<Utc>,
+) -> Result<(), UserDataError> {
+    let delivery = settings
+        .proactive_delivery_transport
+        .as_ref()
+        .map(|transport| {
+            delivery_targets
+                .get(transport)
+                .cloned()
+                .map(|address| (transport.clone(), address))
+                .ok_or(UserDataError::InvalidArchive(
+                    "proactive delivery transport",
+                ))
+        })
+        .transpose()?;
+    if settings.proactive_enabled && delivery.is_none() {
+        return Err(UserDataError::InvalidArchive("enabled proactive delivery"));
+    }
+    let (transport, address) = delivery.map_or((None, None), |(transport, address)| {
+        (Some(transport), Some(address))
+    });
+    connection
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            r#"
+        UPDATE proactive_settings SET enabled = ?, quiet_start_local = ?, quiet_end_local = ?,
+            daily_limit = ?, snoozed_until_unix = ?, delivery_transport = ?, delivery_address = ?,
+            last_policy_event_at_unix = 0, last_policy_event_source_rank = 0,
+            last_telegram_event_at_unix = 0, last_telegram_event_sequence = 0,
+            changed_at_unix = ? WHERE user_id = ?
+        "#,
+            [
+                i64::from(settings.proactive_enabled).into(),
+                settings.quiet_start_local.clone().into(),
+                settings.quiet_end_local.clone().into(),
+                i64::from(settings.daily_limit).into(),
+                settings
+                    .snoozed_until_unix
+                    .filter(|until| *until > now.timestamp())
+                    .into(),
+                transport.into(),
+                address.into(),
+                now.timestamp().into(),
+                user_id.into(),
+            ],
+        ))
+        .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::{TimeDelta, TimeZone, Utc};
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+    use sqlx::sqlite::SqliteConnectOptions;
+    use uuid::Uuid;
+
+    use crate::{
+        identity::IdentityStore,
+        storage::connect_with_options,
+        transport::{ExternalId, Principal, Transport},
+    };
+
+    use super::{
+        ARCHIVE_SCHEMA, ArchivedAutomation, ArchivedConversation, ArchivedMemory, ArchivedMessage,
+        ArchivedReminder, ArchivedSummary, ArchivedTodo, ArchivedTodoTransition, UserDataError,
+        UserDataStore,
+    };
+
+    #[tokio::test]
+    async fn restores_all_portable_sections_and_exports_them() {
+        let (_directory, store, user) = test_store().await;
+        let now = timestamp();
+        let archive = populated_archive(&store, user.id, now).await;
+
+        let summary = store
+            .restore(user.id, &archive, "initial-restore", now)
+            .await
+            .expect("archive should restore");
+        let exported = store
+            .export(user.id, now)
+            .await
+            .expect("restored data should export");
+
+        assert_eq!(summary.conversations, 1);
+        assert_eq!(summary.memories, 1);
+        assert_eq!(summary.reminders, 1);
+        assert_eq!(summary.todos, 1);
+        assert_eq!(summary.automations, 1);
+        assert_eq!(exported.conversations.len(), 1);
+        assert_eq!(exported.conversations[0].messages.len(), 2);
+        assert_eq!(
+            exported.conversations[0].messages[0].content,
+            "private question"
+        );
+        assert_eq!(
+            exported.conversations[0].messages[1].content,
+            "private answer"
+        );
+        assert_eq!(exported.memories[0].content, "private memory");
+        assert_eq!(exported.reminders[0].content, "private reminder");
+        assert_eq!(exported.todos[0].title, "private todo");
+        assert_eq!(exported.automations[0].content, "private automation");
+    }
+
+    #[tokio::test]
+    async fn restore_retry_is_idempotent_and_conflicts_on_different_archive() {
+        let (_directory, store, user) = test_store().await;
+        let now = timestamp();
+        let archive = populated_archive(&store, user.id, now).await;
+        store
+            .restore(user.id, &archive, "retry-key", now)
+            .await
+            .unwrap();
+        let first = store.export(user.id, now).await.unwrap();
+
+        let replay = store
+            .restore(user.id, &archive, "retry-key", now + TimeDelta::seconds(1))
+            .await
+            .unwrap();
+        let second = store.export(user.id, now).await.unwrap();
+        assert_eq!(replay.conversations, 1);
+        assert_eq!(
+            first.conversations[0].archive_id,
+            second.conversations[0].archive_id
+        );
+
+        let mut changed = archive;
+        changed.todos[0].title = "different todo".to_owned();
+        let error = store
+            .restore(user.id, &changed, "retry-key", now)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, UserDataError::IdempotencyConflict));
+    }
+
+    #[tokio::test]
+    async fn restore_rolls_back_replacement_when_a_constraint_fails() {
+        let (_directory, store, user) = test_store().await;
+        let now = timestamp();
+        let archive = populated_archive(&store, user.id, now).await;
+        store
+            .restore(user.id, &archive, "valid", now)
+            .await
+            .unwrap();
+        let mut before = store.export(user.id, now).await.unwrap();
+
+        let mut invalid = archive;
+        invalid.memories.push(ArchivedMemory {
+            archive_id: Uuid::new_v4().to_string(),
+            current_origin: "explicit".to_owned(),
+            created_origin: "explicit".to_owned(),
+            category: "other".to_owned(),
+            content: "private memory".to_owned(),
+            lifecycle_status: "active".to_owned(),
+            confidence_millis: None,
+            extractor_version: None,
+            extractor_model_alias: None,
+            superseded_by_memory_id: None,
+            expires_at_unix: None,
+            created_at_unix: now.timestamp(),
+            updated_at_unix: now.timestamp(),
+            source_conversation_id: None,
+            source_message_id: None,
+        });
+        let error = store
+            .restore(user.id, &invalid, "invalid", now)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, UserDataError::Database(_)));
+
+        let mut after = store.export(user.id, now).await.unwrap();
+        before.exported_at_unix = 0;
+        after.exported_at_unix = 0;
+        assert_eq!(
+            serde_json::to_value(before).unwrap(),
+            serde_json::to_value(after).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn account_deletion_removes_every_owner_scoped_row() {
+        let (_directory, store, admin) = test_store().await;
+        let identities = IdentityStore::from_connection(store.db.clone());
+        let now = timestamp();
+        let invite = identities.create_invite(admin.id, now).await.unwrap();
+        let member = identities
+            .redeem_invite(
+                &Principal::new(
+                    Transport::telegram(),
+                    ExternalId::new("deleting-member").unwrap(),
+                ),
+                &invite.token,
+                chrono_tz::UTC,
+                now,
+            )
+            .await
+            .unwrap();
+        let archive = populated_archive(&store, member.id, now).await;
+        store
+            .restore(member.id, &archive, "member-restore", now)
+            .await
+            .unwrap();
+
+        identities.delete_account(member.id).await.unwrap();
+
+        let tables = store
+            .db
+            .query_all_raw(Statement::from_string(
+                DbBackend::Sqlite,
+                "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+                    .to_owned(),
+            ))
+            .await
+            .unwrap();
+        for table in tables {
+            let name = table.try_get::<String>("", "name").unwrap();
+            let columns = store
+                .db
+                .query_all_raw(Statement::from_string(
+                    DbBackend::Sqlite,
+                    format!("PRAGMA table_info(\"{}\")", name.replace('"', "\"\"")),
+                ))
+                .await
+                .unwrap();
+            if !columns
+                .iter()
+                .any(|column| column.try_get::<String>("", "name").unwrap() == "user_id")
+            {
+                continue;
+            }
+            let row = store
+                .db
+                .query_one_raw(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    format!(
+                        "SELECT COUNT(*) AS count FROM \"{}\" WHERE user_id = ?",
+                        name.replace('"', "\"\"")
+                    ),
+                    [member.id.as_i64().into()],
+                ))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.try_get::<i64>("", "count").unwrap(), 0, "{name}");
+        }
+        assert!(
+            identities
+                .resolve_principal(&member.principal)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn last_active_administrator_cannot_delete_account() {
+        let (_directory, store, admin) = test_store().await;
+        let identities = IdentityStore::from_connection(store.db.clone());
+
+        let error = identities.delete_account(admin.id).await.unwrap_err();
+
+        assert!(matches!(
+            error,
+            crate::identity::IdentityError::LastAdministrator
+        ));
+        assert!(
+            identities
+                .resolve_principal(&admin.principal)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    async fn test_store() -> (tempfile::TempDir, UserDataStore, crate::identity::User) {
+        let directory = tempfile::tempdir().unwrap();
+        let options = SqliteConnectOptions::new()
+            .filename(directory.path().join("assistant.db"))
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let pool = connect_with_options(options).await.unwrap();
+        let identities = IdentityStore::new(pool.clone());
+        let principal = Principal::new(
+            Transport::telegram(),
+            ExternalId::new("user-data-owner").unwrap(),
+        );
+        let user = identities
+            .bootstrap_admin(&principal, chrono_tz::UTC, timestamp())
+            .await
+            .unwrap();
+        (directory, UserDataStore::new(pool), user)
+    }
+
+    async fn populated_archive(
+        store: &UserDataStore,
+        user_id: crate::identity::UserId,
+        now: chrono::DateTime<Utc>,
+    ) -> super::UserDataArchive {
+        let mut archive = store.export(user_id, now).await.unwrap();
+        archive.schema = ARCHIVE_SCHEMA.to_owned();
+        let conversation_id = Uuid::new_v4().to_string();
+        let user_message_id = Uuid::new_v4().to_string();
+        let assistant_message_id = Uuid::new_v4().to_string();
+        archive.conversations.push(ArchivedConversation {
+            archive_id: conversation_id,
+            status: "active".to_owned(),
+            created_at_unix: now.timestamp(),
+            updated_at_unix: now.timestamp(),
+            summary: Some(ArchivedSummary {
+                version: 1,
+                through_sequence: 2,
+                content: "private summary".to_owned(),
+                model_alias: "summary".to_owned(),
+                requested_model_id: "provider/summary".to_owned(),
+                created_at_unix: now.timestamp(),
+                updated_at_unix: now.timestamp(),
+            }),
+            messages: vec![
+                ArchivedMessage {
+                    archive_id: user_message_id.clone(),
+                    sequence: 1,
+                    role: "user".to_owned(),
+                    content: "private question".to_owned(),
+                    reply_to_message_id: None,
+                    created_at_unix: now.timestamp(),
+                },
+                ArchivedMessage {
+                    archive_id: assistant_message_id,
+                    sequence: 2,
+                    role: "assistant".to_owned(),
+                    content: "private answer".to_owned(),
+                    reply_to_message_id: Some(user_message_id),
+                    created_at_unix: now.timestamp(),
+                },
+            ],
+        });
+        archive.memories.push(ArchivedMemory {
+            archive_id: Uuid::new_v4().to_string(),
+            current_origin: "explicit".to_owned(),
+            created_origin: "explicit".to_owned(),
+            category: "other".to_owned(),
+            content: "private memory".to_owned(),
+            lifecycle_status: "active".to_owned(),
+            confidence_millis: None,
+            extractor_version: None,
+            extractor_model_alias: None,
+            superseded_by_memory_id: None,
+            expires_at_unix: None,
+            created_at_unix: now.timestamp(),
+            updated_at_unix: now.timestamp(),
+            source_conversation_id: None,
+            source_message_id: None,
+        });
+        archive.reminders.push(ArchivedReminder {
+            archive_id: Uuid::new_v4().to_string(),
+            delivery_transport: "telegram".to_owned(),
+            content: "private reminder".to_owned(),
+            due_at_unix: (now + TimeDelta::hours(1)).timestamp(),
+            status: "pending".to_owned(),
+            created_at_unix: now.timestamp(),
+            delivered_at_unix: None,
+            failed_at_unix: None,
+            cancelled_at_unix: None,
+        });
+        archive.todos.push(ArchivedTodo {
+            archive_id: Uuid::new_v4().to_string(),
+            title: "private todo".to_owned(),
+            notes: Some("private notes".to_owned()),
+            status: "open".to_owned(),
+            priority: "high".to_owned(),
+            due_at_unix: None,
+            created_at_unix: now.timestamp(),
+            updated_at_unix: now.timestamp(),
+            transitions: vec![ArchivedTodoTransition {
+                from_status: None,
+                to_status: "open".to_owned(),
+                changed_at_unix: now.timestamp(),
+            }],
+            notification_reminder_id: None,
+        });
+        archive.automations.push(ArchivedAutomation {
+            archive_id: Uuid::new_v4().to_string(),
+            revision: 1,
+            content: "private automation".to_owned(),
+            delivery_transport: "telegram".to_owned(),
+            timezone: "UTC".to_owned(),
+            recurrence_kind: "daily".to_owned(),
+            local_time: "09:00:00".to_owned(),
+            weekdays_mask: 127,
+            status: "paused".to_owned(),
+            next_local_date: None,
+            next_run_at_unix: None,
+            attention_local_date: None,
+            attention_reason: None,
+            created_at_unix: now.timestamp(),
+            updated_at_unix: now.timestamp(),
+            paused_at_unix: Some(now.timestamp()),
+            cancelled_at_unix: None,
+        });
+        archive
+    }
+
+    fn timestamp() -> chrono::DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 9, 23, 12, 0, 0)
+            .single()
+            .unwrap()
+    }
+}

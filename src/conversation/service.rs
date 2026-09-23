@@ -791,7 +791,7 @@ impl ConversationService {
             .await
     }
 
-    async fn user_guard(&self, user_id: UserId) -> OwnedMutexGuard<()> {
+    pub(crate) async fn user_guard(&self, user_id: UserId) -> OwnedMutexGuard<()> {
         let key = user_id.as_i64();
         let lock = {
             let mut locks = self.locks.lock().await;

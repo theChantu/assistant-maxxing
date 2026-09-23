@@ -28,10 +28,12 @@ mod terminal;
 mod todo;
 mod tools;
 mod transport;
+mod user_data;
 mod web;
 
 pub use app::{App, AppError};
 pub use config::{Config, ConfigError, ConfigKey};
+pub use storage::OperatorStorageError;
 
 use std::{net::SocketAddr, sync::Arc};
 
@@ -44,6 +46,25 @@ pub async fn local_runtime_available(address: SocketAddr) -> bool {
 pub async fn attach_tui(address: SocketAddr, attach_code: String) -> Result<(), AttachError> {
     let client = terminal::control::LocalControlClient::new(address, Arc::from(attach_code))?;
     terminal::tui::run(client).await?;
+    Ok(())
+}
+
+pub async fn backup_database(
+    config: &Config,
+    destination: &std::path::Path,
+) -> Result<(), OperatorStorageError> {
+    storage::backup_database(&config.storage, destination).await
+}
+
+pub async fn restore_database(
+    config: &Config,
+    source: &std::path::Path,
+) -> Result<(), OperatorStorageError> {
+    storage::restore_database(&config.storage, source).await
+}
+
+pub async fn initialize_database(config: &Config) -> Result<(), storage::StorageError> {
+    storage::connect(&config.storage).await?.close().await?;
     Ok(())
 }
 

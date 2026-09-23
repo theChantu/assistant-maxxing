@@ -58,6 +58,7 @@ use crate::{
     todo::{service::TodoService, store::TodoStore},
     tools::{ToolError, ToolRegistry},
     transport::{ExternalId, Principal, Transport},
+    user_data::UserDataStore,
     web::WebService,
 };
 
@@ -86,6 +87,7 @@ impl App {
         let behavior_store = crate::behavior::BehaviorStore::from_connection(db.clone());
         let observability_store =
             crate::observability::ObservabilityStore::from_connection(db.clone());
+        let user_data_store = UserDataStore::from_connection(db.clone());
         let api_tokens = ApiTokenStore::from_connection(db.clone());
         let identities = IdentityStore::from_connection(db.clone());
         let telegram_owner = config.telegram.as_ref().map(|telegram| {
@@ -180,7 +182,12 @@ impl App {
         let services = ApplicationServices::new(
             api_tokens,
             conversations,
-            ApplicationUserServices::new(identities, behavior_store, observability_store),
+            ApplicationUserServices::new(
+                identities,
+                behavior_store,
+                observability_store,
+                user_data_store,
+            ),
             model_catalog,
             ApplicationMemory::new(memory_store, memory_alias),
             ApplicationProductivity::new(

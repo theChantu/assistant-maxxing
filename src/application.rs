@@ -38,6 +38,7 @@ use crate::{
         TodoMutationOutcome, TodoPatch, service::TodoService,
     },
     transport::{DeliveryTarget, Principal, SourceEvent, Transport},
+    user_data::{RestoreSummary, UserDataArchive, UserDataError, UserDataStore},
 };
 
 #[derive(Clone)]
@@ -57,6 +58,7 @@ pub(crate) struct ApplicationServices {
     proactive: ProactiveStore,
     proactive_model_alias: Option<String>,
     terminal_inbox: TerminalInboxStore,
+    user_data: UserDataStore,
 }
 
 pub(crate) struct ApplicationMemory {
@@ -68,6 +70,7 @@ pub(crate) struct ApplicationUserServices {
     identities: IdentityStore,
     behaviors: BehaviorStore,
     observability: ObservabilityStore,
+    user_data: UserDataStore,
 }
 
 pub(crate) struct ApplicationProductivity {
@@ -113,11 +116,13 @@ impl ApplicationUserServices {
         identities: IdentityStore,
         behaviors: BehaviorStore,
         observability: ObservabilityStore,
+        user_data: UserDataStore,
     ) -> Self {
         Self {
             identities,
             behaviors,
             observability,
+            user_data,
         }
     }
 }
@@ -147,6 +152,7 @@ impl ApplicationServices {
             proactive: productivity.proactive,
             proactive_model_alias: productivity.proactive_model_alias,
             terminal_inbox: productivity.terminal_inbox,
+            user_data: users.user_data,
         }
     }
 
@@ -209,6 +215,36 @@ impl ApplicationServices {
         user: &User,
     ) -> Result<BehaviorSettings, BehaviorError> {
         self.behaviors.settings(user.id).await
+    }
+
+    pub(crate) async fn export_user_data(
+        &self,
+        user: &User,
+        now: DateTime<Utc>,
+    ) -> Result<UserDataArchive, UserDataError> {
+        let _conversation_guard = self.conversations.user_guard(user.id).await;
+        let _delivery_guard = self.delivery_operation_locks.guard(user.id).await;
+        self.user_data.export(user.id, now).await
+    }
+
+    pub(crate) async fn restore_user_data(
+        &self,
+        user: &User,
+        archive: &UserDataArchive,
+        idempotency_key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<RestoreSummary, UserDataError> {
+        let _conversation_guard = self.conversations.user_guard(user.id).await;
+        let _delivery_guard = self.delivery_operation_locks.guard(user.id).await;
+        self.user_data
+            .restore(user.id, archive, idempotency_key, now)
+            .await
+    }
+
+    pub(crate) async fn delete_account(&self, user: &User) -> Result<(), IdentityError> {
+        let _conversation_guard = self.conversations.user_guard(user.id).await;
+        let _delivery_guard = self.delivery_operation_locks.guard(user.id).await;
+        self.identities.delete_account(user.id).await
     }
 
     pub(crate) async fn set_companion_profile(

@@ -10,11 +10,13 @@ use reqwest::{StatusCode, Url, header};
 use serde::de::DeserializeOwned;
 
 use crate::http::v1::{
-    API_VERSION, CommandsResponse, ErrorResponse, ExecuteRequest, ExecuteResponse, MeResponse,
+    API_VERSION, CommandsResponse, DeleteAccountRequest, ErrorResponse, ExecuteRequest,
+    ExecuteResponse, MeResponse, UserDataRestoreResponse,
 };
 
 const DEFAULT_API_URL: &str = "http://127.0.0.1:3000";
 const MAX_API_RESPONSE_BYTES: usize = 15 * 1024 * 1024;
+const MAX_USER_DATA_BYTES: usize = 10 * 1024 * 1024;
 
 #[derive(Parser)]
 #[command(
@@ -38,6 +40,39 @@ pub enum CliCommand {
     Commands,
     /// Show the authenticated identity.
     Me,
+    /// Export all portable user data to a JSON archive.
+    DataExport(DataExportArgs),
+    /// Atomically replace portable user data from a JSON archive.
+    DataRestore(DataRestoreArgs),
+    /// Permanently delete the authenticated account and revoke its credentials.
+    AccountDelete(AccountDeleteArgs),
+}
+
+#[derive(Args)]
+pub struct DataExportArgs {
+    /// JSON archive output path.
+    pub output: PathBuf,
+
+    /// Allow an existing output file to be overwritten.
+    #[arg(long)]
+    pub force: bool,
+}
+
+#[derive(Args)]
+pub struct DataRestoreArgs {
+    /// JSON archive input path.
+    pub input: PathBuf,
+
+    /// Reuse this key only when deliberately retrying the same archive.
+    #[arg(long, value_parser = parse_idempotency_key)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Args)]
+pub struct AccountDeleteArgs {
+    /// Confirm permanent account deletion.
+    #[arg(long, required = true)]
+    pub confirm_delete_my_account: bool,
 }
 
 #[derive(Args)]
@@ -265,6 +300,66 @@ impl ApiClient {
         Ok(response)
     }
 
+    pub async fn export_user_data(&self) -> Result<Vec<u8>, CliError> {
+        let response = self
+            .authorized(self.client.get(self.endpoint("api/v1/user-data")?))
+            .send()
+            .await
+            .map_err(|_| CliError::unavailable("assistant API is unavailable"))?;
+        let (status, body) = read_response_body(response).await?;
+        if status.is_success() {
+            if body.len() > MAX_USER_DATA_BYTES {
+                return Err(CliError::unexpected(
+                    "user data archive exceeds the 10 MiB limit",
+                ));
+            }
+            serde_json::from_slice::<serde_json::Value>(&body)
+                .map_err(|_| CliError::unexpected("assistant API returned an invalid archive"))?;
+            Ok(body)
+        } else {
+            Err(self.decode_error(status, &body))
+        }
+    }
+
+    pub async fn restore_user_data(
+        &self,
+        archive: Vec<u8>,
+        idempotency_key: &str,
+    ) -> Result<UserDataRestoreResponse, CliError> {
+        parse_idempotency_key(idempotency_key).map_err(CliError::local)?;
+        if archive.len() > MAX_USER_DATA_BYTES {
+            return Err(CliError::local(
+                "user data archive exceeds the 10 MiB limit",
+            ));
+        }
+        let response = self
+            .authorized(self.client.put(self.endpoint("api/v1/user-data")?))
+            .header("Idempotency-Key", idempotency_key)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(archive)
+            .send()
+            .await
+            .map_err(|_| CliError::unavailable("assistant API is unavailable"))?;
+        self.decode(response).await
+    }
+
+    pub async fn delete_account(&self) -> Result<(), CliError> {
+        let response = self
+            .authorized(self.client.delete(self.endpoint("api/v1/account")?))
+            .json(&DeleteAccountRequest {
+                confirmation: "DELETE MY ACCOUNT".to_owned(),
+            })
+            .send()
+            .await
+            .map_err(|_| CliError::unavailable("assistant API is unavailable"))?;
+        let (status, body) = read_response_body(response).await?;
+        if status.is_success() {
+            Ok(())
+        } else {
+            Err(self.decode_error(status, &body))
+        }
+    }
+
     fn endpoint(&self, path: &str) -> Result<Url, CliError> {
         self.base_url
             .join(path)
@@ -277,34 +372,9 @@ impl ApiClient {
 
     async fn decode<T: DeserializeOwned + Versioned>(
         &self,
-        mut response: reqwest::Response,
+        response: reqwest::Response,
     ) -> Result<T, CliError> {
-        let status = response.status();
-        if response.content_length().is_some_and(|length| {
-            length > u64::try_from(MAX_API_RESPONSE_BYTES).expect("response limit fits u64")
-        }) {
-            return Err(CliError::unexpected(
-                "assistant API response exceeds the 15 MiB limit",
-            ));
-        }
-        let mut body = Vec::with_capacity(
-            response
-                .content_length()
-                .and_then(|length| usize::try_from(length).ok())
-                .unwrap_or_default(),
-        );
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| CliError::unavailable("assistant API response was interrupted"))?
-        {
-            if body.len().saturating_add(chunk.len()) > MAX_API_RESPONSE_BYTES {
-                return Err(CliError::unexpected(
-                    "assistant API response exceeds the 15 MiB limit",
-                ));
-            }
-            body.extend_from_slice(&chunk);
-        }
+        let (status, body) = read_response_body(response).await?;
 
         if status.is_success() {
             let value: T = serde_json::from_slice(&body)
@@ -313,18 +383,26 @@ impl ApiClient {
             return Ok(value);
         }
 
-        let error: ErrorResponse = serde_json::from_slice(&body).map_err(|_| {
-            CliError::unexpected(format!(
-                "assistant API returned HTTP {status} with an invalid error response"
-            ))
-        })?;
-        validate_version(&error.api_version)?;
+        Err(self.decode_error(status, &body))
+    }
 
+    fn decode_error(&self, status: StatusCode, body: &[u8]) -> CliError {
+        let error: ErrorResponse = match serde_json::from_slice(body) {
+            Ok(error) => error,
+            Err(_) => {
+                return CliError::unexpected(format!(
+                    "assistant API returned HTTP {status} with an invalid error response"
+                ));
+            }
+        };
+        if let Err(error) = validate_version(&error.api_version) {
+            return error;
+        }
         let message = self.token.redact(&error.error.message);
         let code = self.token.redact(&error.error.code);
         let request_id = self.token.redact(&error.request_id);
         let message = format!("{message} ({code}; request {request_id})");
-        Err(match status {
+        match status {
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => CliError::auth(message),
             StatusCode::CONFLICT => CliError::conflict(message),
             StatusCode::BAD_REQUEST
@@ -339,8 +417,40 @@ impl ApiClient {
             | StatusCode::GATEWAY_TIMEOUT => CliError::unavailable(message),
             _ if error.error.class == "dependency" => CliError::unavailable(message),
             _ => CliError::unexpected(message),
-        })
+        }
     }
+}
+
+async fn read_response_body(
+    mut response: reqwest::Response,
+) -> Result<(StatusCode, Vec<u8>), CliError> {
+    let status = response.status();
+    if response.content_length().is_some_and(|length| {
+        length > u64::try_from(MAX_API_RESPONSE_BYTES).expect("response limit fits u64")
+    }) {
+        return Err(CliError::unexpected(
+            "assistant API response exceeds the 15 MiB limit",
+        ));
+    }
+    let mut body = Vec::with_capacity(
+        response
+            .content_length()
+            .and_then(|length| usize::try_from(length).ok())
+            .unwrap_or_default(),
+    );
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| CliError::unavailable("assistant API response was interrupted"))?
+    {
+        if body.len().saturating_add(chunk.len()) > MAX_API_RESPONSE_BYTES {
+            return Err(CliError::unexpected(
+                "assistant API response exceeds the 15 MiB limit",
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok((status, body))
 }
 
 impl fmt::Debug for ApiClient {
@@ -374,6 +484,83 @@ impl Versioned for MeResponse {
     fn api_version(&self) -> &str {
         &self.api_version
     }
+}
+
+impl Versioned for UserDataRestoreResponse {
+    fn api_version(&self) -> &str {
+        &self.api_version
+    }
+}
+
+pub fn read_user_data_archive(path: &Path) -> Result<Vec<u8>, CliError> {
+    let metadata = std::fs::metadata(path).map_err(|_| {
+        CliError::local(format!(
+            "failed to read user data archive {}",
+            path.display()
+        ))
+    })?;
+    if metadata.len() > u64::try_from(MAX_USER_DATA_BYTES).expect("archive limit fits u64") {
+        return Err(CliError::local(
+            "user data archive exceeds the 10 MiB limit",
+        ));
+    }
+    let bytes = std::fs::read(path).map_err(|_| {
+        CliError::local(format!(
+            "failed to read user data archive {}",
+            path.display()
+        ))
+    })?;
+    if bytes.len() > MAX_USER_DATA_BYTES {
+        return Err(CliError::local(
+            "user data archive exceeds the 10 MiB limit",
+        ));
+    }
+    Ok(bytes)
+}
+
+pub fn write_user_data_archive(bytes: &[u8], path: &Path, force: bool) -> Result<(), CliError> {
+    if bytes.len() > MAX_USER_DATA_BYTES {
+        return Err(CliError::unexpected(
+            "user data archive exceeds the 10 MiB limit",
+        ));
+    }
+    serde_json::from_slice::<serde_json::Value>(bytes)
+        .map_err(|_| CliError::unexpected("assistant API returned an invalid archive"))?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(|_| {
+        CliError::local(format!(
+            "failed to create archive output {}",
+            path.display()
+        ))
+    })?;
+    temporary.write_all(bytes).map_err(|_| {
+        CliError::local(format!("failed to write archive output {}", path.display()))
+    })?;
+    temporary.as_file().sync_all().map_err(|_| {
+        CliError::local(format!("failed to write archive output {}", path.display()))
+    })?;
+    let persisted = if force {
+        temporary.persist(path)
+    } else {
+        temporary.persist_noclobber(path)
+    };
+    persisted.map_err(|error| {
+        if error.error.kind() == io::ErrorKind::AlreadyExists {
+            CliError::local(format!(
+                "refusing to overwrite existing archive {}; use --force",
+                path.display()
+            ))
+        } else {
+            CliError::local(format!(
+                "failed to create archive output {}",
+                path.display()
+            ))
+        }
+    })?;
+    Ok(())
 }
 
 fn validate_version(version: &str) -> Result<(), CliError> {
@@ -666,6 +853,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn calls_user_data_and_account_lifecycle_endpoints() {
+        let server = MockServer::start().await;
+        let archive = json!({"schema": "assistant-maxxing.user-data.v1"});
+        Mock::given(method("GET"))
+            .and(path("/api/v1/user-data"))
+            .and(header("authorization", "Bearer test-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&archive))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/api/v1/user-data"))
+            .and(header("idempotency-key", "restore-1"))
+            .and(body_json(&archive))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "api_version": "v1",
+                "request_id": "request-1",
+                "conversations": 1,
+                "memories": 2,
+                "reminders": 3,
+                "todos": 4,
+                "automations": 5
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/api/v1/account"))
+            .and(body_json(json!({"confirmation": "DELETE MY ACCOUNT"})))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        let client = client(&server, "test-token");
+
+        let exported = client.export_user_data().await.unwrap();
+        let restored = client
+            .restore_user_data(exported, "restore-1")
+            .await
+            .unwrap();
+        assert_eq!(restored.todos, 4);
+        client.delete_account().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn preserves_a_configured_base_path() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -912,6 +1141,42 @@ mod tests {
         assert_eq!(args.input, ["/approve", "approval-1"]);
 
         assert!(Cli::try_parse_from(["assistant-cli", "chat"]).is_ok());
+        assert!(Cli::try_parse_from(["assistant-cli", "data-export", "archive.json"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "assistant-cli",
+                "data-restore",
+                "archive.json",
+                "--idempotency-key",
+                "restore-1"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "assistant-cli",
+                "account-delete",
+                "--confirm-delete-my-account"
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["assistant-cli", "account-delete"]).is_err());
         assert!(Cli::try_parse_from(["assistant-cli", "--token", "secret", "me"]).is_err());
+    }
+
+    #[test]
+    fn user_data_archive_writes_atomically_and_refuses_overwrite() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("archive.json");
+        let archive = br#"{"schema":"assistant-maxxing.user-data.v1"}"#;
+
+        write_user_data_archive(archive, &path, false).unwrap();
+        assert_eq!(read_user_data_archive(&path).unwrap(), archive);
+        assert!(write_user_data_archive(archive, &path, false).is_err());
+        write_user_data_archive(br#"{"schema":"replacement"}"#, &path, true).unwrap();
+        assert_eq!(
+            read_user_data_archive(&path).unwrap(),
+            br#"{"schema":"replacement"}"#
+        );
     }
 }

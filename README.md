@@ -378,6 +378,9 @@ cargo run --bin assistant-cli -- commands
 cargo run --bin assistant-cli -- exec /timezone
 cargo run --bin assistant-cli -- exec --idempotency-key retry-1 "hello"
 cargo run --bin assistant-cli -- chat
+cargo run --bin assistant-cli -- data-export .\user-data.json
+cargo run --bin assistant-cli -- data-restore .\user-data.json --idempotency-key restore-1
+cargo run --bin assistant-cli -- account-delete --confirm-delete-my-account
 ```
 
 `exec` generates a fresh idempotency key unless `--idempotency-key` is supplied for a deliberate
@@ -385,6 +388,35 @@ retry. `chat` sends one line per request and exits on EOF or `/quit`. Returned a
 sanitized server filename by default; `--output <path>` selects a path and `--force` is required to
 overwrite an existing file. API responses are capped at 15 MiB. Exit codes distinguish unexpected,
 local-input, authentication, conflict, and availability failures.
+
+## User Data Lifecycle
+
+`data-export` downloads a schema-versioned portable archive capped at 10 MiB. It includes user
+settings, conversations and rolling summaries, memories and provenance, reminders, todos and status
+history, and recurring automations. It intentionally excludes identities, API credentials,
+idempotency receipts, worker claims, delivery attempts, and observability telemetry.
+
+`data-restore` validates the complete archive before atomically replacing the authenticated user's
+portable state. It remaps internal IDs and delivery addresses to identities owned by the destination
+account. An `Idempotency-Key` makes an exact retry a no-op and rejects reuse with different archive
+data. The HTTP equivalents are `GET /api/v1/user-data` and `PUT /api/v1/user-data`.
+
+`account-delete --confirm-delete-my-account` permanently deletes the authenticated account, all
+owner-scoped rows, linked identities, and API tokens. The last active administrator cannot delete
+their account. The HTTP equivalent is `DELETE /api/v1/account` with
+`{"confirmation":"DELETE MY ACCOUNT"}`.
+
+For a consistent operator backup of the entire single-file SQLite database, stop the runtime and
+run:
+
+```powershell
+cargo run -- --backup-database .\assistant-backup.db
+cargo run -- --restore-database .\assistant-backup.db --confirm-restore-database
+```
+
+Backup refuses to overwrite a file. Restore checks SQLite integrity and requires an exact current
+migration set before atomically replacing the configured `DATABASE_URL`; invalid backups leave the
+existing database unchanged.
 
 ## Model Selection
 

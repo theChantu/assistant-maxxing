@@ -132,6 +132,7 @@ impl ObservabilityStore {
                 FROM model_invocations
                 WHERE (? IS NULL OR user_id = ?)
                     AND started_at_unix BETWEEN ? AND ?
+                    AND origin_transport != 'restore'
             ), scoped_rounds AS (
                 SELECT rounds.status, rounds.prompt_tokens, rounds.completion_tokens,
                     rounds.total_tokens, rounds.provider_cost,
@@ -178,6 +179,7 @@ impl ObservabilityStore {
             FROM model_invocations
             WHERE (? IS NULL OR user_id = ?)
                 AND started_at_unix BETWEEN ? AND ?
+                AND origin_transport != 'restore'
             GROUP BY selected_model_alias
             ORDER BY count DESC, label
             LIMIT 5
@@ -192,6 +194,7 @@ impl ObservabilityStore {
             FROM model_invocations
             WHERE (? IS NULL OR user_id = ?)
                 AND started_at_unix BETWEEN ? AND ?
+                AND origin_transport != 'restore'
                 AND status = 'failed' AND failure_kind IS NOT NULL
             GROUP BY failure_kind
             ORDER BY count DESC, label

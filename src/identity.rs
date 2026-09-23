@@ -6,8 +6,8 @@ use chrono_tz::Tz;
 use sea_orm::SqlxSqliteConnector;
 use sea_orm::{
     ActiveValue::Set,
-    ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait, QueryFilter,
-    SqliteTransactionMode, Statement, TransactionOptions, TransactionTrait,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait,
+    QueryFilter, SqliteTransactionMode, Statement, TransactionOptions, TransactionTrait,
     sea_query::{Expr, Func},
 };
 use sha2::{Digest, Sha256};
@@ -682,6 +682,44 @@ impl IdentityStore {
             Err(IdentityError::Forbidden)
         }
     }
+
+    pub(crate) async fn delete_account(&self, user_id: UserId) -> Result<(), IdentityError> {
+        let user_id = user_id.as_i64();
+        let transaction = self.begin_immediate().await?;
+        let account = user::Entity::find_by_id(user_id)
+            .filter(user::Column::Status.eq("active"))
+            .one(&transaction)
+            .await?
+            .ok_or(IdentityError::Forbidden)?;
+        if account.role == "admin" {
+            let active_admins = user::Entity::find()
+                .filter(user::Column::Role.eq("admin"))
+                .filter(user::Column::Status.eq("active"))
+                .all(&transaction)
+                .await?
+                .len();
+            if active_admins <= 1 {
+                return Err(IdentityError::LastAdministrator);
+            }
+        }
+
+        invite_code::Entity::delete_many()
+            .filter(
+                Condition::any()
+                    .add(invite_code::Column::CreatedByUserId.eq(user_id))
+                    .add(invite_code::Column::RedeemedByUserId.eq(user_id)),
+            )
+            .exec(&transaction)
+            .await?;
+        let deleted = user::Entity::delete_by_id(user_id)
+            .exec(&transaction)
+            .await?;
+        if deleted.rows_affected != 1 {
+            return Err(IdentityError::Forbidden);
+        }
+        transaction.commit().await?;
+        Ok(())
+    }
 }
 
 async fn insert_user<C: sea_orm::ConnectionTrait>(
@@ -814,6 +852,9 @@ pub(crate) enum IdentityError {
 
     #[error("HTTP execution receipt is invalid")]
     InvalidReceiptState,
+
+    #[error("the last active administrator cannot delete their account")]
+    LastAdministrator,
 }
 
 #[cfg(test)]

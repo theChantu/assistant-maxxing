@@ -26,6 +26,23 @@ pub struct Identity {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UserDataRestoreResponse {
+    pub api_version: String,
+    pub request_id: String,
+    pub conversations: usize,
+    pub memories: usize,
+    pub reminders: usize,
+    pub todos: usize,
+    pub automations: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteAccountRequest {
+    pub confirmation: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CommandsResponse {
     pub api_version: String,
     pub request_id: String,
