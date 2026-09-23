@@ -173,45 +173,55 @@ impl ConversationStore {
         now: DateTime<Utc>,
     ) -> Result<u64, ConversationError> {
         let now_unix = now.timestamp();
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        sqlx::query!(
-            r#"
+        let transaction = self.begin_immediate().await?;
+        transaction
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                r#"
             UPDATE tool_runs
             SET status = 'outcome_unknown', result_json = '{"error":{"code":"interrupted"}}',
                 failure_kind = 'interrupted', completed_at_unix = ?
             WHERE status = 'running'
             "#,
-            now_unix,
-        )
-        .execute(&mut *transaction)
-        .await?;
-        sqlx::query!(
-            r#"
-            UPDATE model_invocation_rounds
-            SET status = 'failed', failure_kind = 'interrupted', completed_at_unix = ?
-            WHERE status = 'running'
-            "#,
-            now_unix,
-        )
-        .execute(&mut *transaction)
-        .await?;
-        let result = sqlx::query!(
-            r#"
-            UPDATE model_invocations
-            SET status = 'failed', failure_kind = 'interrupted', completed_at_unix = ?
-            WHERE status = 'running'
-            "#,
-            now_unix,
-        )
-        .execute(&mut *transaction)
-        .await?;
-        let recovered_results = sqlx::query!(
-            r#"
+                [now_unix.into()],
+            ))
+            .await?;
+        model_invocation_round::Entity::update_many()
+            .col_expr(
+                model_invocation_round::Column::Status,
+                Expr::value("failed"),
+            )
+            .col_expr(
+                model_invocation_round::Column::FailureKind,
+                Expr::value("interrupted"),
+            )
+            .col_expr(
+                model_invocation_round::Column::CompletedAtUnix,
+                Expr::value(now_unix),
+            )
+            .filter(model_invocation_round::Column::Status.eq("running"))
+            .exec(&transaction)
+            .await?;
+        let result = model_invocation::Entity::update_many()
+            .col_expr(model_invocation::Column::Status, Expr::value("failed"))
+            .col_expr(
+                model_invocation::Column::FailureKind,
+                Expr::value("interrupted"),
+            )
+            .col_expr(
+                model_invocation::Column::CompletedAtUnix,
+                Expr::value(now_unix),
+            )
+            .filter(model_invocation::Column::Status.eq("running"))
+            .exec(&transaction)
+            .await?;
+        let recovered_results = RecoveredToolResultRow::find_by_statement(Statement::from_string(
+            DbBackend::Sqlite, r#"
             SELECT
                 tool_runs.user_id,
                 tool_runs.model_invocation_id,
                 tool_runs.conversation_id,
-                tool_runs.result_json AS "result_json!: String",
+                tool_runs.result_json,
                 message_tool_calls.provider_tool_call_id
             FROM tool_runs
             JOIN message_tool_calls ON message_tool_calls.id = tool_runs.message_tool_call_id
@@ -232,35 +242,32 @@ impl ConversationStore {
                         AND messages.tool_call_id = message_tool_calls.provider_tool_call_id
                 )
             ORDER BY model_invocation_rounds.round_number, tool_runs.ordinal
-            "#,
-        )
-        .fetch_all(&mut *transaction)
-        .await?;
+            "#.to_owned(),
+        )).all(&transaction).await?;
         for recovered in recovered_results {
-            let sequence = next_sequence(&mut transaction, &recovered.conversation_id).await?;
-            let message_id = Uuid::new_v4().to_string();
-            sqlx::query!(
-                r#"
-                INSERT INTO messages (
-                    id, user_id, conversation_id, model_invocation_id, sequence,
-                    role, content, tool_call_id, created_at_unix
-                )
-                VALUES (?, ?, ?, ?, ?, 'tool', ?, ?, ?)
-                "#,
-                message_id,
-                recovered.user_id,
-                recovered.conversation_id,
-                recovered.model_invocation_id,
-                sequence,
-                recovered.result_json,
-                recovered.provider_tool_call_id,
-                now_unix,
-            )
-            .execute(&mut *transaction)
+            let sequence = next_sequence_orm(&transaction, &recovered.conversation_id).await?;
+            message_entity::Entity::insert(message_entity::ActiveModel {
+                id: Set(Uuid::new_v4().to_string()),
+                user_id: Set(recovered.user_id),
+                conversation_id: Set(recovered.conversation_id),
+                model_invocation_id: Set(Some(recovered.model_invocation_id)),
+                sequence: Set(sequence),
+                role: Set("tool".to_owned()),
+                content: Set(Some(recovered.result_json)),
+                tool_call_id: Set(Some(recovered.provider_tool_call_id)),
+                source_transport: Set(None),
+                source_scope: Set(None),
+                source_operation_id: Set(None),
+                source_payload_sha256: Set(None),
+                created_at_unix: Set(now_unix),
+            })
+            .exec_without_returning(&transaction)
             .await?;
         }
-        let stranded = sqlx::query!(
-            r#"
+        let stranded = transaction
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                r#"
             UPDATE model_invocations
             SET status = 'failed', failure_kind = 'interrupted', completed_at_unix = ?
             WHERE status = 'awaiting_approval'
@@ -273,12 +280,11 @@ impl ConversationStore {
                         AND approval_decisions.approval_id IS NULL
                 )
             "#,
-            now_unix,
-        )
-        .execute(&mut *transaction)
-        .await?;
+                [now_unix.into()],
+            ))
+            .await?;
         transaction.commit().await?;
-        Ok(result.rows_affected() + stranded.rows_affected())
+        Ok(result.rows_affected + stranded.rows_affected())
     }
 
     pub(crate) async fn context_messages(
@@ -944,12 +950,12 @@ impl ConversationStore {
         user_id: UserId,
         now: DateTime<Utc>,
     ) -> Result<Vec<ApprovalSummary>, ConversationError> {
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        require_active_user(&mut transaction, user_id).await?;
-        expire_pending_approvals(&mut transaction, user_id, now).await?;
+        let transaction = self.begin_immediate().await?;
+        require_active_user_orm(&transaction, user_id).await?;
+        expire_pending_approvals_orm(&transaction, user_id, now).await?;
         let user_id = user_id.as_i64();
-        let rows = sqlx::query_as!(
-            ApprovalSummaryRow,
+        let rows = ApprovalSummaryRow::find_by_statement(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
             r#"
             SELECT approvals.id, approvals.approval_summary, approvals.expires_at_unix
             FROM approvals
@@ -958,9 +964,9 @@ impl ConversationStore {
             WHERE approvals.user_id = ? AND approval_decisions.approval_id IS NULL
             ORDER BY approvals.created_at_unix, approvals.id
             "#,
-            user_id,
-        )
-        .fetch_all(&mut *transaction)
+            [user_id.into()],
+        ))
+        .all(&transaction)
         .await?;
         transaction.commit().await?;
 
@@ -982,12 +988,12 @@ impl ConversationStore {
         provenance: &ApprovalProvenance,
         now: DateTime<Utc>,
     ) -> Result<ClaimedApproval, ConversationError> {
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        require_active_user(&mut transaction, user_id).await?;
-        expire_pending_approvals(&mut transaction, user_id, now).await?;
+        let transaction = self.begin_immediate().await?;
+        require_active_user_orm(&transaction, user_id).await?;
+        expire_pending_approvals_orm(&transaction, user_id, now).await?;
         let user_id_value = user_id.as_i64();
-        let row = sqlx::query_as!(
-            ApprovalClaimRow,
+        let row = ApprovalClaimRow::find_by_statement(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
             r#"
             SELECT
                 approvals.model_invocation_id,
@@ -1016,10 +1022,9 @@ impl ConversationStore {
             WHERE approvals.id = ? AND approvals.user_id = ?
                 AND approval_decisions.approval_id IS NULL
             "#,
-            approval_id,
-            user_id_value,
-        )
-        .fetch_optional(&mut *transaction)
+            [approval_id.into(), user_id_value.into()],
+        ))
+        .one(&transaction)
         .await?
         .ok_or(ConversationError::ApprovalUnavailable)?;
         let now_unix = now.timestamp();
@@ -1062,8 +1067,11 @@ impl ConversationStore {
                 false,
             )
         };
-        let inserted = sqlx::query!(
-            r#"
+        let identity_id = identity_id.map(str::to_owned);
+        let inserted = transaction
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                r#"
             INSERT INTO approval_decisions (
                 approval_id, user_id, decision, decided_by_identity_id,
                 decision_transport, decision_method, decided_at_unix
@@ -1074,40 +1082,44 @@ impl ConversationStore {
                 WHERE id = ? AND user_id = ? AND transport = ?
             )
             "#,
-            approval_id,
-            user_id_value,
-            decision_value,
-            identity_id,
-            decision_transport,
-            decision_method,
-            now_unix,
-            identity_id,
-            identity_id,
-            user_id_value,
-            decision_transport,
-        )
-        .execute(&mut *transaction)
-        .await?;
+                [
+                    approval_id.into(),
+                    user_id_value.into(),
+                    decision_value.into(),
+                    identity_id.clone().into(),
+                    decision_transport.into(),
+                    decision_method.into(),
+                    now_unix.into(),
+                    identity_id.clone().into(),
+                    identity_id.into(),
+                    user_id_value.into(),
+                    decision_transport.into(),
+                ],
+            ))
+            .await?;
         if inserted.rows_affected() != 1 {
             return Err(ConversationError::ApprovalUnavailable);
         }
         let started_at_unix = approved.then_some(now_unix);
         let completed_at_unix = (!approved).then_some(now_unix);
-        sqlx::query!(
-            r#"
+        transaction
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                r#"
             UPDATE tool_runs
             SET status = ?, result_json = ?, started_at_unix = ?, completed_at_unix = ?
             WHERE id = ? AND user_id = ? AND status = 'awaiting_approval'
             "#,
-            tool_status,
-            result_json,
-            started_at_unix,
-            completed_at_unix,
-            row.tool_run_id,
-            user_id_value,
-        )
-        .execute(&mut *transaction)
-        .await?;
+                [
+                    tool_status.into(),
+                    result_json.map(str::to_owned).into(),
+                    started_at_unix.into(),
+                    completed_at_unix.into(),
+                    row.tool_run_id.clone().into(),
+                    user_id_value.into(),
+                ],
+            ))
+            .await?;
         transaction.commit().await?;
 
         let tool_version = row
@@ -1161,21 +1173,25 @@ impl ConversationStore {
         } else {
             "succeeded"
         };
-        let result = sqlx::query!(
-            r#"
+        let result = self
+            .db
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                r#"
             UPDATE tool_runs
             SET status = ?, result_json = ?, failure_kind = ?, completed_at_unix = ?
             WHERE id = ? AND user_id = ? AND status = 'running'
             "#,
-            status,
-            outcome.result_json,
-            outcome.failure_kind,
-            now_unix,
-            outcome.tool_run_id,
-            user_id,
-        )
-        .execute(&self.pool)
-        .await?;
+                [
+                    status.into(),
+                    outcome.result_json.clone().into(),
+                    outcome.failure_kind.into(),
+                    now_unix.into(),
+                    outcome.tool_run_id.clone().into(),
+                    user_id.into(),
+                ],
+            ))
+            .await?;
         if result.rows_affected() == 1 {
             Ok(())
         } else {
@@ -1189,42 +1205,37 @@ impl ConversationStore {
         invocation_id: &str,
         now: DateTime<Utc>,
     ) -> Result<Option<InvocationResume>, ConversationError> {
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let transaction = self.begin_immediate().await?;
         let user_id_value = user_id.as_i64();
-        let invocation = sqlx::query!(
-            r#"
-            SELECT conversation_id, selected_model_alias, requested_output_tokens
-            FROM model_invocations
-            WHERE id = ? AND user_id = ? AND status = 'awaiting_approval'
-            "#,
-            invocation_id,
-            user_id_value,
-        )
-        .fetch_optional(&mut *transaction)
-        .await?
-        .ok_or(ConversationError::ApprovalUnavailable)?;
-        let unfinished = sqlx::query_scalar!(
+        let invocation = model_invocation::Entity::find_by_id(invocation_id)
+            .filter(model_invocation::Column::UserId.eq(user_id_value))
+            .filter(model_invocation::Column::Status.eq("awaiting_approval"))
+            .one(&transaction)
+            .await?
+            .ok_or(ConversationError::ApprovalUnavailable)?;
+        let unfinished = ExistsRow::find_by_statement(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
             r#"
             SELECT EXISTS(
                 SELECT 1 FROM tool_runs
                 WHERE model_invocation_id = ? AND user_id = ?
                     AND status IN ('awaiting_approval', 'running')
-            ) AS "unfinished!"
+            ) AS value
             "#,
-            invocation_id,
-            user_id_value,
-        )
-        .fetch_one(&mut *transaction)
-        .await?;
+            [invocation_id.into(), user_id_value.into()],
+        ))
+        .one(&transaction)
+        .await?
+        .ok_or(ConversationError::ApprovalUnavailable)?
+        .value;
         if unfinished != 0 {
             transaction.commit().await?;
             return Ok(None);
         }
-        let rows = sqlx::query_as!(
-            CompletedToolMessageRow,
-            r#"
+        let rows = CompletedToolMessageRow::find_by_statement(Statement::from_sql_and_values(
+            DbBackend::Sqlite, r#"
             SELECT
-                tool_runs.result_json AS "result_json!: String",
+                tool_runs.result_json,
                 message_tool_calls.provider_tool_call_id
             FROM tool_runs
             JOIN message_tool_calls ON message_tool_calls.id = tool_runs.message_tool_call_id
@@ -1238,42 +1249,36 @@ impl ConversationStore {
                 )
             ORDER BY model_invocation_rounds.round_number, tool_runs.ordinal
             "#,
-            invocation_id,
-            user_id_value,
-        )
-        .fetch_all(&mut *transaction)
-        .await?;
+            [invocation_id.into(), user_id_value.into()],
+        )).all(&transaction).await?;
         let now_unix = now.timestamp();
         for row in rows {
-            let sequence = next_sequence(&mut transaction, &invocation.conversation_id).await?;
-            let message_id = Uuid::new_v4().to_string();
-            sqlx::query!(
-                r#"
-                INSERT INTO messages (
-                    id, user_id, conversation_id, model_invocation_id, sequence,
-                    role, content, tool_call_id, created_at_unix
-                )
-                VALUES (?, ?, ?, ?, ?, 'tool', ?, ?, ?)
-                "#,
-                message_id,
-                user_id_value,
-                invocation.conversation_id,
-                invocation_id,
-                sequence,
-                row.result_json,
-                row.provider_tool_call_id,
-                now_unix,
-            )
-            .execute(&mut *transaction)
+            let sequence = next_sequence_orm(&transaction, &invocation.conversation_id).await?;
+            message_entity::Entity::insert(message_entity::ActiveModel {
+                id: Set(Uuid::new_v4().to_string()),
+                user_id: Set(user_id_value),
+                conversation_id: Set(invocation.conversation_id.clone()),
+                model_invocation_id: Set(Some(invocation_id.to_owned())),
+                sequence: Set(sequence),
+                role: Set("tool".to_owned()),
+                content: Set(Some(row.result_json)),
+                tool_call_id: Set(Some(row.provider_tool_call_id)),
+                source_transport: Set(None),
+                source_scope: Set(None),
+                source_operation_id: Set(None),
+                source_payload_sha256: Set(None),
+                created_at_unix: Set(now_unix),
+            })
+            .exec_without_returning(&transaction)
             .await?;
         }
-        sqlx::query!(
-            "UPDATE model_invocations SET status = 'running' WHERE id = ? AND user_id = ? AND status = 'awaiting_approval'",
-            invocation_id,
-            user_id_value,
-        )
-        .execute(&mut *transaction)
-        .await?;
+        model_invocation::Entity::update_many()
+            .col_expr(model_invocation::Column::Status, Expr::value("running"))
+            .filter(model_invocation::Column::Id.eq(invocation_id))
+            .filter(model_invocation::Column::UserId.eq(user_id_value))
+            .filter(model_invocation::Column::Status.eq("awaiting_approval"))
+            .exec(&transaction)
+            .await?;
         transaction.commit().await?;
         Ok(Some(InvocationResume {
             id: invocation_id.to_owned(),
@@ -1636,12 +1641,14 @@ struct ExistingInboundRow {
     existing_attempt_status: Option<String>,
 }
 
+#[derive(FromQueryResult)]
 struct ApprovalSummaryRow {
     id: String,
     approval_summary: String,
     expires_at_unix: i64,
 }
 
+#[derive(FromQueryResult)]
 struct ApprovalClaimRow {
     model_invocation_id: String,
     tool_run_id: String,
@@ -1664,9 +1671,15 @@ struct ApprovalClaimRow {
     timezone: String,
 }
 
+#[derive(FromQueryResult)]
 struct CompletedToolMessageRow {
     result_json: String,
     provider_tool_call_id: String,
+}
+
+#[derive(FromQueryResult)]
+struct ExistsRow {
+    value: i64,
 }
 
 #[derive(Debug)]
@@ -1766,6 +1779,15 @@ async fn require_no_pending_approval_orm<C: ConnectionTrait>(
 
 #[derive(FromQueryResult)]
 struct ExpiredToolResultRow {
+    model_invocation_id: String,
+    conversation_id: String,
+    result_json: String,
+    provider_tool_call_id: String,
+}
+
+#[derive(FromQueryResult)]
+struct RecoveredToolResultRow {
+    user_id: i64,
     model_invocation_id: String,
     conversation_id: String,
     result_json: String,
@@ -1903,152 +1925,6 @@ async fn next_sequence_orm<C: ConnectionTrait>(
         .one(connection)
         .await?
         .map_or(1, |message| message.sequence + 1))
-}
-
-async fn require_active_user(
-    connection: &mut SqliteConnection,
-    user_id: UserId,
-) -> Result<(), ConversationError> {
-    let user_id = user_id.as_i64();
-    let active = sqlx::query_scalar!(
-        "SELECT EXISTS(SELECT 1 FROM users WHERE id = ? AND status = 'active') AS \"active!\"",
-        user_id,
-    )
-    .fetch_one(connection)
-    .await?;
-    if active != 0 {
-        Ok(())
-    } else {
-        Err(ConversationError::NotFound)
-    }
-}
-
-async fn expire_pending_approvals(
-    connection: &mut SqliteConnection,
-    user_id: UserId,
-    now: DateTime<Utc>,
-) -> Result<(), ConversationError> {
-    let user_id = user_id.as_i64();
-    let now_unix = now.timestamp();
-    sqlx::query!(
-        r#"
-        INSERT OR IGNORE INTO approval_decisions (
-            approval_id, user_id, decision, decided_by_identity_id,
-            decision_transport, decision_method, decided_at_unix
-        )
-        SELECT approvals.id, approvals.user_id, 'expired', NULL, 'system', 'expiration', ?
-        FROM approvals
-        WHERE approvals.user_id = ?
-            AND approvals.model_invocation_id IN (
-                SELECT invocations.id
-                FROM model_invocations AS invocations
-                WHERE invocations.user_id = ? AND invocations.status = 'awaiting_approval'
-                    AND EXISTS (
-                        SELECT 1
-                        FROM approvals AS expired
-                        LEFT JOIN approval_decisions AS decisions
-                            ON decisions.approval_id = expired.id
-                        WHERE expired.model_invocation_id = invocations.id
-                            AND expired.expires_at_unix <= ?
-                            AND decisions.approval_id IS NULL
-                    )
-            )
-        "#,
-        now_unix,
-        user_id,
-        user_id,
-        now_unix,
-    )
-    .execute(&mut *connection)
-    .await?;
-    sqlx::query!(
-        r#"
-        UPDATE tool_runs
-        SET status = 'expired', result_json = '{"error":{"code":"approval_expired"}}',
-            completed_at_unix = ?
-        WHERE user_id = ? AND status = 'awaiting_approval'
-            AND EXISTS (
-                SELECT 1 FROM approvals
-                JOIN approval_decisions ON approval_decisions.approval_id = approvals.id
-                WHERE approvals.tool_run_id = tool_runs.id
-                    AND approval_decisions.decision = 'expired'
-            )
-        "#,
-        now_unix,
-        user_id,
-    )
-    .execute(&mut *connection)
-    .await?;
-    let expired_results = sqlx::query!(
-        r#"
-        SELECT
-            tool_runs.model_invocation_id,
-            tool_runs.conversation_id,
-            tool_runs.result_json AS "result_json!: String",
-            message_tool_calls.provider_tool_call_id
-        FROM tool_runs
-        JOIN message_tool_calls ON message_tool_calls.id = tool_runs.message_tool_call_id
-        JOIN model_invocation_rounds ON model_invocation_rounds.id = tool_runs.model_invocation_round_id
-        WHERE tool_runs.user_id = ?
-            AND tool_runs.status IN ('succeeded', 'failed', 'rejected', 'expired', 'outcome_unknown')
-            AND EXISTS (
-                SELECT 1 FROM approvals
-                JOIN approval_decisions ON approval_decisions.approval_id = approvals.id
-                WHERE approvals.model_invocation_id = tool_runs.model_invocation_id
-                    AND approval_decisions.decision = 'expired'
-            )
-            AND NOT EXISTS (
-                SELECT 1 FROM messages
-                WHERE messages.model_invocation_id = tool_runs.model_invocation_id
-                    AND messages.tool_call_id = message_tool_calls.provider_tool_call_id
-            )
-        ORDER BY model_invocation_rounds.round_number, tool_runs.ordinal
-        "#,
-        user_id,
-    )
-    .fetch_all(&mut *connection)
-    .await?;
-    for result in expired_results {
-        let sequence = next_sequence(connection, &result.conversation_id).await?;
-        let message_id = Uuid::new_v4().to_string();
-        sqlx::query!(
-            r#"
-            INSERT INTO messages (
-                id, user_id, conversation_id, model_invocation_id, sequence,
-                role, content, tool_call_id, created_at_unix
-            )
-            VALUES (?, ?, ?, ?, ?, 'tool', ?, ?, ?)
-            "#,
-            message_id,
-            user_id,
-            result.conversation_id,
-            result.model_invocation_id,
-            sequence,
-            result.result_json,
-            result.provider_tool_call_id,
-            now_unix,
-        )
-        .execute(&mut *connection)
-        .await?;
-    }
-    sqlx::query!(
-        r#"
-        UPDATE model_invocations
-        SET status = 'failed', failure_kind = 'approval_expired', completed_at_unix = ?
-        WHERE user_id = ? AND status = 'awaiting_approval'
-            AND EXISTS (
-                SELECT 1 FROM approvals
-                JOIN approval_decisions ON approval_decisions.approval_id = approvals.id
-                WHERE approvals.model_invocation_id = model_invocations.id
-                    AND approval_decisions.decision = 'expired'
-            )
-        "#,
-        now_unix,
-        user_id,
-    )
-    .execute(&mut *connection)
-    .await?;
-    Ok(())
 }
 
 async fn next_sequence(
