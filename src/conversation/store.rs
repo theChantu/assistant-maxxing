@@ -12,9 +12,9 @@ use uuid::Uuid;
 
 use crate::{
     entity::{
-        approval, conversation as conversation_entity, memory_extraction_job,
+        approval, conversation as conversation_entity, conversation_summary, memory_extraction_job,
         message as message_entity, message_tool_call, model_invocation, model_invocation_round,
-        query::active_user_ids, tool_run, user_setting,
+        model_invocation_summary, query::active_user_ids, tool_run, user_setting,
     },
     identity::UserId,
     transport::{DeliveryTarget, ExternalId, SourceEvent, Transport},
@@ -22,10 +22,10 @@ use crate::{
 
 use super::{
     ApprovalDecision, ApprovalProvenance, ApprovalSummary, ClaimedApproval, ContextMessage,
-    ConversationError, ConversationExport, ConversationRole, ConversationStatus,
-    ConversationSummary, ExportedConversation, ExportedInvocation, ExportedMessage,
-    InvocationOrigin, InvocationPlan, InvocationResume, RoundSuccess, StoredInbound, StoredRound,
-    StoredToolRun, ToolRunOutcome,
+    ContextSummary, ConversationContext, ConversationError, ConversationExport, ConversationRole,
+    ConversationStatus, ConversationSummary, ExportedConversation, ExportedConversationSummary,
+    ExportedInvocation, ExportedMessage, InvocationOrigin, InvocationPlan, InvocationResume,
+    RoundSuccess, StoredInbound, StoredRound, StoredToolRun, ToolRunOutcome,
 };
 
 const MAX_EXPORT_CONTENT_BYTES: i64 = 8 * 1024 * 1024;
@@ -313,7 +313,7 @@ impl ConversationStore {
         user_id: UserId,
         conversation_id: &str,
         through_message_id: &str,
-    ) -> Result<Vec<ContextMessage>, ConversationError> {
+    ) -> Result<ConversationContext, ConversationError> {
         let user_id = user_id.as_i64();
         let transaction = self.db.begin().await?;
         let through = message_entity::Entity::find_by_id(through_message_id)
@@ -322,14 +322,22 @@ impl ConversationStore {
             .one(&transaction)
             .await?
             .ok_or(ConversationError::NotFound)?;
-        let rows = message_entity::Entity::find()
+        let summary = conversation_summary::Entity::find_by_id(conversation_id)
+            .filter(conversation_summary::Column::UserId.eq(user_id))
+            .one(&transaction)
+            .await?
+            .map(context_summary)
+            .transpose()?;
+        let mut query = message_entity::Entity::find()
             .filter(message_entity::Column::UserId.eq(user_id))
             .filter(message_entity::Column::ConversationId.eq(conversation_id))
             .filter(message_entity::Column::Sequence.lte(through.sequence))
-            .order_by_desc(message_entity::Column::Sequence)
-            .limit(41)
-            .all(&transaction)
-            .await?;
+            .order_by_desc(message_entity::Column::Sequence);
+        if let Some(summary) = summary.as_ref() {
+            query = query
+                .filter(message_entity::Column::Sequence.gt(i64::from(summary.through_sequence)));
+        }
+        let rows = query.limit(41).all(&transaction).await?;
         if rows.is_empty() {
             return Err(ConversationError::NotFound);
         }
@@ -338,7 +346,7 @@ impl ConversationStore {
             .hydrate_context_messages(&transaction, user_id, rows)
             .await?;
         transaction.commit().await?;
-        Ok(messages)
+        Ok(ConversationContext { summary, messages })
     }
 
     async fn hydrate_context_messages<C: ConnectionTrait>(
@@ -457,6 +465,18 @@ impl ConversationStore {
         })
         .exec_without_returning(&transaction)
         .await?;
+        if let Some(summary) = plan.summary {
+            model_invocation_summary::Entity::insert(model_invocation_summary::ActiveModel {
+                model_invocation_id: Set(invocation_id.clone()),
+                user_id: Set(user_id_value),
+                conversation_id: Set(conversation_id.to_owned()),
+                through_sequence: Set(i64::from(summary.through_sequence)),
+                version: Set(i64::from(summary.version)),
+                content_snapshot: Set(summary.content.clone()),
+            })
+            .exec_without_returning(&transaction)
+            .await?;
+        }
         transaction.commit().await?;
         Ok(invocation_id)
     }
@@ -814,6 +834,7 @@ impl ConversationStore {
         invocation_id: &str,
         output_message_id: &str,
         extractor_version: Option<&str>,
+        summaries_available: bool,
         now: DateTime<Utc>,
     ) -> Result<(), ConversationError> {
         if extractor_version.is_some_and(|value| value.trim().is_empty() || value.len() > 128) {
@@ -887,6 +908,16 @@ impl ConversationStore {
                 .exec_without_returning(&transaction)
                 .await?;
             }
+        }
+        if summaries_available {
+            enqueue_summary_job_orm(
+                &transaction,
+                user_id_value,
+                &invocation.conversation_id,
+                output_message_id,
+                now_unix,
+            )
+            .await?;
         }
         conversation_entity::Entity::update_many()
             .col_expr(
@@ -1323,29 +1354,43 @@ impl ConversationStore {
         &self,
         user_id: UserId,
         invocation_id: &str,
-    ) -> Result<Vec<ContextMessage>, ConversationError> {
+    ) -> Result<ConversationContext, ConversationError> {
         let user_id = user_id.as_i64();
         let transaction = self.db.begin().await?;
         let invocation = model_invocation::Entity::find_by_id(invocation_id)
             .filter(model_invocation::Column::UserId.eq(user_id))
             .one(&transaction)
             .await?;
-        let rows = if let Some(invocation) = invocation {
-            message_entity::Entity::find()
+        let (summary, rows) = if let Some(invocation) = invocation {
+            let summary = model_invocation_summary::Entity::find_by_id(invocation_id)
+                .filter(model_invocation_summary::Column::UserId.eq(user_id))
+                .filter(
+                    model_invocation_summary::Column::ConversationId
+                        .eq(&invocation.conversation_id),
+                )
+                .one(&transaction)
+                .await?
+                .map(invocation_summary)
+                .transpose()?;
+            let mut query = message_entity::Entity::find()
                 .filter(message_entity::Column::UserId.eq(user_id))
                 .filter(message_entity::Column::ConversationId.eq(invocation.conversation_id))
-                .order_by_desc(message_entity::Column::Sequence)
-                .limit(41)
-                .all(&transaction)
-                .await?
+                .order_by_desc(message_entity::Column::Sequence);
+            if let Some(summary) = summary.as_ref() {
+                query = query.filter(
+                    message_entity::Column::Sequence.gt(i64::from(summary.through_sequence)),
+                );
+            }
+            let rows = query.limit(41).all(&transaction).await?;
+            (summary, rows)
         } else {
-            Vec::new()
+            (None, Vec::new())
         };
         let messages = self
             .hydrate_context_messages(&transaction, user_id, rows)
             .await?;
         transaction.commit().await?;
-        Ok(messages)
+        Ok(ConversationContext { summary, messages })
     }
 
     pub(crate) async fn new_conversation(
@@ -1529,6 +1574,24 @@ impl ConversationStore {
         .one(&transaction)
         .await?
         .ok_or(ConversationError::NotFound)?;
+        let summary_size = ExportSizeRow::find_by_statement(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            r#"
+            SELECT
+                COALESCE(SUM(length(CAST(content AS BLOB))), 0) AS content_bytes,
+                COUNT(conversation_id) AS message_count
+            FROM conversation_summaries
+            WHERE user_id = ? AND (? IS NULL OR conversation_id = ?)
+            "#,
+            [
+                user_id_value.into(),
+                conversation_id.map(str::to_owned).into(),
+                conversation_id.map(str::to_owned).into(),
+            ],
+        ))
+        .one(&transaction)
+        .await?
+        .ok_or(ConversationError::NotFound)?;
         let mut invocation_query = model_invocation::Entity::find()
             .filter(model_invocation::Column::UserId.eq(user_id_value));
         let mut conversation_query = conversation_entity::Entity::find()
@@ -1541,9 +1604,13 @@ impl ConversationStore {
         }
         let invocation_count = invocation_query.count(&transaction).await?;
         let conversation_count = conversation_query.clone().count(&transaction).await?;
-        if size.content_bytes > MAX_EXPORT_CONTENT_BYTES
+        if size
+            .content_bytes
+            .saturating_add(summary_size.content_bytes)
+            > MAX_EXPORT_CONTENT_BYTES
             || u64::try_from(size.message_count)
                 .unwrap_or(u64::MAX)
+                .saturating_add(u64::try_from(summary_size.message_count).unwrap_or(u64::MAX))
                 .saturating_add(invocation_count)
                 .saturating_add(conversation_count)
                 > u64::try_from(MAX_EXPORT_RECORDS).unwrap_or(u64::MAX)
@@ -1562,6 +1629,12 @@ impl ConversationStore {
 
         let mut conversations = Vec::with_capacity(rows.len());
         for row in rows {
+            let summary = conversation_summary::Entity::find_by_id(&row.id)
+                .filter(conversation_summary::Column::UserId.eq(user_id_value))
+                .one(&transaction)
+                .await?
+                .map(exported_summary)
+                .transpose()?;
             let message_rows = message_entity::Entity::find()
                 .filter(message_entity::Column::UserId.eq(user_id_value))
                 .filter(message_entity::Column::ConversationId.eq(&row.id))
@@ -1622,6 +1695,7 @@ impl ConversationStore {
                 status: ConversationStatus::try_from(row.status.as_str())?,
                 created_at_unix: row.created_at_unix,
                 updated_at_unix: row.updated_at_unix,
+                summary,
                 messages: message_rows
                     .into_iter()
                     .map(ExportedMessage::try_from)
@@ -1645,6 +1719,11 @@ struct ExistingInboundRow {
     source_payload_sha256: String,
     existing_response: Option<String>,
     existing_attempt_status: Option<String>,
+}
+
+#[derive(FromQueryResult)]
+struct SummaryTargetRow {
+    target_sequence: Option<i64>,
 }
 
 #[derive(FromQueryResult)]
@@ -1951,6 +2030,161 @@ fn optional_u64(value: Option<i64>, field: &'static str) -> Result<Option<u64>, 
         .transpose()
 }
 
+async fn enqueue_summary_job_orm<C: ConnectionTrait>(
+    connection: &C,
+    user_id: i64,
+    conversation_id: &str,
+    output_message_id: &str,
+    now_unix: i64,
+) -> Result<(), ConversationError> {
+    let target = SummaryTargetRow::find_by_statement(Statement::from_sql_and_values(
+        DbBackend::Sqlite,
+        r#"
+        SELECT MAX(output.sequence) AS target_sequence
+        FROM model_invocations AS invocations
+        JOIN messages AS output ON output.id = invocations.output_message_id
+            AND output.user_id = invocations.user_id
+            AND output.conversation_id = invocations.conversation_id
+        WHERE invocations.user_id = ?
+            AND invocations.conversation_id = ?
+            AND invocations.status = 'succeeded'
+            AND output.sequence <= (
+                SELECT sequence - ? FROM messages
+                WHERE id = ? AND user_id = ? AND conversation_id = ?
+            )
+        "#,
+        [
+            user_id.into(),
+            conversation_id.into(),
+            i64::from(super::summary::KEEP_RECENT_MESSAGES).into(),
+            output_message_id.into(),
+            user_id.into(),
+            conversation_id.into(),
+        ],
+    ))
+    .one(connection)
+    .await?
+    .and_then(|row| row.target_sequence);
+    let Some(target) = target else {
+        return Ok(());
+    };
+    connection
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            r#"
+            INSERT INTO conversation_summary_jobs (
+                conversation_id, user_id, requested_through_sequence,
+                claimed_through_sequence, status, attempt_count, claim_token,
+                claimed_at_unix, next_retry_at_unix, failure_kind,
+                created_at_unix, updated_at_unix
+            ) VALUES (?, ?, ?, NULL, 'pending', 0, NULL, NULL, ?, NULL, ?, ?)
+            ON CONFLICT (conversation_id) DO UPDATE SET
+                requested_through_sequence = excluded.requested_through_sequence,
+                status = CASE
+                    WHEN conversation_summary_jobs.status = 'running' THEN 'running'
+                    ELSE 'pending'
+                END,
+                attempt_count = CASE
+                    WHEN conversation_summary_jobs.status = 'running'
+                        THEN conversation_summary_jobs.attempt_count
+                    ELSE 0
+                END,
+                claimed_through_sequence = CASE
+                    WHEN conversation_summary_jobs.status = 'running'
+                        THEN conversation_summary_jobs.claimed_through_sequence
+                    ELSE NULL
+                END,
+                claim_token = CASE
+                    WHEN conversation_summary_jobs.status = 'running'
+                        THEN conversation_summary_jobs.claim_token
+                    ELSE NULL
+                END,
+                claimed_at_unix = CASE
+                    WHEN conversation_summary_jobs.status = 'running'
+                        THEN conversation_summary_jobs.claimed_at_unix
+                    ELSE NULL
+                END,
+                next_retry_at_unix = CASE
+                    WHEN conversation_summary_jobs.status = 'running' THEN NULL
+                    ELSE excluded.next_retry_at_unix
+                END,
+                failure_kind = NULL,
+                updated_at_unix = excluded.updated_at_unix
+            WHERE excluded.requested_through_sequence
+                > conversation_summary_jobs.requested_through_sequence
+            "#,
+            [
+                conversation_id.into(),
+                user_id.into(),
+                target.into(),
+                now_unix.into(),
+                now_unix.into(),
+                now_unix.into(),
+            ],
+        ))
+        .await?;
+    Ok(())
+}
+
+fn context_summary(row: conversation_summary::Model) -> Result<ContextSummary, ConversationError> {
+    summary_from_parts(row.content, row.through_sequence, row.version)
+}
+
+fn summary_from_parts(
+    content: String,
+    through_sequence: i64,
+    version: i64,
+) -> Result<ContextSummary, ConversationError> {
+    if content.trim().is_empty() || content.len() > 8_192 {
+        return Err(ConversationError::InvalidStoredValue(
+            "conversation summary",
+        ));
+    }
+    Ok(ContextSummary {
+        content,
+        through_sequence: through_sequence
+            .try_into()
+            .map_err(|_| ConversationError::InvalidStoredValue("summary sequence"))?,
+        version: version
+            .try_into()
+            .map_err(|_| ConversationError::InvalidStoredValue("summary version"))?,
+    })
+}
+
+fn exported_summary(
+    row: conversation_summary::Model,
+) -> Result<ExportedConversationSummary, ConversationError> {
+    let summary = summary_from_parts(row.content, row.through_sequence, row.version)?;
+    if row.model_alias.trim().is_empty()
+        || row.model_alias.len() > 128
+        || row.requested_model_id.trim().is_empty()
+        || row.requested_model_id.len() > 512
+    {
+        return Err(ConversationError::InvalidStoredValue(
+            "summary model metadata",
+        ));
+    }
+    Ok(ExportedConversationSummary {
+        version: summary.version,
+        through_sequence: summary.through_sequence,
+        content: summary.content,
+        model_alias: row.model_alias,
+        requested_model_id: row.requested_model_id,
+        created_at_unix: row.created_at_unix,
+        updated_at_unix: row.updated_at_unix,
+    })
+}
+
+fn invocation_summary(
+    snapshot: model_invocation_summary::Model,
+) -> Result<ContextSummary, ConversationError> {
+    summary_from_parts(
+        snapshot.content_snapshot,
+        snapshot.through_sequence,
+        snapshot.version,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{
@@ -2097,6 +2331,7 @@ mod tests {
                 &invocation,
                 &round.assistant_message_id,
                 Some(crate::memory::EXTRACTOR_VERSION),
+                false,
                 timestamp(),
             )
             .await
@@ -2119,6 +2354,7 @@ mod tests {
                     &invocation,
                     &round.assistant_message_id,
                     Some(crate::memory::EXTRACTOR_VERSION),
+                    false,
                     timestamp(),
                 )
                 .await
@@ -2155,10 +2391,10 @@ mod tests {
         let user_export = serde_json::to_string(&export).unwrap();
 
         assert_eq!(duplicate.existing_response.as_deref(), Some("Hello back"));
-        assert_eq!(context.len(), 3);
-        assert_eq!(context[0].role, ConversationRole::User);
-        assert_eq!(context[1].role, ConversationRole::Assistant);
-        assert_eq!(context[2].content.as_deref(), Some("Follow up"));
+        assert_eq!(context.messages.len(), 3);
+        assert_eq!(context.messages[0].role, ConversationRole::User);
+        assert_eq!(context.messages[1].role, ConversationRole::Assistant);
+        assert_eq!(context.messages[2].content.as_deref(), Some("Follow up"));
         assert_eq!(export.conversations[0].messages.len(), 3);
         assert_eq!(export.conversations[0].invocations.len(), 1);
         assert_eq!(actual_model.as_deref(), Some("actual-model"));
@@ -2181,6 +2417,7 @@ mod tests {
                 &disabled_invocation,
                 &disabled_output,
                 Some(crate::memory::EXTRACTOR_VERSION),
+                false,
                 timestamp(),
             )
             .await
@@ -2202,6 +2439,7 @@ mod tests {
                 &unconfigured_invocation,
                 &unconfigured_output,
                 None,
+                false,
                 timestamp(),
             )
             .await
@@ -2504,6 +2742,7 @@ mod tests {
             estimated_input_tokens: 100,
             requested_output_tokens: 2_048,
             included_message_count: 2,
+            summary: None,
         }
     }
 

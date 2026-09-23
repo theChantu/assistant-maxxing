@@ -67,6 +67,7 @@ pub(crate) struct ConversationService {
     tools: ToolRegistry,
     locks: UserLocks,
     extractor_version: Option<&'static str>,
+    summaries_available: bool,
 }
 
 impl ConversationService {
@@ -77,6 +78,7 @@ impl ConversationService {
         assistant: Assistant,
         tools: ToolRegistry,
         extractor_version: Option<&'static str>,
+        summaries_available: bool,
     ) -> Self {
         Self {
             store,
@@ -86,6 +88,7 @@ impl ConversationService {
             tools,
             locks: Arc::new(Mutex::new(HashMap::new())),
             extractor_version,
+            summaries_available,
         }
     }
 
@@ -135,7 +138,8 @@ impl ConversationService {
             .await?;
         let context = match build_context(
             &system_prompt,
-            &history,
+            history.summary.as_ref(),
+            &history.messages,
             &memory_candidates,
             &tool_definitions,
             prepared.context_window(),
@@ -143,7 +147,7 @@ impl ConversationService {
         ) {
             Ok(context) => context,
             Err(ConversationError::InputTooLarge) => {
-                let current = current_messages(&history)?;
+                let current = current_messages(&history.messages)?;
                 let unavoidable = unavoidable_context(&system_prompt, current, &tool_definitions);
                 let plan = InvocationPlan {
                     selected_model_alias: prepared.model_alias(),
@@ -152,6 +156,7 @@ impl ConversationService {
                     estimated_input_tokens: unavoidable.estimated_input_tokens,
                     requested_output_tokens,
                     included_message_count: unavoidable.messages.len(),
+                    summary: None,
                 };
                 let invocation_id = self
                     .store
@@ -180,6 +185,7 @@ impl ConversationService {
             estimated_input_tokens: context.estimated_input_tokens,
             requested_output_tokens: context.requested_output_tokens,
             included_message_count: context.messages.len(),
+            summary: context.selected_summary.as_ref(),
         };
         let invocation_id = self
             .store
@@ -372,6 +378,7 @@ impl ConversationService {
                         &invocation_id,
                         &stored_round.assistant_message_id,
                         self.extractor_version,
+                        self.summaries_available,
                         Utc::now(),
                     )
                     .await?;
@@ -656,6 +663,7 @@ impl ConversationService {
             .invocation_context_messages(user_id, &resume.id)
             .await?;
         let user_web_urls = history
+            .messages
             .iter()
             .rev()
             .find(|message| message.role == ConversationRole::User)
@@ -685,13 +693,19 @@ impl ConversationService {
         let system_prompt = behavior.system_prompt(now);
         let context = match build_context(
             &system_prompt,
-            &history,
+            history.summary.as_ref(),
+            &history.messages,
             &pinned_memories,
             &tool_definitions,
             prepared.context_window(),
             resume.requested_output_tokens,
         ) {
-            Ok(context) if context.selected_memories.len() == pinned_memories.len() => context,
+            Ok(context)
+                if context.selected_memories.len() == pinned_memories.len()
+                    && context.selected_summary == history.summary =>
+            {
+                context
+            }
             Ok(_) => {
                 self.store
                     .fail_invocation(user_id, &resume.id, "context_error", None, Utc::now())
@@ -2873,6 +2887,7 @@ mod tests {
                 assistant,
                 registry,
                 None,
+                false,
             ),
             user.id,
         )
@@ -2936,6 +2951,7 @@ mod tests {
                 assistant,
                 registry,
                 None,
+                false,
             ),
             reminders,
             memories,

@@ -1894,6 +1894,7 @@ mod tests {
             )
             .unwrap(),
             None,
+            false,
         );
         let services = ApplicationServices::new(
             api_tokens,

@@ -1,6 +1,7 @@
 pub(crate) mod context;
 pub(crate) mod service;
 pub(crate) mod store;
+pub(crate) mod summary;
 
 use crate::{
     memory::MemorySource,
@@ -37,6 +38,30 @@ pub(crate) struct ContextMessage {
     pub(crate) content: Option<String>,
     pub(crate) tool_calls: Vec<ToolCall>,
     pub(crate) tool_call_id: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct ContextSummary {
+    pub(crate) content: String,
+    pub(crate) through_sequence: u32,
+    pub(crate) version: u32,
+}
+
+impl fmt::Debug for ContextSummary {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ContextSummary")
+            .field("content", &"[REDACTED]")
+            .field("through_sequence", &self.through_sequence)
+            .field("version", &self.version)
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ConversationContext {
+    pub(crate) summary: Option<ContextSummary>,
+    pub(crate) messages: Vec<ContextMessage>,
 }
 
 impl fmt::Debug for ContextMessage {
@@ -154,6 +179,7 @@ pub(crate) struct InvocationPlan<'a> {
     pub(crate) estimated_input_tokens: u32,
     pub(crate) requested_output_tokens: u32,
     pub(crate) included_message_count: usize,
+    pub(crate) summary: Option<&'a ContextSummary>,
 }
 
 #[derive(Clone)]
@@ -319,6 +345,7 @@ pub(crate) struct ExportedConversation {
     pub(crate) status: ConversationStatus,
     pub(crate) created_at_unix: i64,
     pub(crate) updated_at_unix: i64,
+    pub(crate) summary: Option<ExportedConversationSummary>,
     pub(crate) messages: Vec<ExportedMessage>,
     pub(crate) invocations: Vec<ExportedInvocation>,
 }
@@ -329,8 +356,35 @@ impl fmt::Debug for ExportedConversation {
             .debug_struct("ExportedConversation")
             .field("id", &self.id)
             .field("status", &self.status)
+            .field("has_summary", &self.summary.is_some())
             .field("message_count", &self.messages.len())
             .field("invocation_count", &self.invocations.len())
+            .field("created_at_unix", &self.created_at_unix)
+            .field("updated_at_unix", &self.updated_at_unix)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct ExportedConversationSummary {
+    pub(crate) version: u32,
+    pub(crate) through_sequence: u32,
+    pub(crate) content: String,
+    pub(crate) model_alias: String,
+    pub(crate) requested_model_id: String,
+    pub(crate) created_at_unix: i64,
+    pub(crate) updated_at_unix: i64,
+}
+
+impl fmt::Debug for ExportedConversationSummary {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ExportedConversationSummary")
+            .field("version", &self.version)
+            .field("through_sequence", &self.through_sequence)
+            .field("content", &"[REDACTED]")
+            .field("model_alias", &self.model_alias)
+            .field("requested_model_id", &self.requested_model_id)
             .field("created_at_unix", &self.created_at_unix)
             .field("updated_at_unix", &self.updated_at_unix)
             .finish()

@@ -13,6 +13,7 @@ pub struct Config {
     pub(crate) telegram: Option<TelegramSettings>,
     pub(crate) initial_model: Option<InitialModelSettings>,
     pub(crate) memory: MemorySettings,
+    pub(crate) summary: SummarySettings,
     pub(crate) proactive: ProactiveModelSettings,
     pub(crate) user_defaults: UserDefaults,
     pub(crate) storage: StorageSettings,
@@ -28,6 +29,11 @@ pub(crate) struct MemorySettings {
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ProactiveModelSettings {
+    pub(crate) model_alias: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct SummarySettings {
     pub(crate) model_alias: Option<String>,
 }
 
@@ -89,6 +95,9 @@ impl Config {
             memory: MemorySettings {
                 model_alias: optional_bounded_value(&mut lookup, ConfigKey::MemoryModelAlias, 128)?,
             },
+            summary: SummarySettings {
+                model_alias: optional_model_alias(&mut lookup, ConfigKey::SummaryModelAlias)?,
+            },
             proactive: ProactiveModelSettings {
                 model_alias: optional_model_alias(&mut lookup, ConfigKey::ProactiveModelAlias)?,
             },
@@ -125,6 +134,7 @@ impl fmt::Debug for Config {
             .field("telegram", &self.telegram)
             .field("initial_model", &self.initial_model)
             .field("memory", &self.memory)
+            .field("summary", &self.summary)
             .field("proactive", &self.proactive)
             .field("user_defaults", &self.user_defaults)
             .field("storage", &self.storage)
@@ -151,6 +161,18 @@ impl fmt::Debug for ProactiveModelSettings {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("ProactiveModelSettings")
+            .field(
+                "model_alias",
+                &self.model_alias.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+impl fmt::Debug for SummarySettings {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SummarySettings")
             .field(
                 "model_alias",
                 &self.model_alias.as_ref().map(|_| "[REDACTED]"),
@@ -207,6 +229,7 @@ pub enum ConfigKey {
     LlmMaxOutputTokens,
     LlmCapabilities,
     MemoryModelAlias,
+    SummaryModelAlias,
     ProactiveModelAlias,
     Timezone,
     DatabaseUrl,
@@ -230,6 +253,7 @@ impl ConfigKey {
             Self::LlmMaxOutputTokens => "LLM_MAX_OUTPUT_TOKENS",
             Self::LlmCapabilities => "LLM_CAPABILITIES",
             Self::MemoryModelAlias => "MEMORY_MODEL_ALIAS",
+            Self::SummaryModelAlias => "SUMMARY_MODEL_ALIAS",
             Self::ProactiveModelAlias => "PROACTIVE_MODEL_ALIAS",
             Self::Timezone => "TIMEZONE",
             Self::DatabaseUrl => "DATABASE_URL",
@@ -782,6 +806,40 @@ mod tests {
     }
 
     #[test]
+    fn loads_trims_and_bounds_optional_summary_model_alias() {
+        let base = HashMap::from([
+            ("TELEGRAM_BOT_TOKEN", "telegram-token".to_owned()),
+            ("TELEGRAM_OWNER_ID", "123456789".to_owned()),
+            ("TIMEZONE", "UTC".to_owned()),
+            ("SUMMARY_MODEL_ALIAS", "  summary-model  ".to_owned()),
+        ]);
+        let config = Config::from_lookup(|key| base.get(key).cloned()).unwrap();
+        assert_eq!(config.summary.model_alias.as_deref(), Some("summary-model"));
+
+        let invalid = HashMap::from([
+            ("TELEGRAM_BOT_TOKEN", "telegram-token".to_owned()),
+            ("TELEGRAM_OWNER_ID", "123456789".to_owned()),
+            ("TIMEZONE", "UTC".to_owned()),
+            ("SUMMARY_MODEL_ALIAS", "x".repeat(129)),
+        ]);
+        assert_eq!(
+            Config::from_lookup(|key| invalid.get(key).cloned()).unwrap_err(),
+            ConfigError::Invalid(ConfigKey::SummaryModelAlias)
+        );
+
+        let unsafe_alias = HashMap::from([
+            ("TELEGRAM_BOT_TOKEN", "telegram-token".to_owned()),
+            ("TELEGRAM_OWNER_ID", "123456789".to_owned()),
+            ("TIMEZONE", "UTC".to_owned()),
+            ("SUMMARY_MODEL_ALIAS", "summary\nmodel".to_owned()),
+        ]);
+        assert_eq!(
+            Config::from_lookup(|key| unsafe_alias.get(key).cloned()).unwrap_err(),
+            ConfigError::Invalid(ConfigKey::SummaryModelAlias)
+        );
+    }
+
+    #[test]
     fn treats_blank_api_key_as_missing() {
         let values = HashMap::from([
             ("TELEGRAM_BOT_TOKEN", "telegram-token"),
@@ -826,6 +884,7 @@ mod tests {
             ("LLM_MAX_OUTPUT_TOKENS", "2048"),
             ("TIMEZONE", "UTC"),
             ("MEMORY_MODEL_ALIAS", "private-memory-alias"),
+            ("SUMMARY_MODEL_ALIAS", "private-summary-alias"),
             ("PROACTIVE_MODEL_ALIAS", "private-proactive-alias"),
             ("TAVILY_API_KEY", "tavily-secret"),
         ]);
@@ -837,6 +896,7 @@ mod tests {
         assert!(!debug_output.contains("telegram-secret"));
         assert!(!debug_output.contains("llm-secret"));
         assert!(!debug_output.contains("private-memory-alias"));
+        assert!(!debug_output.contains("private-summary-alias"));
         assert!(!debug_output.contains("private-proactive-alias"));
         assert!(!debug_output.contains("tavily-secret"));
         assert!(debug_output.contains("[REDACTED]"));

@@ -18,6 +18,10 @@ supports multiple calls in one assistant response.
 memory extraction. The alias must be enabled and declare `structured_output`. No inference model is
 selected automatically, and inference cannot be enabled when this setting is absent or invalid.
 
+`SUMMARY_MODEL_ALIAS` optionally selects the exact administrator-approved model used for rolling
+conversation summaries. The alias must be enabled and declare `structured_output`; no new summaries
+are generated when it is absent, and the runtime never silently substitutes a conversational model.
+
 `PROACTIVE_MODEL_ALIAS` optionally selects the exact administrator-approved model used for opted-in
 proactive check-ins. The alias must be enabled and declare `structured_output`; there is no fallback
 to the user's conversational model, and check-ins cannot be enabled when it is absent or invalid.
@@ -68,6 +72,14 @@ Model selection applies per turn, so changing `/model` affects subsequent messag
 stored history. Responses are committed before Telegram delivery. Conversation responses are still
 returned synchronously; the durable outbox covers reminder, recurring automation, and proactive
 check-in notifications.
+
+When `SUMMARY_MODEL_ALIAS` is configured, completed conversations enqueue owner-scoped summary work
+after enough history exists to retain the 20 newest message slots verbatim. The supervised worker
+updates one bounded completed exchange at a time with strict structured output, no tools, restart
+recovery, and at most five attempts for transient failures. The current summary is injected as
+untrusted data ahead of recent history and is snapshot-pinned to each invocation, so an approval
+resume cannot observe a newer summary than the original request. Summary content is included in
+owner exports, deleted with its conversation, and never copied into observability telemetry.
 
 ## Tools And Approvals
 
@@ -151,8 +163,8 @@ automatic retrieval while retaining them for review and export. Inferred memorie
 their source conversation is permanently deleted. Explicit and user-corrected memories survive
 history deletion. Forgetting is a hard delete without a suppression tombstone, so a fact stated in a
 later message may be inferred again. Automatic semantic contradiction detection remains deliberately
-conservative: only explicit user corrections create supersession links. Rolling conversation
-summaries remain deferred.
+conservative: only explicit user corrections create supersession links. Conversation summaries
+provide thread continuity only and do not create durable memories or companion settings.
 
 ## Companion Behavior
 

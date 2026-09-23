@@ -19,7 +19,12 @@ use crate::{
         worker::AutomationWorker,
     },
     config::Config,
-    conversation::{ConversationError, service::ConversationService, store::ConversationStore},
+    conversation::{
+        ConversationError,
+        service::ConversationService,
+        store::ConversationStore,
+        summary::{SummaryStore, SummaryWorker, SummaryWorkerError},
+    },
     delivery::{
         DeliveryOperationLocks,
         router::DeliveryRouter,
@@ -67,6 +72,7 @@ pub struct App {
     automation_worker: AutomationWorker,
     delivery_worker: DeliveryWorker<DeliveryRouter>,
     memory_worker: Option<MemoryWorker>,
+    summary_worker: Option<SummaryWorker>,
     proactive_worker: Option<ProactiveWorker>,
     local_control_server: LocalControlServer,
     local_control_client: LocalControlClient,
@@ -124,6 +130,16 @@ impl App {
         let memory_worker = memory_alias.as_ref().map(|alias| {
             MemoryWorker::new(memory_store.clone(), model_gateway.clone(), alias.clone())
         });
+        let summary_alias =
+            validated_summary_model_alias(&model_catalog, admin.id, config.summary.model_alias)
+                .await?;
+        let summary_worker = summary_alias.as_ref().map(|alias| {
+            SummaryWorker::new(
+                SummaryStore::from_connection(db.clone()),
+                model_gateway.clone(),
+                alias.clone(),
+            )
+        });
         let proactive_alias =
             validated_proactive_model_alias(&model_catalog, admin.id, config.proactive.model_alias)
                 .await?;
@@ -159,6 +175,7 @@ impl App {
             assistant,
             tools,
             inference_available.then_some(EXTRACTOR_VERSION),
+            summary_alias.is_some(),
         );
         let services = ApplicationServices::new(
             api_tokens,
@@ -213,6 +230,7 @@ impl App {
             automation_worker,
             delivery_worker,
             memory_worker,
+            summary_worker,
             proactive_worker,
             local_control_server,
             local_control_client,
@@ -239,6 +257,7 @@ impl App {
             automation_worker,
             delivery_worker,
             memory_worker,
+            summary_worker,
             proactive_worker,
             local_control_server,
             local_control_client,
@@ -347,6 +366,19 @@ impl App {
                     Component::Memory,
                     memory_worker
                         .run(memory_shutdown)
+                        .await
+                        .map_err(AppError::from),
+                )
+            });
+        }
+
+        if let Some(summary_worker) = summary_worker {
+            let summary_shutdown = shutdown_rx.clone();
+            tasks.spawn(async move {
+                (
+                    Component::Summary,
+                    summary_worker
+                        .run(summary_shutdown)
                         .await
                         .map_err(AppError::from),
                 )
@@ -472,6 +504,30 @@ async fn validated_proactive_model_alias(
     Ok(Some(alias))
 }
 
+async fn validated_summary_model_alias(
+    catalog: &ModelCatalogStore,
+    admin_id: crate::identity::UserId,
+    alias: Option<String>,
+) -> Result<Option<String>, AppError> {
+    let Some(alias) = alias else {
+        return Ok(None);
+    };
+    let profile = match catalog.model_for_alias(admin_id, &alias).await {
+        Ok(profile) => profile,
+        Err(source @ CatalogError::ModelUnavailable) => {
+            return Err(AppError(AppErrorKind::SummaryModelUnavailable {
+                alias,
+                source,
+            }));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if !profile.capabilities.structured_output {
+        return Err(AppError(AppErrorKind::SummaryModelUnsupported(alias)));
+    }
+    Ok(Some(alias))
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Component {
     Telegram,
@@ -480,6 +536,7 @@ enum Component {
     Automation,
     Delivery,
     Memory,
+    Summary,
     Proactive,
     LocalControl,
 }
@@ -493,6 +550,7 @@ impl fmt::Display for Component {
             Self::Automation => formatter.write_str("automation worker"),
             Self::Delivery => formatter.write_str("delivery outbox worker"),
             Self::Memory => formatter.write_str("memory extraction worker"),
+            Self::Summary => formatter.write_str("conversation summary worker"),
             Self::Proactive => formatter.write_str("proactive check-in worker"),
             Self::LocalControl => formatter.write_str("local UI control server"),
         }
@@ -617,6 +675,19 @@ enum AppErrorKind {
     #[error(transparent)]
     MemoryWorker(#[from] MemoryWorkerError),
 
+    #[error("configured summary model alias '{alias}' is missing or disabled")]
+    SummaryModelUnavailable {
+        alias: String,
+        #[source]
+        source: CatalogError,
+    },
+
+    #[error("configured summary model alias '{0}' does not support structured output")]
+    SummaryModelUnsupported(String),
+
+    #[error(transparent)]
+    SummaryWorker(#[from] SummaryWorkerError),
+
     #[error("configured proactive model alias '{alias}' is missing or disabled")]
     ProactiveModelUnavailable {
         alias: String,
@@ -715,6 +786,12 @@ impl From<MemoryWorkerError> for AppError {
     }
 }
 
+impl From<SummaryWorkerError> for AppError {
+    fn from(error: SummaryWorkerError) -> Self {
+        Self(AppErrorKind::SummaryWorker(error))
+    }
+}
+
 impl From<ProactiveWorkerError> for AppError {
     fn from(error: ProactiveWorkerError) -> Self {
         Self(AppErrorKind::ProactiveWorker(error))
@@ -790,7 +867,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn memory_model_startup_validation_is_local_exact_and_capability_checked() {
+    async fn background_model_startup_validation_is_local_exact_and_capability_checked() {
         let directory = tempfile::tempdir().unwrap();
         let pool = crate::storage::connect_with_options(
             sqlx::sqlite::SqliteConnectOptions::new()
@@ -837,6 +914,12 @@ mod tests {
                 .unwrap(),
             None
         );
+        assert_eq!(
+            validated_summary_model_alias(&catalog, admin.id, None)
+                .await
+                .unwrap(),
+            None
+        );
         let missing = validated_memory_model_alias(&catalog, admin.id, Some("missing".to_owned()))
             .await
             .unwrap_err();
@@ -846,6 +929,10 @@ mod tests {
                 .await
                 .unwrap_err();
         assert!(missing.to_string().contains("missing or disabled"));
+        let missing = validated_summary_model_alias(&catalog, admin.id, Some("missing".to_owned()))
+            .await
+            .unwrap_err();
+        assert!(missing.to_string().contains("missing or disabled"));
         let unsupported =
             validated_memory_model_alias(&catalog, admin.id, Some("default".to_owned()))
                 .await
@@ -853,6 +940,11 @@ mod tests {
         assert!(unsupported.to_string().contains("structured output"));
         let unsupported =
             validated_proactive_model_alias(&catalog, admin.id, Some("default".to_owned()))
+                .await
+                .unwrap_err();
+        assert!(unsupported.to_string().contains("structured output"));
+        let unsupported =
+            validated_summary_model_alias(&catalog, admin.id, Some("default".to_owned()))
                 .await
                 .unwrap_err();
         assert!(unsupported.to_string().contains("structured output"));
@@ -875,6 +967,13 @@ mod tests {
                 .as_deref(),
             Some("default")
         );
+        assert_eq!(
+            validated_summary_model_alias(&catalog, admin.id, Some("default".to_owned()))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("default")
+        );
         sqlx::query("UPDATE model_profiles SET enabled = 0")
             .execute(&pool)
             .await
@@ -888,11 +987,20 @@ mod tests {
                 .await
                 .unwrap_err();
         assert!(disabled.to_string().contains("missing or disabled"));
+        let disabled =
+            validated_summary_model_alias(&catalog, admin.id, Some("default".to_owned()))
+                .await
+                .unwrap_err();
+        assert!(disabled.to_string().contains("missing or disabled"));
     }
 
     #[test]
-    fn memory_component_has_supervision_identity() {
+    fn background_components_have_supervision_identity() {
         assert_eq!(Component::Memory.to_string(), "memory extraction worker");
+        assert_eq!(
+            Component::Summary.to_string(),
+            "conversation summary worker"
+        );
         assert_eq!(
             Component::Proactive.to_string(),
             "proactive check-in worker"

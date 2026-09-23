@@ -41,7 +41,7 @@ The full product and technical plan is in [ROADMAP.md](ROADMAP.md).
   - [x] Move database initialization and migrations behind SeaORM; remove direct SQLx from application code
 
 ## Optional features
-- [ ] Add rolling conversation summaries and explicit per-user state
+- [x] Add rolling conversation summaries and explicit per-user state
 - [x] Add memory provenance, confidence, explicit contradiction handling, and expiration
 - [ ] Add scheduled autonomous agent runs beyond simple reminders
 - [ ] Add resumable tool approvals, idempotency, and execution audit logs

@@ -310,7 +310,9 @@ The initial implementation injects at most five relevant memories within a dedic
 pins that selection across approval continuation, and runs durable extraction under `App`
 supervision. Contradiction handling is intentionally explicit rather than semantic: the assistant or
 user must identify the exact owned record being replaced. Rolling conversation summaries remain
-deferred.
+separate from durable memory: a supervised exact-alias worker incrementally summarizes older
+completed exchanges, retains recent messages verbatim, and pins the selected summary snapshot to the
+invocation for approval continuation.
 
 ## Companion Behavior
 
@@ -466,7 +468,8 @@ remain part of the later outbox phase.
 - Add explicit memory commands, exports, correction, and hard-forget controls.
 - Add bounded owner-scoped FTS retrieval and invocation-pinned context.
 - Add approval-gated natural-language writes and opt-in conservative background inference.
-- Defer rolling conversation summaries to the optional summary milestone.
+- Add owner-scoped rolling conversation summaries with durable bounded jobs, strict structured
+  output, restart recovery, invocation snapshots, exports, and deletion cascades.
 
 ### Phase 7: User Todos
 

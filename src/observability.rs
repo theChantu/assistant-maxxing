@@ -438,6 +438,7 @@ mod tests {
                 &success_invocation,
                 &round.assistant_message_id,
                 None,
+                false,
                 success_start + TimeDelta::milliseconds(600),
             )
             .await
@@ -572,6 +573,7 @@ mod tests {
                     estimated_input_tokens: 100,
                     requested_output_tokens: 2_048,
                     included_message_count: 2,
+                    summary: None,
                 },
                 &InvocationOrigin {
                     source,

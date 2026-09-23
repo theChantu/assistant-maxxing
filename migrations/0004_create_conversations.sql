@@ -65,6 +65,67 @@ CREATE UNIQUE INDEX messages_source_idx
 CREATE INDEX messages_context_idx
     ON messages (user_id, conversation_id, sequence DESC);
 
+CREATE TABLE conversation_summaries (
+    conversation_id TEXT PRIMARY KEY NOT NULL,
+    user_id INTEGER NOT NULL,
+    version INTEGER NOT NULL CHECK (version > 0),
+    through_sequence INTEGER NOT NULL CHECK (through_sequence > 0),
+    content TEXT NOT NULL CHECK (
+        length(trim(content)) > 0 AND length(CAST(content AS BLOB)) <= 8192
+    ),
+    model_alias TEXT NOT NULL CHECK (length(trim(model_alias)) BETWEEN 1 AND 128),
+    requested_model_id TEXT NOT NULL CHECK (
+        length(trim(requested_model_id)) BETWEEN 1 AND 512
+    ),
+    created_at_unix INTEGER NOT NULL,
+    updated_at_unix INTEGER NOT NULL,
+    FOREIGN KEY (conversation_id, user_id)
+        REFERENCES conversations (id, user_id) ON DELETE CASCADE,
+    UNIQUE (conversation_id, user_id),
+    CHECK (updated_at_unix >= created_at_unix)
+) STRICT;
+
+CREATE TABLE conversation_summary_jobs (
+    conversation_id TEXT PRIMARY KEY NOT NULL,
+    user_id INTEGER NOT NULL,
+    requested_through_sequence INTEGER NOT NULL CHECK (requested_through_sequence > 0),
+    claimed_through_sequence INTEGER CHECK (claimed_through_sequence > 0),
+    status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'retry_wait', 'failed')),
+    attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count BETWEEN 0 AND 5),
+    claim_token TEXT CHECK (claim_token IS NULL OR length(claim_token) = 36),
+    claimed_at_unix INTEGER,
+    next_retry_at_unix INTEGER,
+    failure_kind TEXT CHECK (
+        failure_kind IS NULL OR length(trim(failure_kind)) BETWEEN 1 AND 128
+    ),
+    created_at_unix INTEGER NOT NULL,
+    updated_at_unix INTEGER NOT NULL,
+    FOREIGN KEY (conversation_id, user_id)
+        REFERENCES conversations (id, user_id) ON DELETE CASCADE,
+    UNIQUE (conversation_id, user_id),
+    CHECK (updated_at_unix >= created_at_unix),
+    CHECK (
+        (status = 'pending' AND attempt_count = 0 AND claim_token IS NULL
+            AND claimed_through_sequence IS NULL AND claimed_at_unix IS NULL
+            AND next_retry_at_unix IS NOT NULL AND failure_kind IS NULL)
+        OR
+        (status = 'running' AND attempt_count BETWEEN 1 AND 5 AND claim_token IS NOT NULL
+            AND claimed_through_sequence IS NOT NULL AND claimed_at_unix IS NOT NULL
+            AND next_retry_at_unix IS NULL AND failure_kind IS NULL)
+        OR
+        (status = 'retry_wait' AND attempt_count BETWEEN 1 AND 4 AND claim_token IS NULL
+            AND claimed_through_sequence IS NULL AND claimed_at_unix IS NULL
+            AND next_retry_at_unix IS NOT NULL AND failure_kind IS NOT NULL)
+        OR
+        (status = 'failed' AND attempt_count BETWEEN 1 AND 5 AND claim_token IS NULL
+            AND claimed_through_sequence IS NULL AND claimed_at_unix IS NULL
+            AND next_retry_at_unix IS NULL AND failure_kind IS NOT NULL)
+    )
+) STRICT;
+
+CREATE INDEX conversation_summary_jobs_claim_idx
+    ON conversation_summary_jobs (status, next_retry_at_unix, updated_at_unix);
+
 CREATE TABLE model_invocations (
     id TEXT PRIMARY KEY NOT NULL CHECK (length(id) = 36),
     user_id INTEGER NOT NULL,
@@ -125,6 +186,21 @@ CREATE INDEX model_invocations_usage_idx
 
 CREATE INDEX model_invocations_admin_usage_idx
     ON model_invocations (started_at_unix DESC);
+
+CREATE TABLE model_invocation_summaries (
+    model_invocation_id TEXT PRIMARY KEY NOT NULL,
+    user_id INTEGER NOT NULL,
+    conversation_id TEXT NOT NULL,
+    through_sequence INTEGER NOT NULL CHECK (through_sequence > 0),
+    version INTEGER NOT NULL CHECK (version > 0),
+    content_snapshot TEXT NOT NULL CHECK (
+        length(trim(content_snapshot)) > 0
+        AND length(CAST(content_snapshot AS BLOB)) <= 8192
+    ),
+    FOREIGN KEY (model_invocation_id, user_id, conversation_id)
+        REFERENCES model_invocations (id, user_id, conversation_id) ON DELETE CASCADE,
+    UNIQUE (model_invocation_id, user_id, conversation_id)
+) STRICT;
 
 CREATE TABLE model_invocation_rounds (
     id TEXT PRIMARY KEY NOT NULL CHECK (length(id) = 36),
