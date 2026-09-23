@@ -7,15 +7,15 @@ use std::{collections::HashSet, fmt};
 
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
-    SqlxSqliteConnector, TransactionTrait,
+    ColumnTrait, DatabaseConnection, DbBackend, EntityTrait, FromQueryResult, QueryFilter,
+    QueryOrder, QuerySelect, SqlxSqliteConnector, Statement, TransactionTrait,
 };
 use sha2::{Digest, Sha256};
 use sqlx::{AssertSqlSafe, FromRow, SqliteConnection, SqlitePool};
 use uuid::Uuid;
 
 use crate::{
-    entity::{memory as memory_entity, memory_source, query::active_user_ids},
+    entity::{memory as memory_entity, memory_source, query::active_user_ids, user_setting},
     identity::UserId,
 };
 
@@ -304,17 +304,12 @@ impl MemoryStore {
     }
 
     pub(crate) async fn inference_enabled(&self, user_id: UserId) -> Result<bool, MemoryError> {
-        sqlx::query_scalar::<_, i64>(
-            r#"SELECT user_settings.memory_inference_enabled
-               FROM user_settings
-               JOIN users ON users.id = user_settings.user_id AND users.status = 'active'
-               WHERE user_settings.user_id = ?"#,
-        )
-        .bind(user_id.as_i64())
-        .fetch_optional(&self.pool)
-        .await?
-        .map(|enabled| enabled != 0)
-        .ok_or(MemoryError::Forbidden)
+        user_setting::Entity::find_by_id(user_id.as_i64())
+            .filter(user_setting::Column::UserId.in_subquery(active_user_ids()))
+            .one(&self.db)
+            .await?
+            .map(|settings| settings.memory_inference_enabled != 0)
+            .ok_or(MemoryError::Forbidden)
     }
 
     pub(crate) async fn set_inference_enabled(
@@ -370,10 +365,11 @@ impl MemoryStore {
         }
         let fts_query = safe_fts_query(query);
         if fts_query.is_empty() {
-            require_active_user_pool(&self.pool, user_id).await?;
+            require_active_user_orm(&self.db, user_id).await?;
             return Ok(Vec::new());
         }
-        let rows = sqlx::query_as::<_, ContextRow>(
+        let rows = ContextRow::find_by_statement(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
             r#"WITH matched AS (
                    SELECT memories.id, memories.content, memories.normalized_content_sha256,
                           memories.current_origin AS origin, memories.category,
@@ -398,15 +394,19 @@ impl MemoryStore {
                FROM preferred WHERE content_choice = 1
                ORDER BY search_rank, CASE origin WHEN 'explicit' THEN 0 ELSE 1 END,
                         confidence_millis DESC, updated_at_unix DESC, id
-               LIMIT ?"#,
-        )
-        .bind(fts_query)
-        .bind(user_id.as_i64())
-        .bind(i64::try_from(limit).map_err(|_| MemoryError::InvalidContextLimit)?)
-        .fetch_all(&self.pool)
+                LIMIT ?"#,
+            [
+                fts_query.into(),
+                user_id.as_i64().into(),
+                i64::try_from(limit)
+                    .map_err(|_| MemoryError::InvalidContextLimit)?
+                    .into(),
+            ],
+        ))
+        .all(&self.db)
         .await?;
         if rows.is_empty() {
-            require_active_user_pool(&self.pool, user_id).await?;
+            require_active_user_orm(&self.db, user_id).await?;
         }
         rows.into_iter().map(ContextMemory::try_from).collect()
     }
@@ -1248,7 +1248,7 @@ impl From<MemoryRecord> for ExportedMemory {
     }
 }
 
-#[derive(FromRow)]
+#[derive(FromRow, FromQueryResult)]
 struct ContextRow {
     id: String,
     content: String,
