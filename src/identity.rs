@@ -2,13 +2,16 @@ use std::fmt;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use chrono_tz::Tz;
+#[cfg(test)]
+use sea_orm::SqlxSqliteConnector;
 use sea_orm::{
     ActiveValue::Set,
     ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait, QueryFilter,
-    SqliteTransactionMode, SqlxSqliteConnector, Statement, TransactionOptions, TransactionTrait,
+    SqliteTransactionMode, Statement, TransactionOptions, TransactionTrait,
     sea_query::{Expr, Func},
 };
 use sha2::{Digest, Sha256};
+#[cfg(test)]
 use sqlx::SqlitePool;
 use thiserror::Error;
 use uuid::Uuid;
@@ -115,6 +118,16 @@ pub(crate) struct IdentityStore {
 }
 
 impl IdentityStore {
+    pub(crate) fn from_connection(db: DatabaseConnection) -> Self {
+        Self {
+            db,
+            #[cfg(test)]
+            pool: SqlitePool::connect_lazy("sqlite::memory:")
+                .expect("test placeholder pool URL is valid"),
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn new(pool: SqlitePool) -> Self {
         Self {
             db: SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone()),

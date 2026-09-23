@@ -1182,8 +1182,7 @@ fn memory_failure(error: MemoryError) -> Result<CommandOutcome, CommandError> {
         | MemoryError::InvocationMemoryConflict => Ok(conflict(
             "The memory operation conflicts with its current state.",
         )),
-        MemoryError::Database(_)
-        | MemoryError::Orm(_)
+        MemoryError::Orm(_)
         | MemoryError::Catalog(_)
         | MemoryError::InvalidStoredValue(_)
         | MemoryError::InvalidTimestamp

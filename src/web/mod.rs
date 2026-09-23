@@ -5,14 +5,16 @@ use std::{
 
 use chrono::{DateTime, Utc};
 use reqwest::{Client, StatusCode, Url};
+#[cfg(test)]
+use sea_orm::SqlxSqliteConnector;
 use sea_orm::{
     ActiveValue::Set,
-    ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, SqlxSqliteConnector,
-    TransactionTrait, TryInsertResult,
+    ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, TransactionTrait, TryInsertResult,
     sea_query::{Expr, ExprTrait, OnConflict},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+#[cfg(test)]
 use sqlx::SqlitePool;
 use thiserror::Error;
 
@@ -42,6 +44,16 @@ pub(crate) struct WebService {
 }
 
 impl WebService {
+    pub(crate) fn from_connection(db: DatabaseConnection, settings: WebSettings) -> Self {
+        Self {
+            quota: WebQuotaStore::from_connection(db),
+            provider: TavilyClient::new(settings.tavily_api_key),
+            search_daily_limit: settings.search_daily_limit,
+            fetch_daily_limit: settings.fetch_daily_limit,
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn new(pool: SqlitePool, settings: WebSettings) -> Self {
         Self {
             quota: WebQuotaStore::new(pool),
@@ -104,6 +116,11 @@ struct WebQuotaStore {
 }
 
 impl WebQuotaStore {
+    fn from_connection(db: DatabaseConnection) -> Self {
+        Self { db }
+    }
+
+    #[cfg(test)]
     fn new(pool: SqlitePool) -> Self {
         Self {
             db: SqlxSqliteConnector::from_sqlx_sqlite_pool(pool),

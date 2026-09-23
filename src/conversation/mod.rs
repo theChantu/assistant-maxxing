@@ -375,9 +375,6 @@ pub(crate) struct ExportedInvocation {
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ConversationError {
     #[error("conversation database operation failed")]
-    Database(#[from] sqlx::Error),
-
-    #[error("conversation database operation failed")]
     Orm(#[from] sea_orm::DbErr),
 
     #[error("stored conversation field is invalid: {0}")]

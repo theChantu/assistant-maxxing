@@ -1,11 +1,14 @@
 use chrono::{DateTime, Utc};
+#[cfg(test)]
+use sea_orm::SqlxSqliteConnector;
 use sea_orm::{
     ActiveValue::Set,
     ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, DbErr, EntityTrait, QueryFilter,
-    QueryOrder, SqliteTransactionMode, SqlxSqliteConnector, Statement, TransactionOptions,
-    TransactionTrait, TryInsertResult, Value,
+    QueryOrder, SqliteTransactionMode, Statement, TransactionOptions, TransactionTrait,
+    TryInsertResult, Value,
     sea_query::{Alias, Expr, ExprTrait, OnConflict},
 };
+#[cfg(test)]
 use sqlx::SqlitePool;
 use thiserror::Error;
 use uuid::Uuid;
@@ -27,6 +30,11 @@ pub(crate) struct DeliveryStore {
 }
 
 impl DeliveryStore {
+    pub(crate) fn from_connection(db: DatabaseConnection) -> Self {
+        Self { db }
+    }
+
+    #[cfg(test)]
     pub(crate) fn new(pool: SqlitePool) -> Self {
         Self {
             db: SqlxSqliteConnector::from_sqlx_sqlite_pool(pool),

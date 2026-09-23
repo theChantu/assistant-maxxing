@@ -1,9 +1,12 @@
 use chrono::{DateTime, Utc};
+#[cfg(test)]
+use sea_orm::SqlxSqliteConnector;
 use sea_orm::{
     ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait,
     FromQueryResult, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, SqliteTransactionMode,
-    SqlxSqliteConnector, Statement, TransactionOptions, TransactionTrait, sea_query::Expr,
+    Statement, TransactionOptions, TransactionTrait, sea_query::Expr,
 };
+#[cfg(test)]
 use sqlx::SqlitePool;
 use uuid::Uuid;
 
@@ -36,6 +39,16 @@ pub(crate) struct ConversationStore {
 }
 
 impl ConversationStore {
+    pub(crate) fn from_connection(db: DatabaseConnection) -> Self {
+        Self {
+            db,
+            #[cfg(test)]
+            pool: SqlitePool::connect_lazy("sqlite::memory:")
+                .expect("test placeholder pool URL is valid"),
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn new(pool: SqlitePool) -> Self {
         Self {
             db: SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone()),

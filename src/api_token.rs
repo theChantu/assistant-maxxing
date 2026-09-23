@@ -2,11 +2,14 @@ use std::fmt;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, TimeDelta, Utc};
+#[cfg(test)]
+use sea_orm::SqlxSqliteConnector;
 use sea_orm::{
     ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
-    QueryOrder, SqliteTransactionMode, SqlxSqliteConnector, TransactionOptions, TransactionTrait,
+    QueryOrder, SqliteTransactionMode, TransactionOptions, TransactionTrait,
 };
 use sha2::{Digest, Sha256};
+#[cfg(test)]
 use sqlx::SqlitePool;
 use subtle::ConstantTimeEq;
 use thiserror::Error;
@@ -96,6 +99,16 @@ pub(crate) struct ApiTokenStore {
 }
 
 impl ApiTokenStore {
+    pub(crate) fn from_connection(db: DatabaseConnection) -> Self {
+        Self {
+            db,
+            #[cfg(test)]
+            pool: SqlitePool::connect_lazy("sqlite::memory:")
+                .expect("test placeholder pool URL is valid"),
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn new(pool: SqlitePool) -> Self {
         Self {
             db: SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone()),

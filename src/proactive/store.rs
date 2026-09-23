@@ -5,13 +5,16 @@ use std::sync::{
 
 use chrono::{DateTime, NaiveDate, NaiveTime, TimeDelta, Utc};
 use chrono_tz::Tz;
+#[cfg(test)]
+use sea_orm::SqlxSqliteConnector;
 use sea_orm::{
     ActiveValue::Set,
     ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait,
-    FromQueryResult, QueryFilter, QuerySelect, SqliteTransactionMode, SqlxSqliteConnector,
-    Statement, TransactionOptions, TransactionTrait, UpdateMany, Value,
+    FromQueryResult, QueryFilter, QuerySelect, SqliteTransactionMode, Statement,
+    TransactionOptions, TransactionTrait, UpdateMany, Value,
     sea_query::{Expr, Func},
 };
+#[cfg(test)]
 use sqlx::SqlitePool;
 use uuid::Uuid;
 
@@ -88,6 +91,15 @@ pub(crate) struct ProactiveStore {
 }
 
 impl ProactiveStore {
+    pub(crate) fn from_connection(db: DatabaseConnection) -> Self {
+        Self {
+            db,
+            retry_cursor: Arc::new(AtomicI64::new(0)),
+            candidate_cursor: Arc::new(AtomicI64::new(0)),
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn new(pool: SqlitePool) -> Self {
         Self {
             db: SqlxSqliteConnector::from_sqlx_sqlite_pool(pool),

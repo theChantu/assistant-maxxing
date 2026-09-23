@@ -1,6 +1,6 @@
 use std::{fmt, future::Future, io, time::Duration};
 
-use sqlx::SqlitePool;
+use sea_orm::DatabaseConnection;
 use thiserror::Error;
 use tokio::{
     sync::{mpsc, watch},
@@ -57,7 +57,7 @@ use crate::{
 const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(30);
 
 pub struct App {
-    pool: SqlitePool,
+    db: DatabaseConnection,
     services: ApplicationServices,
     telegram_bot: Option<TelegramBot>,
     http_server: HttpServer,
@@ -74,9 +74,9 @@ pub struct App {
 
 impl App {
     pub async fn new(config: Config) -> Result<Self, AppError> {
-        let pool = storage::connect(&config.storage).await?;
-        let api_tokens = ApiTokenStore::new(pool.clone());
-        let identities = IdentityStore::new(pool.clone());
+        let db = storage::connect(&config.storage).await?;
+        let api_tokens = ApiTokenStore::from_connection(db.clone());
+        let identities = IdentityStore::from_connection(db.clone());
         let telegram_owner = config.telegram.as_ref().map(|telegram| {
             Principal::new(
                 Transport::telegram(),
@@ -91,25 +91,25 @@ impl App {
             chrono::Utc::now(),
         )
         .await?;
-        let model_catalog = ModelCatalogStore::new(pool.clone());
+        let model_catalog = ModelCatalogStore::from_connection(db.clone());
         model_catalog
             .initialize(config.initial_model.as_ref(), chrono::Utc::now())
             .await?;
-        let conversation_store = ConversationStore::new(pool.clone());
+        let conversation_store = ConversationStore::from_connection(db.clone());
         conversation_store
             .recover_interrupted(chrono::Utc::now())
             .await?;
-        let reminder_store = ReminderStore::new(pool.clone());
-        let delivery_store = DeliveryStore::new(pool.clone());
-        let terminal_inbox = TerminalInboxStore::new(pool.clone());
-        let memory_store = MemoryStore::new(pool.clone());
+        let reminder_store = ReminderStore::from_connection(db.clone());
+        let delivery_store = DeliveryStore::from_connection(db.clone());
+        let terminal_inbox = TerminalInboxStore::from_connection(db.clone());
+        let memory_store = MemoryStore::from_connection(db.clone());
         let delivery_operation_locks = DeliveryOperationLocks::default();
         let todo_service = TodoService::with_operation_locks(
-            TodoStore::new(pool.clone()),
+            TodoStore::from_connection(db.clone()),
             delivery_operation_locks.clone(),
         );
-        let automation_store = AutomationStore::new(pool.clone());
-        let proactive_store = ProactiveStore::new(pool.clone());
+        let automation_store = AutomationStore::from_connection(db.clone());
+        let proactive_store = ProactiveStore::from_connection(db.clone());
         let automation_service =
             AutomationService::new(automation_store.clone(), delivery_operation_locks.clone());
         let model_gateway = ModelGateway::new(model_catalog.clone());
@@ -137,7 +137,7 @@ impl App {
                 memory_store.clone(),
                 todo_service.clone(),
                 automation_service.clone(),
-                WebService::new(pool.clone(), web_settings),
+                WebService::from_connection(db.clone(), web_settings),
             )?
         } else {
             ToolRegistry::with_application_tools(
@@ -199,7 +199,7 @@ impl App {
         .await?;
 
         Ok(Self {
-            pool,
+            db,
             services,
             telegram_bot,
             http_server,
@@ -225,7 +225,7 @@ impl App {
 
     async fn run_inner(self, show_tui: bool) -> Result<(), AppError> {
         let Self {
-            pool,
+            db,
             services,
             telegram_bot,
             http_server,
@@ -384,7 +384,7 @@ impl App {
         };
 
         drop(services);
-        pool.close().await;
+        db.close().await.map_err(StorageError::from)?;
         runtime_result.and(tui_result)
     }
 }

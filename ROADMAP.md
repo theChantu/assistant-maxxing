@@ -78,7 +78,7 @@ Recommended module boundaries:
 | `http` | Versioned bearer-authenticated JSON API and health endpoints |
 | `terminal` | Full-screen workspace, authenticated local attachment, and durable notification inbox |
 | `cli` | Standalone HTTP client, terminal presentation, and local artifact writes |
-| `storage` | SQLite setup, migrations, and the staged SeaORM persistence boundary |
+| `storage` | SQLite setup, migrations, and the SeaORM persistence boundary |
 | `app` | Worker supervision and coordinated shutdown |
 
 Do not introduce microservices, dynamic plugins, a workflow language, or a vector database
@@ -359,14 +359,13 @@ added, it should also supervise:
 - OAuth callbacks
 
 One cancellation mechanism should stop ingress, allow in-flight work to finish, await workers,
-and close the database pool. Durable work belongs in SQLite rather than in-memory channels.
+and close the database connection. Durable work belongs in SQLite rather than in-memory channels.
 
 SQLite WAL is the expected production database for a single process and modest user count.
 Reassess PostgreSQL only for multiple application instances or sustained write contention.
-Persistence is migrating incrementally to SeaORM. The existing SQLx SQLite pool bridge is temporary;
-the target is one SeaORM connection and transaction API shared by all stores and workers, with
+Persistence uses one SeaORM connection and transaction API shared by all stores and workers, with
 database initialization and migrations behind the same boundary. Terminal inbox, API tokens, web
-usage, identity, model catalog, reminders, todos, automations, proactive runs, conversations, and memory already use SeaORM. Todo
+usage, identity, model catalog, reminders, todos, automations, proactive runs, conversations, memory, and todo
 notifications and reminder writes share an immediate transaction; automation scheduling and its
 outbox insertion also commit together. Delivery enqueue, claims, recovery, and completion run
 through SeaORM transactions. Proactive claims, retries, policy updates, and outbox writes also share

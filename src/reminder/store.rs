@@ -1,11 +1,13 @@
 use chrono::{DateTime, Utc};
+#[cfg(test)]
+use sea_orm::SqlxSqliteConnector;
 use sea_orm::{
     ActiveValue::Set,
     ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter,
-    QueryOrder, QuerySelect, SqliteTransactionMode, SqlxSqliteConnector, TransactionOptions,
-    TransactionTrait,
+    QueryOrder, QuerySelect, SqliteTransactionMode, TransactionOptions, TransactionTrait,
     sea_query::{Expr, ExprTrait, Query},
 };
+#[cfg(test)]
 use sqlx::SqlitePool;
 use thiserror::Error;
 use uuid::Uuid;
@@ -29,6 +31,11 @@ pub(crate) struct ReminderStore {
 }
 
 impl ReminderStore {
+    pub(crate) fn from_connection(db: DatabaseConnection) -> Self {
+        Self { db }
+    }
+
+    #[cfg(test)]
     pub(crate) fn new(pool: SqlitePool) -> Self {
         Self {
             db: SqlxSqliteConnector::from_sqlx_sqlite_pool(pool),

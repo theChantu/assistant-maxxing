@@ -6,13 +6,16 @@
 use std::{collections::HashSet, fmt};
 
 use chrono::{DateTime, Utc};
+#[cfg(test)]
+use sea_orm::SqlxSqliteConnector;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait, FromQueryResult,
-    IntoActiveModel, QueryFilter, QueryOrder, QuerySelect, SqliteTransactionMode,
-    SqlxSqliteConnector, Statement, TransactionOptions, TransactionTrait, UpdateMany,
+    IntoActiveModel, QueryFilter, QueryOrder, QuerySelect, SqliteTransactionMode, Statement,
+    TransactionOptions, TransactionTrait, UpdateMany,
     sea_query::{Alias, Expr, Func},
 };
 use sha2::{Digest, Sha256};
+#[cfg(test)]
 use sqlx::SqlitePool;
 use uuid::Uuid;
 
@@ -56,6 +59,11 @@ pub(crate) struct MemoryStore {
 }
 
 impl MemoryStore {
+    pub(crate) fn from_connection(db: DatabaseConnection) -> Self {
+        Self { db }
+    }
+
+    #[cfg(test)]
     pub(crate) fn new(pool: SqlitePool) -> Self {
         Self {
             db: SqlxSqliteConnector::from_sqlx_sqlite_pool(pool),

@@ -1,10 +1,12 @@
 use chrono::{DateTime, Utc};
+#[cfg(test)]
+use sea_orm::SqlxSqliteConnector;
 use sea_orm::{
     ActiveValue::Set,
     ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
-    SqlxSqliteConnector,
     sea_query::{Alias, Expr, Func},
 };
+#[cfg(test)]
 use sqlx::SqlitePool;
 use thiserror::Error;
 
@@ -26,6 +28,11 @@ pub(crate) struct TerminalInboxStore {
 }
 
 impl TerminalInboxStore {
+    pub(crate) fn from_connection(db: DatabaseConnection) -> Self {
+        Self { db }
+    }
+
+    #[cfg(test)]
     pub(crate) fn new(pool: SqlitePool) -> Self {
         Self {
             db: SqlxSqliteConnector::from_sqlx_sqlite_pool(pool),

@@ -1,11 +1,14 @@
 use chrono::{DateTime, Utc};
 use reqwest::Url;
+#[cfg(test)]
+use sea_orm::SqlxSqliteConnector;
 use sea_orm::{
     ActiveValue::Set,
     ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
-    SqliteTransactionMode, SqlxSqliteConnector, TransactionOptions, TransactionTrait,
+    SqliteTransactionMode, TransactionOptions, TransactionTrait,
     sea_query::{Expr, ExprTrait, Query, SelectStatement},
 };
+#[cfg(test)]
 use sqlx::SqlitePool;
 use thiserror::Error;
 
@@ -34,6 +37,16 @@ pub(crate) struct ModelCatalogStore {
 }
 
 impl ModelCatalogStore {
+    pub(crate) fn from_connection(db: DatabaseConnection) -> Self {
+        Self {
+            db,
+            #[cfg(test)]
+            pool: SqlitePool::connect_lazy("sqlite::memory:")
+                .expect("test placeholder pool URL is valid"),
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn new(pool: SqlitePool) -> Self {
         Self {
             db: SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone()),
