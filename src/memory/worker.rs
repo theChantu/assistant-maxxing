@@ -1801,7 +1801,7 @@ mod tests {
         fixture.pool.close().await;
         assert!(matches!(
             fatal_worker.run(watch::channel(false).1).await,
-            Err(MemoryWorkerError::Store(MemoryError::Database(_)))
+            Err(MemoryWorkerError::Store(MemoryError::Orm(_)))
         ));
     }
 

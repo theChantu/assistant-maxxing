@@ -30,6 +30,7 @@ The full product and technical plan is in [ROADMAP.md](ROADMAP.md).
   - [x] Add typed memory and source entities; migrate owner-scoped memory list and lookup reads
   - [x] Run memory FTS5 context search through bound SeaORM SQL and migrate inference-setting reads
   - [x] Migrate memory deletion and inference toggle/job cancellation through SeaORM transactions
+  - [x] Migrate extraction enqueue, atomic claim, retry, cancellation, and stale-claim recovery through SeaORM
   - [ ] Migrate conversation and memory stores, isolating FTS5 queries
   - [ ] Replace the temporary SQLx pool bridge and direct SQLx store calls with one SeaORM connection shared by all stores and workers
   - [ ] Move database initialization and migrations behind SeaORM; remove direct SQLx from application code

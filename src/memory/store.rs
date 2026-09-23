@@ -8,8 +8,8 @@ use std::{collections::HashSet, fmt};
 use chrono::{DateTime, Utc};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait, FromQueryResult,
-    QueryFilter, QueryOrder, QuerySelect, SqliteTransactionMode, SqlxSqliteConnector, Statement,
-    TransactionOptions, TransactionTrait,
+    IntoActiveModel, QueryFilter, QueryOrder, QuerySelect, SqliteTransactionMode,
+    SqlxSqliteConnector, Statement, TransactionOptions, TransactionTrait, UpdateMany,
     sea_query::{Alias, Expr, Func},
 };
 use sha2::{Digest, Sha256};
@@ -17,7 +17,10 @@ use sqlx::{AssertSqlSafe, FromRow, SqliteConnection, SqlitePool};
 use uuid::Uuid;
 
 use crate::{
-    entity::{memory as memory_entity, memory_source, query::active_user_ids, user_setting},
+    entity::{
+        memory as memory_entity, memory_extraction_job, memory_source, message,
+        query::active_user_ids, user_setting,
+    },
     identity::UserId,
 };
 
@@ -558,58 +561,68 @@ impl MemoryStore {
         now: DateTime<Utc>,
     ) -> Result<ExtractionJob, MemoryError> {
         validate_extractor_value(extractor_version)?;
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        require_active_user(&mut transaction, user_id).await?;
-        if !inference_enabled_on(&mut transaction, user_id).await? {
+        let transaction = self.begin_immediate().await?;
+        require_active_user_orm(&transaction, user_id).await?;
+        let settings = user_setting::Entity::find_by_id(user_id.as_i64())
+            .one(&transaction)
+            .await?;
+        if settings.is_none_or(|settings| settings.memory_inference_enabled == 0) {
             return Err(MemoryError::InferenceDisabled);
         }
-        require_owned_user_source(&mut transaction, user_id, source).await?;
+        if message::Entity::find_by_id(&source.message_id)
+            .filter(message::Column::UserId.eq(user_id.as_i64()))
+            .filter(message::Column::ConversationId.eq(&source.conversation_id))
+            .filter(message::Column::Role.eq("user"))
+            .one(&transaction)
+            .await?
+            .is_none()
+        {
+            return Err(MemoryError::NotFound);
+        }
         let user_id_value = user_id.as_i64();
-        let existing_id = sqlx::query_scalar::<_, String>(
-            "SELECT id FROM memory_extraction_jobs WHERE source_message_id = ? AND extractor_version = ?",
-        )
-        .bind(&source.message_id)
-        .bind(extractor_version)
-        .fetch_optional(&mut *transaction)
-        .await?;
-        if let Some(id) = existing_id {
-            let job = fetch_job(&mut transaction, user_id_value, &id)
-                .await?
-                .ok_or(MemoryError::InvalidStoredValue("existing extraction job"))?;
+        let existing = memory_extraction_job::Entity::find()
+            .filter(memory_extraction_job::Column::SourceMessageId.eq(&source.message_id))
+            .filter(memory_extraction_job::Column::ExtractorVersion.eq(extractor_version))
+            .one(&transaction)
+            .await?;
+        if let Some(existing) = existing {
+            let job = ExtractionJob::try_from(existing)?;
             transaction.commit().await?;
             return Ok(job);
         }
         let id = Uuid::new_v4().to_string();
         let now_unix = now.timestamp();
-        sqlx::query(
-            r#"INSERT INTO memory_extraction_jobs (
-                id, user_id, conversation_id, source_message_id, extractor_version,
-                status, attempt_count, created_at_unix, next_retry_at_unix
-            ) VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, ?)"#,
-        )
-        .bind(&id)
-        .bind(user_id_value)
-        .bind(&source.conversation_id)
-        .bind(&source.message_id)
-        .bind(extractor_version)
-        .bind(now_unix)
-        .bind(now_unix)
-        .execute(&mut *transaction)
-        .await?;
-        let job = fetch_job(&mut transaction, user_id_value, &id)
-            .await?
-            .ok_or(MemoryError::InvalidStoredValue("inserted extraction job"))?;
+        let job = memory_extraction_job::Model {
+            id,
+            user_id: user_id_value,
+            conversation_id: source.conversation_id.clone(),
+            source_message_id: source.message_id.clone(),
+            extractor_version: extractor_version.to_owned(),
+            status: "pending".to_owned(),
+            attempt_count: 0,
+            claim_token: None,
+            created_at_unix: now_unix,
+            claimed_at_unix: None,
+            next_retry_at_unix: Some(now_unix),
+            terminal_at_unix: None,
+            failure_kind: None,
+        };
+        let result = ExtractionJob::try_from(job.clone())?;
+        memory_extraction_job::Entity::insert(job.into_active_model())
+            .exec_without_returning(&transaction)
+            .await?;
         transaction.commit().await?;
-        Ok(job)
+        Ok(result)
     }
 
     pub(crate) async fn claim_next_extraction_job(
         &self,
         now: DateTime<Utc>,
     ) -> Result<Option<ExtractionClaim>, MemoryError> {
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let transaction = self.begin_immediate().await?;
         let claim_token = Uuid::new_v4().to_string();
-        let row = sqlx::query_as::<_, ClaimRow>(
+        let row = ClaimRow::find_by_statement(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
             r#"WITH candidate AS (
                    SELECT jobs.id
                    FROM memory_extraction_jobs AS jobs
@@ -630,28 +643,27 @@ impl MemoryStore {
                    failure_kind = NULL
                WHERE id = (SELECT id FROM candidate) AND status = 'pending'
                RETURNING id, user_id, conversation_id, source_message_id,
-                         extractor_version, attempt_count, claim_token"#,
-        )
-        .bind(now.timestamp())
-        .bind(&claim_token)
-        .bind(now.timestamp())
-        .fetch_optional(&mut *transaction)
+                          extractor_version, attempt_count, claim_token"#,
+            [
+                now.timestamp().into(),
+                claim_token.clone().into(),
+                now.timestamp().into(),
+            ],
+        ))
+        .one(&transaction)
         .await?;
         let Some(row) = row else {
             transaction.commit().await?;
             return Ok(None);
         };
-        let source_content = sqlx::query_scalar::<_, String>(
-            r#"SELECT content
-               FROM messages
-               WHERE id = ? AND user_id = ? AND conversation_id = ? AND role = 'user'"#,
-        )
-        .bind(&row.source_message_id)
-        .bind(row.user_id)
-        .bind(&row.conversation_id)
-        .fetch_optional(&mut *transaction)
-        .await?
-        .ok_or(MemoryError::JobTransitionConflict)?;
+        let source_content = message::Entity::find_by_id(&row.source_message_id)
+            .filter(message::Column::UserId.eq(row.user_id))
+            .filter(message::Column::ConversationId.eq(&row.conversation_id))
+            .filter(message::Column::Role.eq("user"))
+            .one(&transaction)
+            .await?
+            .and_then(|message| message.content)
+            .ok_or(MemoryError::JobTransitionConflict)?;
         let claim = ExtractionClaim {
             user_id: UserId::from_i64(row.user_id),
             job_id: row.id,
@@ -779,32 +791,38 @@ impl MemoryStore {
         retry_at: Option<DateTime<Utc>>,
         now: DateTime<Utc>,
     ) -> Result<ClaimTransitionOutcome, MemoryError> {
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let (status, claimed_at, terminal_at) = if retry_at.is_some() {
-            ("pending", None, None)
+        let transaction = self.begin_immediate().await?;
+        let (status, terminal_at) = if retry_at.is_some() {
+            ("pending", None)
         } else {
-            ("failed", Some(claim.attempt), Some(now.timestamp()))
+            ("failed", Some(now.timestamp()))
         };
-        let result = sqlx::query(
-            r#"UPDATE memory_extraction_jobs
-               SET status = ?, claim_token = NULL,
-                   claimed_at_unix = CASE WHEN ? IS NULL THEN NULL ELSE claimed_at_unix END,
-                   next_retry_at_unix = ?, terminal_at_unix = ?, failure_kind = ?
-               WHERE id = ? AND user_id = ? AND status = 'running'
-                   AND claim_token = ? AND attempt_count = ?"#,
-        )
-        .bind(status)
-        .bind(claimed_at)
-        .bind(retry_at.map(|value| value.timestamp()))
-        .bind(terminal_at)
-        .bind(failure.as_str())
-        .bind(&claim.job_id)
-        .bind(claim.user_id.as_i64())
-        .bind(&claim.claim_token)
-        .bind(i64::from(claim.attempt))
-        .execute(&mut *transaction)
-        .await?;
-        if result.rows_affected() != 1 {
+        let mut update = claimed_extraction_job(claim)
+            .col_expr(memory_extraction_job::Column::Status, Expr::value(status))
+            .col_expr(
+                memory_extraction_job::Column::ClaimToken,
+                Expr::value(None::<String>),
+            )
+            .col_expr(
+                memory_extraction_job::Column::NextRetryAtUnix,
+                Expr::value(retry_at.map(|value| value.timestamp())),
+            )
+            .col_expr(
+                memory_extraction_job::Column::TerminalAtUnix,
+                Expr::value(terminal_at),
+            )
+            .col_expr(
+                memory_extraction_job::Column::FailureKind,
+                Expr::value(failure.as_str()),
+            );
+        if retry_at.is_some() {
+            update = update.col_expr(
+                memory_extraction_job::Column::ClaimedAtUnix,
+                Expr::value(None::<i64>),
+            );
+        }
+        let result = update.exec(&transaction).await?;
+        if result.rows_affected != 1 {
             transaction.commit().await?;
             return Ok(ClaimTransitionOutcome::Discarded);
         }
@@ -818,21 +836,24 @@ impl MemoryStore {
         job_id: &str,
         now: DateTime<Utc>,
     ) -> Result<bool, MemoryError> {
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        require_active_user(&mut transaction, user_id).await?;
-        let result = sqlx::query(
-            r#"UPDATE memory_extraction_jobs
+        let transaction = self.begin_immediate().await?;
+        require_active_user_orm(&transaction, user_id).await?;
+        let result = transaction
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                r#"UPDATE memory_extraction_jobs
                SET status = 'cancelled', claim_token = NULL, next_retry_at_unix = NULL,
                    terminal_at_unix = MAX(
                        created_at_unix, COALESCE(claimed_at_unix, created_at_unix), ?
                    ), failure_kind = NULL
                WHERE id = ? AND user_id = ? AND status IN ('pending', 'running')"#,
-        )
-        .bind(now.timestamp())
-        .bind(job_id)
-        .bind(user_id.as_i64())
-        .execute(&mut *transaction)
-        .await?;
+                [
+                    now.timestamp().into(),
+                    job_id.into(),
+                    user_id.as_i64().into(),
+                ],
+            ))
+            .await?;
         transaction.commit().await?;
         Ok(result.rows_affected() == 1)
     }
@@ -842,19 +863,46 @@ impl MemoryStore {
         stale_before: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> Result<u64, MemoryError> {
-        let result = sqlx::query(
-            r#"UPDATE memory_extraction_jobs
-               SET status = 'pending', claim_token = NULL, claimed_at_unix = NULL,
-                   next_retry_at_unix = ?, terminal_at_unix = NULL,
-                   failure_kind = 'interrupted'
-               WHERE status = 'running' AND claimed_at_unix <= ?"#,
-        )
-        .bind(now.timestamp())
-        .bind(stale_before.timestamp())
-        .execute(&self.pool)
-        .await?;
-        Ok(result.rows_affected())
+        let result = memory_extraction_job::Entity::update_many()
+            .col_expr(
+                memory_extraction_job::Column::Status,
+                Expr::value("pending"),
+            )
+            .col_expr(
+                memory_extraction_job::Column::ClaimToken,
+                Expr::value(None::<String>),
+            )
+            .col_expr(
+                memory_extraction_job::Column::ClaimedAtUnix,
+                Expr::value(None::<i64>),
+            )
+            .col_expr(
+                memory_extraction_job::Column::NextRetryAtUnix,
+                Expr::value(now.timestamp()),
+            )
+            .col_expr(
+                memory_extraction_job::Column::TerminalAtUnix,
+                Expr::value(None::<i64>),
+            )
+            .col_expr(
+                memory_extraction_job::Column::FailureKind,
+                Expr::value("interrupted"),
+            )
+            .filter(memory_extraction_job::Column::Status.eq("running"))
+            .filter(memory_extraction_job::Column::ClaimedAtUnix.lte(stale_before.timestamp()))
+            .exec(&self.db)
+            .await?;
+        Ok(result.rows_affected)
     }
+}
+
+fn claimed_extraction_job(claim: &ExtractionClaim) -> UpdateMany<memory_extraction_job::Entity> {
+    memory_extraction_job::Entity::update_many()
+        .filter(memory_extraction_job::Column::Id.eq(&claim.job_id))
+        .filter(memory_extraction_job::Column::UserId.eq(claim.user_id.as_i64()))
+        .filter(memory_extraction_job::Column::Status.eq("running"))
+        .filter(memory_extraction_job::Column::ClaimToken.eq(&claim.claim_token))
+        .filter(memory_extraction_job::Column::AttemptCount.eq(i64::from(claim.attempt)))
 }
 
 struct CreateRequest<'a> {
@@ -1315,6 +1363,27 @@ struct JobRow {
     failure_kind: Option<String>,
 }
 
+impl TryFrom<memory_extraction_job::Model> for ExtractionJob {
+    type Error = MemoryError;
+
+    fn try_from(row: memory_extraction_job::Model) -> Result<Self, Self::Error> {
+        JobRow {
+            id: row.id,
+            conversation_id: row.conversation_id,
+            source_message_id: row.source_message_id,
+            extractor_version: row.extractor_version,
+            status: row.status,
+            attempt_count: row.attempt_count,
+            created_at_unix: row.created_at_unix,
+            claimed_at_unix: row.claimed_at_unix,
+            next_retry_at_unix: row.next_retry_at_unix,
+            terminal_at_unix: row.terminal_at_unix,
+            failure_kind: row.failure_kind,
+        }
+        .try_into()
+    }
+}
+
 impl TryFrom<JobRow> for ExtractionJob {
     type Error = MemoryError;
 
@@ -1341,7 +1410,7 @@ impl TryFrom<JobRow> for ExtractionJob {
     }
 }
 
-#[derive(FromRow)]
+#[derive(FromRow, FromQueryResult)]
 struct ClaimRow {
     id: String,
     user_id: i64,
