@@ -1,9 +1,17 @@
 use chrono::{DateTime, Utc};
+use sea_orm::{
+    ActiveValue::Set,
+    ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait, QueryFilter,
+    QueryOrder, SqliteTransactionMode, SqlxSqliteConnector, Statement, TransactionOptions,
+    TransactionTrait, TryInsertResult,
+    sea_query::{Alias, Expr, ExprTrait, OnConflict},
+};
 use sqlx::{FromRow, SqliteConnection, SqlitePool};
 use thiserror::Error;
 use uuid::Uuid;
 
 use crate::{
+    entity::{delivery_outbox, query::active_user_ids, reminder as reminder_entity},
     identity::UserId,
     transport::{DeliveryTarget, ExternalId, Transport},
 };
@@ -13,83 +21,134 @@ use super::{DeliveryFailureKind, MAX_DELIVERY_ATTEMPTS};
 #[derive(Clone, Debug)]
 pub(crate) struct DeliveryStore {
     pool: SqlitePool,
+    db: DatabaseConnection,
 }
 
 impl DeliveryStore {
     pub(crate) fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+        Self {
+            db: SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone()),
+            pool,
+        }
     }
 
     pub(crate) async fn queue_due_reminder(
         &self,
         now: DateTime<Utc>,
     ) -> Result<bool, DeliveryStoreError> {
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let candidate = sqlx::query_as::<_, DueReminderRow>(
-            r#"
-            SELECT reminders.id, reminders.user_id, reminders.delivery_transport,
-                reminders.delivery_address, reminders.content
-            FROM reminders
-            JOIN users ON users.id = reminders.user_id
-            WHERE reminders.status = 'pending'
-                AND reminders.due_at_unix <= ?
-                AND users.status = 'active'
-            ORDER BY reminders.due_at_unix, reminders.created_at_unix, reminders.id
-            LIMIT 1
-            "#,
-        )
-        .bind(now.timestamp())
-        .fetch_optional(&mut *transaction)
-        .await?;
+        let transaction = self
+            .db
+            .begin_with_options(TransactionOptions {
+                sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+                ..Default::default()
+            })
+            .await?;
+        let candidate = reminder_entity::Entity::find()
+            .filter(reminder_entity::Column::Status.eq("pending"))
+            .filter(reminder_entity::Column::DueAtUnix.lte(now.timestamp()))
+            .filter(reminder_entity::Column::UserId.in_subquery(active_user_ids()))
+            .order_by_asc(reminder_entity::Column::DueAtUnix)
+            .order_by_asc(reminder_entity::Column::CreatedAtUnix)
+            .order_by_asc(reminder_entity::Column::Id)
+            .one(&transaction)
+            .await?;
         let Some(candidate) = candidate else {
             transaction.commit().await?;
             return Ok(false);
         };
 
-        let queued = sqlx::query(
-            "UPDATE reminders SET status = 'queued' WHERE id = ? AND user_id = ? AND status = 'pending'",
-        )
-        .bind(&candidate.id)
-        .bind(candidate.user_id)
-        .execute(&mut *transaction)
-        .await?;
-        ensure_one(queued.rows_affected(), "queue reminder")?;
+        let queued = reminder_entity::Entity::update_many()
+            .col_expr(reminder_entity::Column::Status, Expr::value("queued"))
+            .filter(reminder_entity::Column::Id.eq(&candidate.id))
+            .filter(reminder_entity::Column::UserId.eq(candidate.user_id))
+            .filter(reminder_entity::Column::Status.eq("pending"))
+            .exec(&transaction)
+            .await?;
+        ensure_one(queued.rows_affected, "queue reminder")?;
 
-        let outbox_id = Uuid::new_v4().to_string();
-        let inserted = sqlx::query(
-            r#"
-            INSERT INTO delivery_outbox (
-                id, user_id, delivery_transport, delivery_address, payload_kind, text_content,
-                source_kind, reminder_id, automation_occurrence_id, purpose, status,
-                available_at_unix, claim_token, claimed_at_unix, created_at_unix,
-                sent_at_unix, terminal_at_unix, failure_kind
-            ) VALUES (?, ?, ?, ?, 'text', ?, 'reminder', ?, NULL, 'notification',
-                'pending', ?, NULL, NULL, ?, NULL, NULL, NULL)
-            ON CONFLICT (user_id, reminder_id, purpose) WHERE reminder_id IS NOT NULL DO UPDATE SET
-                delivery_transport = excluded.delivery_transport,
-                delivery_address = excluded.delivery_address,
-                text_content = excluded.text_content,
-                status = 'pending',
-                available_at_unix = excluded.available_at_unix,
-                claim_token = NULL,
-                claimed_at_unix = NULL,
-                sent_at_unix = NULL,
-                terminal_at_unix = NULL,
-                failure_kind = NULL
-            WHERE delivery_outbox.status = 'cancelled'
-            "#,
+        let excluded = Alias::new("excluded");
+        let inserted = delivery_outbox::Entity::insert(delivery_outbox::ActiveModel {
+            id: Set(Uuid::new_v4().to_string()),
+            user_id: Set(candidate.user_id),
+            delivery_transport: Set(candidate.delivery_transport),
+            delivery_address: Set(candidate.delivery_address),
+            payload_kind: Set("text".to_owned()),
+            text_content: Set(candidate.content),
+            source_kind: Set("reminder".to_owned()),
+            reminder_id: Set(Some(candidate.id)),
+            automation_occurrence_id: Set(None),
+            proactive_run_id: Set(None),
+            purpose: Set("notification".to_owned()),
+            status: Set("pending".to_owned()),
+            available_at_unix: Set(now.timestamp()),
+            claim_token: Set(None),
+            claimed_at_unix: Set(None),
+            created_at_unix: Set(now.timestamp()),
+            sent_at_unix: Set(None),
+            terminal_at_unix: Set(None),
+            failure_kind: Set(None),
+        })
+        .on_conflict(
+            OnConflict::columns([
+                delivery_outbox::Column::UserId,
+                delivery_outbox::Column::ReminderId,
+                delivery_outbox::Column::Purpose,
+            ])
+            .target_and_where(Expr::col(delivery_outbox::Column::ReminderId).is_not_null())
+            .value(
+                delivery_outbox::Column::DeliveryTransport,
+                Expr::col((excluded.clone(), delivery_outbox::Column::DeliveryTransport)),
+            )
+            .value(
+                delivery_outbox::Column::DeliveryAddress,
+                Expr::col((excluded.clone(), delivery_outbox::Column::DeliveryAddress)),
+            )
+            .value(
+                delivery_outbox::Column::TextContent,
+                Expr::col((excluded.clone(), delivery_outbox::Column::TextContent)),
+            )
+            .value(delivery_outbox::Column::Status, Expr::value("pending"))
+            .value(
+                delivery_outbox::Column::AvailableAtUnix,
+                Expr::col((excluded, delivery_outbox::Column::AvailableAtUnix)),
+            )
+            .value(
+                delivery_outbox::Column::ClaimToken,
+                Expr::value(None::<String>),
+            )
+            .value(
+                delivery_outbox::Column::ClaimedAtUnix,
+                Expr::value(None::<i64>),
+            )
+            .value(
+                delivery_outbox::Column::SentAtUnix,
+                Expr::value(None::<i64>),
+            )
+            .value(
+                delivery_outbox::Column::TerminalAtUnix,
+                Expr::value(None::<i64>),
+            )
+            .value(
+                delivery_outbox::Column::FailureKind,
+                Expr::value(None::<String>),
+            )
+            .action_and_where(
+                Expr::col((delivery_outbox::Entity, delivery_outbox::Column::Status))
+                    .eq("cancelled"),
+            )
+            .to_owned(),
         )
-        .bind(outbox_id)
-        .bind(candidate.user_id)
-        .bind(candidate.delivery_transport)
-        .bind(candidate.delivery_address)
-        .bind(candidate.content)
-        .bind(candidate.id)
-        .bind(now.timestamp())
-        .bind(now.timestamp())
-        .execute(&mut *transaction)
+        .try_insert()
+        .exec_without_returning(&transaction)
         .await?;
-        ensure_one(inserted.rows_affected(), "enqueue reminder delivery")?;
+        match inserted {
+            TryInsertResult::Inserted(rows) => ensure_one(rows, "enqueue reminder delivery")?,
+            TryInsertResult::Empty | TryInsertResult::Conflicted => {
+                return Err(DeliveryStoreError::TransitionConflict(
+                    "enqueue reminder delivery",
+                ));
+            }
+        }
         transaction.commit().await?;
         Ok(true)
     }
@@ -259,7 +318,11 @@ impl DeliveryStore {
         &self,
         claim: &DeliveryClaim,
     ) -> Result<bool, DeliveryStoreError> {
-        let deliverable = sqlx::query_scalar::<_, i64>(
+        // Keep the source, owner, and claim-token checks in one database snapshot.
+        let row = self
+            .db
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
             r#"
             SELECT EXISTS(
                 SELECT 1
@@ -310,12 +373,17 @@ impl DeliveryStore {
                     )
             )
             "#,
-        )
-        .bind(claim.outbox_id.to_string())
-        .bind(claim.user_id.as_i64())
-        .bind(claim.claim_token.to_string())
-        .fetch_one(&self.pool)
-        .await?;
+                [
+                    claim.outbox_id.to_string().into(),
+                    claim.user_id.as_i64().into(),
+                    claim.claim_token.to_string().into(),
+                ],
+            ))
+            .await?
+            .ok_or(DeliveryStoreError::TransitionConflict(
+                "check delivery eligibility",
+            ))?;
+        let deliverable = row.try_get_by_index::<i64>(0)?;
         Ok(deliverable != 0)
     }
 
@@ -625,15 +693,6 @@ impl DeliveryClaim {
             attempt_number,
         })
     }
-}
-
-#[derive(FromRow)]
-struct DueReminderRow {
-    id: String,
-    user_id: i64,
-    delivery_transport: String,
-    delivery_address: String,
-    content: String,
 }
 
 #[derive(FromRow)]
@@ -979,6 +1038,8 @@ fn ensure_one(rows: u64, operation: &'static str) -> Result<(), DeliveryStoreErr
 pub(crate) enum DeliveryStoreError {
     #[error("delivery database operation failed")]
     Database(#[from] sqlx::Error),
+    #[error("delivery database operation failed")]
+    Orm(#[from] sea_orm::DbErr),
     #[error("stored delivery ID is invalid")]
     InvalidId(#[from] uuid::Error),
     #[error("stored delivery target is invalid")]
