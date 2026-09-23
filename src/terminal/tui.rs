@@ -1,7 +1,7 @@
 use std::{io, time::Duration};
 
 use crossterm::{
-    event::{self, Event, KeyCode, KeyEvent, KeyModifiers},
+    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
@@ -77,6 +77,9 @@ async fn run_attached(client: &LocalControlClient) -> Result<Exit, TuiError> {
             }
             continue;
         };
+        if key.kind != KeyEventKind::Press {
+            continue;
+        }
         if let Some(exit) = handle_key(client, &mut state, key).await? {
             return Ok(exit);
         }
