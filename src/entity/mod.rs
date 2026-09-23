@@ -10,6 +10,7 @@ pub(crate) mod model_catalog_setting;
 pub(crate) mod model_profile;
 pub(crate) mod model_provider;
 pub(crate) mod proactive_run;
+pub(crate) mod proactive_setting;
 pub(crate) mod query;
 pub(crate) mod reminder;
 pub(crate) mod terminal_inbox;

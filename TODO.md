@@ -22,7 +22,8 @@ The full product and technical plan is in [ROADMAP.md](ROADMAP.md).
   - [x] Migrate reminder and todo stores together on SeaORM transactions, including linked due notifications
   - [x] Migrate automation schedules, receipts, and occurrence/outbox writes on SeaORM transactions
   - [x] Migrate delivery enqueue, claims, recovery, and completion through SeaORM transactions
-  - [ ] Migrate proactive settings and run stores
+  - [x] Migrate proactive settings, event ordering, and disable cleanup through SeaORM transactions
+  - [ ] Migrate proactive run claims, generation, and retry scheduling
   - [ ] Migrate conversation and memory stores, isolating FTS5 queries
   - [ ] Replace the temporary SQLx pool bridge and direct SQLx store calls with one SeaORM connection shared by all stores and workers
   - [ ] Move database initialization and migrations behind SeaORM; remove direct SQLx from application code

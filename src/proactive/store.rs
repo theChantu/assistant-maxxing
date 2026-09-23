@@ -5,10 +5,17 @@ use std::sync::{
 
 use chrono::{DateTime, NaiveDate, NaiveTime, TimeDelta, Utc};
 use chrono_tz::Tz;
+use sea_orm::{
+    ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait,
+    QueryFilter, SqliteTransactionMode, SqlxSqliteConnector, Statement, TransactionOptions,
+    TransactionTrait, UpdateMany, Value,
+    sea_query::{Expr, Func},
+};
 use sqlx::{FromRow, SqliteConnection, SqlitePool};
 use uuid::Uuid;
 
 use crate::{
+    entity::{delivery_outbox, proactive_run, proactive_setting, query::active_user_ids},
     identity::UserId,
     transport::{DeliveryTarget, ExternalId, Transport},
 };
@@ -20,9 +27,62 @@ use super::{
 
 const MAX_CANDIDATES: i64 = 100;
 
+fn policy_update(
+    user_id: UserId,
+    occurred_at: DateTime<Utc>,
+    sequence: i64,
+    now: DateTime<Utc>,
+) -> UpdateMany<proactive_setting::Entity> {
+    let event_time = occurred_at.timestamp();
+    let equal_time = if sequence < 0 {
+        Condition::all().add(proactive_setting::Column::LastPolicyEventAtUnix.eq(event_time))
+    } else {
+        Condition::all()
+            .add(proactive_setting::Column::LastPolicyEventAtUnix.eq(event_time))
+            .add(proactive_setting::Column::LastPolicyEventSourceRank.eq(0))
+            .add(proactive_setting::Column::LastTelegramEventAtUnix.eq(event_time))
+            .add(proactive_setting::Column::LastTelegramEventSequence.lt(sequence))
+    };
+    let mut update = proactive_setting::Entity::update_many()
+        .col_expr(
+            proactive_setting::Column::LastPolicyEventAtUnix,
+            Func::cust(sea_orm::sea_query::Alias::new("MAX"))
+                .arg(Expr::col(proactive_setting::Column::LastPolicyEventAtUnix))
+                .arg(event_time)
+                .into(),
+        )
+        .col_expr(
+            proactive_setting::Column::LastPolicyEventSourceRank,
+            Expr::value(i64::from(sequence < 0)),
+        )
+        .col_expr(
+            proactive_setting::Column::ChangedAtUnix,
+            Expr::value(now.timestamp()),
+        )
+        .filter(proactive_setting::Column::UserId.eq(user_id.as_i64()))
+        .filter(
+            Condition::any()
+                .add(proactive_setting::Column::LastPolicyEventAtUnix.lt(event_time))
+                .add(equal_time),
+        );
+    if sequence >= 0 {
+        update = update
+            .col_expr(
+                proactive_setting::Column::LastTelegramEventAtUnix,
+                Expr::value(event_time),
+            )
+            .col_expr(
+                proactive_setting::Column::LastTelegramEventSequence,
+                Expr::value(sequence),
+            );
+    }
+    update
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct ProactiveStore {
     pool: SqlitePool,
+    db: DatabaseConnection,
     retry_cursor: Arc<AtomicI64>,
     candidate_cursor: Arc<AtomicI64>,
 }
@@ -30,31 +90,32 @@ pub(crate) struct ProactiveStore {
 impl ProactiveStore {
     pub(crate) fn new(pool: SqlitePool) -> Self {
         Self {
+            db: SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone()),
             pool,
             retry_cursor: Arc::new(AtomicI64::new(0)),
             candidate_cursor: Arc::new(AtomicI64::new(0)),
         }
     }
 
+    async fn begin_immediate(&self) -> Result<sea_orm::DatabaseTransaction, ProactiveError> {
+        Ok(self
+            .db
+            .begin_with_options(TransactionOptions {
+                sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+                ..Default::default()
+            })
+            .await?)
+    }
+
     pub(crate) async fn settings(
         &self,
         user_id: UserId,
     ) -> Result<ProactiveSettings, ProactiveError> {
-        let row = sqlx::query_as::<_, SettingsRow>(
-            r#"
-            SELECT proactive_settings.enabled, proactive_settings.quiet_start_local,
-                proactive_settings.quiet_end_local, proactive_settings.daily_limit,
-                proactive_settings.snoozed_until_unix, proactive_settings.delivery_transport,
-                proactive_settings.delivery_address
-            FROM proactive_settings
-            JOIN users ON users.id = proactive_settings.user_id
-            WHERE proactive_settings.user_id = ? AND users.status = 'active'
-            "#,
-        )
-        .bind(user_id.as_i64())
-        .fetch_optional(&self.pool)
-        .await?
-        .ok_or(ProactiveError::Forbidden)?;
+        let row = proactive_setting::Entity::find_by_id(user_id.as_i64())
+            .filter(proactive_setting::Column::UserId.in_subquery(active_user_ids()))
+            .one(&self.db)
+            .await?
+            .ok_or(ProactiveError::Forbidden)?;
         row.try_into()
     }
 
@@ -83,56 +144,29 @@ impl ProactiveStore {
         if enabled && target.is_none() {
             return Err(ProactiveError::InvalidSetting);
         }
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        require_active_user(&mut transaction, user_id).await?;
-        let (transport, address) = target
-            .map(|target| {
-                (
-                    Some(target.transport.as_str()),
-                    Some(target.address.as_str()),
+        let transaction = self.begin_immediate().await?;
+        require_active_user_orm(&transaction, user_id).await?;
+        let mut update = policy_update(user_id, occurred_at, sequence, now).col_expr(
+            proactive_setting::Column::Enabled,
+            Expr::value(i64::from(enabled)),
+        );
+        if let Some(target) = target {
+            update = update
+                .col_expr(
+                    proactive_setting::Column::DeliveryTransport,
+                    Expr::value(target.transport.as_str()),
                 )
-            })
-            .unwrap_or((None, None));
-        let updated = sqlx::query(
-            r#"
-            UPDATE proactive_settings
-            SET enabled = ?1,
-                delivery_transport = COALESCE(?2, delivery_transport),
-                delivery_address = COALESCE(?3, delivery_address),
-                last_policy_event_at_unix = MAX(last_policy_event_at_unix, ?4),
-                last_policy_event_source_rank = CASE WHEN ?5 < 0 THEN 1 ELSE 0 END,
-                last_telegram_event_at_unix = CASE WHEN ?5 >= 0 THEN ?4
-                    ELSE last_telegram_event_at_unix END,
-                last_telegram_event_sequence = CASE WHEN ?5 >= 0 THEN ?5
-                    ELSE last_telegram_event_sequence END,
-                changed_at_unix = ?6
-            WHERE user_id = ?7 AND (
-                ?4 > last_policy_event_at_unix
-                OR (?4 = last_policy_event_at_unix AND (
-                    ?5 < 0 OR (
-                        last_policy_event_source_rank = 0
-                        AND ?4 = last_telegram_event_at_unix
-                        AND ?5 > last_telegram_event_sequence
-                    )
-                )
-                )
-            )
-            "#,
-        )
-        .bind(i64::from(enabled))
-        .bind(transport)
-        .bind(address)
-        .bind(occurred_at.timestamp())
-        .bind(sequence)
-        .bind(now.timestamp())
-        .bind(user_id.as_i64())
-        .execute(&mut *transaction)
-        .await?;
-        if !enabled && updated.rows_affected() == 1 {
-            cancel_user_work(&mut transaction, user_id, now).await?;
+                .col_expr(
+                    proactive_setting::Column::DeliveryAddress,
+                    Expr::value(target.address.as_str()),
+                );
+        }
+        let updated = update.exec(&transaction).await?.rows_affected;
+        if !enabled && updated == 1 {
+            cancel_user_work_orm(&transaction, user_id, now).await?;
         }
         transaction.commit().await?;
-        Ok(updated.rows_affected() == 1)
+        Ok(updated == 1)
     }
 
     #[cfg(test)]
@@ -160,43 +194,22 @@ impl ProactiveStore {
         if start == end {
             return Err(ProactiveError::InvalidSetting);
         }
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        require_active_user(&mut transaction, user_id).await?;
-        let result = sqlx::query(
-            r#"
-            UPDATE proactive_settings
-            SET quiet_start_local = ?1, quiet_end_local = ?2,
-                last_policy_event_at_unix = MAX(last_policy_event_at_unix, ?3),
-                last_policy_event_source_rank = CASE WHEN ?4 < 0 THEN 1 ELSE 0 END,
-                last_telegram_event_at_unix = CASE WHEN ?4 >= 0 THEN ?3
-                    ELSE last_telegram_event_at_unix END,
-                last_telegram_event_sequence = CASE WHEN ?4 >= 0 THEN ?4
-                    ELSE last_telegram_event_sequence END,
-                changed_at_unix = ?5
-            WHERE user_id = ?6 AND (
-                ?3 > last_policy_event_at_unix
-                OR (?3 = last_policy_event_at_unix AND (
-                    ?4 < 0 OR (
-                        last_policy_event_source_rank = 0
-                        AND ?3 = last_telegram_event_at_unix
-                        AND ?4 > last_telegram_event_sequence
-                    )
-                )
-                )
+        let transaction = self.begin_immediate().await?;
+        require_active_user_orm(&transaction, user_id).await?;
+        let result = policy_update(user_id, occurred_at, sequence, now)
+            .col_expr(
+                proactive_setting::Column::QuietStartLocal,
+                Expr::value(start.format("%H:%M:%S").to_string()),
             )
-            "#,
-        )
-        .bind(start.format("%H:%M:%S").to_string())
-        .bind(end.format("%H:%M:%S").to_string())
-        .bind(occurred_at.timestamp())
-        .bind(sequence)
-        .bind(now.timestamp())
-        .bind(user_id.as_i64())
-        .execute(&mut *transaction)
-        .await?;
-        debug_assert!(result.rows_affected() <= 1);
+            .col_expr(
+                proactive_setting::Column::QuietEndLocal,
+                Expr::value(end.format("%H:%M:%S").to_string()),
+            )
+            .exec(&transaction)
+            .await?;
+        debug_assert!(result.rows_affected <= 1);
         transaction.commit().await?;
-        Ok(result.rows_affected() == 1)
+        Ok(result.rows_affected == 1)
     }
 
     #[cfg(test)]
@@ -222,42 +235,18 @@ impl ProactiveStore {
         if !(MIN_DAILY_LIMIT..=MAX_DAILY_LIMIT).contains(&limit) {
             return Err(ProactiveError::InvalidSetting);
         }
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        require_active_user(&mut transaction, user_id).await?;
-        let result = sqlx::query(
-            r#"
-            UPDATE proactive_settings
-            SET daily_limit = ?1,
-                last_policy_event_at_unix = MAX(last_policy_event_at_unix, ?2),
-                last_policy_event_source_rank = CASE WHEN ?3 < 0 THEN 1 ELSE 0 END,
-                last_telegram_event_at_unix = CASE WHEN ?3 >= 0 THEN ?2
-                    ELSE last_telegram_event_at_unix END,
-                last_telegram_event_sequence = CASE WHEN ?3 >= 0 THEN ?3
-                    ELSE last_telegram_event_sequence END,
-                changed_at_unix = ?4
-            WHERE user_id = ?5 AND (
-                ?2 > last_policy_event_at_unix
-                OR (?2 = last_policy_event_at_unix AND (
-                    ?3 < 0 OR (
-                        last_policy_event_source_rank = 0
-                        AND ?2 = last_telegram_event_at_unix
-                        AND ?3 > last_telegram_event_sequence
-                    )
-                )
-                )
+        let transaction = self.begin_immediate().await?;
+        require_active_user_orm(&transaction, user_id).await?;
+        let result = policy_update(user_id, occurred_at, sequence, now)
+            .col_expr(
+                proactive_setting::Column::DailyLimit,
+                Expr::value(i64::from(limit)),
             )
-            "#,
-        )
-        .bind(i64::from(limit))
-        .bind(occurred_at.timestamp())
-        .bind(sequence)
-        .bind(now.timestamp())
-        .bind(user_id.as_i64())
-        .execute(&mut *transaction)
-        .await?;
-        debug_assert!(result.rows_affected() <= 1);
+            .exec(&transaction)
+            .await?;
+        debug_assert!(result.rows_affected <= 1);
         transaction.commit().await?;
-        Ok(result.rows_affected() == 1)
+        Ok(result.rows_affected == 1)
     }
 
     #[cfg(test)]
@@ -283,42 +272,18 @@ impl ProactiveStore {
         if until.is_some_and(|until| until <= occurred_at) {
             return Err(ProactiveError::InvalidSetting);
         }
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        require_active_user(&mut transaction, user_id).await?;
-        let result = sqlx::query(
-            r#"
-            UPDATE proactive_settings
-            SET snoozed_until_unix = ?1,
-                last_policy_event_at_unix = MAX(last_policy_event_at_unix, ?2),
-                last_policy_event_source_rank = CASE WHEN ?3 < 0 THEN 1 ELSE 0 END,
-                last_telegram_event_at_unix = CASE WHEN ?3 >= 0 THEN ?2
-                    ELSE last_telegram_event_at_unix END,
-                last_telegram_event_sequence = CASE WHEN ?3 >= 0 THEN ?3
-                    ELSE last_telegram_event_sequence END,
-                changed_at_unix = ?4
-            WHERE user_id = ?5 AND (
-                ?2 > last_policy_event_at_unix
-                OR (?2 = last_policy_event_at_unix AND (
-                    ?3 < 0 OR (
-                        last_policy_event_source_rank = 0
-                        AND ?2 = last_telegram_event_at_unix
-                        AND ?3 > last_telegram_event_sequence
-                    )
-                )
-                )
+        let transaction = self.begin_immediate().await?;
+        require_active_user_orm(&transaction, user_id).await?;
+        let result = policy_update(user_id, occurred_at, sequence, now)
+            .col_expr(
+                proactive_setting::Column::SnoozedUntilUnix,
+                Expr::value(until.map(|value| value.timestamp())),
             )
-            "#,
-        )
-        .bind(until.map(|value| value.timestamp()))
-        .bind(occurred_at.timestamp())
-        .bind(sequence)
-        .bind(now.timestamp())
-        .bind(user_id.as_i64())
-        .execute(&mut *transaction)
-        .await?;
-        debug_assert!(result.rows_affected() <= 1);
+            .exec(&transaction)
+            .await?;
+        debug_assert!(result.rows_affected <= 1);
         transaction.commit().await?;
-        Ok(result.rows_affected() == 1)
+        Ok(result.rows_affected == 1)
     }
 
     pub(crate) async fn claim_next(
@@ -919,25 +884,51 @@ async fn suppress_changed_alias_pending(
     Ok(())
 }
 
-async fn cancel_user_work(
-    connection: &mut SqliteConnection,
+async fn execute_orm_sql<C: ConnectionTrait, I: IntoIterator<Item = Value>>(
+    connection: &C,
+    sql: &str,
+    values: I,
+) -> Result<(), sea_orm::DbErr> {
+    connection
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            sql,
+            values,
+        ))
+        .await?;
+    Ok(())
+}
+
+async fn cancel_user_work_orm<C: ConnectionTrait>(
+    connection: &C,
     user_id: UserId,
     now: DateTime<Utc>,
 ) -> Result<(), ProactiveError> {
-    sqlx::query(
-        r#"
-        UPDATE delivery_outbox
-        SET status = 'cancelled', claim_token = NULL, claimed_at_unix = NULL,
-            terminal_at_unix = ?, failure_kind = NULL
-        WHERE user_id = ? AND proactive_run_id IS NOT NULL
-            AND status IN ('pending', 'sending')
-        "#,
-    )
-    .bind(now.timestamp())
-    .bind(user_id.as_i64())
-    .execute(&mut *connection)
-    .await?;
-    sqlx::query(
+    delivery_outbox::Entity::update_many()
+        .col_expr(delivery_outbox::Column::Status, Expr::value("cancelled"))
+        .col_expr(
+            delivery_outbox::Column::ClaimToken,
+            Expr::value(None::<String>),
+        )
+        .col_expr(
+            delivery_outbox::Column::ClaimedAtUnix,
+            Expr::value(None::<i64>),
+        )
+        .col_expr(
+            delivery_outbox::Column::TerminalAtUnix,
+            Expr::value(now.timestamp()),
+        )
+        .col_expr(
+            delivery_outbox::Column::FailureKind,
+            Expr::value(None::<String>),
+        )
+        .filter(delivery_outbox::Column::UserId.eq(user_id.as_i64()))
+        .filter(delivery_outbox::Column::ProactiveRunId.is_not_null())
+        .filter(delivery_outbox::Column::Status.is_in(["pending", "sending"]))
+        .exec(connection)
+        .await?;
+    execute_orm_sql(
+        connection,
         r#"
         UPDATE delivery_attempts
         SET status = 'interrupted', finished_at_unix = ?, failure_kind = 'proactive_disabled'
@@ -947,40 +938,51 @@ async fn cancel_user_work(
                 AND delivery_outbox.proactive_run_id IS NOT NULL
                 AND delivery_outbox.status = 'cancelled'
         )
-        "#,
+    "#,
+        [now.timestamp().into(), user_id.as_i64().into()],
     )
-    .bind(now.timestamp())
-    .bind(user_id.as_i64())
-    .execute(&mut *connection)
     .await?;
-    sqlx::query(
-        r#"
-        UPDATE proactive_runs
-        SET status = 'cancelled', next_retry_at_unix = NULL, claim_token = NULL,
-            claimed_at_unix = NULL, terminal_at_unix = ?, failure_kind = NULL
-        WHERE user_id = ? AND status IN ('pending', 'running', 'queued')
-        "#,
-    )
-    .bind(now.timestamp())
-    .bind(user_id.as_i64())
-    .execute(connection)
-    .await?;
+    proactive_run::Entity::update_many()
+        .col_expr(proactive_run::Column::Status, Expr::value("cancelled"))
+        .col_expr(
+            proactive_run::Column::NextRetryAtUnix,
+            Expr::value(None::<i64>),
+        )
+        .col_expr(
+            proactive_run::Column::ClaimToken,
+            Expr::value(None::<String>),
+        )
+        .col_expr(
+            proactive_run::Column::ClaimedAtUnix,
+            Expr::value(None::<i64>),
+        )
+        .col_expr(
+            proactive_run::Column::TerminalAtUnix,
+            Expr::value(now.timestamp()),
+        )
+        .col_expr(
+            proactive_run::Column::FailureKind,
+            Expr::value(None::<String>),
+        )
+        .filter(proactive_run::Column::UserId.eq(user_id.as_i64()))
+        .filter(proactive_run::Column::Status.is_in(["pending", "running", "queued"]))
+        .exec(connection)
+        .await?;
     Ok(())
 }
 
-async fn require_active_user(
-    connection: &mut SqliteConnection,
+async fn require_active_user_orm<C: ConnectionTrait>(
+    connection: &C,
     user_id: UserId,
 ) -> Result<(), ProactiveError> {
-    let active: i64 =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id = ? AND status = 'active')")
-            .bind(user_id.as_i64())
-            .fetch_one(connection)
-            .await?;
-    if active == 0 {
-        Err(ProactiveError::Forbidden)
-    } else {
+    let active = proactive_setting::Entity::find_by_id(user_id.as_i64())
+        .filter(proactive_setting::Column::UserId.in_subquery(active_user_ids()))
+        .one(connection)
+        .await?;
+    if active.is_some() {
         Ok(())
+    } else {
+        Err(ProactiveError::Forbidden)
     }
 }
 
@@ -1011,21 +1013,10 @@ fn parse_reason(value: &str) -> Result<ProactiveReason, ProactiveError> {
     }
 }
 
-#[derive(FromRow)]
-struct SettingsRow {
-    enabled: i64,
-    quiet_start_local: String,
-    quiet_end_local: String,
-    daily_limit: i64,
-    snoozed_until_unix: Option<i64>,
-    delivery_transport: Option<String>,
-    delivery_address: Option<String>,
-}
-
-impl TryFrom<SettingsRow> for ProactiveSettings {
+impl TryFrom<proactive_setting::Model> for ProactiveSettings {
     type Error = ProactiveError;
 
-    fn try_from(row: SettingsRow) -> Result<Self, Self::Error> {
+    fn try_from(row: proactive_setting::Model) -> Result<Self, Self::Error> {
         let daily_limit = u8::try_from(row.daily_limit)
             .ok()
             .filter(|limit| (MIN_DAILY_LIMIT..=MAX_DAILY_LIMIT).contains(limit))
@@ -1223,6 +1214,54 @@ mod tests {
         let debug = format!("{settings:?}");
         assert!(!debug.contains("private-address"));
         assert!(debug.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn policy_events_keep_telegram_sequence_and_local_precedence() {
+        let now = timestamp();
+        let (_directory, pool, user_id) = test_database(now).await;
+        let store = ProactiveStore::new(pool);
+
+        assert!(
+            store
+                .set_daily_limit_for_event(user_id, 2, now, 10, now)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .set_daily_limit_for_event(user_id, 3, now, 9, now)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .set_daily_limit_for_event(user_id, 3, now, 11, now)
+                .await
+                .unwrap()
+        );
+        assert_eq!(store.settings(user_id).await.unwrap().daily_limit, 3);
+
+        assert!(
+            store
+                .set_daily_limit_for_event(user_id, 1, now, -1, now)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .set_daily_limit_for_event(user_id, 2, now, 12, now)
+                .await
+                .unwrap()
+        );
+        assert_eq!(store.settings(user_id).await.unwrap().daily_limit, 1);
+        assert!(
+            store
+                .set_daily_limit_for_event(user_id, 2, now + TimeDelta::seconds(1), 1, now)
+                .await
+                .unwrap()
+        );
+        assert_eq!(store.settings(user_id).await.unwrap().daily_limit, 2);
     }
 
     #[tokio::test]
