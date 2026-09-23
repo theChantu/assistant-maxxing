@@ -1,4 +1,7 @@
 pub(crate) mod api_token;
+pub(crate) mod automation;
+pub(crate) mod automation_mutation_receipt;
+pub(crate) mod automation_occurrence;
 pub(crate) mod delivery_outbox;
 pub(crate) mod execution_receipt;
 pub(crate) mod invite_code;

@@ -293,7 +293,7 @@ pub(super) fn validate_idempotency_key(value: &str) -> Result<(), AutomationErro
 #[derive(Error)]
 pub(crate) enum AutomationError {
     #[error("automation database operation failed")]
-    Database(#[from] sqlx::Error),
+    Database(#[from] sea_orm::DbErr),
     #[error("automation operation requires an active user")]
     Forbidden,
     #[error("automation was not found")]

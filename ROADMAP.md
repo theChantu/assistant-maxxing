@@ -366,8 +366,9 @@ Reassess PostgreSQL only for multiple application instances or sustained write c
 Persistence is migrating incrementally to SeaORM. The existing SQLx SQLite pool bridge is temporary;
 the target is one SeaORM connection and transaction API shared by all stores and workers, with
 database initialization and migrations behind the same boundary. Terminal inbox, API tokens, web
-usage, identity, model catalog, reminders, and todos already use SeaORM. Todo notifications and
-reminder writes share the same immediate transaction. Database-specific SQL for FTS5 and atomic
+usage, identity, model catalog, reminders, todos, and automations already use SeaORM. Todo
+notifications and reminder writes share an immediate transaction; automation scheduling and its
+outbox insertion also commit together. Database-specific SQL for FTS5 and atomic
 scheduler, outbox, or cross-domain state transitions runs through SeaORM and stays inside store
 modules. No other application code should depend directly on SQLx after the migration.
 

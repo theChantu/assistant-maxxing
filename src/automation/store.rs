@@ -1,10 +1,21 @@
 use chrono::{DateTime, NaiveDate, NaiveTime, Offset, Utc};
 use chrono_tz::Tz;
+use sea_orm::{
+    ActiveValue::Set,
+    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
+    QueryOrder, QuerySelect, SqliteTransactionMode, SqlxSqliteConnector, TransactionOptions,
+    TransactionTrait,
+    sea_query::{Expr, ExprTrait, Func, Query, SelectStatement},
+};
 use sha2::{Digest, Sha256};
-use sqlx::{FromRow, SqliteConnection, SqlitePool};
+use sqlx::SqlitePool;
 use uuid::Uuid;
 
 use crate::{
+    entity::{
+        automation as automation_entity, automation_mutation_receipt, automation_occurrence,
+        delivery_outbox, query::active_user_ids, user, user_identity,
+    },
     identity::UserId,
     transport::{DeliveryTarget, ExternalId, Transport},
 };
@@ -20,21 +31,26 @@ use super::{
     validate_content, validate_idempotency_key,
 };
 
-const AUTOMATION_SELECT: &str = r#"
-    SELECT id, user_id, revision, content, delivery_transport, delivery_address, timezone,
-        recurrence_kind, local_time, weekdays_mask, status, next_local_date, next_run_at_unix,
-        attention_local_date, attention_reason, created_at_unix, updated_at_unix
-    FROM automations
-"#;
-
 #[derive(Clone, Debug)]
 pub(crate) struct AutomationStore {
-    pool: SqlitePool,
+    db: DatabaseConnection,
 }
 
 impl AutomationStore {
     pub(crate) fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+        Self {
+            db: SqlxSqliteConnector::from_sqlx_sqlite_pool(pool),
+        }
+    }
+
+    async fn begin_immediate(&self) -> Result<sea_orm::DatabaseTransaction, AutomationError> {
+        Ok(self
+            .db
+            .begin_with_options(TransactionOptions {
+                sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+                ..Default::default()
+            })
+            .await?)
     }
 
     pub(crate) async fn create(
@@ -49,63 +65,54 @@ impl AutomationStore {
         validate_rule(request.recurrence)?;
         let key_hash = hash(idempotency_key.as_bytes());
         let payload_hash = create_payload_hash(request);
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        require_active_user(&mut transaction, user_id).await?;
-        if let Some(outcome) = replay_receipt(
-            &mut transaction,
-            user_id,
-            &key_hash,
-            &payload_hash,
-            "create",
-        )
-        .await?
+        let transaction = self.begin_immediate().await?;
+        require_active_user(&transaction, user_id).await?;
+        if let Some(outcome) =
+            replay_receipt(&transaction, user_id, &key_hash, &payload_hash, "create").await?
         {
             transaction.commit().await?;
             return Ok(outcome);
         }
-        require_owned_target(&mut transaction, user_id, &request.delivery_target).await?;
-        let active: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM automations WHERE user_id = ? AND status != 'cancelled'",
-        )
-        .bind(user_id.as_i64())
-        .fetch_one(&mut *transaction)
-        .await?;
-        if active >= MAX_ACTIVE_AUTOMATIONS {
+        require_owned_target(&transaction, user_id, &request.delivery_target).await?;
+        let active = automation_entity::Entity::find()
+            .filter(automation_entity::Column::UserId.eq(user_id.as_i64()))
+            .filter(automation_entity::Column::Status.ne("cancelled"))
+            .count(&transaction)
+            .await?;
+        if active >= MAX_ACTIVE_AUTOMATIONS as u64 {
             return Err(AutomationError::ActiveLimit);
         }
         let first = first_after(request.recurrence, request.timezone, now)?;
         let id = AutomationId::new();
         let id_value = id.to_string();
-        sqlx::query(
-            r#"
-            INSERT INTO automations (
-                id, user_id, revision, content, delivery_transport, delivery_address, timezone,
-                recurrence_kind, local_time, weekdays_mask, status, next_local_date,
-                next_run_at_unix, attention_local_date, attention_reason, created_at_unix,
-                updated_at_unix, paused_at_unix, cancelled_at_unix
-            ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, NULL, NULL, ?, ?, NULL, NULL)
-            "#,
-        )
-        .bind(&id_value)
-        .bind(user_id.as_i64())
-        .bind(content)
-        .bind(request.delivery_target.transport.as_str())
-        .bind(request.delivery_target.address.as_str())
-        .bind(request.timezone.name())
-        .bind(request.recurrence.kind.as_str())
-        .bind(request.recurrence.local_time.format("%H:%M:%S").to_string())
-        .bind(i64::from(request.recurrence.weekdays_mask))
-        .bind(first.local_date.format("%Y-%m-%d").to_string())
-        .bind(first.instant.timestamp())
-        .bind(now.timestamp())
-        .bind(now.timestamp())
-        .execute(&mut *transaction)
+        automation_entity::Entity::insert(automation_entity::ActiveModel {
+            id: Set(id_value.clone()),
+            user_id: Set(user_id.as_i64()),
+            revision: Set(1),
+            content: Set(content),
+            delivery_transport: Set(request.delivery_target.transport.as_str().to_owned()),
+            delivery_address: Set(request.delivery_target.address.as_str().to_owned()),
+            timezone: Set(request.timezone.name().to_owned()),
+            recurrence_kind: Set(request.recurrence.kind.as_str().to_owned()),
+            local_time: Set(request.recurrence.local_time.format("%H:%M:%S").to_string()),
+            weekdays_mask: Set(i64::from(request.recurrence.weekdays_mask)),
+            status: Set("active".to_owned()),
+            next_local_date: Set(Some(format_date(first.local_date))),
+            next_run_at_unix: Set(Some(first.instant.timestamp())),
+            attention_local_date: Set(None),
+            attention_reason: Set(None),
+            created_at_unix: Set(now.timestamp()),
+            updated_at_unix: Set(now.timestamp()),
+            paused_at_unix: Set(None),
+            cancelled_at_unix: Set(None),
+        })
+        .exec_without_returning(&transaction)
         .await?;
-        let automation = fetch_automation(&mut transaction, user_id, &id_value)
+        let automation = fetch_automation(&transaction, user_id, &id_value)
             .await?
             .ok_or(AutomationError::InvalidStoredValue("inserted automation"))?;
         insert_receipt(
-            &mut transaction,
+            &transaction,
             user_id,
             NewReceipt {
                 key_hash: &key_hash,
@@ -130,18 +137,18 @@ impl AutomationStore {
         if limit == 0 || limit > MAX_LIST_LIMIT {
             return Err(AutomationError::InvalidListLimit);
         }
-        require_active_user_pool(&self.pool, user_id).await?;
-        let query = format!(
-            "{AUTOMATION_SELECT} WHERE user_id = ? AND (? = 1 OR status != 'cancelled') \
-             ORDER BY CASE WHEN next_run_at_unix IS NULL THEN 1 ELSE 0 END, next_run_at_unix, \
-             updated_at_unix DESC, id LIMIT ?"
-        );
-        let rows = sqlx::query_as::<_, AutomationRow>(sqlx::AssertSqlSafe(query))
-            .bind(user_id.as_i64())
-            .bind(i64::from(matches!(filter, AutomationListFilter::All)))
-            .bind(i64::from(limit))
-            .fetch_all(&self.pool)
-            .await?;
+        require_active_user(&self.db, user_id).await?;
+        let mut query = automation_entity::Entity::find()
+            .filter(automation_entity::Column::UserId.eq(user_id.as_i64()))
+            .order_by_asc(automation_entity::Column::NextRunAtUnix.is_null())
+            .order_by_asc(automation_entity::Column::NextRunAtUnix)
+            .order_by_desc(automation_entity::Column::UpdatedAtUnix)
+            .order_by_asc(automation_entity::Column::Id)
+            .limit(u64::from(limit));
+        if !matches!(filter, AutomationListFilter::All) {
+            query = query.filter(automation_entity::Column::Status.ne("cancelled"));
+        }
+        let rows = query.all(&self.db).await?;
         rows.into_iter().map(Automation::try_from).collect()
     }
 
@@ -150,8 +157,8 @@ impl AutomationStore {
         user_id: UserId,
         id: AutomationId,
     ) -> Result<Automation, AutomationError> {
-        require_active_user_pool(&self.pool, user_id).await?;
-        fetch_automation_pool(&self.pool, user_id, &id.to_string())
+        require_active_user(&self.db, user_id).await?;
+        fetch_automation(&self.db, user_id, &id.to_string())
             .await?
             .ok_or(AutomationError::NotFound)
     }
@@ -227,55 +234,77 @@ impl AutomationStore {
         let action = transition.action();
         let key_hash = hash(idempotency_key.as_bytes());
         let payload_hash = transition_payload_hash(id, expected_revision, transition);
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        require_active_user(&mut transaction, user_id).await?;
+        let transaction = self.begin_immediate().await?;
+        require_active_user(&transaction, user_id).await?;
         if let Some(outcome) =
-            replay_receipt(&mut transaction, user_id, &key_hash, &payload_hash, action).await?
+            replay_receipt(&transaction, user_id, &key_hash, &payload_hash, action).await?
         {
             transaction.commit().await?;
             return Ok(outcome);
         }
         let id_value = id.to_string();
-        let existing = fetch_automation(&mut transaction, user_id, &id_value)
+        let existing = fetch_automation(&transaction, user_id, &id_value)
             .await?
             .ok_or(AutomationError::NotFound)?;
         require_revision(&existing, expected_revision)?;
         if matches!(transition, Transition::Pause | Transition::Cancel) {
-            cancel_queued_occurrence(&mut transaction, user_id, &id_value, now).await?;
+            cancel_queued_occurrence(&transaction, user_id, &id_value, now).await?;
         }
         let next = transition_state(&existing, transition, now)?;
-        let result = sqlx::query(
-            r#"
-            UPDATE automations
-            SET status = ?, next_local_date = ?, next_run_at_unix = ?,
-                attention_local_date = ?, attention_reason = ?, revision = revision + 1,
-                updated_at_unix = MAX(updated_at_unix, ?), paused_at_unix = ?, cancelled_at_unix = ?
-            WHERE id = ? AND user_id = ? AND revision = ?
-            "#,
-        )
-        .bind(next.status.as_str())
-        .bind(next.next_local_date.map(format_date))
-        .bind(next.next_run_at.map(|value| value.timestamp()))
-        .bind(next.attention_local_date.map(format_date))
-        .bind(next.attention_reason.map(AttentionReason::as_str))
-        .bind(now.timestamp())
-        .bind((next.status == AutomationStatus::Paused).then_some(now.timestamp()))
-        .bind((next.status == AutomationStatus::Cancelled).then_some(now.timestamp()))
-        .bind(&id_value)
-        .bind(user_id.as_i64())
-        .bind(revision_i64(existing.revision)?)
-        .execute(&mut *transaction)
-        .await?;
-        if result.rows_affected() != 1 {
+        let result = automation_entity::Entity::update_many()
+            .col_expr(
+                automation_entity::Column::Status,
+                Expr::value(next.status.as_str()),
+            )
+            .col_expr(
+                automation_entity::Column::NextLocalDate,
+                Expr::value(next.next_local_date.map(format_date)),
+            )
+            .col_expr(
+                automation_entity::Column::NextRunAtUnix,
+                Expr::value(next.next_run_at.map(|value| value.timestamp())),
+            )
+            .col_expr(
+                automation_entity::Column::AttentionLocalDate,
+                Expr::value(next.attention_local_date.map(format_date)),
+            )
+            .col_expr(
+                automation_entity::Column::AttentionReason,
+                Expr::value(next.attention_reason.map(AttentionReason::as_str)),
+            )
+            .col_expr(
+                automation_entity::Column::Revision,
+                Expr::col(automation_entity::Column::Revision).add(1),
+            )
+            .col_expr(
+                automation_entity::Column::UpdatedAtUnix,
+                max_updated_at(now.timestamp()),
+            )
+            .col_expr(
+                automation_entity::Column::PausedAtUnix,
+                Expr::value((next.status == AutomationStatus::Paused).then_some(now.timestamp())),
+            )
+            .col_expr(
+                automation_entity::Column::CancelledAtUnix,
+                Expr::value(
+                    (next.status == AutomationStatus::Cancelled).then_some(now.timestamp()),
+                ),
+            )
+            .filter(automation_entity::Column::Id.eq(&id_value))
+            .filter(automation_entity::Column::UserId.eq(user_id.as_i64()))
+            .filter(automation_entity::Column::Revision.eq(revision_i64(existing.revision)?))
+            .exec(&transaction)
+            .await?;
+        if result.rows_affected != 1 {
             return Err(AutomationError::InvalidTransition);
         }
-        let automation = fetch_automation(&mut transaction, user_id, &id_value)
+        let automation = fetch_automation(&transaction, user_id, &id_value)
             .await?
             .ok_or(AutomationError::InvalidStoredValue(
                 "transitioned automation",
             ))?;
         insert_receipt(
-            &mut transaction,
+            &transaction,
             user_id,
             NewReceipt {
                 key_hash: &key_hash,
@@ -292,28 +321,16 @@ impl AutomationStore {
     }
 
     pub(crate) async fn queue_due(&self, now: DateTime<Utc>) -> Result<bool, AutomationError> {
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let row = sqlx::query_as::<_, AutomationRow>(
-            r#"
-            SELECT automations.id, automations.user_id, automations.revision,
-                automations.content, automations.delivery_transport,
-                automations.delivery_address, automations.timezone,
-                automations.recurrence_kind, automations.local_time,
-                automations.weekdays_mask, automations.status,
-                automations.next_local_date, automations.next_run_at_unix,
-                automations.attention_local_date, automations.attention_reason,
-                automations.created_at_unix, automations.updated_at_unix
-            FROM automations
-            JOIN users ON users.id = automations.user_id
-            WHERE automations.status = 'active' AND automations.next_run_at_unix <= ?
-                AND users.status = 'active'
-            ORDER BY automations.next_run_at_unix, automations.created_at_unix, automations.id
-            LIMIT 1
-            "#,
-        )
-        .bind(now.timestamp())
-        .fetch_optional(&mut *transaction)
-        .await?;
+        let transaction = self.begin_immediate().await?;
+        let row = automation_entity::Entity::find()
+            .filter(automation_entity::Column::Status.eq("active"))
+            .filter(automation_entity::Column::NextRunAtUnix.lte(now.timestamp()))
+            .filter(automation_entity::Column::UserId.in_subquery(active_user_ids()))
+            .order_by_asc(automation_entity::Column::NextRunAtUnix)
+            .order_by_asc(automation_entity::Column::CreatedAtUnix)
+            .order_by_asc(automation_entity::Column::Id)
+            .one(&transaction)
+            .await?;
         let Some(row) = row else {
             transaction.commit().await?;
             return Ok(false);
@@ -336,47 +353,58 @@ impl AutomationStore {
         };
         let advanced = advance_due(automation.recurrence, automation.timezone, current, now)?;
         let occurrence_id = Uuid::new_v4().to_string();
-        sqlx::query(
-            r#"
-            INSERT INTO automation_occurrences (
-                id, user_id, automation_id, scheduled_for_unix, scheduled_local_date,
-                utc_offset_seconds, coalesced_missed_count, status, created_at_unix,
-                delivered_at_unix, failed_at_unix, cancelled_at_unix
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, NULL, NULL, NULL)
-            "#,
-        )
-        .bind(&occurrence_id)
-        .bind(automation.user_id.as_i64())
-        .bind(automation.id.to_string())
-        .bind(advanced.occurrence.instant.timestamp())
-        .bind(format_date(advanced.occurrence.local_date))
-        .bind(advanced.occurrence.utc_offset_seconds)
-        .bind(i64::from(advanced.coalesced_missed_count))
-        .bind(now.timestamp())
-        .execute(&mut *transaction)
+        automation_occurrence::Entity::insert(automation_occurrence::ActiveModel {
+            id: Set(occurrence_id.clone()),
+            user_id: Set(automation.user_id.as_i64()),
+            automation_id: Set(automation.id.to_string()),
+            scheduled_for_unix: Set(advanced.occurrence.instant.timestamp()),
+            scheduled_local_date: Set(format_date(advanced.occurrence.local_date)),
+            utc_offset_seconds: Set(i64::from(advanced.occurrence.utc_offset_seconds)),
+            coalesced_missed_count: Set(i64::from(advanced.coalesced_missed_count)),
+            status: Set("queued".to_owned()),
+            created_at_unix: Set(now.timestamp()),
+            delivered_at_unix: Set(None),
+            failed_at_unix: Set(None),
+            cancelled_at_unix: Set(None),
+        })
+        .exec_without_returning(&transaction)
         .await?;
         let next = TransitionState::from(advanced.next);
-        sqlx::query(
-            r#"
-            UPDATE automations
-            SET status = ?, next_local_date = ?, next_run_at_unix = ?,
-                attention_local_date = ?, attention_reason = ?, revision = revision + 1,
-                updated_at_unix = MAX(updated_at_unix, ?)
-            WHERE id = ? AND user_id = ? AND status = 'active'
-                AND next_run_at_unix = ?
-            "#,
-        )
-        .bind(next.status.as_str())
-        .bind(next.next_local_date.map(format_date))
-        .bind(next.next_run_at.map(|value| value.timestamp()))
-        .bind(next.attention_local_date.map(format_date))
-        .bind(next.attention_reason.map(AttentionReason::as_str))
-        .bind(now.timestamp())
-        .bind(automation.id.to_string())
-        .bind(automation.user_id.as_i64())
-        .bind(current.instant.timestamp())
-        .execute(&mut *transaction)
-        .await?;
+        automation_entity::Entity::update_many()
+            .col_expr(
+                automation_entity::Column::Status,
+                Expr::value(next.status.as_str()),
+            )
+            .col_expr(
+                automation_entity::Column::NextLocalDate,
+                Expr::value(next.next_local_date.map(format_date)),
+            )
+            .col_expr(
+                automation_entity::Column::NextRunAtUnix,
+                Expr::value(next.next_run_at.map(|value| value.timestamp())),
+            )
+            .col_expr(
+                automation_entity::Column::AttentionLocalDate,
+                Expr::value(next.attention_local_date.map(format_date)),
+            )
+            .col_expr(
+                automation_entity::Column::AttentionReason,
+                Expr::value(next.attention_reason.map(AttentionReason::as_str)),
+            )
+            .col_expr(
+                automation_entity::Column::Revision,
+                Expr::col(automation_entity::Column::Revision).add(1),
+            )
+            .col_expr(
+                automation_entity::Column::UpdatedAtUnix,
+                max_updated_at(now.timestamp()),
+            )
+            .filter(automation_entity::Column::Id.eq(automation.id.to_string()))
+            .filter(automation_entity::Column::UserId.eq(automation.user_id.as_i64()))
+            .filter(automation_entity::Column::Status.eq("active"))
+            .filter(automation_entity::Column::NextRunAtUnix.eq(current.instant.timestamp()))
+            .exec(&transaction)
+            .await?;
         let text = format!(
             "Recurring notification\nScheduled: {} {} ({})\n\n{}",
             advanced.occurrence.local_date,
@@ -384,26 +412,28 @@ impl AutomationStore {
             automation.timezone.name(),
             automation.content
         );
-        sqlx::query(
-            r#"
-            INSERT INTO delivery_outbox (
-                id, user_id, delivery_transport, delivery_address, payload_kind, text_content,
-                source_kind, reminder_id, automation_occurrence_id, purpose, status,
-                available_at_unix, claim_token, claimed_at_unix, created_at_unix,
-                sent_at_unix, terminal_at_unix, failure_kind
-            ) VALUES (?, ?, ?, ?, 'text', ?, 'automation_occurrence', NULL, ?,
-                'notification', 'pending', ?, NULL, NULL, ?, NULL, NULL, NULL)
-            "#,
-        )
-        .bind(Uuid::new_v4().to_string())
-        .bind(automation.user_id.as_i64())
-        .bind(automation.delivery_target.transport.as_str())
-        .bind(automation.delivery_target.address.as_str())
-        .bind(text)
-        .bind(occurrence_id)
-        .bind(now.timestamp())
-        .bind(now.timestamp())
-        .execute(&mut *transaction)
+        delivery_outbox::Entity::insert(delivery_outbox::ActiveModel {
+            id: Set(Uuid::new_v4().to_string()),
+            user_id: Set(automation.user_id.as_i64()),
+            delivery_transport: Set(automation.delivery_target.transport.as_str().to_owned()),
+            delivery_address: Set(automation.delivery_target.address.as_str().to_owned()),
+            payload_kind: Set("text".to_owned()),
+            text_content: Set(text),
+            source_kind: Set("automation_occurrence".to_owned()),
+            reminder_id: Set(None),
+            automation_occurrence_id: Set(Some(occurrence_id)),
+            proactive_run_id: Set(None),
+            purpose: Set("notification".to_owned()),
+            status: Set("pending".to_owned()),
+            available_at_unix: Set(now.timestamp()),
+            claim_token: Set(None),
+            claimed_at_unix: Set(None),
+            created_at_unix: Set(now.timestamp()),
+            sent_at_unix: Set(None),
+            terminal_at_unix: Set(None),
+            failure_kind: Set(None),
+        })
+        .exec_without_returning(&transaction)
         .await?;
         transaction.commit().await?;
         Ok(true)
@@ -534,87 +564,83 @@ fn terminal_state(status: AutomationStatus) -> TransitionState {
     }
 }
 
-async fn cancel_queued_occurrence(
-    connection: &mut SqliteConnection,
+fn occurrence_ids(automation_id: &str, user_id: UserId, queued_only: bool) -> SelectStatement {
+    let mut query = Query::select();
+    query
+        .column(automation_occurrence::Column::Id)
+        .from(automation_occurrence::Entity)
+        .and_where(Expr::col(automation_occurrence::Column::AutomationId).eq(automation_id))
+        .and_where(Expr::col(automation_occurrence::Column::UserId).eq(user_id.as_i64()));
+    if queued_only {
+        query.and_where(Expr::col(automation_occurrence::Column::Status).eq("queued"));
+    }
+    query.to_owned()
+}
+
+async fn cancel_queued_occurrence<C: ConnectionTrait>(
+    connection: &C,
     user_id: UserId,
     automation_id: &str,
     now: DateTime<Utc>,
 ) -> Result<(), AutomationError> {
-    let sending: i64 = sqlx::query_scalar(
-        r#"
-        SELECT EXISTS(
-            SELECT 1 FROM delivery_outbox
-            JOIN automation_occurrences
-                ON automation_occurrences.id = delivery_outbox.automation_occurrence_id
-                AND automation_occurrences.user_id = delivery_outbox.user_id
-            WHERE automation_occurrences.automation_id = ?
-                AND automation_occurrences.user_id = ? AND delivery_outbox.status = 'sending'
+    let sending = delivery_outbox::Entity::find()
+        .filter(delivery_outbox::Column::UserId.eq(user_id.as_i64()))
+        .filter(
+            delivery_outbox::Column::AutomationOccurrenceId.in_subquery(occurrence_ids(
+                automation_id,
+                user_id,
+                false,
+            )),
         )
-        "#,
-    )
-    .bind(automation_id)
-    .bind(user_id.as_i64())
-    .fetch_one(&mut *connection)
-    .await?;
-    if sending != 0 {
+        .filter(delivery_outbox::Column::Status.eq("sending"))
+        .one(connection)
+        .await?
+        .is_some();
+    if sending {
         return Err(AutomationError::DeliveryBusy);
     }
-    sqlx::query(
-        r#"
-        UPDATE delivery_outbox
-        SET status = 'cancelled', terminal_at_unix = ?, failure_kind = NULL
-        WHERE status = 'pending' AND user_id = ? AND automation_occurrence_id IN (
-            SELECT id FROM automation_occurrences WHERE automation_id = ? AND user_id = ?
-                AND status = 'queued'
+    delivery_outbox::Entity::update_many()
+        .col_expr(delivery_outbox::Column::Status, Expr::value("cancelled"))
+        .col_expr(
+            delivery_outbox::Column::TerminalAtUnix,
+            Expr::value(now.timestamp()),
         )
-        "#,
-    )
-    .bind(now.timestamp())
-    .bind(user_id.as_i64())
-    .bind(automation_id)
-    .bind(user_id.as_i64())
-    .execute(&mut *connection)
-    .await?;
-    sqlx::query(
-        r#"
-        UPDATE automation_occurrences
-        SET status = 'cancelled', cancelled_at_unix = ?
-        WHERE automation_id = ? AND user_id = ? AND status = 'queued'
-        "#,
-    )
-    .bind(now.timestamp())
-    .bind(automation_id)
-    .bind(user_id.as_i64())
-    .execute(connection)
-    .await?;
+        .col_expr(
+            delivery_outbox::Column::FailureKind,
+            Expr::value(None::<String>),
+        )
+        .filter(delivery_outbox::Column::Status.eq("pending"))
+        .filter(delivery_outbox::Column::UserId.eq(user_id.as_i64()))
+        .filter(
+            delivery_outbox::Column::AutomationOccurrenceId.in_subquery(occurrence_ids(
+                automation_id,
+                user_id,
+                true,
+            )),
+        )
+        .exec(connection)
+        .await?;
+    automation_occurrence::Entity::update_many()
+        .col_expr(
+            automation_occurrence::Column::Status,
+            Expr::value("cancelled"),
+        )
+        .col_expr(
+            automation_occurrence::Column::CancelledAtUnix,
+            Expr::value(now.timestamp()),
+        )
+        .filter(automation_occurrence::Column::AutomationId.eq(automation_id))
+        .filter(automation_occurrence::Column::UserId.eq(user_id.as_i64()))
+        .filter(automation_occurrence::Column::Status.eq("queued"))
+        .exec(connection)
+        .await?;
     Ok(())
 }
 
-#[derive(FromRow)]
-struct AutomationRow {
-    id: String,
-    user_id: i64,
-    revision: i64,
-    content: String,
-    delivery_transport: String,
-    delivery_address: String,
-    timezone: String,
-    recurrence_kind: String,
-    local_time: String,
-    weekdays_mask: i64,
-    status: String,
-    next_local_date: Option<String>,
-    next_run_at_unix: Option<i64>,
-    attention_local_date: Option<String>,
-    attention_reason: Option<String>,
-    created_at_unix: i64,
-    updated_at_unix: i64,
-}
-
-impl TryFrom<AutomationRow> for Automation {
+impl TryFrom<automation_entity::Model> for Automation {
     type Error = AutomationError;
 
-    fn try_from(row: AutomationRow) -> Result<Self, Self::Error> {
+    fn try_from(row: automation_entity::Model) -> Result<Self, Self::Error> {
         let kind = RecurrenceKind::try_from(row.recurrence_kind.as_str())?;
         let weekdays_mask = u8::try_from(row.weekdays_mask)
             .map_err(|_| AutomationError::InvalidStoredValue("weekdays mask"))?;
@@ -661,14 +687,6 @@ impl TryFrom<AutomationRow> for Automation {
     }
 }
 
-#[derive(FromRow)]
-struct ReceiptRow {
-    payload_sha256: String,
-    action: String,
-    automation_id: String,
-    resulting_revision: i64,
-}
-
 struct NewReceipt<'a> {
     key_hash: &'a str,
     payload_hash: &'a str,
@@ -678,24 +696,17 @@ struct NewReceipt<'a> {
     now: DateTime<Utc>,
 }
 
-async fn replay_receipt(
-    connection: &mut SqliteConnection,
+async fn replay_receipt<C: ConnectionTrait>(
+    connection: &C,
     user_id: UserId,
     key_hash: &str,
     payload_hash: &str,
     action: &str,
 ) -> Result<Option<AutomationMutationOutcome>, AutomationError> {
-    let receipt = sqlx::query_as::<_, ReceiptRow>(
-        r#"
-        SELECT payload_sha256, action, automation_id, resulting_revision
-        FROM automation_mutation_receipts
-        WHERE user_id = ? AND idempotency_key_sha256 = ?
-        "#,
-    )
-    .bind(user_id.as_i64())
-    .bind(key_hash)
-    .fetch_optional(&mut *connection)
-    .await?;
+    let receipt =
+        automation_mutation_receipt::Entity::find_by_id((user_id.as_i64(), key_hash.to_owned()))
+            .one(connection)
+            .await?;
     let Some(receipt) = receipt else {
         return Ok(None);
     };
@@ -716,112 +727,65 @@ async fn replay_receipt(
     }
 }
 
-async fn insert_receipt(
-    connection: &mut SqliteConnection,
+async fn insert_receipt<C: ConnectionTrait>(
+    connection: &C,
     user_id: UserId,
     receipt: NewReceipt<'_>,
 ) -> Result<(), AutomationError> {
-    sqlx::query(
-        r#"
-        INSERT INTO automation_mutation_receipts (
-            user_id, idempotency_key_sha256, payload_sha256, action, automation_id,
-            resulting_revision, handled_at_unix
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
-        "#,
-    )
-    .bind(user_id.as_i64())
-    .bind(receipt.key_hash)
-    .bind(receipt.payload_hash)
-    .bind(receipt.action)
-    .bind(receipt.automation_id)
-    .bind(revision_i64(receipt.resulting_revision)?)
-    .bind(receipt.now.timestamp())
-    .execute(connection)
+    automation_mutation_receipt::Entity::insert(automation_mutation_receipt::ActiveModel {
+        user_id: Set(user_id.as_i64()),
+        idempotency_key_sha256: Set(receipt.key_hash.to_owned()),
+        payload_sha256: Set(receipt.payload_hash.to_owned()),
+        action: Set(receipt.action.to_owned()),
+        automation_id: Set(receipt.automation_id.to_owned()),
+        resulting_revision: Set(revision_i64(receipt.resulting_revision)?),
+        handled_at_unix: Set(receipt.now.timestamp()),
+    })
+    .exec_without_returning(connection)
     .await?;
     Ok(())
 }
 
-async fn fetch_automation(
-    connection: &mut SqliteConnection,
+async fn fetch_automation<C: ConnectionTrait>(
+    connection: &C,
     user_id: UserId,
     id: &str,
 ) -> Result<Option<Automation>, AutomationError> {
-    let query = format!("{AUTOMATION_SELECT} WHERE id = ? AND user_id = ?");
-    sqlx::query_as::<_, AutomationRow>(sqlx::AssertSqlSafe(query))
-        .bind(id)
-        .bind(user_id.as_i64())
-        .fetch_optional(connection)
+    automation_entity::Entity::find_by_id(id)
+        .filter(automation_entity::Column::UserId.eq(user_id.as_i64()))
+        .one(connection)
         .await?
         .map(Automation::try_from)
         .transpose()
 }
 
-async fn fetch_automation_pool(
-    pool: &SqlitePool,
-    user_id: UserId,
-    id: &str,
-) -> Result<Option<Automation>, AutomationError> {
-    let query = format!("{AUTOMATION_SELECT} WHERE id = ? AND user_id = ?");
-    sqlx::query_as::<_, AutomationRow>(sqlx::AssertSqlSafe(query))
-        .bind(id)
-        .bind(user_id.as_i64())
-        .fetch_optional(pool)
-        .await?
-        .map(Automation::try_from)
-        .transpose()
-}
-
-async fn require_active_user(
-    connection: &mut SqliteConnection,
+async fn require_active_user<C: ConnectionTrait>(
+    connection: &C,
     user_id: UserId,
 ) -> Result<(), AutomationError> {
-    let active: i64 =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id = ? AND status = 'active')")
-            .bind(user_id.as_i64())
-            .fetch_one(connection)
-            .await?;
-    if active == 0 {
+    let active = user::Entity::find_by_id(user_id.as_i64())
+        .filter(user::Column::Status.eq("active"))
+        .one(connection)
+        .await?;
+    if active.is_none() {
         Err(AutomationError::Forbidden)
     } else {
         Ok(())
     }
 }
 
-async fn require_active_user_pool(
-    pool: &SqlitePool,
-    user_id: UserId,
-) -> Result<(), AutomationError> {
-    let active: i64 =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id = ? AND status = 'active')")
-            .bind(user_id.as_i64())
-            .fetch_one(pool)
-            .await?;
-    if active == 0 {
-        Err(AutomationError::Forbidden)
-    } else {
-        Ok(())
-    }
-}
-
-async fn require_owned_target(
-    connection: &mut SqliteConnection,
+async fn require_owned_target<C: ConnectionTrait>(
+    connection: &C,
     user_id: UserId,
     target: &DeliveryTarget,
 ) -> Result<(), AutomationError> {
-    let owned: i64 = sqlx::query_scalar(
-        r#"
-        SELECT EXISTS(
-            SELECT 1 FROM user_identities
-            WHERE user_id = ? AND transport = ? AND external_id = ?
-        )
-        "#,
-    )
-    .bind(user_id.as_i64())
-    .bind(target.transport.as_str())
-    .bind(target.address.as_str())
-    .fetch_one(connection)
-    .await?;
-    if owned == 0 {
+    let owned = user_identity::Entity::find()
+        .filter(user_identity::Column::UserId.eq(user_id.as_i64()))
+        .filter(user_identity::Column::Transport.eq(target.transport.as_str()))
+        .filter(user_identity::Column::ExternalId.eq(target.address.as_str()))
+        .one(connection)
+        .await?;
+    if owned.is_none() {
         Err(AutomationError::Forbidden)
     } else {
         Ok(())
@@ -838,6 +802,13 @@ fn require_revision(automation: &Automation, expected: Option<u64>) -> Result<()
         });
     }
     Ok(())
+}
+
+fn max_updated_at(now_unix: i64) -> Expr {
+    Func::cust(sea_orm::sea_query::Alias::new("MAX"))
+        .arg(Expr::col(automation_entity::Column::UpdatedAtUnix))
+        .arg(now_unix)
+        .into()
 }
 
 fn validate_rule(rule: RecurrenceRule) -> Result<(), AutomationError> {
@@ -952,6 +923,71 @@ mod tests {
         AutomationError, AutomationListFilter, AutomationMutationOutcome, AutomationStatus,
         AutomationStore, CreateAutomationRequest, RecurrenceRule, ResumeResolution,
     };
+
+    #[tokio::test]
+    async fn list_orders_next_runs_before_paused_and_filters_cancelled() {
+        let (pool, owner) = test_database_at(now()).await;
+        let store = AutomationStore::new(pool);
+        let late = applied(
+            store
+                .create(owner, &daily_request("owner", 18, 0), "late", now())
+                .await
+                .unwrap(),
+        );
+        let early = applied(
+            store
+                .create(owner, &daily_request("owner", 13, 0), "early", now())
+                .await
+                .unwrap(),
+        );
+        let paused = applied(
+            store
+                .create(owner, &daily_request("owner", 16, 0), "paused", now())
+                .await
+                .unwrap(),
+        );
+        let cancelled = applied(
+            store
+                .create(owner, &daily_request("owner", 15, 0), "cancelled", now())
+                .await
+                .unwrap(),
+        );
+        store
+            .pause(owner, paused.id, None, "pause", now())
+            .await
+            .unwrap();
+        store
+            .cancel(owner, cancelled.id, None, "cancel", now())
+            .await
+            .unwrap();
+
+        let listed = store
+            .list(owner, AutomationListFilter::Active, 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            listed.iter().map(|item| item.id).collect::<Vec<_>>(),
+            [early.id, late.id, paused.id]
+        );
+        assert_eq!(
+            store
+                .list(owner, AutomationListFilter::All, 2)
+                .await
+                .unwrap()
+                .iter()
+                .map(|item| item.id)
+                .collect::<Vec<_>>(),
+            [early.id, late.id]
+        );
+        assert_eq!(
+            store
+                .list(owner, AutomationListFilter::All, 10)
+                .await
+                .unwrap()
+                .len(),
+            4
+        );
+    }
 
     #[tokio::test]
     async fn create_is_idempotent_owner_scoped_and_revision_aware() {
