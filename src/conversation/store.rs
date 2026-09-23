@@ -21,15 +21,19 @@ use crate::{
 };
 
 use super::{
-    ApprovalDecision, ApprovalProvenance, ApprovalSummary, ClaimedApproval, ContextMessage,
-    ContextSummary, ConversationContext, ConversationError, ConversationExport, ConversationRole,
-    ConversationStatus, ConversationSummary, ExportedConversation, ExportedConversationSummary,
-    ExportedInvocation, ExportedMessage, InvocationOrigin, InvocationPlan, InvocationResume,
-    RoundSuccess, StoredInbound, StoredRound, StoredToolRun, ToolRunOutcome,
+    ApprovalAuditEvent, ApprovalDecision, ApprovalProvenance, ApprovalSummary, ClaimedApproval,
+    ContextMessage, ContextSummary, ConversationContext, ConversationError, ConversationExport,
+    ConversationRole, ConversationStatus, ConversationSummary, ExportedConversation,
+    ExportedConversationSummary, ExportedInvocation, ExportedMessage, InvocationOrigin,
+    InvocationPlan, InvocationResume, RoundSuccess, StoredInbound, StoredRound, StoredToolRun,
+    ToolRunOutcome,
 };
 
 const MAX_EXPORT_CONTENT_BYTES: i64 = 8 * 1024 * 1024;
 const MAX_EXPORT_RECORDS: i64 = 10_000;
+const APPROVAL_MAX_ATTEMPTS: i64 = 5;
+const APPROVAL_AUDIT_RETENTION_DAYS: i64 = 90;
+const APPROVAL_AUDIT_LIMIT: i64 = 100;
 
 #[derive(Clone, Debug)]
 pub(crate) struct ConversationStore {
@@ -191,6 +195,75 @@ impl ConversationStore {
         let now_unix = now.timestamp();
         let now_unix_ms = now.timestamp_millis();
         let transaction = self.begin_immediate().await?;
+        let interrupted_approvals =
+            InterruptedApprovalRow::find_by_statement(Statement::from_string(
+                DbBackend::Sqlite,
+                r#"
+                SELECT executions.approval_id, executions.user_id, executions.tool_run_id,
+                    approvals.model_invocation_id, executions.attempt_count
+                FROM approval_executions AS executions
+                JOIN approvals ON approvals.id = executions.approval_id
+                    AND approvals.user_id = executions.user_id
+                WHERE executions.status = 'running'
+                ORDER BY executions.updated_at_unix, executions.approval_id
+                "#
+                .to_owned(),
+            ))
+            .all(&transaction)
+            .await?;
+        for interrupted in interrupted_approvals {
+            transaction
+                .execute_raw(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    r#"
+                    UPDATE approval_executions
+                    SET status = 'outcome_unknown', claim_token = NULL, claimed_at_unix = NULL,
+                        failure_kind = 'interrupted', updated_at_unix = ?, terminal_at_unix = ?
+                    WHERE approval_id = ? AND user_id = ? AND status = 'running'
+                    "#,
+                    [
+                        now_unix.into(),
+                        now_unix.into(),
+                        interrupted.approval_id.clone().into(),
+                        interrupted.user_id.into(),
+                    ],
+                ))
+                .await?;
+            transaction
+                .execute_raw(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    r#"
+                    UPDATE tool_runs
+                    SET status = 'outcome_unknown',
+                        result_json = '{"error":{"code":"interrupted"}}',
+                        failure_kind = 'interrupted', completed_at_unix = ?
+                    WHERE id = ? AND user_id = ? AND status = 'running'
+                    "#,
+                    [
+                        now_unix.into(),
+                        interrupted.tool_run_id.clone().into(),
+                        interrupted.user_id.into(),
+                    ],
+                ))
+                .await?;
+            insert_approval_event(
+                &transaction,
+                ApprovalEventInsert {
+                    approval_id: &interrupted.approval_id,
+                    user_id: interrupted.user_id,
+                    tool_run_id: &interrupted.tool_run_id,
+                    invocation_id: &interrupted.model_invocation_id,
+                    event_type: "outcome_unknown",
+                    actor_identity_id: None,
+                    actor_transport: "system",
+                    actor_method: "restart_recovery",
+                    attempt_number: Some(interrupted.attempt_count),
+                    failure_kind: Some("interrupted"),
+                    occurred_at_unix: now_unix,
+                },
+            )
+            .await?;
+        }
         transaction
             .execute_raw(Statement::from_sql_and_values(
                 DbBackend::Sqlite,
@@ -199,6 +272,10 @@ impl ConversationStore {
             SET status = 'outcome_unknown', result_json = '{"error":{"code":"interrupted"}}',
                 failure_kind = 'interrupted', completed_at_unix = ?
             WHERE status = 'running'
+                AND NOT EXISTS (
+                    SELECT 1 FROM approval_executions
+                    WHERE approval_executions.tool_run_id = tool_runs.id
+                )
             "#,
                 [now_unix.into()],
             ))
@@ -293,17 +370,16 @@ impl ConversationStore {
             SET status = 'failed', failure_kind = 'interrupted', completed_at_unix = ?
             WHERE status = 'awaiting_approval'
                 AND NOT EXISTS (
-                    SELECT 1
-                    FROM approvals
-                    LEFT JOIN approval_decisions
-                        ON approval_decisions.approval_id = approvals.id
-                    WHERE approvals.model_invocation_id = model_invocations.id
-                        AND approval_decisions.approval_id IS NULL
+                    SELECT 1 FROM tool_runs
+                    WHERE tool_runs.model_invocation_id = model_invocations.id
+                        AND tool_runs.user_id = model_invocations.user_id
+                        AND tool_runs.status IN ('awaiting_approval', 'running')
                 )
             "#,
                 [now_unix.into()],
             ))
             .await?;
+        prune_approval_events(&transaction, now_unix).await?;
         transaction.commit().await?;
         Ok(result.rows_affected + stranded.rows_affected())
     }
@@ -654,7 +730,7 @@ impl ConversationStore {
                 let approval_id = Uuid::new_v4().to_string();
                 let expires_at_unix = now_unix + 30 * 60;
                 approval::Entity::insert(approval::ActiveModel {
-                    id: Set(approval_id),
+                    id: Set(approval_id.clone()),
                     user_id: Set(user_id_value),
                     conversation_id: Set(invocation.conversation_id.clone()),
                     model_invocation_id: Set(invocation_id.to_owned()),
@@ -671,6 +747,23 @@ impl ConversationStore {
                     created_at_unix: Set(now_unix),
                 })
                 .exec_without_returning(&transaction)
+                .await?;
+                insert_approval_event(
+                    &transaction,
+                    ApprovalEventInsert {
+                        approval_id: &approval_id,
+                        user_id: user_id_value,
+                        tool_run_id: &tool_run_id,
+                        invocation_id,
+                        event_type: "created",
+                        actor_identity_id: None,
+                        actor_transport: "system",
+                        actor_method: "creation",
+                        attempt_number: None,
+                        failure_kind: None,
+                        occurred_at_unix: now_unix,
+                    },
+                )
                 .await?;
             }
             tool_runs.push(StoredToolRun {
@@ -1016,11 +1109,17 @@ impl ConversationStore {
         let rows = ApprovalSummaryRow::find_by_statement(Statement::from_sql_and_values(
             DbBackend::Sqlite,
             r#"
-            SELECT approvals.id, approvals.approval_summary, approvals.expires_at_unix
+            SELECT approvals.id, approvals.approval_summary, approvals.expires_at_unix,
+                CASE WHEN approval_decisions.approval_id IS NULL THEN 'pending_decision'
+                    ELSE approval_executions.status END AS status
             FROM approvals
             JOIN users ON users.id = approvals.user_id AND users.status = 'active'
             LEFT JOIN approval_decisions ON approval_decisions.approval_id = approvals.id
-            WHERE approvals.user_id = ? AND approval_decisions.approval_id IS NULL
+            LEFT JOIN approval_executions ON approval_executions.approval_id = approvals.id
+            WHERE approvals.user_id = ? AND (
+                approval_decisions.approval_id IS NULL
+                OR approval_executions.status IN ('pending', 'running', 'retry_wait')
+            )
             ORDER BY approvals.created_at_unix, approvals.id
             "#,
             [user_id.into()],
@@ -1035,8 +1134,54 @@ impl ConversationStore {
                 id: row.id,
                 summary: row.approval_summary,
                 expires_at_unix: row.expires_at_unix,
+                status: row.status,
             })
             .collect())
+    }
+
+    pub(crate) async fn approval_audit(
+        &self,
+        requester: UserId,
+        all_users: bool,
+        days: u32,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<ApprovalAuditEvent>, ConversationError> {
+        if !(1..=30).contains(&days) {
+            return Err(ConversationError::InvalidAuditWindow);
+        }
+        let requester_id = requester.as_i64();
+        let requester_row = crate::entity::user::Entity::find_by_id(requester_id)
+            .filter(crate::entity::user::Column::Status.eq("active"))
+            .one(&self.db)
+            .await?
+            .ok_or(ConversationError::NotFound)?;
+        if all_users && requester_row.role != "admin" {
+            return Err(crate::identity::IdentityError::Forbidden.into());
+        }
+        let owner_filter = (!all_users).then_some(requester_id);
+        let cutoff = now.timestamp() - i64::from(days) * 86_400;
+        let rows = ApprovalAuditRow::find_by_statement(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            r#"
+            SELECT events.sequence, events.user_id AS owner_id, events.approval_id,
+                events.tool_run_id, events.model_invocation_id, events.event_type,
+                events.actor_transport, events.actor_method, events.attempt_number,
+                events.failure_kind, events.occurred_at_unix
+            FROM approval_events AS events
+            WHERE (? IS NULL OR events.user_id = ?) AND events.occurred_at_unix >= ?
+            ORDER BY events.occurred_at_unix DESC, events.sequence DESC
+            LIMIT ?
+            "#,
+            [
+                owner_filter.into(),
+                owner_filter.into(),
+                cutoff.into(),
+                APPROVAL_AUDIT_LIMIT.into(),
+            ],
+        ))
+        .all(&self.db)
+        .await?;
+        rows.into_iter().map(ApprovalAuditEvent::try_from).collect()
     }
 
     pub(crate) async fn claim_approval(
@@ -1065,6 +1210,8 @@ impl ConversationStore {
                 approvals.arguments_sha256,
                 approvals.idempotency_key,
                 approvals.expires_at_unix,
+                approval_decisions.decision,
+                approval_executions.attempt_count,
                 model_invocations.conversation_id,
                 model_invocations.input_message_id,
                 model_invocations.origin_transport,
@@ -1078,8 +1225,8 @@ impl ConversationStore {
             JOIN model_invocations ON model_invocations.id = approvals.model_invocation_id
                 AND model_invocations.user_id = approvals.user_id
             LEFT JOIN approval_decisions ON approval_decisions.approval_id = approvals.id
+            LEFT JOIN approval_executions ON approval_executions.approval_id = approvals.id
             WHERE approvals.id = ? AND approvals.user_id = ?
-                AND approval_decisions.approval_id IS NULL
             "#,
             [approval_id.into(), user_id_value.into()],
         ))
@@ -1087,98 +1234,218 @@ impl ConversationStore {
         .await?
         .ok_or(ConversationError::ApprovalUnavailable)?;
         let now_unix = now.timestamp();
-        let (
-            decision_value,
-            identity_id,
-            decision_transport,
-            decision_method,
-            tool_status,
-            result_json,
-            approved,
-        ) = if now_unix >= row.expires_at_unix {
-            (
-                "expired",
-                None,
-                "system",
-                "expiration",
-                "expired",
-                Some("{\"error\":{\"code\":\"approval_expired\"}}"),
-                false,
-            )
+        let decision_value = if let Some(existing) = row.decision.as_deref() {
+            let matches_request = matches!(
+                (existing, decision),
+                ("approved", ApprovalDecision::Approve) | ("rejected", ApprovalDecision::Reject)
+            );
+            if !matches_request {
+                return Err(ConversationError::ApprovalUnavailable);
+            }
+            existing
+        } else if now_unix >= row.expires_at_unix {
+            "expired"
         } else if decision == ApprovalDecision::Approve {
-            (
-                "approved",
-                Some(provenance.identity_id.as_str()),
-                provenance.transport.as_str(),
-                provenance.method.as_str(),
-                "running",
-                None,
-                true,
-            )
+            "approved"
         } else {
-            (
-                "rejected",
-                Some(provenance.identity_id.as_str()),
-                provenance.transport.as_str(),
-                provenance.method.as_str(),
-                "rejected",
-                Some("{\"error\":{\"code\":\"approval_rejected\"}}"),
-                false,
-            )
+            "rejected"
         };
-        let identity_id = identity_id.map(str::to_owned);
-        let inserted = transaction
-            .execute_raw(Statement::from_sql_and_values(
-                DbBackend::Sqlite,
-                r#"
-            INSERT INTO approval_decisions (
-                approval_id, user_id, decision, decided_by_identity_id,
-                decision_transport, decision_method, decided_at_unix
+        let approved = decision_value == "approved";
+        if row.decision.is_none() {
+            let (identity_id, decision_transport, decision_method) = if decision_value == "expired"
+            {
+                (None, "system", "expiration")
+            } else {
+                (
+                    Some(provenance.identity_id.as_str()),
+                    provenance.transport.as_str(),
+                    provenance.method.as_str(),
+                )
+            };
+            let identity_id = identity_id.map(str::to_owned);
+            let inserted = transaction
+                .execute_raw(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    r#"
+                INSERT INTO approval_decisions (
+                    approval_id, user_id, decision, decided_by_identity_id,
+                    decision_transport, decision_method, decided_at_unix
+                )
+                SELECT ?, ?, ?, ?, ?, ?, ?
+                WHERE ? IS NULL OR EXISTS (
+                    SELECT 1 FROM user_identities
+                    WHERE id = ? AND user_id = ? AND transport = ?
+                )
+                "#,
+                    [
+                        approval_id.into(),
+                        user_id_value.into(),
+                        decision_value.into(),
+                        identity_id.clone().into(),
+                        decision_transport.into(),
+                        decision_method.into(),
+                        now_unix.into(),
+                        identity_id.clone().into(),
+                        identity_id.clone().into(),
+                        user_id_value.into(),
+                        decision_transport.into(),
+                    ],
+                ))
+                .await?;
+            if inserted.rows_affected() != 1 {
+                return Err(ConversationError::ApprovalUnavailable);
+            }
+            insert_approval_event(
+                &transaction,
+                ApprovalEventInsert {
+                    approval_id,
+                    user_id: user_id_value,
+                    tool_run_id: &row.tool_run_id,
+                    invocation_id: &row.model_invocation_id,
+                    event_type: decision_value,
+                    actor_identity_id: identity_id.as_deref(),
+                    actor_transport: decision_transport,
+                    actor_method: decision_method,
+                    attempt_number: None,
+                    failure_kind: None,
+                    occurred_at_unix: now_unix,
+                },
             )
-            SELECT ?, ?, ?, ?, ?, ?, ?
-            WHERE ? IS NULL OR EXISTS (
-                SELECT 1 FROM user_identities
-                WHERE id = ? AND user_id = ? AND transport = ?
-            )
-            "#,
-                [
-                    approval_id.into(),
-                    user_id_value.into(),
-                    decision_value.into(),
-                    identity_id.clone().into(),
-                    decision_transport.into(),
-                    decision_method.into(),
-                    now_unix.into(),
-                    identity_id.clone().into(),
-                    identity_id.into(),
-                    user_id_value.into(),
-                    decision_transport.into(),
-                ],
-            ))
             .await?;
-        if inserted.rows_affected() != 1 {
-            return Err(ConversationError::ApprovalUnavailable);
+            if approved {
+                let execution_insert = transaction
+                    .execute_raw(Statement::from_sql_and_values(
+                        DbBackend::Sqlite,
+                        r#"
+                    INSERT INTO approval_executions (
+                        approval_id, user_id, tool_run_id, status, attempt_count,
+                        created_at_unix, updated_at_unix
+                    ) VALUES (?, ?, ?, 'pending', 0, ?, ?)
+                    "#,
+                        [
+                            approval_id.into(),
+                            user_id_value.into(),
+                            row.tool_run_id.clone().into(),
+                            now_unix.into(),
+                            now_unix.into(),
+                        ],
+                    ))
+                    .await?;
+                if execution_insert.rows_affected() != 1 {
+                    return Err(ConversationError::ApprovalUnavailable);
+                }
+            } else {
+                let (tool_status, result_json) = if decision_value == "expired" {
+                    ("expired", "{\"error\":{\"code\":\"approval_expired\"}}")
+                } else {
+                    ("rejected", "{\"error\":{\"code\":\"approval_rejected\"}}")
+                };
+                let tool = transaction
+                    .execute_raw(Statement::from_sql_and_values(
+                        DbBackend::Sqlite,
+                        r#"
+                    UPDATE tool_runs
+                    SET status = ?, result_json = ?, completed_at_unix = ?
+                    WHERE id = ? AND user_id = ? AND status = 'awaiting_approval'
+                    "#,
+                        [
+                            tool_status.into(),
+                            result_json.into(),
+                            now_unix.into(),
+                            row.tool_run_id.clone().into(),
+                            user_id_value.into(),
+                        ],
+                    ))
+                    .await?;
+                if tool.rows_affected() != 1 {
+                    return Err(ConversationError::ApprovalUnavailable);
+                }
+            }
         }
-        let started_at_unix = approved.then_some(now_unix);
-        let completed_at_unix = (!approved).then_some(now_unix);
-        transaction
-            .execute_raw(Statement::from_sql_and_values(
-                DbBackend::Sqlite,
-                r#"
-            UPDATE tool_runs
-            SET status = ?, result_json = ?, started_at_unix = ?, completed_at_unix = ?
-            WHERE id = ? AND user_id = ? AND status = 'awaiting_approval'
-            "#,
-                [
-                    tool_status.into(),
-                    result_json.map(str::to_owned).into(),
-                    started_at_unix.into(),
-                    completed_at_unix.into(),
-                    row.tool_run_id.clone().into(),
-                    user_id_value.into(),
-                ],
-            ))
-            .await?;
+
+        let mut execute = false;
+        let mut claim_token = None;
+        let mut attempt_number = row.attempt_count;
+        if approved {
+            if row.decision.is_some() && row.attempt_count.is_none() {
+                return Err(ConversationError::InvalidStoredValue("approval execution"));
+            }
+            let token = Uuid::new_v4().to_string();
+            let claimed = transaction
+                .execute_raw(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    r#"
+                UPDATE approval_executions
+                SET status = 'running', attempt_count = attempt_count + 1,
+                    claim_token = ?, claimed_at_unix = ?, next_retry_at_unix = NULL,
+                    failure_kind = NULL, updated_at_unix = ?
+                WHERE approval_id = ? AND user_id = ? AND attempt_count < ?
+                    AND (status = 'pending'
+                        OR (status = 'retry_wait' AND next_retry_at_unix <= ?))
+                "#,
+                    [
+                        token.clone().into(),
+                        now_unix.into(),
+                        now_unix.into(),
+                        approval_id.into(),
+                        user_id_value.into(),
+                        APPROVAL_MAX_ATTEMPTS.into(),
+                        now_unix.into(),
+                    ],
+                ))
+                .await?;
+            if claimed.rows_affected() == 1 {
+                let execution = ApprovalExecutionRow::find_by_statement(
+                    Statement::from_sql_and_values(
+                        DbBackend::Sqlite,
+                        "SELECT attempt_count FROM approval_executions WHERE approval_id = ? AND user_id = ?",
+                        [approval_id.into(), user_id_value.into()],
+                    ),
+                )
+                .one(&transaction)
+                .await?
+                .ok_or(ConversationError::ApprovalUnavailable)?;
+                attempt_number = Some(execution.attempt_count);
+                let tool = transaction
+                    .execute_raw(Statement::from_sql_and_values(
+                        DbBackend::Sqlite,
+                        r#"
+                    UPDATE tool_runs
+                    SET status = 'running', result_json = NULL, failure_kind = NULL,
+                        started_at_unix = ?, completed_at_unix = NULL
+                    WHERE id = ? AND user_id = ? AND status = 'awaiting_approval'
+                    "#,
+                        [
+                            now_unix.into(),
+                            row.tool_run_id.clone().into(),
+                            user_id_value.into(),
+                        ],
+                    ))
+                    .await?;
+                if tool.rows_affected() != 1 {
+                    return Err(ConversationError::ApprovalUnavailable);
+                }
+                insert_approval_event(
+                    &transaction,
+                    ApprovalEventInsert {
+                        approval_id,
+                        user_id: user_id_value,
+                        tool_run_id: &row.tool_run_id,
+                        invocation_id: &row.model_invocation_id,
+                        event_type: "execution_started",
+                        actor_identity_id: None,
+                        actor_transport: "system",
+                        actor_method: "executor",
+                        attempt_number,
+                        failure_kind: None,
+                        occurred_at_unix: now_unix,
+                    },
+                )
+                .await?;
+                execute = true;
+                claim_token = Some(token);
+            }
+        }
         transaction.commit().await?;
 
         let tool_version = row
@@ -1192,6 +1459,7 @@ impl ConversationStore {
             .parse()
             .map_err(|_| ConversationError::InvalidStoredValue("invocation timezone"))?;
         Ok(ClaimedApproval {
+            approval_id: approval_id.to_owned(),
             invocation_id: row.model_invocation_id,
             tool_run_id: row.tool_run_id,
             provider_tool_call_id: row.provider_tool_call_id,
@@ -1216,24 +1484,58 @@ impl ConversationStore {
             },
             source: crate::memory::MemorySource::new(row.conversation_id, row.input_message_id),
             approved,
+            execute,
+            claim_token,
+            attempt_number: attempt_number
+                .map(|value| value.try_into())
+                .transpose()
+                .map_err(|_| ConversationError::InvalidStoredValue("approval attempt"))?,
         })
     }
 
     pub(crate) async fn complete_approved_tool(
         &self,
         user_id: UserId,
+        claim: &ClaimedApproval,
         outcome: &ToolRunOutcome,
         now: DateTime<Utc>,
     ) -> Result<(), ConversationError> {
-        let user_id = user_id.as_i64();
+        let user_id_value = user_id.as_i64();
         let now_unix = now.timestamp();
-        let status = if outcome.failure_kind.is_some() {
-            "failed"
-        } else {
-            "succeeded"
+        let status = match outcome.failure_kind {
+            None => "succeeded",
+            Some("timeout") => "outcome_unknown",
+            Some(_) => "failed",
         };
-        let result = self
-            .db
+        let claim_token = claim
+            .claim_token
+            .as_deref()
+            .ok_or(ConversationError::ApprovalUnavailable)?;
+        let transaction = self.begin_immediate().await?;
+        let execution = transaction
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                r#"
+            UPDATE approval_executions
+            SET status = ?, claim_token = NULL, claimed_at_unix = NULL,
+                failure_kind = ?, updated_at_unix = ?, terminal_at_unix = ?
+            WHERE approval_id = ? AND user_id = ? AND status = 'running' AND claim_token = ?
+            "#,
+                [
+                    status.into(),
+                    outcome.failure_kind.into(),
+                    now_unix.into(),
+                    now_unix.into(),
+                    claim.approval_id.clone().into(),
+                    user_id_value.into(),
+                    claim_token.into(),
+                ],
+            ))
+            .await?;
+        if execution.rows_affected() != 1 {
+            return Err(ConversationError::ApprovalUnavailable);
+        }
+        let tool = transaction
             .execute_raw(Statement::from_sql_and_values(
                 DbBackend::Sqlite,
                 r#"
@@ -1247,15 +1549,116 @@ impl ConversationStore {
                     outcome.failure_kind.into(),
                     now_unix.into(),
                     outcome.tool_run_id.clone().into(),
-                    user_id.into(),
+                    user_id_value.into(),
                 ],
             ))
             .await?;
-        if result.rows_affected() == 1 {
-            Ok(())
-        } else {
-            Err(ConversationError::ApprovalUnavailable)
+        if tool.rows_affected() != 1 {
+            return Err(ConversationError::ApprovalUnavailable);
         }
+        insert_approval_event(
+            &transaction,
+            ApprovalEventInsert {
+                approval_id: &claim.approval_id,
+                user_id: user_id_value,
+                tool_run_id: &claim.tool_run_id,
+                invocation_id: &claim.invocation_id,
+                event_type: match status {
+                    "succeeded" => "execution_succeeded",
+                    "outcome_unknown" => "outcome_unknown",
+                    _ => "execution_failed",
+                },
+                actor_identity_id: None,
+                actor_transport: "system",
+                actor_method: "executor",
+                attempt_number: claim.attempt_number.map(i64::from),
+                failure_kind: outcome.failure_kind,
+                occurred_at_unix: now_unix,
+            },
+        )
+        .await?;
+        prune_approval_events(&transaction, now_unix).await?;
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    pub(crate) async fn retry_approved_tool(
+        &self,
+        user_id: UserId,
+        claim: &ClaimedApproval,
+        failure_kind: &'static str,
+        now: DateTime<Utc>,
+    ) -> Result<(), ConversationError> {
+        let user_id_value = user_id.as_i64();
+        let now_unix = now.timestamp();
+        let attempt = claim
+            .attempt_number
+            .ok_or(ConversationError::ApprovalUnavailable)?;
+        let claim_token = claim
+            .claim_token
+            .as_deref()
+            .ok_or(ConversationError::ApprovalUnavailable)?;
+        if i64::from(attempt) >= APPROVAL_MAX_ATTEMPTS {
+            return Err(ConversationError::ApprovalUnavailable);
+        }
+        let next_retry_at = now_unix + approval_retry_delay(i64::from(attempt));
+        let transaction = self.begin_immediate().await?;
+        let execution = transaction
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                r#"
+            UPDATE approval_executions
+            SET status = 'retry_wait', claim_token = NULL, claimed_at_unix = NULL,
+                next_retry_at_unix = ?, failure_kind = ?, updated_at_unix = ?
+            WHERE approval_id = ? AND user_id = ? AND status = 'running' AND claim_token = ?
+            "#,
+                [
+                    next_retry_at.into(),
+                    failure_kind.into(),
+                    now_unix.into(),
+                    claim.approval_id.clone().into(),
+                    user_id_value.into(),
+                    claim_token.into(),
+                ],
+            ))
+            .await?;
+        if execution.rows_affected() != 1 {
+            return Err(ConversationError::ApprovalUnavailable);
+        }
+        let tool = transaction
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                r#"
+            UPDATE tool_runs
+            SET status = 'awaiting_approval', result_json = NULL, failure_kind = NULL,
+                started_at_unix = NULL, completed_at_unix = NULL
+            WHERE id = ? AND user_id = ? AND status = 'running'
+            "#,
+                [claim.tool_run_id.clone().into(), user_id_value.into()],
+            ))
+            .await?;
+        if tool.rows_affected() != 1 {
+            return Err(ConversationError::ApprovalUnavailable);
+        }
+        insert_approval_event(
+            &transaction,
+            ApprovalEventInsert {
+                approval_id: &claim.approval_id,
+                user_id: user_id_value,
+                tool_run_id: &claim.tool_run_id,
+                invocation_id: &claim.invocation_id,
+                event_type: "retry_scheduled",
+                actor_identity_id: None,
+                actor_transport: "system",
+                actor_method: "executor",
+                attempt_number: Some(i64::from(attempt)),
+                failure_kind: Some(failure_kind),
+                occurred_at_unix: now_unix,
+            },
+        )
+        .await?;
+        transaction.commit().await?;
+        Ok(())
     }
 
     pub(crate) async fn resume_ready_invocation(
@@ -1337,6 +1740,25 @@ impl ConversationStore {
             .filter(model_invocation::Column::UserId.eq(user_id_value))
             .filter(model_invocation::Column::Status.eq("awaiting_approval"))
             .exec(&transaction)
+            .await?;
+        transaction
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                r#"
+            INSERT INTO approval_events (
+                approval_id, user_id, tool_run_id, model_invocation_id, event_type,
+                actor_identity_id, actor_transport, actor_method, attempt_number,
+                failure_kind, occurred_at_unix
+            )
+            SELECT approvals.id, approvals.user_id, approvals.tool_run_id,
+                approvals.model_invocation_id, 'invocation_resumed', NULL,
+                'system', 'resume', NULL, NULL, ?
+            FROM approvals
+            JOIN approval_decisions ON approval_decisions.approval_id = approvals.id
+            WHERE approvals.model_invocation_id = ? AND approvals.user_id = ?
+            "#,
+                [now_unix.into(), invocation_id.into(), user_id_value.into()],
+            ))
             .await?;
         transaction.commit().await?;
         Ok(Some(InvocationResume {
@@ -1731,6 +2153,7 @@ struct ApprovalSummaryRow {
     id: String,
     approval_summary: String,
     expires_at_unix: i64,
+    status: String,
 }
 
 #[derive(FromQueryResult)]
@@ -1745,6 +2168,8 @@ struct ApprovalClaimRow {
     arguments_sha256: String,
     idempotency_key: String,
     expires_at_unix: i64,
+    decision: Option<String>,
+    attempt_count: Option<i64>,
     conversation_id: String,
     input_message_id: String,
     origin_transport: String,
@@ -1754,6 +2179,59 @@ struct ApprovalClaimRow {
     delivery_transport: String,
     delivery_address: String,
     timezone: String,
+}
+
+#[derive(FromQueryResult)]
+struct ApprovalExecutionRow {
+    attempt_count: i64,
+}
+
+#[derive(FromQueryResult)]
+struct ApprovalAuditRow {
+    sequence: i64,
+    owner_id: i64,
+    approval_id: String,
+    tool_run_id: String,
+    model_invocation_id: String,
+    event_type: String,
+    actor_transport: String,
+    actor_method: String,
+    attempt_number: Option<i64>,
+    failure_kind: Option<String>,
+    occurred_at_unix: i64,
+}
+
+impl TryFrom<ApprovalAuditRow> for ApprovalAuditEvent {
+    type Error = ConversationError;
+
+    fn try_from(row: ApprovalAuditRow) -> Result<Self, Self::Error> {
+        Ok(Self {
+            sequence: row.sequence,
+            owner_id: row.owner_id,
+            approval_id: row.approval_id,
+            tool_run_id: row.tool_run_id,
+            model_invocation_id: row.model_invocation_id,
+            event_type: row.event_type,
+            actor_transport: row.actor_transport,
+            actor_method: row.actor_method,
+            attempt_number: row
+                .attempt_number
+                .map(u8::try_from)
+                .transpose()
+                .map_err(|_| ConversationError::InvalidStoredValue("approval attempt"))?,
+            failure_kind: row.failure_kind,
+            occurred_at_unix: row.occurred_at_unix,
+        })
+    }
+}
+
+#[derive(FromQueryResult)]
+struct InterruptedApprovalRow {
+    approval_id: String,
+    user_id: i64,
+    tool_run_id: String,
+    model_invocation_id: String,
+    attempt_count: i64,
 }
 
 #[derive(FromQueryResult)]
@@ -1877,6 +2355,71 @@ struct RecoveredToolResultRow {
     provider_tool_call_id: String,
 }
 
+struct ApprovalEventInsert<'a> {
+    approval_id: &'a str,
+    user_id: i64,
+    tool_run_id: &'a str,
+    invocation_id: &'a str,
+    event_type: &'a str,
+    actor_identity_id: Option<&'a str>,
+    actor_transport: &'a str,
+    actor_method: &'a str,
+    attempt_number: Option<i64>,
+    failure_kind: Option<&'a str>,
+    occurred_at_unix: i64,
+}
+
+async fn insert_approval_event<C: ConnectionTrait>(
+    connection: &C,
+    event: ApprovalEventInsert<'_>,
+) -> Result<(), ConversationError> {
+    connection
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            r#"
+        INSERT INTO approval_events (
+            approval_id, user_id, tool_run_id, model_invocation_id, event_type,
+            actor_identity_id, actor_transport, actor_method, attempt_number,
+            failure_kind, occurred_at_unix
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        "#,
+            [
+                event.approval_id.into(),
+                event.user_id.into(),
+                event.tool_run_id.into(),
+                event.invocation_id.into(),
+                event.event_type.into(),
+                event.actor_identity_id.map(str::to_owned).into(),
+                event.actor_transport.into(),
+                event.actor_method.into(),
+                event.attempt_number.into(),
+                event.failure_kind.map(str::to_owned).into(),
+                event.occurred_at_unix.into(),
+            ],
+        ))
+        .await?;
+    Ok(())
+}
+
+async fn prune_approval_events<C: ConnectionTrait>(
+    connection: &C,
+    now_unix: i64,
+) -> Result<(), ConversationError> {
+    let cutoff = now_unix - APPROVAL_AUDIT_RETENTION_DAYS * 86_400;
+    connection
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "DELETE FROM approval_events WHERE occurred_at_unix < ?",
+            [cutoff.into()],
+        ))
+        .await?;
+    Ok(())
+}
+
+fn approval_retry_delay(attempt: i64) -> i64 {
+    5_i64.saturating_mul(1_i64 << attempt.saturating_sub(1).min(3))
+}
+
 async fn expire_pending_approvals_orm<C: ConnectionTrait>(
     connection: &C,
     user_id: UserId,
@@ -1914,6 +2457,32 @@ async fn expire_pending_approvals_orm<C: ConnectionTrait>(
                 user_id.into(),
                 now_unix.into(),
             ],
+        ))
+        .await?;
+    connection
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            r#"
+        INSERT INTO approval_events (
+            approval_id, user_id, tool_run_id, model_invocation_id, event_type,
+            actor_identity_id, actor_transport, actor_method, attempt_number,
+            failure_kind, occurred_at_unix
+        )
+        SELECT approvals.id, approvals.user_id, approvals.tool_run_id,
+            approvals.model_invocation_id, 'expired', NULL, 'system', 'expiration',
+            NULL, NULL, ?
+        FROM approvals
+        JOIN approval_decisions ON approval_decisions.approval_id = approvals.id
+            AND approval_decisions.user_id = approvals.user_id
+        WHERE approvals.user_id = ? AND approval_decisions.decision = 'expired'
+            AND approval_decisions.decided_at_unix = ?
+            AND NOT EXISTS (
+                SELECT 1 FROM approval_events
+                WHERE approval_events.approval_id = approvals.id
+                    AND approval_events.event_type = 'expired'
+            )
+        "#,
+            [now_unix.into(), user_id.into(), now_unix.into()],
         ))
         .await?;
     connection
@@ -1995,6 +2564,7 @@ async fn expire_pending_approvals_orm<C: ConnectionTrait>(
             [now_unix.into(), user_id.into()],
         ))
         .await?;
+    prune_approval_events(connection, now_unix).await?;
     Ok(())
 }
 

@@ -17,9 +17,9 @@ use crate::{
 };
 
 use super::{
-    ApprovalDecision, ApprovalProvenance, ApprovalResult, ApprovalSummary, ConversationError,
-    ConversationExport, ConversationRole, ConversationSummary, InvocationOrigin, InvocationPlan,
-    RoundSuccess, StoredToolRun, ToolRunOutcome, TurnOutcome, TurnResult,
+    ApprovalAuditEvent, ApprovalDecision, ApprovalProvenance, ApprovalResult, ApprovalSummary,
+    ConversationError, ConversationExport, ConversationRole, ConversationSummary, InvocationOrigin,
+    InvocationPlan, RoundSuccess, StoredToolRun, ToolRunOutcome, TurnOutcome, TurnResult,
     context::{
         SAFETY_MARGIN_TOKENS, build_context, current_messages, output_limit, unavoidable_context,
         validate_model_request,
@@ -534,6 +534,18 @@ impl ConversationService {
         self.store.pending_approvals(user_id, now).await
     }
 
+    pub(crate) async fn approval_audit(
+        &self,
+        user_id: UserId,
+        all_users: bool,
+        days: u32,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<ApprovalAuditEvent>, ConversationError> {
+        self.store
+            .approval_audit(user_id, all_users, days, now)
+            .await
+    }
+
     pub(crate) async fn decide_approval(
         &self,
         request: ApprovalRequest<'_>,
@@ -551,13 +563,13 @@ impl ConversationService {
             .claim_approval(user_id, approval_id, decision, &provenance, now)
             .await?;
         let origin = claim.origin.clone();
-        if claim.approved {
+        if claim.execute {
             let call = crate::model::types::ToolCall {
                 id: claim.provider_tool_call_id.clone(),
                 name: claim.tool_name.clone(),
-                arguments: claim.arguments,
+                arguments: claim.arguments.clone(),
             };
-            let (result_json, failure_kind) = match self
+            let execution = match self
                 .tools
                 .prepare(
                     call,
@@ -595,6 +607,18 @@ impl ConversationService {
                                 .expect("validated tool result should encode"),
                             None,
                         ),
+                        Err(error)
+                            if error.is_retryable()
+                                && claim.attempt_number.is_some_and(|attempt| attempt < 5) =>
+                        {
+                            self.store
+                                .retry_approved_tool(user_id, &claim, error.code(), now)
+                                .await?;
+                            return Ok(ApprovalResult {
+                                approved: true,
+                                outcome: None,
+                            });
+                        }
                         Err(error) => (
                             serde_json::json!({"error": {"code": error.code()}}).to_string(),
                             Some(error.code()),
@@ -613,20 +637,21 @@ impl ConversationService {
             self.store
                 .complete_approved_tool(
                     user_id,
+                    &claim,
                     &ToolRunOutcome {
-                        tool_run_id: claim.tool_run_id,
-                        provider_tool_call_id: claim.provider_tool_call_id,
-                        result_json,
-                        failure_kind,
+                        tool_run_id: claim.tool_run_id.clone(),
+                        provider_tool_call_id: claim.provider_tool_call_id.clone(),
+                        result_json: execution.0,
+                        failure_kind: execution.1,
                     },
-                    Utc::now(),
+                    now,
                 )
                 .await?;
         }
 
         let Some(resume) = self
             .store
-            .resume_ready_invocation(user_id, &claim.invocation_id, Utc::now())
+            .resume_ready_invocation(user_id, &claim.invocation_id, now)
             .await?
         else {
             return Ok(ApprovalResult {
@@ -853,7 +878,7 @@ mod tests {
         time::Duration,
     };
 
-    use chrono::{TimeDelta, TimeZone, Utc};
+    use chrono::{DateTime, TimeDelta, TimeZone, Utc};
     use reqwest::Url;
     use serde_json::json;
     use sqlx::sqlite::SqliteConnectOptions;
@@ -1744,6 +1769,204 @@ mod tests {
                 .await,
             Err(ConversationError::ApprovalUnavailable)
         ));
+
+        let audit_now = timestamp() + TimeDelta::seconds(1);
+        let owner_events = service
+            .approval_audit(user_id, false, 7, audit_now)
+            .await
+            .unwrap();
+        let event_types = owner_events
+            .iter()
+            .map(|event| event.event_type.as_str())
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(owner_events.len(), 5);
+        assert_eq!(
+            event_types,
+            std::collections::HashSet::from([
+                "invocation_resumed",
+                "execution_succeeded",
+                "execution_started",
+                "approved",
+                "created",
+            ])
+        );
+        assert!(!format!("{owner_events:?}").contains("Write it"));
+
+        let identities = crate::identity::IdentityStore::new(service.store.pool.clone());
+        let invite = identities
+            .create_invite(user_id, timestamp())
+            .await
+            .unwrap();
+        let member = identities
+            .redeem_invite(
+                &crate::transport::test_principal("approval-audit-member"),
+                &invite.token,
+                chrono_tz::UTC,
+                timestamp(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            service
+                .approval_audit(member.id, false, 7, audit_now)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(matches!(
+            service.approval_audit(member.id, true, 7, audit_now).await,
+            Err(ConversationError::Identity(
+                crate::identity::IdentityError::Forbidden
+            ))
+        ));
+        assert_eq!(
+            service
+                .approval_audit(user_id, true, 7, audit_now)
+                .await
+                .unwrap(),
+            owner_events
+        );
+
+        let conversation_id = sqlx::query_scalar::<_, String>(
+            "SELECT conversation_id FROM model_invocations WHERE id = ?",
+        )
+        .bind(&owner_events[0].model_invocation_id)
+        .fetch_one(&service.store.pool)
+        .await
+        .unwrap();
+        service
+            .store
+            .delete_conversation(user_id, Some(&conversation_id), audit_now)
+            .await
+            .unwrap();
+        assert_eq!(
+            service
+                .approval_audit(user_id, false, 7, audit_now)
+                .await
+                .unwrap(),
+            owner_events
+        );
+        let newest_event = sqlx::query_scalar::<_, i64>(
+            "SELECT MAX(occurred_at_unix) FROM approval_events WHERE user_id = ?",
+        )
+        .bind(user_id.as_i64())
+        .fetch_one(&service.store.pool)
+        .await
+        .unwrap();
+        service
+            .pending_approvals(
+                user_id,
+                DateTime::from_timestamp(newest_event, 0).unwrap() + TimeDelta::days(91),
+            )
+            .await
+            .unwrap();
+        let retained_events = sqlx::query_as::<_, (String, i64)>(
+            "SELECT event_type, occurred_at_unix FROM approval_events WHERE user_id = ?",
+        )
+        .bind(user_id.as_i64())
+        .fetch_all(&service.store.pool)
+        .await
+        .unwrap();
+        assert!(
+            retained_events.is_empty(),
+            "retained events: {retained_events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn retryable_approval_execution_is_bounded_and_not_replayed_early() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(WriteSequenceResponder::default())
+            .expect(2)
+            .mount(&server)
+            .await;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let registry = ToolRegistry::new(vec![Arc::new(RetryableWriteTool {
+            attempts: Arc::clone(&attempts),
+        })])
+        .unwrap();
+        let capabilities = crate::model::ModelCapabilities {
+            tools: true,
+            ..Default::default()
+        };
+        let (service, user_id) = service_with_registry(&server, capabilities, registry).await;
+        service
+            .respond(
+                user_id,
+                origin("retry", "Write it", chrono_tz::UTC, "original"),
+                "Write it",
+                timestamp(),
+            )
+            .await
+            .unwrap();
+        let approval = service
+            .pending_approvals(user_id, timestamp())
+            .await
+            .unwrap()
+            .remove(0);
+        let approval_provenance = provenance(&service, user_id, "fake").await;
+
+        let first = service
+            .decide_approval(ApprovalRequest {
+                user_id,
+                approval_id: &approval.id,
+                decision: ApprovalDecision::Approve,
+                provenance: approval_provenance.clone(),
+                now: timestamp(),
+            })
+            .await
+            .unwrap();
+        assert!(first.approved);
+        assert!(first.outcome.is_none());
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            service
+                .pending_approvals(user_id, timestamp())
+                .await
+                .unwrap()[0]
+                .status,
+            "retry_wait"
+        );
+
+        let early = service
+            .decide_approval(ApprovalRequest {
+                user_id,
+                approval_id: &approval.id,
+                decision: ApprovalDecision::Approve,
+                provenance: approval_provenance.clone(),
+                now: timestamp() + TimeDelta::seconds(4),
+            })
+            .await
+            .unwrap();
+        assert!(early.outcome.is_none());
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+        let retried = service
+            .decide_approval(ApprovalRequest {
+                user_id,
+                approval_id: &approval.id,
+                decision: ApprovalDecision::Approve,
+                provenance: approval_provenance,
+                now: timestamp() + TimeDelta::seconds(5),
+            })
+            .await
+            .unwrap();
+        assert_eq!(completed(retried.outcome.unwrap()).text, "Saved.");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+        let events = service
+            .approval_audit(user_id, false, 7, timestamp() + TimeDelta::seconds(6))
+            .await
+            .unwrap();
+        let retries = events
+            .iter()
+            .filter(|event| event.event_type == "retry_scheduled")
+            .collect::<Vec<_>>();
+        assert_eq!(retries.len(), 1);
+        assert_eq!(retries[0].attempt_number, Some(1));
+        assert_eq!(retries[0].failure_kind.as_deref(), Some("rate_limited"));
     }
 
     #[tokio::test]
@@ -2678,6 +2901,10 @@ mod tests {
 
     struct TestWriteTool;
 
+    struct RetryableWriteTool {
+        attempts: Arc<AtomicUsize>,
+    }
+
     struct TestReadTool;
 
     struct LargeReadTool;
@@ -2832,6 +3059,58 @@ mod tests {
             _arguments: &'a serde_json::Value,
         ) -> ToolFuture<'a> {
             Box::pin(async { Ok(json!({"saved": true})) })
+        }
+    }
+
+    impl Tool for RetryableWriteTool {
+        fn name(&self) -> &'static str {
+            "test_write"
+        }
+
+        fn version(&self) -> u32 {
+            1
+        }
+
+        fn risk(&self) -> ToolRisk {
+            ToolRisk::InternalWrite
+        }
+
+        fn definition(&self) -> crate::model::types::ToolDefinition {
+            crate::model::types::ToolDefinition {
+                name: self.name().to_owned(),
+                description: "Write a test value.".to_owned(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }),
+            }
+        }
+
+        fn validate(&self, arguments: &serde_json::Value) -> Result<(), ToolError> {
+            if arguments.as_object().is_some_and(serde_json::Map::is_empty) {
+                Ok(())
+            } else {
+                Err(ToolError::InvalidArguments)
+            }
+        }
+
+        fn approval_summary(&self, _arguments: &serde_json::Value) -> Result<String, ToolError> {
+            Ok("Write the retryable test value".to_owned())
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _context: ToolContext,
+            _arguments: &'a serde_json::Value,
+        ) -> ToolFuture<'a> {
+            Box::pin(async move {
+                if self.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err(ToolError::RateLimited)
+                } else {
+                    Ok(json!({"saved": true}))
+                }
+            })
         }
     }
 

@@ -58,6 +58,10 @@ pub(crate) enum Command {
         alias: Option<String>,
     },
     ListApprovals,
+    ApprovalAudit {
+        window: Option<String>,
+        all_users: bool,
+    },
     DecideApproval {
         approval_id: Option<String>,
         decision: ApprovalDecision,
@@ -176,6 +180,7 @@ impl fmt::Debug for Command {
             Self::SetDefaultModel { .. } => "SetDefaultModel",
             Self::DisableModel { .. } => "DisableModel",
             Self::ListApprovals => "ListApprovals",
+            Self::ApprovalAudit { .. } => "ApprovalAudit",
             Self::DecideApproval { .. } => "DecideApproval",
             Self::ListReminders { .. } => "ListReminders",
             Self::CancelReminder { .. } => "CancelReminder",
@@ -238,6 +243,7 @@ impl Command {
             | Self::ListModels
             | Self::ListModelCatalog
             | Self::ListApprovals
+            | Self::ApprovalAudit { .. }
             | Self::ListReminders { .. }
             | Self::ListMemories { .. }
             | Self::ShowMemory { .. }
@@ -319,6 +325,14 @@ pub(crate) fn parse(input: &str) -> ParsedInput {
         CommandKind::ModelDefault => Command::SetDefaultModel { alias: first },
         CommandKind::ModelDisable => Command::DisableModel { alias: first },
         CommandKind::Approvals => Command::ListApprovals,
+        CommandKind::ApprovalAudit => Command::ApprovalAudit {
+            window: first,
+            all_users: false,
+        },
+        CommandKind::ApprovalStatus => Command::ApprovalAudit {
+            window: first,
+            all_users: true,
+        },
         CommandKind::Approve => Command::DecideApproval {
             approval_id: first,
             decision: ApprovalDecision::Approve,
@@ -557,6 +571,20 @@ mod tests {
                 },
             ),
             ("/approvals", Command::ListApprovals),
+            (
+                "/approval_audit 24h",
+                Command::ApprovalAudit {
+                    window: Some("24h".into()),
+                    all_users: false,
+                },
+            ),
+            (
+                "/approval_status 30d",
+                Command::ApprovalAudit {
+                    window: Some("30d".into()),
+                    all_users: true,
+                },
+            ),
             (
                 "/reminders all",
                 Command::ListReminders {

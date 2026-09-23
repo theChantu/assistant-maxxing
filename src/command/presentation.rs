@@ -5,7 +5,7 @@ use crate::{
     api_token::ApiTokenMetadata,
     automation::{Automation, AutomationStatus, RecurrenceKind},
     behavior::BehaviorSettings,
-    conversation::{ApprovalSummary, ConversationStatus, ConversationSummary},
+    conversation::{ApprovalAuditEvent, ApprovalSummary, ConversationStatus, ConversationSummary},
     memory::{MemoryOrigin, MemoryRecord},
     model::{ModelProfile, ModelProvider, catalog::SelectableModels},
     observability::{UsageGroup, UsageReport},
@@ -540,21 +540,68 @@ pub(crate) fn approvals(approvals: Vec<ApprovalSummary>, timezone: Tz) -> Vec<Pr
     approvals
         .into_iter()
         .map(|approval| {
-            let text = format!(
-                "Approval {}\n{}\nExpires: {}",
-                approval.id,
-                approval.summary,
-                DateTime::from_timestamp(approval.expires_at_unix, 0).map_or_else(
-                    || "unknown".to_owned(),
-                    |value| value.with_timezone(&timezone).to_rfc3339(),
+            let detail = if approval.status == "pending_decision" {
+                format!(
+                    "Expires: {}",
+                    DateTime::from_timestamp(approval.expires_at_unix, 0).map_or_else(
+                        || "unknown".to_owned(),
+                        |value| value.with_timezone(&timezone).to_rfc3339(),
+                    )
                 )
-            );
+            } else {
+                format!("Execution: {}", approval.status)
+            };
+            let text = format!("Approval {}\n{}\n{}", approval.id, approval.summary, detail);
             PresentedApproval {
                 id: approval.id,
                 display: PlainDisplay::one(text),
             }
         })
         .collect()
+}
+
+pub(crate) fn approval_audit(
+    events: &[ApprovalAuditEvent],
+    window: &str,
+    all_users: bool,
+    timezone: Tz,
+) -> String {
+    let scope = if all_users { "system" } else { "your account" };
+    let mut output = format!("Approval events for {scope} ({window})");
+    if events.is_empty() {
+        output.push_str("\nNo approval events recorded.");
+        return output;
+    }
+    for event in events {
+        let occurred_at = DateTime::from_timestamp(event.occurred_at_unix, 0).map_or_else(
+            || "unknown".to_owned(),
+            |value| value.with_timezone(&timezone).to_rfc3339(),
+        );
+        let owner = if all_users {
+            format!(" owner={}", event.owner_id)
+        } else {
+            String::new()
+        };
+        let attempt = event
+            .attempt_number
+            .map_or_else(String::new, |value| format!(" attempt={value}"));
+        let failure = event
+            .failure_kind
+            .as_deref()
+            .map_or_else(String::new, |value| {
+                format!(" failure={}", safe_metadata(value))
+            });
+        output.push_str(&format!(
+            "\n{occurred_at}{owner} approval={} run={} invocation={} event={} actor={}/{}{attempt}{failure}",
+            safe_metadata(&event.approval_id),
+            safe_metadata(&event.tool_run_id),
+            safe_metadata(&event.model_invocation_id),
+            safe_metadata(&event.event_type),
+            safe_metadata(&event.actor_transport),
+            safe_metadata(&event.actor_method),
+        ));
+    }
+    output
 }
 
 fn truncate_chars(value: &str, max_chars: usize) -> String {
@@ -622,7 +669,9 @@ mod tests {
 
     use crate::{
         api_token::{ApiTokenId, ApiTokenMetadata},
-        conversation::{ApprovalSummary, ConversationStatus, ConversationSummary},
+        conversation::{
+            ApprovalAuditEvent, ApprovalSummary, ConversationStatus, ConversationSummary,
+        },
         identity::UserId,
         memory::{
             MemoryCategory, MemoryId, MemoryLifecycle, MemoryOrigin, MemoryRecord, MemorySource,
@@ -640,8 +689,8 @@ mod tests {
     };
 
     use super::{
-        api_tokens, approvals, history, memories, memory, reminders, selectable_models, todo,
-        todos, truncate_chars,
+        api_tokens, approval_audit, approvals, history, memories, memory, reminders,
+        selectable_models, todo, todos, truncate_chars,
     };
 
     #[test]
@@ -789,6 +838,7 @@ mod tests {
                 id: "approval-1".into(),
                 summary: "Cancel reminder".into(),
                 expires_at_unix: 1_786_000_000,
+                status: "pending_decision".into(),
             }],
             chrono_tz::America::New_York,
         );
@@ -796,6 +846,34 @@ mod tests {
         assert_eq!(values[0].id, "approval-1");
         assert!(values[0].display.render().contains("Expires: 2026-08-06T"));
         assert!(values[0].display.render().contains("-04:00"));
+    }
+
+    #[test]
+    fn formats_content_free_approval_audit_metadata() {
+        let text = approval_audit(
+            &[ApprovalAuditEvent {
+                sequence: 7,
+                owner_id: 42,
+                approval_id: "approval-1".into(),
+                tool_run_id: "run-1".into(),
+                model_invocation_id: "invocation-1".into(),
+                event_type: "retry_scheduled".into(),
+                actor_transport: "system".into(),
+                actor_method: "executor\u{1b}".into(),
+                attempt_number: Some(1),
+                failure_kind: Some("rate_limited".into()),
+                occurred_at_unix: 1_786_000_000,
+            }],
+            "7d",
+            true,
+            chrono_tz::America::New_York,
+        );
+
+        assert!(text.contains("owner=42"));
+        assert!(text.contains("approval=approval-1"));
+        assert!(text.contains("event=retry_scheduled"));
+        assert!(text.contains("failure=rate_limited"));
+        assert!(!text.contains('\u{1b}'));
     }
 
     #[test]

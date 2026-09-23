@@ -405,6 +405,10 @@ impl ToolError {
             Self::Execution => "execution_failed",
         }
     }
+
+    pub(crate) const fn is_retryable(&self) -> bool {
+        matches!(self, Self::RateLimited)
+    }
 }
 
 struct CurrentTimeTool;

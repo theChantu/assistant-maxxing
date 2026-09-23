@@ -63,6 +63,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0011_create_user_data_lifecycle",
         include_str!("../migrations/0011_create_user_data_lifecycle.sql"),
     ),
+    (
+        "0012_create_approval_execution",
+        include_str!("../migrations/0012_create_approval_execution.sql"),
+    ),
 ];
 
 pub(crate) async fn connect(

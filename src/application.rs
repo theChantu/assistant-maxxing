@@ -12,8 +12,8 @@ use crate::{
     },
     behavior::{BehaviorError, BehaviorSettings, BehaviorStore, CompanionProfile},
     conversation::{
-        ApprovalDecision, ApprovalProvenance, ApprovalResult, ApprovalSummary, ConversationError,
-        ConversationExport, ConversationSummary, InvocationOrigin, TurnOutcome,
+        ApprovalAuditEvent, ApprovalDecision, ApprovalProvenance, ApprovalResult, ApprovalSummary,
+        ConversationError, ConversationExport, ConversationSummary, InvocationOrigin, TurnOutcome,
         service::{ApprovalRequest, ConversationService},
     },
     delivery::DeliveryOperationLocks,
@@ -533,6 +533,18 @@ impl ApplicationServices {
         now: DateTime<Utc>,
     ) -> Result<Vec<ApprovalSummary>, ConversationError> {
         self.conversations.pending_approvals(user.id, now).await
+    }
+
+    pub(crate) async fn approval_audit(
+        &self,
+        user: &User,
+        all_users: bool,
+        days: u32,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<ApprovalAuditEvent>, ConversationError> {
+        self.conversations
+            .approval_audit(user.id, all_users, days, now)
+            .await
     }
 
     pub(crate) async fn decide_approval(

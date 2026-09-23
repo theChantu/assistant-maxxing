@@ -418,6 +418,12 @@ credentials through complete ownership cascades while preserving the last admini
 operator commands create consistent SQLite snapshots and validate integrity and exact migrations
 before atomic restoration.
 
+Approval execution now has durable claims, bounded retry waits for explicit pre-execution rate
+limits, duplicate-claim prevention, restart recovery, and terminal unknown-outcome handling for
+interrupted or timed-out dispatches. Append-only audit events retain only operational identifiers,
+decision provenance, transitions, attempts, safe failure classes, and timestamps. Owner and
+administrator views are capped at 30 days and 100 rows, while records are pruned after 90 days.
+
 ## Delivery Phases
 
 ### Phase 1: Multi-User Identity
@@ -454,6 +460,10 @@ remain part of the later outbox phase.
 - Build the registry, schema validation, bounded execution loop, and audit records.
 - Add immutable approvals with Telegram approve and reject callbacks.
 - Detect models that do not support tool calls.
+
+The approval executor is resumable through durable per-attempt claims and the original idempotency
+key. It never automatically replays an interrupted dispatch, records `outcome_unknown` instead, and
+exposes bounded content-free owner and administrator audit views.
 
 ### Phase 5: Reminder Tools
 

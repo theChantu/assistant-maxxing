@@ -250,6 +250,7 @@ pub(crate) struct ApprovalSummary {
     pub(crate) id: String,
     pub(crate) summary: String,
     pub(crate) expires_at_unix: i64,
+    pub(crate) status: String,
 }
 
 impl fmt::Debug for ApprovalSummary {
@@ -259,6 +260,7 @@ impl fmt::Debug for ApprovalSummary {
             .field("id", &self.id)
             .field("summary", &"[REDACTED]")
             .field("expires_at_unix", &self.expires_at_unix)
+            .field("status", &self.status)
             .finish()
     }
 }
@@ -278,6 +280,7 @@ pub(crate) struct ApprovalProvenance {
 
 #[derive(Clone)]
 pub(crate) struct ClaimedApproval {
+    pub(crate) approval_id: String,
     pub(crate) invocation_id: String,
     pub(crate) tool_run_id: String,
     pub(crate) provider_tool_call_id: String,
@@ -290,12 +293,16 @@ pub(crate) struct ClaimedApproval {
     pub(crate) origin: InvocationOrigin,
     pub(crate) source: MemorySource,
     pub(crate) approved: bool,
+    pub(crate) execute: bool,
+    pub(crate) claim_token: Option<String>,
+    pub(crate) attempt_number: Option<u8>,
 }
 
 impl fmt::Debug for ClaimedApproval {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("ClaimedApproval")
+            .field("approval_id", &self.approval_id)
             .field("invocation_id", &self.invocation_id)
             .field("tool_run_id", &self.tool_run_id)
             .field("provider_tool_call_id", &self.provider_tool_call_id)
@@ -307,8 +314,25 @@ impl fmt::Debug for ClaimedApproval {
             .field("idempotency_key", &"[REDACTED]")
             .field("source", &"[REDACTED]")
             .field("approved", &self.approved)
+            .field("execute", &self.execute)
+            .field("attempt_number", &self.attempt_number)
             .finish()
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ApprovalAuditEvent {
+    pub(crate) sequence: i64,
+    pub(crate) owner_id: i64,
+    pub(crate) approval_id: String,
+    pub(crate) tool_run_id: String,
+    pub(crate) model_invocation_id: String,
+    pub(crate) event_type: String,
+    pub(crate) actor_transport: String,
+    pub(crate) actor_method: String,
+    pub(crate) attempt_number: Option<u8>,
+    pub(crate) failure_kind: Option<String>,
+    pub(crate) occurred_at_unix: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -473,6 +497,9 @@ pub(crate) enum ConversationError {
     #[error("the approval is unavailable or was already decided")]
     ApprovalUnavailable,
 
+    #[error("approval audit windows must be between 1 and 30 days")]
+    InvalidAuditWindow,
+
     #[error(transparent)]
     Tool(#[from] crate::tools::ToolError),
 
@@ -512,9 +539,11 @@ mod tests {
             id: "approval-safe-id".to_owned(),
             summary: sentinel.to_owned(),
             expires_at_unix: 123,
+            status: "pending_decision".to_owned(),
         };
         let principal = test_principal("safe-user-id");
         let claim = ClaimedApproval {
+            approval_id: "approval-safe-id".to_owned(),
             invocation_id: "invocation-safe-id".to_owned(),
             tool_run_id: "run-safe-id".to_owned(),
             provider_tool_call_id: "call-safe-id".to_owned(),
@@ -536,6 +565,9 @@ mod tests {
             },
             source: MemorySource::new(sentinel, sentinel),
             approved: true,
+            execute: true,
+            claim_token: Some("claim-safe-id".to_owned()),
+            attempt_number: Some(1),
         };
 
         let debug = format!("{summary:?} {claim:?}");

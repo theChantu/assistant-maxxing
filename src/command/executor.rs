@@ -416,6 +416,29 @@ pub(crate) async fn execute(
                 })
             }
         }
+        Command::ApprovalAudit { window, all_users } => {
+            if all_users && !user.is_admin() {
+                return Ok(forbidden(
+                    "Only administrators can view system approval events.",
+                ));
+            }
+            let (days, label) = match window.as_deref().unwrap_or("7d") {
+                "24h" => (1, "24h"),
+                "7d" => (7, "7d"),
+                "30d" => (30, "30d"),
+                _ => return Ok(approval_audit_usage(all_users)),
+            };
+            let events = services
+                .approval_audit(user, all_users, days, context.now)
+                .await
+                .map_err(conversation_error)?;
+            Ok(display(presentation::approval_audit(
+                &events,
+                label,
+                all_users,
+                user.timezone,
+            )))
+        }
         Command::DecideApproval {
             approval_id,
             decision,
@@ -1289,6 +1312,14 @@ fn observability_usage(all_users: bool) -> CommandOutcome {
         "Usage: /status [24h|7d|30d]"
     } else {
         "Usage: /usage [24h|7d|30d]"
+    })
+}
+
+fn approval_audit_usage(all_users: bool) -> CommandOutcome {
+    validation(if all_users {
+        "Usage: /approval_status [24h|7d|30d]"
+    } else {
+        "Usage: /approval_audit [24h|7d|30d]"
     })
 }
 
@@ -2419,7 +2450,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn presents_owner_usage_and_restricts_system_status_to_administrators() {
+    async fn presents_owner_operational_views_and_restricts_system_views_to_administrators() {
         let (_directory, services, user, _memories, _conversations) = test_services(false).await;
 
         let usage = execute(
@@ -2461,6 +2492,34 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(forbidden_status.status, CommandStatus::Forbidden);
+
+        let approval_audit = execute(
+            &services,
+            Command::ApprovalAudit {
+                window: None,
+                all_users: false,
+            },
+            context(&user, "approval-audit"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(approval_audit.status, CommandStatus::Success);
+        assert_eq!(
+            approval_audit.display.messages[0],
+            "Approval events for your account (7d)\nNo approval events recorded."
+        );
+
+        let forbidden_approval_status = execute(
+            &services,
+            Command::ApprovalAudit {
+                window: None,
+                all_users: true,
+            },
+            context(&member, "forbidden-approval-status"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(forbidden_approval_status.status, CommandStatus::Forbidden);
 
         let invalid = execute(
             &services,

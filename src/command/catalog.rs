@@ -21,6 +21,8 @@ pub(crate) enum CommandKind {
     ModelDefault,
     ModelDisable,
     Approvals,
+    ApprovalAudit,
+    ApprovalStatus,
     Approve,
     Reject,
     Reminders,
@@ -217,6 +219,18 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         "/approvals",
         CommandKind::Approvals,
         ArgumentCount::Exactly(0),
+    ),
+    spec(
+        "approval_audit",
+        "/approval_audit [24h|7d|30d]",
+        CommandKind::ApprovalAudit,
+        ArgumentCount::AtMost(1),
+    ),
+    spec(
+        "approval_status",
+        "/approval_status [24h|7d|30d]",
+        CommandKind::ApprovalStatus,
+        ArgumentCount::AtMost(1),
     ),
     spec(
         "approve",

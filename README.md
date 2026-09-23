@@ -91,6 +91,8 @@ persisted and bounded to four model rounds, eight calls per turn, and four calls
 - `/approvals` lists actions waiting for approval.
 - `/approve <approval-id>` approves an action.
 - `/reject <approval-id>` rejects an action.
+- `/approval_audit [24h|7d|30d]` shows the owner's content-free approval execution events.
+- `/approval_status [24h|7d|30d]` gives administrators the same bounded view across users.
 
 Approval prompts also include inline Approve and Reject buttons. Approvals expire after 30 minutes;
 pending approvals block new messages and conversation lifecycle changes until decided or expired.
@@ -98,6 +100,16 @@ An approval may be decided through any linked identity. Tool execution always us
 turn's persisted timezone and delivery target; the deciding transport cannot redirect reminders.
 Until a durable response outbox exists, continuation replies are returned synchronously to the
 adapter that decided the approval.
+
+Approval execution uses a durable claim token and at most five attempts. Explicit pre-execution
+rate limits enter a bounded retry wait and can be resumed with the same `/approve` command without
+changing the immutable arguments or idempotency key. Duplicate and concurrent approval requests
+cannot claim the same attempt. A timeout or process interruption after dispatch is never replayed
+automatically: it becomes an explicit `outcome_unknown` terminal state. Restart recovery closes the
+blocked invocation safely. The append-only audit records contain only owner and execution IDs,
+decision provenance, state transitions, attempt numbers, safe failure classes, and timestamps—never
+prompts, responses, summaries, tool arguments or results, memories, or other user content. Views are
+capped at 100 events and 30 days; stored events are pruned after 90 days.
 
 The `remember_memory` internal-write tool is available to tool-capable models when a user explicitly
 asks in natural language to remember something. It always requires approval. The direct `/remember`
