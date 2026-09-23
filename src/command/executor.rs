@@ -1,6 +1,6 @@
 use std::io::{self, Write};
 
-use chrono::{DateTime, NaiveTime, Utc};
+use chrono::{DateTime, NaiveTime, TimeDelta, Utc};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -13,7 +13,10 @@ use crate::{
     },
     conversation::{ApprovalProvenance, ConversationError, InvocationOrigin, TurnOutcome},
     identity::{IdentityError, User},
-    memory::{CreateMemoryOutcome, EditMemoryOutcome, MemoryError, MemoryFilter, MemoryId},
+    memory::{
+        CreateMemoryOutcome, EditMemoryOutcome, MemoryError, MemoryFilter, MemoryId,
+        SupersedeMemoryOutcome,
+    },
     model::{
         ModelCapabilities, NewModelProfile, NewProvider, ProviderKind, catalog::CatalogError,
         gateway::ModelFailureKind,
@@ -39,6 +42,7 @@ use super::{
 const HISTORY_LIMIT: u32 = 10;
 const REMINDER_LIST_LIMIT: u32 = 20;
 const MEMORY_LIST_LIMIT: u32 = 20;
+const MAX_MEMORY_EXPIRATION_DAYS: u32 = 3_650;
 const TODO_LIST_LIMIT: u32 = 20;
 const AUTOMATION_LIST_LIMIT: u32 = 20;
 const MAX_EXPORT_BYTES: usize = 10 * 1024 * 1024;
@@ -517,6 +521,9 @@ pub(crate) async fn execute(
                 CreateMemoryOutcome::Existing(memory) => {
                     mutated(format!("Memory already exists: {}", memory.id))
                 }
+                CreateMemoryOutcome::Reactivated(memory) => {
+                    mutated(format!("Memory reactivated: {}", memory.id))
+                }
                 CreateMemoryOutcome::PreviouslyHandled => mutated(
                     "This remember request was previously handled; its memory is no longer present.",
                 ),
@@ -539,7 +546,7 @@ pub(crate) async fn execute(
                 Ok(memories) => memories,
                 Err(error) => return memory_failure(error),
             };
-            Ok(display(presentation::memories(&memories)))
+            Ok(display(presentation::memories(&memories, context.now)))
         }
         Command::ShowMemory { id } => {
             let Some(id) = id.and_then(|value| value.parse::<MemoryId>().ok()) else {
@@ -549,7 +556,7 @@ pub(crate) async fn execute(
                 Ok(memory) => memory,
                 Err(error) => return memory_failure(error),
             };
-            Ok(display(presentation::memory(&memory)))
+            Ok(display(presentation::memory(&memory, context.now)))
         }
         Command::EditMemory { arguments } => {
             let Some(split_at) = arguments.find(char::is_whitespace) else {
@@ -583,6 +590,81 @@ pub(crate) async fn execute(
                     conflict("An explicit memory with that content already exists.")
                 }
             })
+        }
+        Command::SupersedeMemory { arguments } => {
+            let Some(split_at) = arguments.find(char::is_whitespace) else {
+                return Ok(validation("Usage: /memory_supersede <id> <replacement>"));
+            };
+            let id = &arguments[..split_at];
+            let replacement = arguments[split_at..].trim();
+            let Ok(id) = id.parse::<MemoryId>() else {
+                return Ok(validation("Usage: /memory_supersede <id> <replacement>"));
+            };
+            if replacement.is_empty() {
+                return Ok(validation("Usage: /memory_supersede <id> <replacement>"));
+            }
+            let outcome = match services
+                .supersede_memory(user, id, replacement, &context.origin.source, context.now)
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(error) => return memory_failure(error),
+            };
+            Ok(match outcome {
+                SupersedeMemoryOutcome::Superseded {
+                    replaced_id,
+                    replacement,
+                } => mutated(format!(
+                    "Memory {replaced_id} superseded by {}.",
+                    replacement.id
+                )),
+                SupersedeMemoryOutcome::AlreadySuperseded(replacement) => conflict(format!(
+                    "That memory is already superseded by {replacement}."
+                )),
+                SupersedeMemoryOutcome::NotFound => not_found("Memory not found."),
+                SupersedeMemoryOutcome::ContentConflict => {
+                    conflict("The replacement must differ from the superseded memory.")
+                }
+                SupersedeMemoryOutcome::PreviouslyHandled => mutated(
+                    "This supersession was previously handled; its replacement is no longer present.",
+                ),
+                SupersedeMemoryOutcome::IdempotencyConflict => {
+                    conflict("This supersession conflicts with an earlier request.")
+                }
+            })
+        }
+        Command::ExpireMemory { arguments } => {
+            let fields = arguments.split_whitespace().collect::<Vec<_>>();
+            let [id, expiration] = fields.as_slice() else {
+                return Ok(validation("Usage: /memory_expire <id> <days|never>"));
+            };
+            let Ok(id) = id.parse::<MemoryId>() else {
+                return Ok(validation("Usage: /memory_expire <id> <days|never>"));
+            };
+            let expires_at = if *expiration == "never" {
+                None
+            } else {
+                let Ok(days) = expiration.parse::<u32>() else {
+                    return Ok(validation("Usage: /memory_expire <id> <days|never>"));
+                };
+                if days == 0 || days > MAX_MEMORY_EXPIRATION_DAYS {
+                    return Ok(validation(format!(
+                        "Memory expiration must be between 1 and {MAX_MEMORY_EXPIRATION_DAYS} days, or never."
+                    )));
+                }
+                Some(context.occurred_at + TimeDelta::days(i64::from(days)))
+            };
+            match services
+                .set_memory_expiration(user, id, expires_at, context.now)
+                .await
+            {
+                Ok(true) => Ok(mutated(expires_at.map_or_else(
+                    || "Memory expiration cleared.".to_owned(),
+                    |expires_at| format!("Memory will expire at {}.", expires_at.to_rfc3339()),
+                ))),
+                Ok(false) => Ok(not_found("Memory not found.")),
+                Err(error) => memory_failure(error),
+            }
         }
         Command::ForgetMemory { arguments } => {
             let fields = arguments.split_whitespace().collect::<Vec<_>>();
@@ -1164,6 +1246,7 @@ fn memory_failure(error: MemoryError) -> Result<CommandOutcome, CommandError> {
         | MemoryError::InvalidContextLimit
         | MemoryError::InvalidConfidence
         | MemoryError::InvalidExtractorMetadata
+        | MemoryError::InvalidExpiration
         | MemoryError::InvalidIdempotencyKey
         | MemoryError::InvalidSelection
         | MemoryError::TooManyCandidates => {
@@ -1594,7 +1677,7 @@ impl Write for LimitedWriter {
 mod tests {
     use std::io::Write;
 
-    use chrono::{TimeZone, Utc};
+    use chrono::{TimeDelta, TimeZone, Utc};
     use sqlx::sqlite::SqliteConnectOptions;
 
     use crate::{
@@ -1872,6 +1955,64 @@ mod tests {
         .await
         .unwrap();
         assert!(shown.display.render().contains("Prefers oolong tea"));
+        assert!(
+            shown
+                .display
+                .render()
+                .contains("Confidence: user-confirmed")
+        );
+
+        let mut expiration_context = context(&user, "expire");
+        expiration_context.now += TimeDelta::hours(1);
+        let expected_expiration = expiration_context.occurred_at + TimeDelta::days(30);
+        let expiration = execute(
+            &services,
+            Command::ExpireMemory {
+                arguments: format!("{id} 30"),
+            },
+            expiration_context,
+        )
+        .await
+        .unwrap();
+        assert!(
+            expiration
+                .display
+                .render()
+                .contains(&expected_expiration.to_rfc3339())
+        );
+        let expiring = execute(
+            &services,
+            Command::ShowMemory {
+                id: Some(id.clone()),
+            },
+            context(&user, "show-expiration"),
+        )
+        .await
+        .unwrap();
+        assert!(expiring.display.render().contains("Expires: "));
+
+        let superseded = execute(
+            &services,
+            Command::SupersedeMemory {
+                arguments: format!("{id} Prefers coffee"),
+            },
+            context(&user, "supersede"),
+        )
+        .await
+        .unwrap();
+        assert!(superseded.mutation_performed);
+        assert!(superseded.display.render().contains("superseded by"));
+        let archived = execute(
+            &services,
+            Command::ShowMemory {
+                id: Some(id.clone()),
+            },
+            context(&user, "show-archived"),
+        )
+        .await
+        .unwrap();
+        assert!(archived.display.render().contains("State: superseded"));
+        assert!(archived.display.render().contains("Superseded by: "));
 
         let inference = execute(
             &services,

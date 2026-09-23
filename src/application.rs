@@ -19,7 +19,7 @@ use crate::{
     identity::{ExecutionClaim, IdentityError, IdentityStore, InviteCode, User},
     memory::{
         CreateMemoryOutcome, EditMemoryOutcome, MemoryError, MemoryExport, MemoryFilter, MemoryId,
-        MemoryRecord, store::MemoryStore,
+        MemoryRecord, SupersedeMemoryOutcome, store::MemoryStore,
     },
     model::{
         ModelProfile, ModelProvider, NewModelProfile, NewProvider,
@@ -545,6 +545,38 @@ impl ApplicationServices {
         self.memories.edit(user.id, id, content, now).await
     }
 
+    pub(crate) async fn supersede_memory(
+        &self,
+        user: &User,
+        id: MemoryId,
+        content: &str,
+        source: &SourceEvent,
+        now: DateTime<Utc>,
+    ) -> Result<SupersedeMemoryOutcome, MemoryError> {
+        self.memories
+            .supersede(
+                user.id,
+                id,
+                content,
+                &memory_supersede_idempotency_key(source, id),
+                None,
+                now,
+            )
+            .await
+    }
+
+    pub(crate) async fn set_memory_expiration(
+        &self,
+        user: &User,
+        id: MemoryId,
+        expires_at: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> Result<bool, MemoryError> {
+        self.memories
+            .set_expiration(user.id, id, expires_at, now)
+            .await
+    }
+
     pub(crate) async fn forget_memory(
         &self,
         user: &User,
@@ -859,15 +891,28 @@ fn direct_memory_idempotency_key(source: &SourceEvent) -> String {
     )
 }
 
+fn memory_supersede_idempotency_key(source: &SourceEvent, id: MemoryId) -> String {
+    format!(
+        "memory-supersede:v1:{}:{}:{}:{id}",
+        source.transport,
+        source.scope,
+        source.operation_id.as_str()
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{
         conversation::InvocationOrigin,
         identity::{User, UserId, UserRole, UserStatus},
+        memory::MemoryId,
         transport::{DeliveryTarget, ExternalId, OperationId, Principal, SourceEvent, Transport},
     };
 
-    use super::{direct_memory_idempotency_key, source_belongs_to_principal};
+    use super::{
+        direct_memory_idempotency_key, memory_supersede_idempotency_key,
+        source_belongs_to_principal,
+    };
 
     #[test]
     fn validates_source_scope_independently_from_delivery_target() {
@@ -917,5 +962,14 @@ mod tests {
         assert!(key.contains(&"s".repeat(512)));
         assert!(key.contains(&"o".repeat(512)));
         assert!(!key.contains("content is deliberately excluded"));
+
+        let memory_id = MemoryId::new();
+        let supersede_key = memory_supersede_idempotency_key(&source, memory_id);
+        assert_eq!(
+            supersede_key,
+            memory_supersede_idempotency_key(&source, memory_id)
+        );
+        assert!(supersede_key.ends_with(&memory_id.to_string()));
+        assert!(!supersede_key.contains("content is deliberately excluded"));
     }
 }

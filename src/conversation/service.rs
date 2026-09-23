@@ -125,7 +125,7 @@ impl ConversationService {
         let requested_output_tokens = output_limit(prepared.max_output_tokens());
         let memory_candidates = self
             .memories
-            .search_context(user_id, bounded_retrieval_query(content), 5)
+            .search_context(user_id, bounded_retrieval_query(content), 5, now)
             .await?;
         let context = match build_context(
             self.assistant.system_prompt(),
@@ -659,7 +659,7 @@ impl ConversationService {
             .unwrap_or_default();
         let pinned_memories = match self
             .memories
-            .load_invocation_memories(user_id, &resume.id)
+            .load_invocation_memories(user_id, &resume.id, now)
             .await
         {
             Ok(memories) => memories,

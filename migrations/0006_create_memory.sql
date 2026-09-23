@@ -17,10 +17,15 @@ CREATE TABLE memories (
         length(normalized_content_sha256) = 64
         AND normalized_content_sha256 NOT GLOB '*[^0-9a-f]*'
     ),
+    lifecycle_status TEXT NOT NULL DEFAULT 'active' CHECK (
+        lifecycle_status IN ('active', 'superseded')
+    ),
     confidence_millis INTEGER,
     extractor_version TEXT,
     extractor_model_alias TEXT,
     source_memory_id TEXT,
+    superseded_by_memory_id TEXT,
+    expires_at_unix INTEGER,
     created_at_unix INTEGER NOT NULL,
     updated_at_unix INTEGER NOT NULL,
     UNIQUE (id, user_id),
@@ -28,6 +33,9 @@ CREATE TABLE memories (
     FOREIGN KEY (source_memory_id)
         REFERENCES memory_sources (memory_id)
         ON DELETE SET NULL DEFERRABLE INITIALLY DEFERRED,
+    FOREIGN KEY (superseded_by_memory_id, user_id)
+        REFERENCES memories (id, user_id)
+        ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
     CHECK (current_origin = 'explicit' OR created_origin = 'inferred'),
     CHECK (current_origin = 'explicit' OR source_memory_id = id),
     CHECK (
@@ -44,19 +52,33 @@ CREATE TABLE memories (
             AND extractor_model_alias IS NULL)
     ),
     CHECK (source_memory_id IS NULL OR source_memory_id = id),
+    CHECK (
+        (lifecycle_status = 'active' AND superseded_by_memory_id IS NULL)
+        OR (lifecycle_status = 'superseded' AND superseded_by_memory_id IS NOT NULL
+            AND superseded_by_memory_id != id)
+    ),
+    CHECK (expires_at_unix IS NULL OR expires_at_unix > created_at_unix),
     CHECK (updated_at_unix >= created_at_unix)
 ) STRICT;
 
 CREATE UNIQUE INDEX memories_current_explicit_content_idx
     ON memories (user_id, normalized_content_sha256)
-    WHERE current_origin = 'explicit';
+    WHERE current_origin = 'explicit' AND lifecycle_status = 'active';
 
 CREATE INDEX memories_user_order_idx
     ON memories (user_id, updated_at_unix DESC, created_at_unix DESC, id);
 
 CREATE INDEX memories_inferred_content_idx
     ON memories (user_id, normalized_content_sha256, confidence_millis DESC, updated_at_unix DESC)
-    WHERE current_origin = 'inferred';
+    WHERE current_origin = 'inferred' AND lifecycle_status = 'active';
+
+CREATE INDEX memories_expiration_idx
+    ON memories (user_id, lifecycle_status, expires_at_unix)
+    WHERE expires_at_unix IS NOT NULL;
+
+CREATE INDEX memories_supersession_idx
+    ON memories (user_id, superseded_by_memory_id)
+    WHERE superseded_by_memory_id IS NOT NULL;
 
 CREATE TABLE memory_sources (
     memory_id TEXT PRIMARY KEY NOT NULL,

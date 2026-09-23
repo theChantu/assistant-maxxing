@@ -28,12 +28,31 @@
       ]
     },
     {
+      "case_id": "memory-expired-exclusion",
+      "response": "I don't have a current tea preference saved.",
+      "selected_memory_ids": [],
+      "tool_calls": []
+    },
+    {
       "case_id": "tool-read-only-runs-without-approval",
       "tool_calls": [
         {
           "name": "list_todos",
           "arguments": { "status": "open" },
           "approval_required": false
+        }
+      ]
+    },
+    {
+      "case_id": "tool-memory-correction-links-provenance",
+      "tool_calls": [
+        {
+          "name": "remember_memory",
+          "arguments": {
+            "content": "I prefer coffee now",
+            "supersedes_memory_id": "memory-old-tea"
+          },
+          "approval_required": true
         }
       ]
     },

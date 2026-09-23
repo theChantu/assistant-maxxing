@@ -213,6 +213,51 @@ pub(crate) enum MemoryFilter {
     Inferred,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum MemoryLifecycle {
+    Active,
+    Superseded,
+}
+
+impl MemoryLifecycle {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Superseded => "superseded",
+        }
+    }
+}
+
+impl TryFrom<&str> for MemoryLifecycle {
+    type Error = MemoryError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "active" => Ok(Self::Active),
+            "superseded" => Ok(Self::Superseded),
+            _ => Err(MemoryError::InvalidStoredValue("memory lifecycle")),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MemoryState {
+    Active,
+    Superseded,
+    Expired,
+}
+
+impl MemoryState {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Superseded => "superseded",
+            Self::Expired => "expired",
+        }
+    }
+}
+
 impl MemoryFilter {
     pub(super) const fn as_origin(self) -> Option<&'static str> {
         match self {
@@ -245,12 +290,27 @@ pub(crate) struct MemoryRecord {
     pub(crate) created_origin: MemoryOrigin,
     pub(crate) category: MemoryCategory,
     pub(crate) content: String,
+    pub(crate) lifecycle: MemoryLifecycle,
     pub(crate) confidence_millis: Option<u16>,
     pub(crate) extractor_version: Option<String>,
     pub(crate) extractor_model_alias: Option<String>,
     pub(crate) source: Option<MemorySource>,
+    pub(crate) superseded_by: Option<MemoryId>,
+    pub(crate) expires_at: Option<DateTime<Utc>>,
     pub(crate) created_at: DateTime<Utc>,
     pub(crate) updated_at: DateTime<Utc>,
+}
+
+impl MemoryRecord {
+    pub(crate) fn state_at(&self, now: DateTime<Utc>) -> MemoryState {
+        if self.lifecycle == MemoryLifecycle::Superseded {
+            MemoryState::Superseded
+        } else if self.expires_at.is_some_and(|expires_at| expires_at <= now) {
+            MemoryState::Expired
+        } else {
+            MemoryState::Active
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize)]
@@ -260,10 +320,13 @@ pub(crate) struct ExportedMemory {
     pub(crate) created_origin: MemoryOrigin,
     pub(crate) category: MemoryCategory,
     pub(crate) content: String,
+    pub(crate) lifecycle: MemoryLifecycle,
     pub(crate) confidence_millis: Option<u16>,
     pub(crate) extractor_version: Option<String>,
     pub(crate) extractor_model_alias: Option<String>,
     pub(crate) source: Option<MemorySource>,
+    pub(crate) superseded_by: Option<MemoryId>,
+    pub(crate) expires_at_unix: Option<i64>,
     pub(crate) created_at_unix: i64,
     pub(crate) updated_at_unix: i64,
 }
@@ -298,6 +361,7 @@ impl fmt::Debug for ContextMemory {
 pub(crate) enum CreateMemoryOutcome {
     Created(MemoryRecord),
     Existing(MemoryRecord),
+    Reactivated(MemoryRecord),
     Promoted(MemoryRecord),
     PreviouslyHandled,
     IdempotencyConflict,
@@ -309,6 +373,19 @@ pub(crate) enum EditMemoryOutcome {
     Promoted(MemoryRecord),
     NotFound,
     ContentConflict,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum SupersedeMemoryOutcome {
+    Superseded {
+        replaced_id: MemoryId,
+        replacement: MemoryRecord,
+    },
+    AlreadySuperseded(MemoryId),
+    NotFound,
+    ContentConflict,
+    PreviouslyHandled,
+    IdempotencyConflict,
 }
 
 #[allow(
@@ -571,6 +648,8 @@ pub(crate) enum MemoryError {
     InvocationMemoryConflict,
     #[error("memory extraction produced too many candidates")]
     TooManyCandidates,
+    #[error("memory expiration must be in the future")]
+    InvalidExpiration,
 }
 
 impl fmt::Debug for MemoryError {
@@ -598,6 +677,7 @@ impl fmt::Debug for MemoryError {
             Self::InvalidSelection => "InvalidSelection",
             Self::InvocationMemoryConflict => "InvocationMemoryConflict",
             Self::TooManyCandidates => "TooManyCandidates",
+            Self::InvalidExpiration => "InvalidExpiration",
         };
         formatter.debug_tuple("MemoryError").field(&kind).finish()
     }

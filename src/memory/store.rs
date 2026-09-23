@@ -9,9 +9,9 @@ use chrono::{DateTime, Utc};
 #[cfg(test)]
 use sea_orm::SqlxSqliteConnector;
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait, FromQueryResult,
-    IntoActiveModel, QueryFilter, QueryOrder, QuerySelect, SqliteTransactionMode, Statement,
-    TransactionOptions, TransactionTrait, UpdateMany,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait,
+    FromQueryResult, IntoActiveModel, QueryFilter, QueryOrder, QuerySelect, QueryTrait,
+    SqliteTransactionMode, Statement, TransactionOptions, TransactionTrait, UpdateMany,
     sea_query::{Alias, Expr, Func},
 };
 use sha2::{Digest, Sha256};
@@ -33,7 +33,8 @@ use super::{
     ExtractionClaim, ExtractionFailureKind, ExtractionFinishResult, ExtractionJob,
     ExtractionJobStatus, FinishExtractionOutcome, InferredCandidate, MAX_CONTEXT_MEMORIES,
     MAX_LIST_LIMIT, MAX_QUERY_BYTES, MemoryCategory, MemoryError, MemoryExport, MemoryFilter,
-    MemoryId, MemoryOrigin, MemoryRecord, MemorySource, validate_content,
+    MemoryId, MemoryLifecycle, MemoryOrigin, MemoryRecord, MemorySource, SupersedeMemoryOutcome,
+    validate_content,
 };
 
 const MAX_EXPORT_RECORDS: i64 = 10_000;
@@ -43,8 +44,10 @@ const MAX_INFERRED_CANDIDATES: usize = 4;
 
 const MEMORY_SELECT: &str = r#"
     SELECT memories.id, memories.current_origin, memories.created_origin, memories.category,
-        memories.content, memories.normalized_content_sha256, memories.confidence_millis,
+        memories.content, memories.normalized_content_sha256, memories.lifecycle_status,
+        memories.confidence_millis,
         memories.extractor_version, memories.extractor_model_alias,
+        memories.superseded_by_memory_id, memories.expires_at_unix,
         memories.created_at_unix, memories.updated_at_unix,
         memory_sources.conversation_id AS source_conversation_id,
         memory_sources.message_id AS source_message_id
@@ -217,10 +220,15 @@ impl MemoryStore {
             transaction.commit().await?;
             return Ok(EditMemoryOutcome::NotFound);
         };
+        if existing.lifecycle_status != MemoryLifecycle::Active.as_str() {
+            transaction.commit().await?;
+            return Ok(EditMemoryOutcome::NotFound);
+        }
         let conflict = memory_entity::Entity::find()
             .filter(memory_entity::Column::UserId.eq(user_id_value))
             .filter(memory_entity::Column::NormalizedContentSha256.eq(&content_hash))
             .filter(memory_entity::Column::CurrentOrigin.eq("explicit"))
+            .filter(memory_entity::Column::LifecycleStatus.eq(MemoryLifecycle::Active.as_str()))
             .filter(memory_entity::Column::Id.ne(&id_value))
             .one(&transaction)
             .await?
@@ -240,6 +248,10 @@ impl MemoryStore {
                 Expr::value(&content_hash),
             )
             .col_expr(
+                memory_entity::Column::ExpiresAtUnix,
+                Expr::value(None::<i64>),
+            )
+            .col_expr(
                 memory_entity::Column::UpdatedAtUnix,
                 Func::cust(Alias::new("MAX"))
                     .arg(Expr::col(memory_entity::Column::CreatedAtUnix))
@@ -248,6 +260,7 @@ impl MemoryStore {
             )
             .filter(memory_entity::Column::Id.eq(&id_value))
             .filter(memory_entity::Column::UserId.eq(user_id_value))
+            .filter(memory_entity::Column::LifecycleStatus.eq(MemoryLifecycle::Active.as_str()))
             .exec(&transaction)
             .await?;
         delete_other_inferred_duplicates_orm(&transaction, user_id_value, &content_hash, &id_value)
@@ -261,6 +274,123 @@ impl MemoryStore {
         } else {
             Ok(EditMemoryOutcome::Updated(record))
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn supersede(
+        &self,
+        user_id: UserId,
+        id: MemoryId,
+        replacement_content: &str,
+        idempotency_key: &str,
+        source: Option<&MemorySource>,
+        now: DateTime<Utc>,
+    ) -> Result<SupersedeMemoryOutcome, MemoryError> {
+        let transaction = self.begin_immediate().await?;
+        require_active_user_orm(&transaction, user_id).await?;
+        let user_id_value = user_id.as_i64();
+        let id_value = id.to_string();
+        let existing = memory_entity::Entity::find_by_id(&id_value)
+            .filter(memory_entity::Column::UserId.eq(user_id_value))
+            .one(&transaction)
+            .await?;
+        let Some(existing) = existing else {
+            transaction.commit().await?;
+            return Ok(SupersedeMemoryOutcome::NotFound);
+        };
+        if existing.lifecycle_status == MemoryLifecycle::Superseded.as_str() {
+            let replacement = existing
+                .superseded_by_memory_id
+                .ok_or(MemoryError::InvalidStoredValue("memory supersession"))?
+                .parse()?;
+            transaction.commit().await?;
+            return Ok(SupersedeMemoryOutcome::AlreadySuperseded(replacement));
+        }
+        let category = MemoryCategory::try_from(existing.category.as_str())?;
+        let request =
+            CreateRequest::explicit(replacement_content, category, idempotency_key, source, now)?;
+        let replacement = match create_in_transaction_orm(&transaction, user_id, &request).await? {
+            CreateMemoryOutcome::Created(memory)
+            | CreateMemoryOutcome::Existing(memory)
+            | CreateMemoryOutcome::Reactivated(memory)
+            | CreateMemoryOutcome::Promoted(memory) => memory,
+            CreateMemoryOutcome::PreviouslyHandled => {
+                transaction.commit().await?;
+                return Ok(SupersedeMemoryOutcome::PreviouslyHandled);
+            }
+            CreateMemoryOutcome::IdempotencyConflict => {
+                transaction.commit().await?;
+                return Ok(SupersedeMemoryOutcome::IdempotencyConflict);
+            }
+        };
+        if replacement.id == id {
+            transaction.commit().await?;
+            return Ok(SupersedeMemoryOutcome::ContentConflict);
+        }
+        memory_entity::Entity::update_many()
+            .col_expr(
+                memory_entity::Column::LifecycleStatus,
+                Expr::value(MemoryLifecycle::Superseded.as_str()),
+            )
+            .col_expr(
+                memory_entity::Column::SupersededByMemoryId,
+                Expr::value(replacement.id.to_string()),
+            )
+            .col_expr(
+                memory_entity::Column::UpdatedAtUnix,
+                Func::cust(Alias::new("MAX"))
+                    .arg(Expr::col(memory_entity::Column::CreatedAtUnix))
+                    .arg(now.timestamp())
+                    .into(),
+            )
+            .filter(memory_entity::Column::Id.eq(&id_value))
+            .filter(memory_entity::Column::UserId.eq(user_id_value))
+            .filter(memory_entity::Column::LifecycleStatus.eq(MemoryLifecycle::Active.as_str()))
+            .exec(&transaction)
+            .await?;
+        model_invocation_memory::Entity::delete_many()
+            .filter(model_invocation_memory::Column::UserId.eq(user_id_value))
+            .filter(model_invocation_memory::Column::MemoryId.eq(&id_value))
+            .exec(&transaction)
+            .await?;
+        transaction.commit().await?;
+        Ok(SupersedeMemoryOutcome::Superseded {
+            replaced_id: id,
+            replacement,
+        })
+    }
+
+    pub(crate) async fn set_expiration(
+        &self,
+        user_id: UserId,
+        id: MemoryId,
+        expires_at: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> Result<bool, MemoryError> {
+        if expires_at.is_some_and(|expires_at| expires_at <= now) {
+            return Err(MemoryError::InvalidExpiration);
+        }
+        let transaction = self.begin_immediate().await?;
+        require_active_user_orm(&transaction, user_id).await?;
+        let result = memory_entity::Entity::update_many()
+            .col_expr(
+                memory_entity::Column::ExpiresAtUnix,
+                Expr::value(expires_at.map(|value| value.timestamp())),
+            )
+            .col_expr(
+                memory_entity::Column::UpdatedAtUnix,
+                Func::cust(Alias::new("MAX"))
+                    .arg(Expr::col(memory_entity::Column::CreatedAtUnix))
+                    .arg(now.timestamp())
+                    .into(),
+            )
+            .filter(memory_entity::Column::Id.eq(id.to_string()))
+            .filter(memory_entity::Column::UserId.eq(user_id.as_i64()))
+            .filter(memory_entity::Column::LifecycleStatus.eq(MemoryLifecycle::Active.as_str()))
+            .exec(&transaction)
+            .await?;
+        transaction.commit().await?;
+        Ok(result.rows_affected == 1)
     }
 
     pub(crate) async fn forget(&self, user_id: UserId, id: MemoryId) -> Result<bool, MemoryError> {
@@ -396,6 +526,7 @@ impl MemoryStore {
         user_id: UserId,
         query: &str,
         limit: usize,
+        now: DateTime<Utc>,
     ) -> Result<Vec<ContextMemory>, MemoryError> {
         if query.trim().is_empty() || query.len() > MAX_QUERY_BYTES {
             return Err(MemoryError::InvalidQuery);
@@ -419,8 +550,10 @@ impl MemoryStore {
                    JOIN memories ON memories.rowid = memories_fts.rowid
                    JOIN users ON users.id = memories.user_id AND users.status = 'active'
                    JOIN user_settings ON user_settings.user_id = memories.user_id
-                   WHERE memories_fts MATCH ? AND memories.user_id = ?
-                       AND (memories.current_origin = 'explicit'
+                    WHERE memories_fts MATCH ? AND memories.user_id = ?
+                        AND memories.lifecycle_status = 'active'
+                        AND (memories.expires_at_unix IS NULL OR memories.expires_at_unix > ?)
+                        AND (memories.current_origin = 'explicit'
                             OR user_settings.memory_inference_enabled = 1)
                ), preferred AS (
                    SELECT *, ROW_NUMBER() OVER (
@@ -438,6 +571,7 @@ impl MemoryStore {
             [
                 fts_query.into(),
                 user_id.as_i64().into(),
+                now.timestamp().into(),
                 i64::try_from(limit)
                     .map_err(|_| MemoryError::InvalidContextLimit)?
                     .into(),
@@ -505,6 +639,12 @@ impl MemoryStore {
         for (ordinal, memory) in selected.iter().enumerate() {
             let owns_memory = memory_entity::Entity::find_by_id(memory.id.to_string())
                 .filter(memory_entity::Column::UserId.eq(user_id_value))
+                .filter(memory_entity::Column::LifecycleStatus.eq(MemoryLifecycle::Active.as_str()))
+                .filter(
+                    Condition::any()
+                        .add(memory_entity::Column::ExpiresAtUnix.is_null())
+                        .add(memory_entity::Column::ExpiresAtUnix.gt(now.timestamp())),
+                )
                 .one(&transaction)
                 .await?
                 .is_some();
@@ -537,6 +677,7 @@ impl MemoryStore {
         &self,
         user_id: UserId,
         invocation_id: &str,
+        now: DateTime<Utc>,
     ) -> Result<Vec<ContextMemory>, MemoryError> {
         let transaction = self.db.begin().await?;
         let owns_invocation = model_invocation::Entity::find_by_id(invocation_id)
@@ -549,9 +690,21 @@ impl MemoryStore {
             require_active_user_orm(&transaction, user_id).await?;
             return Err(MemoryError::NotFound);
         }
+        let eligible_memories = memory_entity::Entity::find()
+            .select_only()
+            .column(memory_entity::Column::Id)
+            .filter(memory_entity::Column::UserId.eq(user_id.as_i64()))
+            .filter(memory_entity::Column::LifecycleStatus.eq(MemoryLifecycle::Active.as_str()))
+            .filter(
+                Condition::any()
+                    .add(memory_entity::Column::ExpiresAtUnix.is_null())
+                    .add(memory_entity::Column::ExpiresAtUnix.gt(now.timestamp())),
+            )
+            .into_query();
         let rows = model_invocation_memory::Entity::find()
             .filter(model_invocation_memory::Column::ModelInvocationId.eq(invocation_id))
             .filter(model_invocation_memory::Column::UserId.eq(user_id.as_i64()))
+            .filter(model_invocation_memory::Column::MemoryId.in_subquery(eligible_memories))
             .order_by_asc(model_invocation_memory::Column::Ordinal)
             .all(&transaction)
             .await?;
@@ -777,6 +930,9 @@ impl MemoryStore {
                 CreateMemoryOutcome::Existing(memory) => {
                     result.existing_count += 1;
                     result.memories.push(memory);
+                }
+                CreateMemoryOutcome::Reactivated(_) => {
+                    return Err(MemoryError::JobTransitionConflict);
                 }
                 CreateMemoryOutcome::Promoted(_) => {
                     return Err(MemoryError::JobTransitionConflict);
@@ -1088,24 +1244,66 @@ async fn create_in_transaction_orm<C: ConnectionTrait>(
     }
     let content_hash = normalized_content_hash(&request.content);
     let existing_id = if origin == MemoryOrigin::Explicit {
-        find_memory_id(connection, user_id_value, &content_hash, "explicit", None).await?
+        find_memory_id(
+            connection,
+            user_id_value,
+            &content_hash,
+            "explicit",
+            None,
+            None,
+        )
+        .await?
     } else {
-        find_memory_id(connection, user_id_value, &content_hash, "explicit", None)
-            .await?
-            .or(find_memory_id(
-                connection,
-                user_id_value,
-                &content_hash,
-                "inferred",
-                request.source,
-            )
-            .await?)
+        find_memory_id(
+            connection,
+            user_id_value,
+            &content_hash,
+            "explicit",
+            None,
+            Some(request.now.timestamp()),
+        )
+        .await?
+        .or(find_memory_id(
+            connection,
+            user_id_value,
+            &content_hash,
+            "inferred",
+            request.source,
+            Some(request.now.timestamp()),
+        )
+        .await?)
     };
     let (outcome, memory_id) = if let Some(existing_id) = existing_id {
-        let record = fetch_record_orm(connection, user_id_value, &existing_id)
+        let mut record = fetch_record_orm(connection, user_id_value, &existing_id)
             .await?
             .ok_or(MemoryError::InvalidStoredValue("deduplicated memory"))?;
-        (CreateMemoryOutcome::Existing(record), existing_id)
+        let expired = record
+            .expires_at
+            .is_some_and(|expires_at| expires_at <= request.now);
+        if origin == MemoryOrigin::Explicit && expired {
+            memory_entity::Entity::update_many()
+                .col_expr(
+                    memory_entity::Column::ExpiresAtUnix,
+                    Expr::value(None::<i64>),
+                )
+                .col_expr(
+                    memory_entity::Column::UpdatedAtUnix,
+                    Func::cust(Alias::new("MAX"))
+                        .arg(Expr::col(memory_entity::Column::CreatedAtUnix))
+                        .arg(request.now.timestamp())
+                        .into(),
+                )
+                .filter(memory_entity::Column::Id.eq(&existing_id))
+                .filter(memory_entity::Column::UserId.eq(user_id_value))
+                .exec(connection)
+                .await?;
+            record = fetch_record_orm(connection, user_id_value, &existing_id)
+                .await?
+                .ok_or(MemoryError::InvalidStoredValue("reactivated memory"))?;
+            (CreateMemoryOutcome::Reactivated(record), existing_id)
+        } else {
+            (CreateMemoryOutcome::Existing(record), existing_id)
+        }
     } else if origin == MemoryOrigin::Explicit {
         if let Some(inferred_id) =
             preferred_inferred_id(connection, user_id_value, &content_hash).await?
@@ -1126,6 +1324,10 @@ async fn create_in_transaction_orm<C: ConnectionTrait>(
                 .col_expr(
                     memory_entity::Column::NormalizedContentSha256,
                     Expr::value(&content_hash),
+                )
+                .col_expr(
+                    memory_entity::Column::ExpiresAtUnix,
+                    Expr::value(None::<i64>),
                 )
                 .col_expr(
                     memory_entity::Column::UpdatedAtUnix,
@@ -1196,11 +1398,20 @@ async fn find_memory_id<C: ConnectionTrait>(
     content_hash: &str,
     origin: &str,
     source: Option<&MemorySource>,
+    eligible_after: Option<i64>,
 ) -> Result<Option<String>, MemoryError> {
     let mut query = memory_entity::Entity::find()
         .filter(memory_entity::Column::UserId.eq(user_id))
         .filter(memory_entity::Column::NormalizedContentSha256.eq(content_hash))
-        .filter(memory_entity::Column::CurrentOrigin.eq(origin));
+        .filter(memory_entity::Column::CurrentOrigin.eq(origin))
+        .filter(memory_entity::Column::LifecycleStatus.eq("active"));
+    if let Some(eligible_after) = eligible_after {
+        query = query.filter(
+            Condition::any()
+                .add(memory_entity::Column::ExpiresAtUnix.is_null())
+                .add(memory_entity::Column::ExpiresAtUnix.gt(eligible_after)),
+        );
+    }
     if let Some(source) = source {
         let source_ids = memory_source::Entity::find()
             .filter(memory_source::Column::UserId.eq(user_id))
@@ -1230,7 +1441,7 @@ async fn preferred_inferred_id<C: ConnectionTrait>(
     user_id: i64,
     content_hash: &str,
 ) -> Result<Option<String>, MemoryError> {
-    find_memory_id(connection, user_id, content_hash, "inferred", None).await
+    find_memory_id(connection, user_id, content_hash, "inferred", None, None).await
 }
 
 async fn insert_memory_orm<C: ConnectionTrait>(
@@ -1265,10 +1476,13 @@ async fn insert_memory_orm<C: ConnectionTrait>(
         category: request.category.as_str().to_owned(),
         content: request.content.clone(),
         normalized_content_sha256: content_hash.to_owned(),
+        lifecycle_status: MemoryLifecycle::Active.as_str().to_owned(),
         confidence_millis: request.confidence_millis.map(i64::from),
         extractor_version: request.extractor_version.map(str::to_owned),
         extractor_model_alias: request.extractor_model_alias.map(str::to_owned),
         source_memory_id: request.source.map(|_| id_value.clone()),
+        superseded_by_memory_id: None,
+        expires_at_unix: None,
         created_at_unix: request.now.timestamp(),
         updated_at_unix: request.now.timestamp(),
     };
@@ -1304,6 +1518,7 @@ async fn delete_other_inferred_duplicates_orm<C: ConnectionTrait>(
         .filter(memory_entity::Column::UserId.eq(user_id))
         .filter(memory_entity::Column::NormalizedContentSha256.eq(content_hash))
         .filter(memory_entity::Column::CurrentOrigin.eq("inferred"))
+        .filter(memory_entity::Column::LifecycleStatus.eq("active"))
         .filter(memory_entity::Column::Id.ne(preserved_id))
         .exec(connection)
         .await?;
@@ -1340,9 +1555,12 @@ async fn memory_record<C: sea_orm::ConnectionTrait>(
         category: row.category,
         content: row.content,
         normalized_content_sha256: row.normalized_content_sha256,
+        lifecycle_status: row.lifecycle_status,
         confidence_millis: row.confidence_millis,
         extractor_version: row.extractor_version,
         extractor_model_alias: row.extractor_model_alias,
+        superseded_by_memory_id: row.superseded_by_memory_id,
+        expires_at_unix: row.expires_at_unix,
         created_at_unix: row.created_at_unix,
         updated_at_unix: row.updated_at_unix,
         source_conversation_id: source.as_ref().map(|source| source.conversation_id.clone()),
@@ -1358,9 +1576,12 @@ struct MemoryRow {
     category: String,
     content: String,
     normalized_content_sha256: String,
+    lifecycle_status: String,
     confidence_millis: Option<i64>,
     extractor_version: Option<String>,
     extractor_model_alias: Option<String>,
+    superseded_by_memory_id: Option<String>,
+    expires_at_unix: Option<i64>,
     created_at_unix: i64,
     updated_at_unix: i64,
     source_conversation_id: Option<String>,
@@ -1387,6 +1608,7 @@ impl TryFrom<MemoryRow> for MemoryRecord {
             created_origin: MemoryOrigin::try_from(row.created_origin.as_str())?,
             category: MemoryCategory::try_from(row.category.as_str())?,
             content: row.content,
+            lifecycle: MemoryLifecycle::try_from(row.lifecycle_status.as_str())?,
             confidence_millis: row
                 .confidence_millis
                 .map(|value| value.try_into().map_err(|_| MemoryError::InvalidConfidence))
@@ -1394,6 +1616,11 @@ impl TryFrom<MemoryRow> for MemoryRecord {
             extractor_version: row.extractor_version,
             extractor_model_alias: row.extractor_model_alias,
             source,
+            superseded_by: row
+                .superseded_by_memory_id
+                .map(|id| id.parse())
+                .transpose()?,
+            expires_at: row.expires_at_unix.map(timestamp).transpose()?,
             created_at: timestamp(row.created_at_unix)?,
             updated_at: timestamp(row.updated_at_unix)?,
         })
@@ -1408,10 +1635,13 @@ impl From<MemoryRecord> for ExportedMemory {
             created_origin: record.created_origin,
             category: record.category,
             content: record.content,
+            lifecycle: record.lifecycle,
             confidence_millis: record.confidence_millis,
             extractor_version: record.extractor_version,
             extractor_model_alias: record.extractor_model_alias,
             source: record.source,
+            superseded_by: record.superseded_by,
+            expires_at_unix: record.expires_at.map(|value| value.timestamp()),
             created_at_unix: record.created_at.timestamp(),
             updated_at_unix: record.updated_at.timestamp(),
         }
@@ -1704,6 +1934,7 @@ mod tests {
 
     use crate::{
         identity::{IdentityStore, UserId},
+        memory::MemoryState,
         storage::connect_with_options,
         transport::test_principal,
     };
@@ -1789,6 +2020,166 @@ mod tests {
                 .unwrap(),
             CreateMemoryOutcome::IdempotencyConflict
         ));
+    }
+
+    #[tokio::test]
+    async fn supersession_and_expiration_preserve_history_but_exclude_stale_context() {
+        let (_directory, _options, pool, user_id) = test_database().await;
+        let other_id = add_user(&pool).await;
+        let store = MemoryStore::new(pool);
+        let old = created(
+            store
+                .create_explicit(
+                    user_id,
+                    "I prefer jasmine tea",
+                    MemoryCategory::Preference,
+                    "old-preference",
+                    None,
+                    now(),
+                )
+                .await
+                .unwrap(),
+        );
+
+        assert!(matches!(
+            store
+                .supersede(
+                    other_id,
+                    old.id,
+                    "Other user's correction",
+                    "cross-owner-replacement",
+                    None,
+                    now()
+                )
+                .await
+                .unwrap(),
+            SupersedeMemoryOutcome::NotFound
+        ));
+        assert!(
+            !store
+                .set_expiration(other_id, old.id, Some(now() + Duration::days(1)), now())
+                .await
+                .unwrap()
+        );
+
+        let outcome = store
+            .supersede(
+                user_id,
+                old.id,
+                "I prefer coffee",
+                "replace-preference",
+                None,
+                now() + Duration::seconds(1),
+            )
+            .await
+            .unwrap();
+        let SupersedeMemoryOutcome::Superseded { replacement, .. } = outcome else {
+            panic!("active memory should be superseded");
+        };
+        let archived = store.show(user_id, old.id).await.unwrap();
+        assert_eq!(archived.lifecycle, MemoryLifecycle::Superseded);
+        assert_eq!(archived.superseded_by, Some(replacement.id));
+        assert_eq!(
+            archived.state_at(now() + Duration::seconds(2)),
+            MemoryState::Superseded
+        );
+        assert!(
+            store
+                .search_context(user_id, "jasmine tea", 10, now() + Duration::seconds(2))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .search_context(user_id, "coffee", 10, now() + Duration::seconds(2))
+                .await
+                .unwrap()[0]
+                .id,
+            replacement.id
+        );
+        assert!(matches!(
+            store
+                .supersede(
+                    user_id,
+                    old.id,
+                    "ignored",
+                    "another-key",
+                    None,
+                    now() + Duration::seconds(2)
+                )
+                .await
+                .unwrap(),
+            SupersedeMemoryOutcome::AlreadySuperseded(id) if id == replacement.id
+        ));
+        assert!(matches!(
+            store
+                .edit(
+                    user_id,
+                    old.id,
+                    "Archived memories are immutable",
+                    now() + Duration::seconds(2)
+                )
+                .await
+                .unwrap(),
+            EditMemoryOutcome::NotFound
+        ));
+
+        let expires_at = now() + Duration::days(1);
+        assert!(
+            store
+                .set_expiration(user_id, replacement.id, Some(expires_at), now())
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .search_context(user_id, "coffee", 10, expires_at)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .show(user_id, replacement.id)
+                .await
+                .unwrap()
+                .state_at(expires_at),
+            MemoryState::Expired
+        );
+        assert!(matches!(
+            store
+                .set_expiration(user_id, replacement.id, Some(now()), now())
+                .await,
+            Err(MemoryError::InvalidExpiration)
+        ));
+        let reactivated = store
+            .create_explicit(
+                user_id,
+                "I prefer coffee",
+                MemoryCategory::Preference,
+                "reactivate-preference",
+                None,
+                expires_at,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            reactivated,
+            CreateMemoryOutcome::Reactivated(ref memory)
+                if memory.id == replacement.id && memory.expires_at.is_none()
+        ));
+        assert_eq!(
+            store
+                .search_context(user_id, "coffee", 10, expires_at)
+                .await
+                .unwrap()[0]
+                .id,
+            replacement.id
+        );
+        assert!(store.forget(user_id, replacement.id).await.unwrap());
+        assert!(store.find(user_id, replacement.id).await.unwrap().is_none());
+        assert!(store.find(user_id, old.id).await.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -1898,7 +2289,7 @@ mod tests {
             1
         );
         let search = store
-            .search_context(user_id, "What does Alice like?", 10)
+            .search_context(user_id, "What does Alice like?", 10, now())
             .await
             .unwrap();
         assert_eq!(search.len(), 1);
@@ -2160,14 +2551,14 @@ mod tests {
                 .unwrap(),
         );
         let results = store
-            .search_context(user_id, "What does Alice like?", 1)
+            .search_context(user_id, "What does Alice like?", 1, now())
             .await
             .unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].id, owner.id);
         assert!(
             store
-                .search_context(user_id, "\" OR * ( Alice", 10)
+                .search_context(user_id, "\" OR * ( Alice", 10, now())
                 .await
                 .is_ok()
         );
@@ -2184,20 +2575,20 @@ mod tests {
         let store = MemoryStore::new(pool.clone());
         assert!(
             store
-                .load_invocation_memories(user_id, &invocation_id)
+                .load_invocation_memories(user_id, &invocation_id, now())
                 .await
                 .unwrap()
                 .is_empty()
         );
         assert!(matches!(
             store
-                .load_invocation_memories(other_id, &invocation_id)
+                .load_invocation_memories(other_id, &invocation_id, now())
                 .await,
             Err(MemoryError::NotFound)
         ));
         assert!(matches!(
             store
-                .load_invocation_memories(user_id, &Uuid::new_v4().to_string())
+                .load_invocation_memories(user_id, &Uuid::new_v4().to_string(), now())
                 .await,
             Err(MemoryError::NotFound)
         ));
@@ -2247,7 +2638,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             store
-                .load_invocation_memories(user_id, &invocation_id)
+                .load_invocation_memories(user_id, &invocation_id, now())
                 .await
                 .unwrap()[0]
                 .content,
@@ -2263,6 +2654,30 @@ mod tests {
                 .await,
             Err(MemoryError::InvocationMemoryConflict)
         ));
+        let expires_at = now() + Duration::days(1);
+        store
+            .set_expiration(user_id, memory.id, Some(expires_at), now())
+            .await
+            .unwrap();
+        assert!(
+            store
+                .load_invocation_memories(user_id, &invocation_id, expires_at)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        store
+            .set_expiration(user_id, memory.id, None, expires_at)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .load_invocation_memories(user_id, &invocation_id, expires_at)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
         store
             .pin_invocation_memories(user_id, &empty_invocation, &[], now())
             .await
@@ -2274,7 +2689,7 @@ mod tests {
         assert!(store.forget(user_id, memory.id).await.unwrap());
         assert!(
             store
-                .load_invocation_memories(user_id, &invocation_id)
+                .load_invocation_memories(user_id, &invocation_id, now())
                 .await
                 .unwrap()
                 .is_empty()
@@ -2621,6 +3036,9 @@ mod tests {
         );
         let json = serde_json::to_string(&store.export(user_id, None).await.unwrap()).unwrap();
         assert!(json.contains("\"inference_enabled\":false"));
+        assert!(json.contains("\"lifecycle\":\"active\""));
+        assert!(json.contains("\"superseded_by\":null"));
+        assert!(json.contains("\"expires_at_unix\":null"));
         assert!(json.contains(&source.conversation_id));
         assert!(json.contains(&source.message_id));
         assert!(!json.contains("provider-private-source-content"));

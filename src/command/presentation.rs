@@ -286,7 +286,7 @@ fn recurrence(automation: &Automation) -> String {
     }
 }
 
-pub(crate) fn memories(memories: &[MemoryRecord]) -> String {
+pub(crate) fn memories(memories: &[MemoryRecord], now: DateTime<Utc>) -> String {
     if memories.is_empty() {
         return "No matching memories.".to_owned();
     }
@@ -299,8 +299,9 @@ pub(crate) fn memories(memories: &[MemoryRecord]) -> String {
             .join(" ");
         let preview = safe_content(&preview);
         let line = format!(
-            "\n{} | {} | {} | updated {} | {}",
+            "\n{} | {} | {} | {} | updated {} | {}",
             memory.id,
+            memory.state_at(now).as_str(),
             memory.current_origin.as_str(),
             memory.category.as_str(),
             memory.updated_at.to_rfc3339(),
@@ -315,17 +316,29 @@ pub(crate) fn memories(memories: &[MemoryRecord]) -> String {
     output
 }
 
-pub(crate) fn memory(memory: &MemoryRecord) -> String {
+pub(crate) fn memory(memory: &MemoryRecord, now: DateTime<Utc>) -> String {
     let mut fields = vec![
         format!("Memory {}", memory.id),
         format!("Current origin: {}", memory.current_origin.as_str()),
         format!("Created origin: {}", memory.created_origin.as_str()),
         format!("Category: {}", memory.category.as_str()),
+        format!("State: {}", memory.state_at(now).as_str()),
     ];
+    if memory.current_origin == MemoryOrigin::Explicit {
+        fields.push("Confidence: user-confirmed".to_owned());
+    } else if let Some(confidence) = memory.confidence_millis {
+        fields.push(format!(
+            "Confidence: {}.{:03}",
+            confidence / 1000,
+            confidence % 1000
+        ));
+    }
     if memory.created_origin == MemoryOrigin::Inferred {
-        if let Some(confidence) = memory.confidence_millis {
+        if memory.current_origin == MemoryOrigin::Explicit
+            && let Some(confidence) = memory.confidence_millis
+        {
             fields.push(format!(
-                "Confidence: {}.{:03}",
+                "Initial inference confidence: {}.{:03}",
                 confidence / 1000,
                 confidence % 1000
             ));
@@ -340,6 +353,12 @@ pub(crate) fn memory(memory: &MemoryRecord) -> String {
     if let Some(source) = &memory.source {
         fields.push(format!("Source conversation: {}", source.conversation_id));
         fields.push(format!("Source message: {}", source.message_id));
+    }
+    if let Some(replacement) = memory.superseded_by {
+        fields.push(format!("Superseded by: {replacement}"));
+    }
+    if let Some(expires_at) = memory.expires_at {
+        fields.push(format!("Expires: {}", expires_at.to_rfc3339()));
     }
     fields.push(format!("Created: {}", memory.created_at.to_rfc3339()));
     fields.push(format!("Updated: {}", memory.updated_at.to_rfc3339()));
@@ -518,7 +537,9 @@ mod tests {
         api_token::{ApiTokenId, ApiTokenMetadata},
         conversation::{ApprovalSummary, ConversationStatus, ConversationSummary},
         identity::UserId,
-        memory::{MemoryCategory, MemoryId, MemoryOrigin, MemoryRecord, MemorySource},
+        memory::{
+            MemoryCategory, MemoryId, MemoryLifecycle, MemoryOrigin, MemoryRecord, MemorySource,
+        },
         model::{
             ModelCapabilities,
             catalog::{SelectableModel, SelectableModels},
@@ -645,22 +666,27 @@ mod tests {
             created_origin: MemoryOrigin::Inferred,
             category: MemoryCategory::Preference,
             content: format!("A full line\n{}\u{1b}", "🙂".repeat(120)),
+            lifecycle: MemoryLifecycle::Active,
             confidence_millis: Some(875),
             extractor_version: Some("v1\nunsafe".into()),
             extractor_model_alias: Some("memory-model".into()),
             source: Some(MemorySource::new("conversation-1", "message-1")),
+            superseded_by: None,
+            expires_at: None,
             created_at: now,
             updated_at: now,
         };
 
-        let list = memories(std::slice::from_ref(&record));
-        assert!(list.contains("550e8400-e29b-41d4-a716-446655440000 | inferred | preference"));
+        let list = memories(std::slice::from_ref(&record), now);
+        assert!(
+            list.contains("550e8400-e29b-41d4-a716-446655440000 | active | inferred | preference")
+        );
         assert!(list.contains("updated 2026-08-16T12:00:00+00:00"));
         assert!(list.contains("..."));
         assert!(list.len() < 8 * 1024);
         assert!(!list.contains('\u{1b}'));
 
-        let detail = memory(&record);
+        let detail = memory(&record, now);
         assert!(detail.contains(&"🙂".repeat(120)));
         assert!(!detail.contains('\u{1b}'));
         assert!(detail.contains("Confidence: 0.875"));

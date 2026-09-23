@@ -286,13 +286,19 @@ Explicit `/remember` requests create memory immediately. Natural-language memory
 approval-gated `remember_memory` tool. Inferred memories are opt-in, use an exact configured
 structured-output model alias, and use exact user clauses plus conservative server gates. Only
 high-confidence clauses that exclude sensitive categories are stored with their source message.
-Users can list, inspect, correct, forget, export, or disable inferred memories.
+Users can list, inspect, correct, supersede, expire, forget, export, or disable inferred memories.
+Inspection distinguishes user-confirmed records from model confidence and preserves extractor and
+source-message provenance. Explicit corrections archive the contradicted record behind a typed
+supersession link. Expired and superseded records remain reviewable and exportable but are excluded
+from retrieval and approval continuation; explicit repetition reactivates expired content.
 
 Personality settings remain separate from inferred memories. Start retrieval with SQLite FTS5
 and structured filters. Add embeddings only if lexical retrieval is demonstrably insufficient.
 The initial implementation injects at most five relevant memories within a dedicated context budget,
 pins that selection across approval continuation, and runs durable extraction under `App`
-supervision. Rolling conversation summaries, contradiction handling, and expiration remain deferred.
+supervision. Contradiction handling is intentionally explicit rather than semantic: the assistant or
+user must identify the exact owned record being replaced. Rolling conversation summaries remain
+deferred.
 
 ## Scheduling And Proactivity
 

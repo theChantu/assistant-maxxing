@@ -29,6 +29,8 @@ pub(crate) enum CommandKind {
     Memories,
     MemoryShow,
     MemoryEdit,
+    MemorySupersede,
+    MemoryExpire,
     MemoryForget,
     MemoryExport,
     MemoryInference,
@@ -260,6 +262,18 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         "/memory_edit <id> <replacement>",
         CommandKind::MemoryEdit,
         ArgumentCount::Any,
+    ),
+    spec(
+        "memory_supersede",
+        "/memory_supersede <id> <replacement>",
+        CommandKind::MemorySupersede,
+        ArgumentCount::Any,
+    ),
+    spec(
+        "memory_expire",
+        "/memory_expire <id> <days|never>",
+        CommandKind::MemoryExpire,
+        ArgumentCount::AtMost(2),
     ),
     spec(
         "memory_forget",

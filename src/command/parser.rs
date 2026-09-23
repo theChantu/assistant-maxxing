@@ -80,6 +80,12 @@ pub(crate) enum Command {
     EditMemory {
         arguments: String,
     },
+    SupersedeMemory {
+        arguments: String,
+    },
+    ExpireMemory {
+        arguments: String,
+    },
     ForgetMemory {
         arguments: String,
     },
@@ -170,6 +176,8 @@ impl fmt::Debug for Command {
             Self::ListMemories { .. } => "ListMemories",
             Self::ShowMemory { .. } => "ShowMemory",
             Self::EditMemory { .. } => "EditMemory",
+            Self::SupersedeMemory { .. } => "SupersedeMemory",
+            Self::ExpireMemory { .. } => "ExpireMemory",
             Self::ForgetMemory { .. } => "ForgetMemory",
             Self::ExportMemory { .. } => "ExportMemory",
             Self::MemoryInference { .. } => "MemoryInference",
@@ -314,6 +322,12 @@ pub(crate) fn parse(input: &str) -> ParsedInput {
         CommandKind::Memories => Command::ListMemories { filter: first },
         CommandKind::MemoryShow => Command::ShowMemory { id: first },
         CommandKind::MemoryEdit => Command::EditMemory {
+            arguments: arguments.to_owned(),
+        },
+        CommandKind::MemorySupersede => Command::SupersedeMemory {
+            arguments: arguments.to_owned(),
+        },
+        CommandKind::MemoryExpire => Command::ExpireMemory {
             arguments: arguments.to_owned(),
         },
         CommandKind::MemoryForget => Command::ForgetMemory {
@@ -537,6 +551,18 @@ mod tests {
                 "/memory_edit id replacement with spaces",
                 Command::EditMemory {
                     arguments: "id replacement with spaces".into(),
+                },
+            ),
+            (
+                "/memory_supersede id replacement with spaces",
+                Command::SupersedeMemory {
+                    arguments: "id replacement with spaces".into(),
+                },
+            ),
+            (
+                "/memory_expire id 30",
+                Command::ExpireMemory {
+                    arguments: "id 30".into(),
                 },
             ),
             (

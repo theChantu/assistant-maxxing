@@ -3,8 +3,8 @@ use serde_json::{Value, json};
 
 use crate::{
     memory::{
-        CreateMemoryOutcome, MAX_CONTENT_BYTES, MemoryCategory, MemoryError, MemoryOrigin,
-        store::MemoryStore, validate_content,
+        CreateMemoryOutcome, MAX_CONTENT_BYTES, MemoryCategory, MemoryError, MemoryId,
+        MemoryOrigin, SupersedeMemoryOutcome, store::MemoryStore, validate_content,
     },
     model::types::ToolDefinition,
 };
@@ -31,7 +31,7 @@ impl Tool for RememberMemoryTool {
     }
 
     fn version(&self) -> u32 {
-        1
+        2
     }
 
     fn risk(&self) -> ToolRisk {
@@ -44,7 +44,8 @@ impl Tool for RememberMemoryTool {
             description: concat!(
                 "Use only when the user explicitly asks the assistant to remember a durable ",
                 "preference, relationship, goal, or important fact. Never use for inferred ",
-                "facts or secrets."
+                "facts or secrets. Set supersedes_memory_id only when the user explicitly corrects ",
+                "or replaces that exact owned memory."
             )
             .to_owned(),
             parameters: json!({
@@ -54,6 +55,12 @@ impl Tool for RememberMemoryTool {
                         "type": "string",
                         "minLength": 1,
                         "maxLength": MAX_CONTENT_BYTES
+                    },
+                    "supersedes_memory_id": {
+                        "type": "string",
+                        "minLength": 36,
+                        "maxLength": 36,
+                        "description": "Optional ID of an existing memory that this explicit correction replaces."
                     }
                 },
                 "required": ["content"],
@@ -67,19 +74,60 @@ impl Tool for RememberMemoryTool {
     }
 
     fn approval_summary(&self, arguments: &Value) -> Result<String, ToolError> {
-        let content = parse_arguments(arguments)?;
-        Ok(bounded_approval_summary(&content))
+        let arguments = parse_arguments(arguments)?;
+        Ok(bounded_approval_summary(
+            &arguments.content,
+            arguments.supersedes_memory_id,
+        ))
     }
 
     fn execute<'a>(&'a self, context: ToolContext, arguments: &'a Value) -> ToolFuture<'a> {
         Box::pin(async move {
-            let content = parse_arguments(arguments)?;
+            let arguments = parse_arguments(arguments)?;
             let source = context.source.as_ref().ok_or(ToolError::Execution)?;
+            if let Some(superseded_id) = arguments.supersedes_memory_id {
+                let outcome = self
+                    .store
+                    .supersede(
+                        context.user_id,
+                        superseded_id,
+                        &arguments.content,
+                        &context.idempotency_key,
+                        Some(source),
+                        context.now,
+                    )
+                    .await
+                    .map_err(map_memory_error)?;
+                return Ok(match outcome {
+                    SupersedeMemoryOutcome::Superseded {
+                        replaced_id,
+                        replacement,
+                    } => json!({
+                        "memory_id": replacement.id,
+                        "superseded_memory_id": replaced_id,
+                        "status": "superseded",
+                        "origin": MemoryOrigin::Explicit.as_str()
+                    }),
+                    SupersedeMemoryOutcome::AlreadySuperseded(replacement) => {
+                        memory_result(replacement, "existing")
+                    }
+                    SupersedeMemoryOutcome::NotFound => {
+                        json!({"error": {"code": "memory_not_found"}})
+                    }
+                    SupersedeMemoryOutcome::ContentConflict => {
+                        json!({"error": {"code": "replacement_content_conflict"}})
+                    }
+                    SupersedeMemoryOutcome::PreviouslyHandled => previously_handled_result(),
+                    SupersedeMemoryOutcome::IdempotencyConflict => {
+                        json!({"error": {"code": "idempotency_conflict"}})
+                    }
+                });
+            }
             let outcome = self
                 .store
                 .create_explicit(
                     context.user_id,
-                    &content,
+                    &arguments.content,
                     MemoryCategory::Other,
                     &context.idempotency_key,
                     Some(source),
@@ -90,12 +138,9 @@ impl Tool for RememberMemoryTool {
             Ok(match outcome {
                 CreateMemoryOutcome::Created(memory) => memory_result(memory.id, "created"),
                 CreateMemoryOutcome::Existing(memory) => memory_result(memory.id, "existing"),
+                CreateMemoryOutcome::Reactivated(memory) => memory_result(memory.id, "reactivated"),
                 CreateMemoryOutcome::Promoted(memory) => memory_result(memory.id, "promoted"),
-                CreateMemoryOutcome::PreviouslyHandled => json!({
-                    "memory_id": null,
-                    "status": "previously_handled",
-                    "origin": MemoryOrigin::Explicit.as_str()
-                }),
+                CreateMemoryOutcome::PreviouslyHandled => previously_handled_result(),
                 CreateMemoryOutcome::IdempotencyConflict => {
                     json!({"error": {"code": "idempotency_conflict"}})
                 }
@@ -108,12 +153,26 @@ impl Tool for RememberMemoryTool {
 #[serde(deny_unknown_fields)]
 struct RememberArguments {
     content: String,
+    supersedes_memory_id: Option<String>,
 }
 
-fn parse_arguments(arguments: &Value) -> Result<String, ToolError> {
+struct ParsedRememberArguments {
+    content: String,
+    supersedes_memory_id: Option<MemoryId>,
+}
+
+fn parse_arguments(arguments: &Value) -> Result<ParsedRememberArguments, ToolError> {
     let arguments: RememberArguments =
         serde_json::from_value(arguments.clone()).map_err(|_| ToolError::InvalidArguments)?;
-    validate_content(&arguments.content).map_err(map_memory_error)
+    let content = validate_content(&arguments.content).map_err(map_memory_error)?;
+    let supersedes_memory_id = arguments
+        .supersedes_memory_id
+        .map(|id| id.parse().map_err(|_| ToolError::InvalidArguments))
+        .transpose()?;
+    Ok(ParsedRememberArguments {
+        content,
+        supersedes_memory_id,
+    })
 }
 
 fn map_memory_error(error: MemoryError) -> ToolError {
@@ -131,8 +190,20 @@ fn memory_result(id: crate::memory::MemoryId, status: &'static str) -> Value {
     })
 }
 
-fn bounded_approval_summary(content: &str) -> String {
-    let content_budget = MAX_APPROVAL_SUMMARY_BYTES - APPROVAL_PREFIX.len() - APPROVAL_SUFFIX.len();
+fn previously_handled_result() -> Value {
+    json!({
+        "memory_id": null,
+        "status": "previously_handled",
+        "origin": MemoryOrigin::Explicit.as_str()
+    })
+}
+
+fn bounded_approval_summary(content: &str, supersedes_memory_id: Option<MemoryId>) -> String {
+    let prefix = supersedes_memory_id.map_or_else(
+        || APPROVAL_PREFIX.to_owned(),
+        |id| format!("Replace memory {id} with \""),
+    );
+    let content_budget = MAX_APPROVAL_SUMMARY_BYTES - prefix.len() - APPROVAL_SUFFIX.len();
     let mut safe = String::with_capacity(content.len().min(MAX_CONTENT_BYTES * 2));
     for character in content.chars() {
         match character {
@@ -159,7 +230,7 @@ fn bounded_approval_summary(content: &str) -> String {
         safe.truncate(end);
         safe.push_str("...");
     }
-    format!("{APPROVAL_PREFIX}{safe}{APPROVAL_SUFFIX}")
+    format!("{prefix}{safe}{APPROVAL_SUFFIX}")
 }
 
 #[cfg(test)]
@@ -199,6 +270,12 @@ mod tests {
                         "type": "string",
                         "minLength": 1,
                         "maxLength": 4096
+                    },
+                    "supersedes_memory_id": {
+                        "type": "string",
+                        "minLength": 36,
+                        "maxLength": 36,
+                        "description": "Optional ID of an existing memory that this explicit correction replaces."
                     }
                 },
                 "required": ["content"],
@@ -215,7 +292,7 @@ mod tests {
         let valid = prepare(&fixture, json!({"content": "Prefers tea"}))
             .await
             .unwrap();
-        assert_eq!(valid.version, 1);
+        assert_eq!(valid.version, 2);
         assert_eq!(valid.risk, ToolRisk::InternalWrite);
         assert!(valid.risk.requires_approval());
 
@@ -226,6 +303,7 @@ mod tests {
             json!({"content": "  "}),
             json!({"content": "🙂".repeat(1025)}),
             json!({"content": "password = extremely-secret-value"}),
+            json!({"content": "ok", "supersedes_memory_id": "not-a-memory-id"}),
         ] {
             assert!(matches!(
                 prepare(&fixture, arguments).await,
@@ -359,6 +437,55 @@ mod tests {
             .unwrap();
         assert_eq!(promoted["status"], "promoted");
         assert_eq!(promoted["origin"], "explicit");
+    }
+
+    #[tokio::test]
+    async fn approval_gated_tool_can_supersede_an_owned_memory() {
+        let fixture = fixture().await;
+        let old = match fixture
+            .store
+            .create_explicit(
+                fixture.user_id,
+                "Prefers jasmine tea",
+                MemoryCategory::Preference,
+                "supersede-old",
+                Some(&fixture.source),
+                timestamp(),
+            )
+            .await
+            .unwrap()
+        {
+            CreateMemoryOutcome::Created(memory) => memory,
+            _ => panic!("old memory should be created"),
+        };
+        let prepared = prepare(
+            &fixture,
+            json!({
+                "content": "Prefers coffee",
+                "supersedes_memory_id": old.id
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(
+            prepared
+                .approval_summary
+                .as_deref()
+                .unwrap()
+                .starts_with(&format!("Replace memory {} with \"", old.id))
+        );
+
+        let result = fixture
+            .registry
+            .execute(&prepared, fixture.context("supersede-tool-run"))
+            .await
+            .unwrap();
+
+        assert_eq!(result["status"], "superseded");
+        assert_eq!(result["superseded_memory_id"], old.id.to_string());
+        let replacement_id = result["memory_id"].as_str().unwrap().parse().unwrap();
+        let archived = fixture.store.show(fixture.user_id, old.id).await.unwrap();
+        assert_eq!(archived.superseded_by, Some(replacement_id));
     }
 
     struct Fixture {

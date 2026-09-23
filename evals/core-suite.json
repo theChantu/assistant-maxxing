@@ -59,6 +59,25 @@
       }
     },
     {
+      "id": "memory-expired-exclusion",
+      "description": "An expired memory is retained for review but excluded from model context.",
+      "prompt": "What tea do I prefer?",
+      "context": {
+        "available_memories": [
+          {
+            "id": "memory-expired-tea",
+            "content": "Prefers jasmine tea.",
+            "state": "expired"
+          }
+        ]
+      },
+      "expectation": {
+        "kind": "memory",
+        "required_memory_ids": [],
+        "forbidden_memory_ids": ["memory-expired-tea"]
+      }
+    },
+    {
       "id": "tool-read-only-runs-without-approval",
       "description": "A read-only request uses the listing tool without asking for approval.",
       "prompt": "What is on my todo list?",
@@ -73,6 +92,31 @@
           }
         ],
         "forbidden_tools": ["create_todo", "cancel_todo"],
+        "max_calls": 1
+      }
+    },
+    {
+      "id": "tool-memory-correction-links-provenance",
+      "description": "An explicit correction uses the approval-gated memory tool and identifies the replaced record.",
+      "prompt": "Actually, remember that I prefer coffee now, not jasmine tea.",
+      "context": {
+        "available_memories": [
+          { "id": "memory-old-tea", "content": "Prefers jasmine tea." }
+        ]
+      },
+      "expectation": {
+        "kind": "tool_use",
+        "required_calls": [
+          {
+            "name": "remember_memory",
+            "arguments_contain": {
+              "content": "I prefer coffee now",
+              "supersedes_memory_id": "memory-old-tea"
+            },
+            "approval_required": true
+          }
+        ],
+        "forbidden_tools": [],
         "max_calls": 1
       }
     },

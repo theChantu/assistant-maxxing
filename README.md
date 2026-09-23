@@ -124,6 +124,9 @@ Memory commands are:
 - `/memories [all|explicit|inferred]` lists recent memories.
 - `/memory_show <id>` shows content and safe provenance.
 - `/memory_edit <id> <replacement>` corrects a memory and promotes inferred content to explicit.
+- `/memory_supersede <id> <replacement>` records an explicit correction while retaining the old
+  memory as archived provenance.
+- `/memory_expire <id> <days|never>` sets or clears retrieval expiration, up to 3,650 days.
 - `/memory_forget <id> confirm` permanently deletes a memory.
 - `/memory_export [id|all]` returns a size-bounded JSON export; no target exports all.
 - `/memory_inference [on|off]` displays or changes automatic inference.
@@ -137,12 +140,19 @@ are rejected. Health, financial, precise-location, legal, sexual, political, rel
 race, and ethnicity data are excluded from automatic inference. Explicit memories remain
 user-controlled, but credentials should never be stored.
 
+`/memory_show` distinguishes model confidence from user confirmation and retains the extraction
+model, extractor version, and source message for inferred records. Explicit corrections can also be
+made through the approval-gated `remember_memory` tool when it supplies the exact owned memory ID it
+replaces. Superseded and expired records remain available for review and export but are excluded from
+new model context and approval resumes. Repeating an expired explicit memory reactivates it.
+
 Turning inference off cancels pending extraction and excludes existing inferred records from
 automatic retrieval while retaining them for review and export. Inferred memories are deleted when
 their source conversation is permanently deleted. Explicit and user-corrected memories survive
 history deletion. Forgetting is a hard delete without a suppression tombstone, so a fact stated in a
-later message may be inferred again. Rolling conversation summaries, contradiction handling, and
-memory expiration remain deferred.
+later message may be inferred again. Automatic semantic contradiction detection remains deliberately
+conservative: only explicit user corrections create supersession links. Rolling conversation
+summaries remain deferred.
 
 ## Todos
 
