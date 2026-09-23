@@ -7,8 +7,10 @@ use std::{collections::HashSet, fmt};
 
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    ColumnTrait, DatabaseConnection, DbBackend, EntityTrait, FromQueryResult, QueryFilter,
-    QueryOrder, QuerySelect, SqlxSqliteConnector, Statement, TransactionTrait,
+    ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait, FromQueryResult,
+    QueryFilter, QueryOrder, QuerySelect, SqliteTransactionMode, SqlxSqliteConnector, Statement,
+    TransactionOptions, TransactionTrait,
+    sea_query::{Alias, Expr, Func},
 };
 use sha2::{Digest, Sha256};
 use sqlx::{AssertSqlSafe, FromRow, SqliteConnection, SqlitePool};
@@ -62,6 +64,16 @@ impl MemoryStore {
             db: SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone()),
             pool,
         }
+    }
+
+    async fn begin_immediate(&self) -> Result<sea_orm::DatabaseTransaction, MemoryError> {
+        Ok(self
+            .db
+            .begin_with_options(TransactionOptions {
+                sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+                ..Default::default()
+            })
+            .await?)
     }
 
     pub(crate) async fn create_explicit(
@@ -243,15 +255,15 @@ impl MemoryStore {
     }
 
     pub(crate) async fn forget(&self, user_id: UserId, id: MemoryId) -> Result<bool, MemoryError> {
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        require_active_user(&mut transaction, user_id).await?;
-        let result = sqlx::query("DELETE FROM memories WHERE id = ? AND user_id = ?")
-            .bind(id.to_string())
-            .bind(user_id.as_i64())
-            .execute(&mut *transaction)
+        let transaction = self.begin_immediate().await?;
+        require_active_user_orm(&transaction, user_id).await?;
+        let result = memory_entity::Entity::delete_many()
+            .filter(memory_entity::Column::Id.eq(id.to_string()))
+            .filter(memory_entity::Column::UserId.eq(user_id.as_i64()))
+            .exec(&transaction)
             .await?;
         transaction.commit().await?;
-        Ok(result.rows_affected() == 1)
+        Ok(result.rows_affected == 1)
     }
 
     pub(crate) async fn export(
@@ -318,34 +330,41 @@ impl MemoryStore {
         enabled: bool,
         now: DateTime<Utc>,
     ) -> Result<(), MemoryError> {
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        require_active_user(&mut transaction, user_id).await?;
+        let transaction = self.begin_immediate().await?;
+        require_active_user_orm(&transaction, user_id).await?;
         let now_unix = now.timestamp();
-        sqlx::query(
-            r#"UPDATE user_settings
-               SET memory_inference_enabled = ?, memory_inference_changed_at_unix = ?,
-                   updated_at_unix = MAX(updated_at_unix, ?)
-               WHERE user_id = ?"#,
-        )
-        .bind(i64::from(enabled))
-        .bind(now_unix)
-        .bind(now_unix)
-        .bind(user_id.as_i64())
-        .execute(&mut *transaction)
-        .await?;
-        if !enabled {
-            sqlx::query(
-                r#"UPDATE memory_extraction_jobs
-                   SET status = 'cancelled', claim_token = NULL, next_retry_at_unix = NULL,
-                       terminal_at_unix = MAX(
-                           created_at_unix, COALESCE(claimed_at_unix, created_at_unix), ?
-                       ), failure_kind = NULL
-                   WHERE user_id = ? AND status IN ('pending', 'running')"#,
+        user_setting::Entity::update_many()
+            .col_expr(
+                user_setting::Column::MemoryInferenceEnabled,
+                Expr::value(i64::from(enabled)),
             )
-            .bind(now_unix)
-            .bind(user_id.as_i64())
-            .execute(&mut *transaction)
+            .col_expr(
+                user_setting::Column::MemoryInferenceChangedAtUnix,
+                Expr::value(now_unix),
+            )
+            .col_expr(
+                user_setting::Column::UpdatedAtUnix,
+                Func::cust(Alias::new("MAX"))
+                    .arg(Expr::col(user_setting::Column::UpdatedAtUnix))
+                    .arg(now_unix)
+                    .into(),
+            )
+            .filter(user_setting::Column::UserId.eq(user_id.as_i64()))
+            .exec(&transaction)
             .await?;
+        if !enabled {
+            transaction
+                .execute_raw(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    r#"UPDATE memory_extraction_jobs
+                   SET status = 'cancelled', claim_token = NULL, next_retry_at_unix = NULL,
+                        terminal_at_unix = MAX(
+                            created_at_unix, COALESCE(claimed_at_unix, created_at_unix), ?
+                        ), failure_kind = NULL
+                   WHERE user_id = ? AND status IN ('pending', 'running')"#,
+                    [now_unix.into(), user_id.as_i64().into()],
+                ))
+                .await?;
         }
         transaction.commit().await?;
         Ok(())
