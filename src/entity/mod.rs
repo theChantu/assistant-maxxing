@@ -11,6 +11,7 @@ pub(crate) mod message;
 pub(crate) mod message_tool_call;
 pub(crate) mod model_catalog_setting;
 pub(crate) mod model_invocation;
+pub(crate) mod model_invocation_round;
 pub(crate) mod model_profile;
 pub(crate) mod model_provider;
 pub(crate) mod proactive_run;

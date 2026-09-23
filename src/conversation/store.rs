@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
-    QueryOrder, QuerySelect, SqlxSqliteConnector, TransactionTrait,
+    QueryOrder, QuerySelect, SqlxSqliteConnector, TransactionTrait, sea_query::Expr,
 };
 use sqlx::{SqliteConnection, SqlitePool};
 use uuid::Uuid;
@@ -9,7 +9,7 @@ use uuid::Uuid;
 use crate::{
     entity::{
         conversation as conversation_entity, message as message_entity, message_tool_call,
-        model_invocation, query::active_user_ids,
+        model_invocation, model_invocation_round, query::active_user_ids,
     },
     identity::UserId,
     transport::{DeliveryTarget, ExternalId, SourceEvent, Transport},
@@ -908,20 +908,28 @@ impl ConversationStore {
         let user_id = user_id.as_i64();
         let http_status = http_status.map(i64::from);
         let now_unix = now.timestamp();
-        sqlx::query!(
-            r#"
-            UPDATE model_invocation_rounds
-            SET status = 'failed', failure_kind = ?, http_status = ?, completed_at_unix = ?
-            WHERE id = ? AND user_id = ? AND status = 'running'
-            "#,
-            failure_kind,
-            http_status,
-            now_unix,
-            round_id,
-            user_id,
-        )
-        .execute(&self.pool)
-        .await?;
+        model_invocation_round::Entity::update_many()
+            .col_expr(
+                model_invocation_round::Column::Status,
+                Expr::value("failed"),
+            )
+            .col_expr(
+                model_invocation_round::Column::FailureKind,
+                Expr::value(failure_kind),
+            )
+            .col_expr(
+                model_invocation_round::Column::HttpStatus,
+                Expr::value(http_status),
+            )
+            .col_expr(
+                model_invocation_round::Column::CompletedAtUnix,
+                Expr::value(now_unix),
+            )
+            .filter(model_invocation_round::Column::Id.eq(round_id))
+            .filter(model_invocation_round::Column::UserId.eq(user_id))
+            .filter(model_invocation_round::Column::Status.eq("running"))
+            .exec(&self.db)
+            .await?;
         Ok(())
     }
 
@@ -935,20 +943,22 @@ impl ConversationStore {
     ) -> Result<(), ConversationError> {
         let user_id = user_id.as_i64();
         let now_unix = now.timestamp();
-        let result = sqlx::query!(
-            r#"
-            UPDATE model_invocations
-            SET status = 'failed', failure_kind = ?, completed_at_unix = ?
-            WHERE id = ? AND user_id = ? AND status IN ('running', 'awaiting_approval')
-            "#,
-            failure_kind,
-            now_unix,
-            invocation_id,
-            user_id,
-        )
-        .execute(&self.pool)
-        .await?;
-        if result.rows_affected() == 1 {
+        let result = model_invocation::Entity::update_many()
+            .col_expr(model_invocation::Column::Status, Expr::value("failed"))
+            .col_expr(
+                model_invocation::Column::FailureKind,
+                Expr::value(failure_kind),
+            )
+            .col_expr(
+                model_invocation::Column::CompletedAtUnix,
+                Expr::value(now_unix),
+            )
+            .filter(model_invocation::Column::Id.eq(invocation_id))
+            .filter(model_invocation::Column::UserId.eq(user_id))
+            .filter(model_invocation::Column::Status.is_in(["running", "awaiting_approval"]))
+            .exec(&self.db)
+            .await?;
+        if result.rows_affected == 1 {
             Ok(())
         } else {
             Err(ConversationError::NotFound)
