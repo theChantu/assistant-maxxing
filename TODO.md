@@ -27,6 +27,7 @@ The full product and technical plan is in [ROADMAP.md](ROADMAP.md).
   - [x] Add typed conversation, message, invocation, and tool-call entities; migrate context and history reads
   - [x] Migrate conversation round and invocation failure transitions to SeaORM
   - [x] Migrate conversation invocation and round creation through immediate SeaORM transactions
+  - [x] Add typed memory and source entities; migrate owner-scoped memory list and lookup reads
   - [ ] Migrate conversation and memory stores, isolating FTS5 queries
   - [ ] Replace the temporary SQLx pool bridge and direct SQLx store calls with one SeaORM connection shared by all stores and workers
   - [ ] Move database initialization and migrations behind SeaORM; remove direct SQLx from application code

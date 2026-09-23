@@ -527,6 +527,8 @@ pub(crate) enum ClaimTransitionOutcome {
 pub(crate) enum MemoryError {
     #[error("memory database operation failed")]
     Database(#[from] sqlx::Error),
+    #[error("memory database operation failed")]
+    Orm(#[from] sea_orm::DbErr),
     #[error("memory operation requires an active user")]
     Forbidden,
     #[error("memory was not found")]
@@ -577,6 +579,7 @@ impl fmt::Debug for MemoryError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let kind = match self {
             Self::Database(_) => "Database",
+            Self::Orm(_) => "Orm",
             Self::Forbidden => "Forbidden",
             Self::NotFound => "NotFound",
             Self::InvalidContent => "InvalidContent",

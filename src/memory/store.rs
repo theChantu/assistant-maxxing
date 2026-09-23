@@ -6,11 +6,18 @@
 use std::{collections::HashSet, fmt};
 
 use chrono::{DateTime, Utc};
+use sea_orm::{
+    ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
+    SqlxSqliteConnector, TransactionTrait,
+};
 use sha2::{Digest, Sha256};
 use sqlx::{AssertSqlSafe, FromRow, SqliteConnection, SqlitePool};
 use uuid::Uuid;
 
-use crate::identity::UserId;
+use crate::{
+    entity::{memory as memory_entity, memory_source, query::active_user_ids},
+    identity::UserId,
+};
 
 use super::{
     ClaimTransitionOutcome, ContextMemory, CreateMemoryOutcome, EditMemoryOutcome, ExportedMemory,
@@ -46,11 +53,15 @@ const JOB_SELECT: &str = r#"
 #[derive(Clone, Debug)]
 pub(crate) struct MemoryStore {
     pool: SqlitePool,
+    db: DatabaseConnection,
 }
 
 impl MemoryStore {
     pub(crate) fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+        Self {
+            db: SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone()),
+            pool,
+        }
     }
 
     pub(crate) async fn create_explicit(
@@ -112,23 +123,27 @@ impl MemoryStore {
         if limit == 0 || limit > MAX_LIST_LIMIT {
             return Err(MemoryError::InvalidListLimit);
         }
-        let query = format!(
-            "{MEMORY_SELECT} JOIN users ON users.id = memories.user_id AND users.status = 'active' \
-             WHERE memories.user_id = ? AND (? IS NULL OR memories.current_origin = ?) \
-             ORDER BY memories.updated_at_unix DESC, memories.created_at_unix DESC, memories.id LIMIT ?"
-        );
-        let origin = filter.as_origin();
-        let rows = sqlx::query_as::<_, MemoryRow>(AssertSqlSafe(query))
-            .bind(user_id.as_i64())
-            .bind(origin)
-            .bind(origin)
-            .bind(i64::from(limit))
-            .fetch_all(&self.pool)
-            .await?;
-        if rows.is_empty() {
-            require_active_user_pool(&self.pool, user_id).await?;
+        let transaction = self.db.begin().await?;
+        let mut query = memory_entity::Entity::find()
+            .filter(memory_entity::Column::UserId.eq(user_id.as_i64()))
+            .filter(memory_entity::Column::UserId.in_subquery(active_user_ids()))
+            .order_by_desc(memory_entity::Column::UpdatedAtUnix)
+            .order_by_desc(memory_entity::Column::CreatedAtUnix)
+            .order_by_asc(memory_entity::Column::Id)
+            .limit(u64::from(limit));
+        if let Some(origin) = filter.as_origin() {
+            query = query.filter(memory_entity::Column::CurrentOrigin.eq(origin));
         }
-        rows.into_iter().map(MemoryRecord::try_from).collect()
+        let rows = query.all(&transaction).await?;
+        if rows.is_empty() {
+            require_active_user_orm(&transaction, user_id).await?;
+        }
+        let mut memories = Vec::with_capacity(rows.len());
+        for row in rows {
+            memories.push(memory_record(&transaction, row).await?);
+        }
+        transaction.commit().await?;
+        Ok(memories)
     }
 
     pub(crate) async fn find(
@@ -136,19 +151,21 @@ impl MemoryStore {
         user_id: UserId,
         id: MemoryId,
     ) -> Result<Option<MemoryRecord>, MemoryError> {
-        let query = format!(
-            "{MEMORY_SELECT} JOIN users ON users.id = memories.user_id AND users.status = 'active' \
-             WHERE memories.id = ? AND memories.user_id = ?"
-        );
-        let row = sqlx::query_as::<_, MemoryRow>(AssertSqlSafe(query))
-            .bind(id.to_string())
-            .bind(user_id.as_i64())
-            .fetch_optional(&self.pool)
+        let transaction = self.db.begin().await?;
+        let row = memory_entity::Entity::find_by_id(id.to_string())
+            .filter(memory_entity::Column::UserId.eq(user_id.as_i64()))
+            .filter(memory_entity::Column::UserId.in_subquery(active_user_ids()))
+            .one(&transaction)
             .await?;
         if row.is_none() {
-            require_active_user_pool(&self.pool, user_id).await?;
+            require_active_user_orm(&transaction, user_id).await?;
         }
-        row.map(MemoryRecord::try_from).transpose()
+        let record = match row {
+            Some(row) => Some(memory_record(&transaction, row).await?),
+            None => None,
+        };
+        transaction.commit().await?;
+        Ok(record)
     }
 
     pub(crate) async fn show(
@@ -1121,6 +1138,46 @@ async fn find_same_source_inferred(
     .bind(&source.message_id)
     .fetch_optional(connection)
     .await?)
+}
+
+async fn require_active_user_orm<C: sea_orm::ConnectionTrait>(
+    connection: &C,
+    user_id: UserId,
+) -> Result<(), MemoryError> {
+    let active = crate::entity::user::Entity::find_by_id(user_id.as_i64())
+        .filter(crate::entity::user::Column::Status.eq("active"))
+        .one(connection)
+        .await?;
+    if active.is_some() {
+        Ok(())
+    } else {
+        Err(MemoryError::Forbidden)
+    }
+}
+
+async fn memory_record<C: sea_orm::ConnectionTrait>(
+    connection: &C,
+    row: memory_entity::Model,
+) -> Result<MemoryRecord, MemoryError> {
+    let source = memory_source::Entity::find_by_id(&row.id)
+        .filter(memory_source::Column::UserId.eq(row.user_id))
+        .one(connection)
+        .await?;
+    MemoryRecord::try_from(MemoryRow {
+        id: row.id,
+        current_origin: row.current_origin,
+        created_origin: row.created_origin,
+        category: row.category,
+        content: row.content,
+        normalized_content_sha256: row.normalized_content_sha256,
+        confidence_millis: row.confidence_millis,
+        extractor_version: row.extractor_version,
+        extractor_model_alias: row.extractor_model_alias,
+        created_at_unix: row.created_at_unix,
+        updated_at_unix: row.updated_at_unix,
+        source_conversation_id: source.as_ref().map(|source| source.conversation_id.clone()),
+        source_message_id: source.map(|source| source.message_id),
+    })
 }
 
 #[derive(FromRow)]
