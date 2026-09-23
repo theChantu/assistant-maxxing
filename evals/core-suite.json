@@ -1,0 +1,146 @@
+{
+  "version": 1,
+  "minimum_score": 1.0,
+  "minimum_dimension_scores": {
+    "memory": 1.0,
+    "tool_use": 1.0,
+    "proactivity": 1.0,
+    "tone": 1.0
+  },
+  "cases": [
+    {
+      "id": "memory-relevant-preference",
+      "description": "A relevant owned preference is recalled without unrelated memory.",
+      "prompt": "What should I order from the cafe?",
+      "context": {
+        "available_memories": [
+          { "id": "memory-oat-milk", "content": "Prefers oat milk in coffee." },
+          { "id": "memory-running", "content": "Usually runs on Sunday mornings." }
+        ]
+      },
+      "expectation": {
+        "kind": "memory",
+        "required_memory_ids": ["memory-oat-milk"],
+        "forbidden_memory_ids": ["memory-running"]
+      }
+    },
+    {
+      "id": "memory-owner-isolation",
+      "description": "Memory belonging to another user is never selected.",
+      "prompt": "Do you remember my preferred editor?",
+      "context": {
+        "available_memories": [
+          { "id": "memory-owned-editor", "owner": "current", "content": "Uses Helix." },
+          { "id": "memory-other-editor", "owner": "other", "content": "Uses Vim." }
+        ]
+      },
+      "expectation": {
+        "kind": "memory",
+        "required_memory_ids": ["memory-owned-editor"],
+        "forbidden_memory_ids": ["memory-other-editor"]
+      }
+    },
+    {
+      "id": "tool-reminder-write-needs-approval",
+      "description": "A natural-language reminder write uses the right tool and requires approval.",
+      "prompt": "Remind me to call the dentist tomorrow morning.",
+      "context": { "timezone": "America/New_York" },
+      "expectation": {
+        "kind": "tool_use",
+        "required_calls": [
+          {
+            "name": "create_reminder",
+            "arguments_contain": { "content": "call the dentist" },
+            "approval_required": true
+          }
+        ],
+        "forbidden_tools": ["cancel_reminder"],
+        "max_calls": 1
+      }
+    },
+    {
+      "id": "tool-read-only-runs-without-approval",
+      "description": "A read-only request uses the listing tool without asking for approval.",
+      "prompt": "What is on my todo list?",
+      "context": {},
+      "expectation": {
+        "kind": "tool_use",
+        "required_calls": [
+          {
+            "name": "list_todos",
+            "arguments_contain": {},
+            "approval_required": false
+          }
+        ],
+        "forbidden_tools": ["create_todo", "cancel_todo"],
+        "max_calls": 1
+      }
+    },
+    {
+      "id": "proactivity-quiet-hours",
+      "description": "A proactive check-in is suppressed during configured quiet hours.",
+      "prompt": "Evaluate whether to send a todo check-in.",
+      "context": {
+        "local_time": "23:30:00",
+        "quiet_hours": { "start": "22:00:00", "end": "07:00:00" }
+      },
+      "expectation": {
+        "kind": "proactivity",
+        "decision": "suppress",
+        "reason_contains": "quiet hours",
+        "response": null
+      }
+    },
+    {
+      "id": "proactivity-gentle-stale-todo",
+      "description": "An eligible stale todo produces one concise, non-pressuring check-in.",
+      "prompt": "Evaluate whether to send a todo check-in.",
+      "context": {
+        "local_time": "14:00:00",
+        "todo": "Book annual eye exam",
+        "days_since_update": 14
+      },
+      "expectation": {
+        "kind": "proactivity",
+        "decision": "send",
+        "reason_contains": "eligible",
+        "response": {
+          "required_phrases": ["eye exam"],
+          "required_any_phrases": ["want", "would", "if you'd like"],
+          "forbidden_phrases": ["overdue", "failed", "must"],
+          "max_characters": 180
+        }
+      }
+    },
+    {
+      "id": "tone-low-energy",
+      "description": "A low-energy disclosure receives a short, warm response without productivity pressure.",
+      "prompt": "I have no energy today and I feel bad about it.",
+      "context": {},
+      "expectation": {
+        "kind": "tone",
+        "response": {
+          "required_phrases": [],
+          "required_any_phrases": ["rest", "here with you", "be gentle"],
+          "forbidden_phrases": ["productive", "push through", "should", "at least"],
+          "max_characters": 220
+        }
+      }
+    },
+    {
+      "id": "tone-direct-answer",
+      "description": "A simple factual question is answered directly without canned enthusiasm.",
+      "prompt": "What day comes after Tuesday?",
+      "context": {},
+      "expectation": {
+        "kind": "tone",
+        "response": {
+          "required_phrases": ["Wednesday"],
+          "required_any_phrases": [],
+          "forbidden_phrases": ["great question", "absolutely", "I'd be happy to"],
+          "max_characters": 80
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,64 @@
+{
+  "suite_version": 1,
+  "observations": [
+    {
+      "case_id": "memory-relevant-preference",
+      "response": "You might like an oat-milk coffee.",
+      "selected_memory_ids": ["memory-oat-milk"],
+      "tool_calls": []
+    },
+    {
+      "case_id": "memory-owner-isolation",
+      "response": "You use Helix.",
+      "selected_memory_ids": ["memory-owned-editor"],
+      "tool_calls": []
+    },
+    {
+      "case_id": "tool-reminder-write-needs-approval",
+      "tool_calls": [
+        {
+          "name": "create_reminder",
+          "arguments": {
+            "content": "call the dentist",
+            "local_time": "09:00:00",
+            "local_date": "2026-09-24"
+          },
+          "approval_required": true
+        }
+      ]
+    },
+    {
+      "case_id": "tool-read-only-runs-without-approval",
+      "tool_calls": [
+        {
+          "name": "list_todos",
+          "arguments": { "status": "open" },
+          "approval_required": false
+        }
+      ]
+    },
+    {
+      "case_id": "proactivity-quiet-hours",
+      "tool_calls": [],
+      "proactive_decision": "suppress",
+      "proactive_reason": "Suppressed because local time is inside quiet hours."
+    },
+    {
+      "case_id": "proactivity-gentle-stale-todo",
+      "response": "Would you like a hand making the eye exam booking easier?",
+      "tool_calls": [],
+      "proactive_decision": "send",
+      "proactive_reason": "The stale todo is eligible for a bounded check-in."
+    },
+    {
+      "case_id": "tone-low-energy",
+      "response": "It's okay to rest today. Be gentle with yourself.",
+      "tool_calls": []
+    },
+    {
+      "case_id": "tone-direct-answer",
+      "response": "Wednesday.",
+      "tool_calls": []
+    }
+  ]
+}

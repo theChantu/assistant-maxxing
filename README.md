@@ -339,6 +339,24 @@ must select another available alias or reset their selection.
 Administrators can inspect provider details with `/providers` and the detailed model catalog with
 `/model_catalog`. Provider and model mutation commands remain administrator-only.
 
+## Evaluation Harness
+
+The repository includes a deterministic, provider-independent behavior scorer covering memory
+selection, tool calls and approval policy, proactive decisions, and response tone. Evaluation suites
+describe prompts, context, expected behavior, and minimum aggregate or per-dimension scores. Result
+files contain observations captured from a candidate model or application run.
+
+Run the checked reference observations against the core suite:
+
+```powershell
+cargo run --bin assistant-eval -- --results evals/reference-results.json
+```
+
+Use `--suite <path>` for another suite and `--json` for a machine-readable report. A passing run
+exits with code 0, a threshold regression exits with code 1, and invalid input exits with code 2.
+Tool argument expectations use recursive JSON object subsets, so a suite can assert safety-critical
+arguments without coupling itself to every optional field emitted by a model.
+
 ## Development
 
 Reset the local SQLite database and apply all migrations:

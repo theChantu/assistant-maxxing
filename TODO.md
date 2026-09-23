@@ -48,4 +48,4 @@ The full product and technical plan is in [ROADMAP.md](ROADMAP.md).
 - [ ] Add configurable companion behavior profiles and low-energy reply flows
 - [ ] Add usage, cost, and reliability observability
 - [ ] Add user data export, backup, restore, and deletion
-- [ ] Add an evaluation harness for memory, tool use, proactivity, and tone
+- [x] Add an evaluation harness for memory, tool use, proactivity, and tone
