@@ -8,6 +8,7 @@ pub(crate) mod delivery_outbox;
 pub(crate) mod execution_receipt;
 pub(crate) mod invite_code;
 pub(crate) mod memory;
+pub(crate) mod memory_creation_receipt;
 pub(crate) mod memory_extraction_job;
 pub(crate) mod memory_source;
 pub(crate) mod message;

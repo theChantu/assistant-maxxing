@@ -32,7 +32,8 @@ The full product and technical plan is in [ROADMAP.md](ROADMAP.md).
   - [x] Migrate memory deletion and inference toggle/job cancellation through SeaORM transactions
   - [x] Migrate extraction enqueue, atomic claim, retry, cancellation, and stale-claim recovery through SeaORM
   - [x] Migrate bounded memory exports and atomic invocation memory pins through SeaORM
-  - [ ] Migrate conversation and memory stores, isolating FTS5 queries
+  - [x] Migrate memory creation, editing, extraction completion, and source-aware deduplication
+  - [ ] Finish migrating conversation approvals, completion, recovery, and lifecycle operations
   - [ ] Replace the temporary SQLx pool bridge and direct SQLx store calls with one SeaORM connection shared by all stores and workers
   - [ ] Move database initialization and migrations behind SeaORM; remove direct SQLx from application code
 

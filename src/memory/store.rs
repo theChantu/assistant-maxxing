@@ -13,13 +13,14 @@ use sea_orm::{
     sea_query::{Alias, Expr, Func},
 };
 use sha2::{Digest, Sha256};
-use sqlx::{AssertSqlSafe, FromRow, SqliteConnection, SqlitePool};
+use sqlx::SqlitePool;
 use uuid::Uuid;
 
 use crate::{
     entity::{
-        memory as memory_entity, memory_extraction_job, memory_source, message, model_invocation,
-        model_invocation_memory, model_invocation_memory_pin, query::active_user_ids, user_setting,
+        memory as memory_entity, memory_creation_receipt, memory_extraction_job, memory_source,
+        message, model_invocation, model_invocation_memory, model_invocation_memory_pin,
+        query::active_user_ids, user_setting,
     },
     identity::UserId,
 };
@@ -49,23 +50,15 @@ const MEMORY_SELECT: &str = r#"
         ON memory_sources.memory_id = memories.id AND memory_sources.user_id = memories.user_id
 "#;
 
-const JOB_SELECT: &str = r#"
-    SELECT id, conversation_id, source_message_id, extractor_version, status, attempt_count,
-        created_at_unix, claimed_at_unix, next_retry_at_unix, terminal_at_unix, failure_kind
-    FROM memory_extraction_jobs
-"#;
-
 #[derive(Clone, Debug)]
 pub(crate) struct MemoryStore {
-    pool: SqlitePool,
     db: DatabaseConnection,
 }
 
 impl MemoryStore {
     pub(crate) fn new(pool: SqlitePool) -> Self {
         Self {
-            db: SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone()),
-            pool,
+            db: SqlxSqliteConnector::from_sqlx_sqlite_pool(pool),
         }
     }
 
@@ -89,9 +82,9 @@ impl MemoryStore {
         now: DateTime<Utc>,
     ) -> Result<CreateMemoryOutcome, MemoryError> {
         let request = CreateRequest::explicit(content, category, idempotency_key, source, now)?;
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        require_active_user(&mut transaction, user_id).await?;
-        let outcome = create_in_transaction(&mut transaction, user_id, &request).await?;
+        let transaction = self.begin_immediate().await?;
+        require_active_user_orm(&transaction, user_id).await?;
+        let outcome = create_in_transaction_orm(&transaction, user_id, &request).await?;
         transaction.commit().await?;
         Ok(outcome)
     }
@@ -119,12 +112,16 @@ impl MemoryStore {
             source,
             now,
         )?;
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        require_active_user(&mut transaction, user_id).await?;
-        if !inference_enabled_on(&mut transaction, user_id).await? {
+        let transaction = self.begin_immediate().await?;
+        require_active_user_orm(&transaction, user_id).await?;
+        let inference_enabled = user_setting::Entity::find_by_id(user_id.as_i64())
+            .one(&transaction)
+            .await?
+            .is_some_and(|settings| settings.memory_inference_enabled != 0);
+        if !inference_enabled {
             return Err(MemoryError::InferenceDisabled);
         }
-        let outcome = create_in_transaction(&mut transaction, user_id, &request).await?;
+        let outcome = create_in_transaction_orm(&transaction, user_id, &request).await?;
         transaction.commit().await?;
         Ok(outcome)
     }
@@ -200,57 +197,58 @@ impl MemoryStore {
     ) -> Result<EditMemoryOutcome, MemoryError> {
         let content = validate_content(content)?;
         let content_hash = normalized_content_hash(&content);
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        require_active_user(&mut transaction, user_id).await?;
+        let transaction = self.begin_immediate().await?;
+        require_active_user_orm(&transaction, user_id).await?;
         let user_id_value = user_id.as_i64();
         let id_value = id.to_string();
-        let old_origin = sqlx::query_scalar::<_, String>(
-            "SELECT current_origin FROM memories WHERE id = ? AND user_id = ?",
-        )
-        .bind(&id_value)
-        .bind(user_id_value)
-        .fetch_optional(&mut *transaction)
-        .await?;
-        let Some(old_origin) = old_origin else {
+        let existing = memory_entity::Entity::find_by_id(&id_value)
+            .filter(memory_entity::Column::UserId.eq(user_id_value))
+            .one(&transaction)
+            .await?;
+        let Some(existing) = existing else {
             transaction.commit().await?;
             return Ok(EditMemoryOutcome::NotFound);
         };
-        let conflict = sqlx::query_scalar::<_, i64>(
-            r#"SELECT EXISTS(
-                SELECT 1 FROM memories
-                WHERE user_id = ? AND normalized_content_sha256 = ?
-                    AND current_origin = 'explicit' AND id != ?
-            )"#,
-        )
-        .bind(user_id_value)
-        .bind(&content_hash)
-        .bind(&id_value)
-        .fetch_one(&mut *transaction)
-        .await?;
-        if conflict != 0 {
+        let conflict = memory_entity::Entity::find()
+            .filter(memory_entity::Column::UserId.eq(user_id_value))
+            .filter(memory_entity::Column::NormalizedContentSha256.eq(&content_hash))
+            .filter(memory_entity::Column::CurrentOrigin.eq("explicit"))
+            .filter(memory_entity::Column::Id.ne(&id_value))
+            .one(&transaction)
+            .await?
+            .is_some();
+        if conflict {
             transaction.commit().await?;
             return Ok(EditMemoryOutcome::ContentConflict);
         }
-        sqlx::query(
-            r#"UPDATE memories
-               SET current_origin = 'explicit', content = ?,
-                    normalized_content_sha256 = ?, updated_at_unix = MAX(created_at_unix, ?)
-                WHERE id = ? AND user_id = ?"#,
-        )
-        .bind(content)
-        .bind(&content_hash)
-        .bind(now.timestamp())
-        .bind(&id_value)
-        .bind(user_id_value)
-        .execute(&mut *transaction)
-        .await?;
-        delete_other_inferred_duplicates(&mut transaction, user_id_value, &content_hash, &id_value)
+        memory_entity::Entity::update_many()
+            .col_expr(
+                memory_entity::Column::CurrentOrigin,
+                Expr::value("explicit"),
+            )
+            .col_expr(memory_entity::Column::Content, Expr::value(content))
+            .col_expr(
+                memory_entity::Column::NormalizedContentSha256,
+                Expr::value(&content_hash),
+            )
+            .col_expr(
+                memory_entity::Column::UpdatedAtUnix,
+                Func::cust(Alias::new("MAX"))
+                    .arg(Expr::col(memory_entity::Column::CreatedAtUnix))
+                    .arg(now.timestamp())
+                    .into(),
+            )
+            .filter(memory_entity::Column::Id.eq(&id_value))
+            .filter(memory_entity::Column::UserId.eq(user_id_value))
+            .exec(&transaction)
             .await?;
-        let record = fetch_record(&mut transaction, user_id_value, &id_value)
+        delete_other_inferred_duplicates_orm(&transaction, user_id_value, &content_hash, &id_value)
+            .await?;
+        let record = fetch_record_orm(&transaction, user_id_value, &id_value)
             .await?
             .ok_or(MemoryError::InvalidStoredValue("edited memory"))?;
         transaction.commit().await?;
-        if old_origin == "inferred" {
+        if existing.current_origin == "inferred" {
             Ok(EditMemoryOutcome::Promoted(record))
         } else {
             Ok(EditMemoryOutcome::Updated(record))
@@ -698,24 +696,33 @@ impl MemoryStore {
         extractor_model_alias: &str,
         now: DateTime<Utc>,
     ) -> Result<FinishExtractionOutcome, MemoryError> {
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        if !user_is_active(&mut transaction, claim.user_id).await? {
-            if claim_is_active(&mut transaction, claim).await? {
-                cancel_claim(&mut transaction, claim, now).await?;
+        let transaction = self.begin_immediate().await?;
+        let user_active = crate::entity::user::Entity::find_by_id(claim.user_id.as_i64())
+            .filter(crate::entity::user::Column::Status.eq("active"))
+            .one(&transaction)
+            .await?
+            .is_some();
+        if !user_active {
+            if claim_is_active_orm(&transaction, claim).await? {
+                cancel_claim_orm(&transaction, claim, now).await?;
             }
             transaction.commit().await?;
             return Ok(FinishExtractionOutcome::Discarded);
         }
-        if !inference_enabled_on(&mut transaction, claim.user_id).await? {
-            if claim_is_active(&mut transaction, claim).await? {
-                cancel_claim(&mut transaction, claim, now).await?;
+        let inference_enabled = user_setting::Entity::find_by_id(claim.user_id.as_i64())
+            .one(&transaction)
+            .await?
+            .is_some_and(|settings| settings.memory_inference_enabled != 0);
+        if !inference_enabled {
+            if claim_is_active_orm(&transaction, claim).await? {
+                cancel_claim_orm(&transaction, claim, now).await?;
                 transaction.commit().await?;
                 return Ok(FinishExtractionOutcome::Cancelled);
             }
             transaction.commit().await?;
             return Ok(FinishExtractionOutcome::Discarded);
         }
-        if !claim_is_active(&mut transaction, claim).await? {
+        if !claim_is_active_orm(&transaction, claim).await? {
             transaction.commit().await?;
             return Ok(FinishExtractionOutcome::Discarded);
         }
@@ -732,7 +739,7 @@ impl MemoryStore {
                 Ok((validate_content(&candidate.content)?, candidate))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        require_owned_user_source(&mut transaction, claim.user_id, &claim.source).await?;
+        require_owned_source_orm(&transaction, claim.user_id, &claim.source, true).await?;
         let mut result = ExtractionFinishResult {
             memories: Vec::with_capacity(validated.len()),
             created_count: 0,
@@ -754,7 +761,7 @@ impl MemoryStore {
                 &claim.source,
                 now,
             )?;
-            match create_in_transaction(&mut transaction, claim.user_id, &request).await? {
+            match create_in_transaction_orm(&transaction, claim.user_id, &request).await? {
                 CreateMemoryOutcome::Created(memory) => {
                     result.created_count += 1;
                     result.memories.push(memory);
@@ -774,21 +781,26 @@ impl MemoryStore {
                 }
             }
         }
-        let completed = sqlx::query(
-            r#"UPDATE memory_extraction_jobs
-               SET status = 'completed', claim_token = NULL, terminal_at_unix = ?,
-                   failure_kind = NULL
-               WHERE id = ? AND user_id = ? AND status = 'running'
-                   AND claim_token = ? AND attempt_count = ?"#,
-        )
-        .bind(now.timestamp())
-        .bind(&claim.job_id)
-        .bind(claim.user_id.as_i64())
-        .bind(&claim.claim_token)
-        .bind(i64::from(claim.attempt))
-        .execute(&mut *transaction)
-        .await?;
-        if completed.rows_affected() != 1 {
+        let completed = claimed_extraction_job(claim)
+            .col_expr(
+                memory_extraction_job::Column::Status,
+                Expr::value("completed"),
+            )
+            .col_expr(
+                memory_extraction_job::Column::ClaimToken,
+                Expr::value(None::<String>),
+            )
+            .col_expr(
+                memory_extraction_job::Column::TerminalAtUnix,
+                Expr::value(now.timestamp()),
+            )
+            .col_expr(
+                memory_extraction_job::Column::FailureKind,
+                Expr::value(None::<String>),
+            )
+            .exec(&transaction)
+            .await?;
+        if completed.rows_affected != 1 {
             return Err(MemoryError::JobTransitionConflict);
         }
         transaction.commit().await?;
@@ -916,6 +928,54 @@ fn claimed_extraction_job(claim: &ExtractionClaim) -> UpdateMany<memory_extracti
         .filter(memory_extraction_job::Column::AttemptCount.eq(i64::from(claim.attempt)))
 }
 
+async fn claim_is_active_orm<C: ConnectionTrait>(
+    connection: &C,
+    claim: &ExtractionClaim,
+) -> Result<bool, MemoryError> {
+    Ok(memory_extraction_job::Entity::find_by_id(&claim.job_id)
+        .filter(memory_extraction_job::Column::UserId.eq(claim.user_id.as_i64()))
+        .filter(memory_extraction_job::Column::Status.eq("running"))
+        .filter(memory_extraction_job::Column::ConversationId.eq(&claim.source.conversation_id))
+        .filter(memory_extraction_job::Column::SourceMessageId.eq(&claim.source.message_id))
+        .filter(memory_extraction_job::Column::ExtractorVersion.eq(&claim.extractor_version))
+        .filter(memory_extraction_job::Column::ClaimToken.eq(&claim.claim_token))
+        .filter(memory_extraction_job::Column::AttemptCount.eq(i64::from(claim.attempt)))
+        .one(connection)
+        .await?
+        .is_some())
+}
+
+async fn cancel_claim_orm<C: ConnectionTrait>(
+    connection: &C,
+    claim: &ExtractionClaim,
+    now: DateTime<Utc>,
+) -> Result<(), MemoryError> {
+    let result = connection
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            r#"UPDATE memory_extraction_jobs
+               SET status = 'cancelled', claim_token = NULL, next_retry_at_unix = NULL,
+                   terminal_at_unix = MAX(
+                       created_at_unix, COALESCE(claimed_at_unix, created_at_unix), ?
+                   ), failure_kind = NULL
+               WHERE id = ? AND user_id = ? AND status = 'running'
+                   AND claim_token = ? AND attempt_count = ?"#,
+            [
+                now.timestamp().into(),
+                claim.job_id.clone().into(),
+                claim.user_id.as_i64().into(),
+                claim.claim_token.clone().into(),
+                i64::from(claim.attempt).into(),
+            ],
+        ))
+        .await?;
+    if result.rows_affected() == 1 {
+        Ok(())
+    } else {
+        Err(MemoryError::JobTransitionConflict)
+    }
+}
+
 struct CreateRequest<'a> {
     content: String,
     category: MemoryCategory,
@@ -985,8 +1045,8 @@ impl<'a> CreateRequest<'a> {
     }
 }
 
-async fn create_in_transaction(
-    connection: &mut SqliteConnection,
+async fn create_in_transaction_orm<C: ConnectionTrait>(
+    connection: &C,
     user_id: UserId,
     request: &CreateRequest<'_>,
 ) -> Result<CreateMemoryOutcome, MemoryError> {
@@ -994,15 +1054,9 @@ async fn create_in_transaction(
     let origin = request.origin();
     let key_hash = hash_hex(request.idempotency_key.as_bytes());
     let payload_hash = creation_payload_hash(request);
-    let receipt = sqlx::query_as::<_, ReceiptRow>(
-        r#"SELECT payload_sha256, memory_id
-           FROM memory_creation_receipts
-           WHERE user_id = ? AND idempotency_key_sha256 = ?"#,
-    )
-    .bind(user_id_value)
-    .bind(&key_hash)
-    .fetch_optional(&mut *connection)
-    .await?;
+    let receipt = memory_creation_receipt::Entity::find_by_id((user_id_value, key_hash.clone()))
+        .one(connection)
+        .await?;
     if let Some(receipt) = receipt {
         if receipt.payload_sha256 != payload_hash {
             return Ok(CreateMemoryOutcome::IdempotencyConflict);
@@ -1010,59 +1064,77 @@ async fn create_in_transaction(
         let Some(memory_id) = receipt.memory_id else {
             return Ok(CreateMemoryOutcome::PreviouslyHandled);
         };
-        return fetch_record(connection, user_id_value, &memory_id)
+        return fetch_record_orm(connection, user_id_value, &memory_id)
             .await?
             .map(CreateMemoryOutcome::Existing)
             .ok_or(MemoryError::InvalidStoredValue("receipt memory"));
     }
     if let Some(source) = request.source {
-        if origin == MemoryOrigin::Inferred {
-            require_owned_user_source(connection, user_id, source).await?;
-        } else {
-            require_owned_source(connection, user_id, source).await?;
-        }
+        require_owned_source_orm(
+            connection,
+            user_id,
+            source,
+            origin == MemoryOrigin::Inferred,
+        )
+        .await?;
     }
     let content_hash = normalized_content_hash(&request.content);
     let existing_id = if origin == MemoryOrigin::Explicit {
-        find_current_explicit(connection, user_id_value, &content_hash).await?
+        find_memory_id(connection, user_id_value, &content_hash, "explicit", None).await?
     } else {
-        find_current_explicit(connection, user_id_value, &content_hash)
+        find_memory_id(connection, user_id_value, &content_hash, "explicit", None)
             .await?
-            .or(find_same_source_inferred(
+            .or(find_memory_id(
                 connection,
                 user_id_value,
                 &content_hash,
-                request.source.expect("inferred source validated"),
+                "inferred",
+                request.source,
             )
             .await?)
     };
     let (outcome, memory_id) = if let Some(existing_id) = existing_id {
-        let record = fetch_record(connection, user_id_value, &existing_id)
+        let record = fetch_record_orm(connection, user_id_value, &existing_id)
             .await?
             .ok_or(MemoryError::InvalidStoredValue("deduplicated memory"))?;
         (CreateMemoryOutcome::Existing(record), existing_id)
     } else if origin == MemoryOrigin::Explicit {
         if let Some(inferred_id) =
-            find_preferred_inferred(connection, user_id_value, &content_hash).await?
+            preferred_inferred_id(connection, user_id_value, &content_hash).await?
         {
-            sqlx::query(
-                r#"UPDATE memories
-                   SET current_origin = 'explicit', category = ?, content = ?,
-                       normalized_content_sha256 = ?, updated_at_unix = MAX(created_at_unix, ?)
-                   WHERE id = ? AND user_id = ? AND current_origin = 'inferred'"#,
-            )
-            .bind(request.category.as_str())
-            .bind(&request.content)
-            .bind(&content_hash)
-            .bind(request.now.timestamp())
-            .bind(&inferred_id)
-            .bind(user_id_value)
-            .execute(&mut *connection)
-            .await?;
-            let record = fetch_record(connection, user_id_value, &inferred_id)
+            memory_entity::Entity::update_many()
+                .col_expr(
+                    memory_entity::Column::CurrentOrigin,
+                    Expr::value("explicit"),
+                )
+                .col_expr(
+                    memory_entity::Column::Category,
+                    Expr::value(request.category.as_str()),
+                )
+                .col_expr(
+                    memory_entity::Column::Content,
+                    Expr::value(&request.content),
+                )
+                .col_expr(
+                    memory_entity::Column::NormalizedContentSha256,
+                    Expr::value(&content_hash),
+                )
+                .col_expr(
+                    memory_entity::Column::UpdatedAtUnix,
+                    Func::cust(Alias::new("MAX"))
+                        .arg(Expr::col(memory_entity::Column::CreatedAtUnix))
+                        .arg(request.now.timestamp())
+                        .into(),
+                )
+                .filter(memory_entity::Column::Id.eq(&inferred_id))
+                .filter(memory_entity::Column::UserId.eq(user_id_value))
+                .filter(memory_entity::Column::CurrentOrigin.eq("inferred"))
+                .exec(connection)
+                .await?;
+            let record = fetch_record_orm(connection, user_id_value, &inferred_id)
                 .await?
                 .ok_or(MemoryError::InvalidStoredValue("promoted memory"))?;
-            delete_other_inferred_duplicates(
+            delete_other_inferred_duplicates_orm(
                 connection,
                 user_id_value,
                 &content_hash,
@@ -1071,47 +1143,90 @@ async fn create_in_transaction(
             .await?;
             (CreateMemoryOutcome::Promoted(record), inferred_id)
         } else {
-            insert_memory(connection, user_id, request, &content_hash).await?
+            insert_memory_orm(connection, user_id, request, &content_hash).await?
         }
     } else {
-        insert_memory(connection, user_id, request, &content_hash).await?
+        insert_memory_orm(connection, user_id, request, &content_hash).await?
     };
-    sqlx::query(
-        r#"INSERT INTO memory_creation_receipts (
-            user_id, idempotency_key_sha256, payload_sha256, memory_id, handled_at_unix
-        ) VALUES (?, ?, ?, ?, ?)"#,
+    memory_creation_receipt::Entity::insert(
+        memory_creation_receipt::Model {
+            user_id: user_id_value,
+            idempotency_key_sha256: key_hash,
+            payload_sha256: payload_hash,
+            memory_id: Some(memory_id),
+            handled_at_unix: request.now.timestamp(),
+        }
+        .into_active_model(),
     )
-    .bind(user_id_value)
-    .bind(key_hash)
-    .bind(payload_hash)
-    .bind(memory_id)
-    .bind(request.now.timestamp())
-    .execute(&mut *connection)
+    .exec_without_returning(connection)
     .await?;
     Ok(outcome)
 }
 
-async fn delete_other_inferred_duplicates(
-    connection: &mut SqliteConnection,
-    user_id: i64,
-    content_hash: &str,
-    preserved_id: &str,
+async fn require_owned_source_orm<C: ConnectionTrait>(
+    connection: &C,
+    user_id: UserId,
+    source: &MemorySource,
+    require_user_role: bool,
 ) -> Result<(), MemoryError> {
-    sqlx::query(
-        r#"DELETE FROM memories
-           WHERE user_id = ? AND normalized_content_sha256 = ?
-               AND current_origin = 'inferred' AND id != ?"#,
-    )
-    .bind(user_id)
-    .bind(content_hash)
-    .bind(preserved_id)
-    .execute(connection)
-    .await?;
-    Ok(())
+    let mut query = message::Entity::find_by_id(&source.message_id)
+        .filter(message::Column::UserId.eq(user_id.as_i64()))
+        .filter(message::Column::ConversationId.eq(&source.conversation_id));
+    if require_user_role {
+        query = query.filter(message::Column::Role.eq("user"));
+    }
+    if query.one(connection).await?.is_some() {
+        Ok(())
+    } else {
+        Err(MemoryError::NotFound)
+    }
 }
 
-async fn insert_memory(
-    connection: &mut SqliteConnection,
+async fn find_memory_id<C: ConnectionTrait>(
+    connection: &C,
+    user_id: i64,
+    content_hash: &str,
+    origin: &str,
+    source: Option<&MemorySource>,
+) -> Result<Option<String>, MemoryError> {
+    let mut query = memory_entity::Entity::find()
+        .filter(memory_entity::Column::UserId.eq(user_id))
+        .filter(memory_entity::Column::NormalizedContentSha256.eq(content_hash))
+        .filter(memory_entity::Column::CurrentOrigin.eq(origin));
+    if let Some(source) = source {
+        let source_ids = memory_source::Entity::find()
+            .filter(memory_source::Column::UserId.eq(user_id))
+            .filter(memory_source::Column::ConversationId.eq(&source.conversation_id))
+            .filter(memory_source::Column::MessageId.eq(&source.message_id))
+            .all(connection)
+            .await?
+            .into_iter()
+            .map(|source| source.memory_id)
+            .collect::<Vec<_>>();
+        if source_ids.is_empty() {
+            return Ok(None);
+        }
+        query = query.filter(memory_entity::Column::Id.is_in(source_ids));
+    }
+    Ok(query
+        .order_by_desc(memory_entity::Column::ConfidenceMillis)
+        .order_by_desc(memory_entity::Column::UpdatedAtUnix)
+        .order_by_asc(memory_entity::Column::Id)
+        .one(connection)
+        .await?
+        .map(|memory| memory.id))
+}
+
+async fn preferred_inferred_id<C: ConnectionTrait>(
+    connection: &C,
+    user_id: i64,
+    content_hash: &str,
+) -> Result<Option<String>, MemoryError> {
+    find_memory_id(connection, user_id, content_hash, "inferred", None).await
+}
+
+async fn insert_memory_orm<C: ConnectionTrait>(
+    connection: &C,
     user_id: UserId,
     request: &CreateRequest<'_>,
     content_hash: &str,
@@ -1120,102 +1235,71 @@ async fn insert_memory(
     let id_value = id.to_string();
     let user_id_value = user_id.as_i64();
     if let Some(source) = request.source {
-        sqlx::query(
-            r#"INSERT INTO memory_sources (
-                memory_id, user_id, conversation_id, message_id, created_at_unix
-            ) VALUES (?, ?, ?, ?, ?)"#,
+        memory_source::Entity::insert(
+            memory_source::Model {
+                memory_id: id_value.clone(),
+                user_id: user_id_value,
+                conversation_id: source.conversation_id.clone(),
+                message_id: source.message_id.clone(),
+                created_at_unix: request.now.timestamp(),
+            }
+            .into_active_model(),
         )
-        .bind(&id_value)
-        .bind(user_id_value)
-        .bind(&source.conversation_id)
-        .bind(&source.message_id)
-        .bind(request.now.timestamp())
-        .execute(&mut *connection)
+        .exec_without_returning(connection)
         .await?;
     }
     let origin = request.origin();
-    sqlx::query(
-        r#"INSERT INTO memories (
-            id, user_id, current_origin, created_origin, category, content,
-            normalized_content_sha256, confidence_millis, extractor_version,
-            extractor_model_alias, source_memory_id, created_at_unix, updated_at_unix
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
-    )
-    .bind(&id_value)
-    .bind(user_id_value)
-    .bind(origin.as_str())
-    .bind(origin.as_str())
-    .bind(request.category.as_str())
-    .bind(&request.content)
-    .bind(content_hash)
-    .bind(request.confidence_millis.map(i64::from))
-    .bind(request.extractor_version)
-    .bind(request.extractor_model_alias)
-    .bind(request.source.map(|_| id_value.as_str()))
-    .bind(request.now.timestamp())
-    .bind(request.now.timestamp())
-    .execute(&mut *connection)
-    .await?;
-    let record = fetch_record(connection, user_id_value, &id_value)
-        .await?
-        .ok_or(MemoryError::InvalidStoredValue("inserted memory"))?;
+    let model = memory_entity::Model {
+        id: id_value.clone(),
+        user_id: user_id_value,
+        current_origin: origin.as_str().to_owned(),
+        created_origin: origin.as_str().to_owned(),
+        category: request.category.as_str().to_owned(),
+        content: request.content.clone(),
+        normalized_content_sha256: content_hash.to_owned(),
+        confidence_millis: request.confidence_millis.map(i64::from),
+        extractor_version: request.extractor_version.map(str::to_owned),
+        extractor_model_alias: request.extractor_model_alias.map(str::to_owned),
+        source_memory_id: request.source.map(|_| id_value.clone()),
+        created_at_unix: request.now.timestamp(),
+        updated_at_unix: request.now.timestamp(),
+    };
+    memory_entity::Entity::insert(model.clone().into_active_model())
+        .exec_without_returning(connection)
+        .await?;
+    let record = memory_record(connection, model).await?;
     Ok((CreateMemoryOutcome::Created(record), id_value))
 }
 
-async fn find_current_explicit(
-    connection: &mut SqliteConnection,
+async fn fetch_record_orm<C: ConnectionTrait>(
+    connection: &C,
     user_id: i64,
-    content_hash: &str,
-) -> Result<Option<String>, MemoryError> {
-    Ok(sqlx::query_scalar(
-        r#"SELECT id FROM memories
-           WHERE user_id = ? AND normalized_content_sha256 = ? AND current_origin = 'explicit'"#,
-    )
-    .bind(user_id)
-    .bind(content_hash)
-    .fetch_optional(connection)
-    .await?)
+    id: &str,
+) -> Result<Option<MemoryRecord>, MemoryError> {
+    let row = memory_entity::Entity::find_by_id(id)
+        .filter(memory_entity::Column::UserId.eq(user_id))
+        .one(connection)
+        .await?;
+    match row {
+        Some(row) => Ok(Some(memory_record(connection, row).await?)),
+        None => Ok(None),
+    }
 }
 
-async fn find_preferred_inferred(
-    connection: &mut SqliteConnection,
+async fn delete_other_inferred_duplicates_orm<C: ConnectionTrait>(
+    connection: &C,
     user_id: i64,
     content_hash: &str,
-) -> Result<Option<String>, MemoryError> {
-    Ok(sqlx::query_scalar(
-        r#"SELECT id FROM memories
-           WHERE user_id = ? AND normalized_content_sha256 = ? AND current_origin = 'inferred'
-           ORDER BY confidence_millis DESC, updated_at_unix DESC, id LIMIT 1"#,
-    )
-    .bind(user_id)
-    .bind(content_hash)
-    .fetch_optional(connection)
-    .await?)
-}
-
-async fn find_same_source_inferred(
-    connection: &mut SqliteConnection,
-    user_id: i64,
-    content_hash: &str,
-    source: &MemorySource,
-) -> Result<Option<String>, MemoryError> {
-    Ok(sqlx::query_scalar(
-        r#"SELECT memories.id
-           FROM memories
-           JOIN memory_sources ON memory_sources.memory_id = memories.id
-               AND memory_sources.user_id = memories.user_id
-           WHERE memories.user_id = ? AND memories.normalized_content_sha256 = ?
-               AND memories.current_origin = 'inferred'
-               AND memory_sources.conversation_id = ? AND memory_sources.message_id = ?
-           ORDER BY memories.confidence_millis DESC, memories.updated_at_unix DESC, memories.id
-           LIMIT 1"#,
-    )
-    .bind(user_id)
-    .bind(content_hash)
-    .bind(&source.conversation_id)
-    .bind(&source.message_id)
-    .fetch_optional(connection)
-    .await?)
+    preserved_id: &str,
+) -> Result<(), MemoryError> {
+    memory_entity::Entity::delete_many()
+        .filter(memory_entity::Column::UserId.eq(user_id))
+        .filter(memory_entity::Column::NormalizedContentSha256.eq(content_hash))
+        .filter(memory_entity::Column::CurrentOrigin.eq("inferred"))
+        .filter(memory_entity::Column::Id.ne(preserved_id))
+        .exec(connection)
+        .await?;
+    Ok(())
 }
 
 async fn require_active_user_orm<C: sea_orm::ConnectionTrait>(
@@ -1258,7 +1342,7 @@ async fn memory_record<C: sea_orm::ConnectionTrait>(
     })
 }
 
-#[derive(FromRow, FromQueryResult)]
+#[derive(FromQueryResult)]
 struct MemoryRow {
     id: String,
     current_origin: String,
@@ -1326,7 +1410,7 @@ impl From<MemoryRecord> for ExportedMemory {
     }
 }
 
-#[derive(FromRow, FromQueryResult)]
+#[derive(FromQueryResult)]
 struct ContextRow {
     id: String,
     content: String,
@@ -1347,19 +1431,12 @@ impl TryFrom<ContextRow> for ContextMemory {
     }
 }
 
-#[derive(FromRow)]
-struct ReceiptRow {
-    payload_sha256: String,
-    memory_id: Option<String>,
-}
-
 #[derive(FromQueryResult)]
 struct ExportBounds {
     record_count: i64,
     content_bytes: i64,
 }
 
-#[derive(FromRow)]
 struct JobRow {
     id: String,
     conversation_id: String,
@@ -1421,7 +1498,7 @@ impl TryFrom<JobRow> for ExtractionJob {
     }
 }
 
-#[derive(FromRow, FromQueryResult)]
+#[derive(FromQueryResult)]
 struct ClaimRow {
     id: String,
     user_id: i64,
@@ -1430,186 +1507,6 @@ struct ClaimRow {
     extractor_version: String,
     attempt_count: i64,
     claim_token: String,
-}
-
-async fn fetch_record(
-    connection: &mut SqliteConnection,
-    user_id: i64,
-    id: &str,
-) -> Result<Option<MemoryRecord>, MemoryError> {
-    let query = format!("{MEMORY_SELECT} WHERE memories.id = ? AND memories.user_id = ?");
-    sqlx::query_as::<_, MemoryRow>(AssertSqlSafe(query))
-        .bind(id)
-        .bind(user_id)
-        .fetch_optional(connection)
-        .await?
-        .map(MemoryRecord::try_from)
-        .transpose()
-}
-
-async fn fetch_job(
-    connection: &mut SqliteConnection,
-    user_id: i64,
-    id: &str,
-) -> Result<Option<ExtractionJob>, MemoryError> {
-    let query = format!("{JOB_SELECT} WHERE id = ? AND user_id = ?");
-    sqlx::query_as::<_, JobRow>(AssertSqlSafe(query))
-        .bind(id)
-        .bind(user_id)
-        .fetch_optional(connection)
-        .await?
-        .map(ExtractionJob::try_from)
-        .transpose()
-}
-
-async fn require_active_user(
-    connection: &mut SqliteConnection,
-    user_id: UserId,
-) -> Result<(), MemoryError> {
-    if user_is_active(connection, user_id).await? {
-        Ok(())
-    } else {
-        Err(MemoryError::Forbidden)
-    }
-}
-
-async fn user_is_active(
-    connection: &mut SqliteConnection,
-    user_id: UserId,
-) -> Result<bool, MemoryError> {
-    let active = sqlx::query_scalar::<_, i64>(
-        "SELECT EXISTS(SELECT 1 FROM users WHERE id = ? AND status = 'active')",
-    )
-    .bind(user_id.as_i64())
-    .fetch_one(connection)
-    .await?;
-    Ok(active != 0)
-}
-
-async fn require_active_user_pool(pool: &SqlitePool, user_id: UserId) -> Result<(), MemoryError> {
-    let active = sqlx::query_scalar::<_, i64>(
-        "SELECT EXISTS(SELECT 1 FROM users WHERE id = ? AND status = 'active')",
-    )
-    .bind(user_id.as_i64())
-    .fetch_one(pool)
-    .await?;
-    if active == 0 {
-        Err(MemoryError::Forbidden)
-    } else {
-        Ok(())
-    }
-}
-
-async fn inference_enabled_on(
-    connection: &mut SqliteConnection,
-    user_id: UserId,
-) -> Result<bool, MemoryError> {
-    sqlx::query_scalar::<_, i64>(
-        "SELECT memory_inference_enabled FROM user_settings WHERE user_id = ?",
-    )
-    .bind(user_id.as_i64())
-    .fetch_optional(connection)
-    .await?
-    .map(|enabled| enabled != 0)
-    .ok_or(MemoryError::Forbidden)
-}
-
-async fn require_owned_source(
-    connection: &mut SqliteConnection,
-    user_id: UserId,
-    source: &MemorySource,
-) -> Result<(), MemoryError> {
-    let owned = sqlx::query_scalar::<_, i64>(
-        r#"SELECT EXISTS(
-            SELECT 1 FROM messages
-            WHERE id = ? AND user_id = ? AND conversation_id = ?
-        )"#,
-    )
-    .bind(&source.message_id)
-    .bind(user_id.as_i64())
-    .bind(&source.conversation_id)
-    .fetch_one(connection)
-    .await?;
-    if owned == 0 {
-        Err(MemoryError::NotFound)
-    } else {
-        Ok(())
-    }
-}
-
-async fn require_owned_user_source(
-    connection: &mut SqliteConnection,
-    user_id: UserId,
-    source: &MemorySource,
-) -> Result<(), MemoryError> {
-    let owned = sqlx::query_scalar::<_, i64>(
-        r#"SELECT EXISTS(
-            SELECT 1 FROM messages
-            WHERE id = ? AND user_id = ? AND conversation_id = ? AND role = 'user'
-        )"#,
-    )
-    .bind(&source.message_id)
-    .bind(user_id.as_i64())
-    .bind(&source.conversation_id)
-    .fetch_one(connection)
-    .await?;
-    if owned == 0 {
-        Err(MemoryError::NotFound)
-    } else {
-        Ok(())
-    }
-}
-
-async fn claim_is_active(
-    connection: &mut SqliteConnection,
-    claim: &ExtractionClaim,
-) -> Result<bool, MemoryError> {
-    Ok(sqlx::query_scalar::<_, i64>(
-        r#"SELECT EXISTS(
-            SELECT 1 FROM memory_extraction_jobs
-            WHERE id = ? AND user_id = ? AND status = 'running'
-                AND conversation_id = ? AND source_message_id = ?
-                AND extractor_version = ? AND claim_token = ? AND attempt_count = ?
-        )"#,
-    )
-    .bind(&claim.job_id)
-    .bind(claim.user_id.as_i64())
-    .bind(&claim.source.conversation_id)
-    .bind(&claim.source.message_id)
-    .bind(&claim.extractor_version)
-    .bind(&claim.claim_token)
-    .bind(i64::from(claim.attempt))
-    .fetch_one(connection)
-    .await?
-        != 0)
-}
-
-async fn cancel_claim(
-    connection: &mut SqliteConnection,
-    claim: &ExtractionClaim,
-    now: DateTime<Utc>,
-) -> Result<(), MemoryError> {
-    let result = sqlx::query(
-        r#"UPDATE memory_extraction_jobs
-           SET status = 'cancelled', claim_token = NULL, next_retry_at_unix = NULL,
-               terminal_at_unix = MAX(
-                   created_at_unix, COALESCE(claimed_at_unix, created_at_unix), ?
-               ), failure_kind = NULL
-           WHERE id = ? AND user_id = ? AND status = 'running'
-               AND claim_token = ? AND attempt_count = ?"#,
-    )
-    .bind(now.timestamp())
-    .bind(&claim.job_id)
-    .bind(claim.user_id.as_i64())
-    .bind(&claim.claim_token)
-    .bind(i64::from(claim.attempt))
-    .execute(connection)
-    .await?;
-    if result.rows_affected() == 1 {
-        Ok(())
-    } else {
-        Err(MemoryError::JobTransitionConflict)
-    }
 }
 
 fn validate_selection(selected: &[ContextMemory]) -> Result<(), MemoryError> {
