@@ -188,17 +188,6 @@ pub(crate) enum TodoDueFilter {
     None,
 }
 
-impl TodoDueFilter {
-    pub(super) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Any => "any",
-            Self::Upcoming => "upcoming",
-            Self::Overdue => "overdue",
-            Self::None => "none",
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct TodoListFilter {
     pub(crate) status: TodoStatusFilter,
@@ -347,7 +336,7 @@ pub(super) fn validate_idempotency_key(value: &str) -> Result<(), TodoError> {
 #[derive(Error)]
 pub(crate) enum TodoError {
     #[error("todo database operation failed")]
-    Database(#[from] sqlx::Error),
+    Database(#[from] sea_orm::DbErr),
     #[error("todo operation requires an active user")]
     Forbidden,
     #[error("todo was not found")]

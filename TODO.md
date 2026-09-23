@@ -19,7 +19,8 @@ The full product and technical plan is in [ROADMAP.md](ROADMAP.md).
 - [ ] Make SeaORM the single application-facing persistence API, with isolated SQLite-specific SQL executed through SeaORM
   - [x] Add the shared SQLx-pool bridge and migrate terminal inbox, API token, and web usage stores
   - [x] Migrate identity and model catalog stores (keep account-disable queue reconciliation as isolated SQL through SeaORM)
-  - [ ] Migrate reminder, todo, automation, proactive, and delivery stores
+  - [x] Migrate reminder and todo stores together on SeaORM transactions, including linked due notifications
+  - [ ] Migrate automation, proactive, and delivery stores
   - [ ] Migrate conversation and memory stores, isolating FTS5 queries
   - [ ] Replace the temporary SQLx pool bridge and direct SQLx store calls with one SeaORM connection shared by all stores and workers
   - [ ] Move database initialization and migrations behind SeaORM; remove direct SQLx from application code

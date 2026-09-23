@@ -1,9 +1,21 @@
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
+use sea_orm::{
+    ActiveValue::Set,
+    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder,
+    QuerySelect, SqliteTransactionMode, SqlxSqliteConnector, TransactionOptions, TransactionTrait,
+    sea_query::{Expr, ExprTrait, Func},
+};
 use sha2::{Digest, Sha256};
-use sqlx::{FromRow, SqliteConnection, SqlitePool};
+use sqlx::SqlitePool;
 use uuid::Uuid;
 
 use crate::{
+    entity::{
+        query::active_user_ids, reminder as reminder_entity, todo as todo_entity,
+        todo_due_notification, todo_mutation_receipt, todo_status_history, user, user_identity,
+    },
     identity::UserId,
     reminder::{
         CancelReminderOutcome, CreateReminderOutcome, NewReminder, ReminderStatus,
@@ -13,30 +25,34 @@ use crate::{
 };
 
 use super::{
-    CreateTodoRequest, MAX_LIST_LIMIT, NotificationUpdate, Todo, TodoDetails, TodoDueNotification,
-    TodoError, TodoId, TodoListFilter, TodoMutationOutcome, TodoPatch, TodoPriority, TodoStatus,
-    TodoStatusChange, validate_idempotency_key, validate_notes, validate_title,
+    CreateTodoRequest, MAX_LIST_LIMIT, NotificationUpdate, Todo, TodoDetails, TodoDueFilter,
+    TodoDueNotification, TodoError, TodoId, TodoListFilter, TodoMutationOutcome, TodoPatch,
+    TodoPriority, TodoStatus, TodoStatusChange, validate_idempotency_key, validate_notes,
+    validate_title,
 };
 
 const MAX_STATUS_HISTORY: i64 = 100;
-const TODO_SELECT: &str = r#"
-    SELECT todos.id, todos.user_id, todos.revision, todos.title, todos.notes, todos.status, todos.priority,
-        todos.due_at_unix, todos.created_at_unix, todos.updated_at_unix,
-        todo_due_notifications.reminder_id
-    FROM todos
-    LEFT JOIN todo_due_notifications
-        ON todo_due_notifications.todo_id = todos.id
-        AND todo_due_notifications.user_id = todos.user_id
-"#;
 
 #[derive(Clone, Debug)]
 pub(crate) struct TodoStore {
-    pool: SqlitePool,
+    db: DatabaseConnection,
 }
 
 impl TodoStore {
     pub(crate) fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+        Self {
+            db: SqlxSqliteConnector::from_sqlx_sqlite_pool(pool),
+        }
+    }
+
+    async fn begin_immediate(&self) -> Result<sea_orm::DatabaseTransaction, TodoError> {
+        Ok(self
+            .db
+            .begin_with_options(TransactionOptions {
+                sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+                ..Default::default()
+            })
+            .await?)
     }
 
     pub(crate) async fn create(
@@ -51,50 +67,42 @@ impl TodoStore {
         let notes = validate_notes(request.notes.as_deref())?;
         let key_hash = hash(idempotency_key.as_bytes());
         let payload_hash = create_payload_hash(request);
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        require_active_user(&mut transaction, user_id).await?;
-        if let Some(outcome) = replay_receipt(
-            &mut transaction,
-            user_id,
-            &key_hash,
-            &payload_hash,
-            "create",
-        )
-        .await?
+        let transaction = self.begin_immediate().await?;
+        require_active_user(&transaction, user_id).await?;
+        if let Some(outcome) =
+            replay_receipt(&transaction, user_id, &key_hash, &payload_hash, "create").await?
         {
             transaction.commit().await?;
             return Ok(outcome);
         }
         validate_new_notification(request.due_at, request.notification_target.as_ref(), now)?;
         if let Some(target) = request.notification_target.as_ref() {
-            require_owned_target(&mut transaction, user_id, target).await?;
+            require_owned_target(&transaction, user_id, target).await?;
         }
 
         let id = TodoId::new();
         let id_value = id.to_string();
         let user_id_value = user_id.as_i64();
         let now_unix = now.timestamp();
-        sqlx::query(
-            r#"INSERT INTO todos (
-                   id, user_id, title, notes, status, priority, due_at_unix,
-                   created_at_unix, updated_at_unix
-               ) VALUES (?, ?, ?, ?, 'open', ?, ?, ?, ?)"#,
-        )
-        .bind(&id_value)
-        .bind(user_id_value)
-        .bind(&title)
-        .bind(&notes)
-        .bind(request.priority.as_str())
-        .bind(request.due_at.map(|value| value.timestamp()))
-        .bind(now_unix)
-        .bind(now_unix)
-        .execute(&mut *transaction)
+        todo_entity::Entity::insert(todo_entity::ActiveModel {
+            id: Set(id_value.clone()),
+            user_id: Set(user_id_value),
+            title: Set(title.clone()),
+            notes: Set(notes),
+            status: Set("open".to_owned()),
+            revision: Set(1),
+            priority: Set(request.priority.as_str().to_owned()),
+            due_at_unix: Set(request.due_at.map(|value| value.timestamp())),
+            created_at_unix: Set(now_unix),
+            updated_at_unix: Set(now_unix),
+        })
+        .exec_without_returning(&transaction)
         .await?;
 
         if let (Some(due_at), Some(target)) = (request.due_at, request.notification_target.as_ref())
         {
             create_notification(
-                &mut transaction,
+                &transaction,
                 user_id,
                 &id_value,
                 &title,
@@ -105,11 +113,11 @@ impl TodoStore {
             )
             .await?;
         }
-        let todo = fetch_todo(&mut transaction, user_id_value, &id_value)
+        let todo = fetch_todo(&transaction, user_id_value, &id_value)
             .await?
             .ok_or(TodoError::InvalidStoredValue("inserted todo"))?;
         insert_receipt(
-            &mut transaction,
+            &transaction,
             user_id,
             NewReceipt {
                 key_hash: &key_hash,
@@ -135,60 +143,76 @@ impl TodoStore {
         if limit == 0 || limit > MAX_LIST_LIMIT {
             return Err(TodoError::InvalidListLimit);
         }
-        require_active_user_pool(&self.pool, user_id).await?;
-        let status = filter.status.status().map(TodoStatus::as_str);
-        let priority = filter.priority.map(TodoPriority::as_str);
-        let due = filter.due.as_str();
-        let query = format!(
-            "{TODO_SELECT} WHERE todos.user_id = ? \
-             AND (? IS NULL OR todos.status = ?) \
-             AND (? IS NULL OR todos.priority = ?) \
-             AND (? = 'any' \
-                 OR (? = 'upcoming' AND todos.due_at_unix >= ?) \
-                 OR (? = 'overdue' AND todos.due_at_unix < ?) \
-                 OR (? = 'none' AND todos.due_at_unix IS NULL)) \
-             ORDER BY CASE WHEN todos.due_at_unix IS NULL THEN 1 ELSE 0 END, \
-             todos.due_at_unix, todos.updated_at_unix DESC, todos.id LIMIT ?"
-        );
-        let rows = sqlx::query_as::<_, TodoRow>(sqlx::AssertSqlSafe(query))
-            .bind(user_id.as_i64())
-            .bind(status)
-            .bind(status)
-            .bind(priority)
-            .bind(priority)
-            .bind(due)
-            .bind(due)
-            .bind(now.timestamp())
-            .bind(due)
-            .bind(now.timestamp())
-            .bind(due)
-            .bind(i64::from(limit))
-            .fetch_all(&self.pool)
-            .await?;
-        rows.into_iter().map(Todo::try_from).collect()
+        // Read the todos and their notification links from one snapshot. Reminder
+        // completion can update a todo and delete its link in the same transaction.
+        let transaction = self.db.begin().await?;
+        require_active_user(&transaction, user_id).await?;
+        let mut query = todo_entity::Entity::find()
+            .filter(todo_entity::Column::UserId.eq(user_id.as_i64()))
+            .order_by_asc(todo_entity::Column::DueAtUnix.is_null())
+            .order_by_asc(todo_entity::Column::DueAtUnix)
+            .order_by_desc(todo_entity::Column::UpdatedAtUnix)
+            .order_by_asc(todo_entity::Column::Id)
+            .limit(u64::from(limit));
+        if let Some(status) = filter.status.status() {
+            query = query.filter(todo_entity::Column::Status.eq(status.as_str()));
+        }
+        if let Some(priority) = filter.priority {
+            query = query.filter(todo_entity::Column::Priority.eq(priority.as_str()));
+        }
+        query = match filter.due {
+            TodoDueFilter::Upcoming => {
+                query.filter(todo_entity::Column::DueAtUnix.gte(now.timestamp()))
+            }
+            TodoDueFilter::Overdue => {
+                query.filter(todo_entity::Column::DueAtUnix.lt(now.timestamp()))
+            }
+            TodoDueFilter::None => query.filter(todo_entity::Column::DueAtUnix.is_null()),
+            TodoDueFilter::Any => query,
+        };
+        let rows = query.all(&transaction).await?;
+        let links = if rows.is_empty() {
+            Vec::new()
+        } else {
+            todo_due_notification::Entity::find()
+                .filter(todo_due_notification::Column::UserId.eq(user_id.as_i64()))
+                .filter(
+                    todo_due_notification::Column::TodoId
+                        .is_in(rows.iter().map(|row| row.id.clone())),
+                )
+                .all(&transaction)
+                .await?
+        };
+        let mut reminders = links
+            .into_iter()
+            .map(|link| (link.todo_id, link.reminder_id))
+            .collect::<HashMap<_, _>>();
+        let todos = rows
+            .into_iter()
+            .map(|row| {
+                let reminder_id = reminders.remove(&row.id);
+                todo_from_row(row, reminder_id)
+            })
+            .collect();
+        transaction.commit().await?;
+        todos
     }
 
     pub(crate) async fn show(&self, user_id: UserId, id: TodoId) -> Result<TodoDetails, TodoError> {
-        let mut transaction = self.pool.begin().await?;
-        require_active_user(&mut transaction, user_id).await?;
+        let transaction = self.db.begin().await?;
+        require_active_user(&transaction, user_id).await?;
         let id_value = id.to_string();
-        let todo = fetch_todo(&mut transaction, user_id.as_i64(), &id_value)
+        let todo = fetch_todo(&transaction, user_id.as_i64(), &id_value)
             .await?
             .ok_or(TodoError::NotFound)?;
-        let rows = sqlx::query_as::<_, HistoryRow>(
-            r#"SELECT sequence, from_status, to_status, changed_at_unix
-               FROM (
-                   SELECT sequence, from_status, to_status, changed_at_unix
-                   FROM todo_status_history
-                   WHERE todo_id = ? AND user_id = ?
-                   ORDER BY sequence DESC LIMIT ?
-               ) ORDER BY sequence"#,
-        )
-        .bind(&id_value)
-        .bind(user_id.as_i64())
-        .bind(MAX_STATUS_HISTORY)
-        .fetch_all(&mut *transaction)
-        .await?;
+        let mut rows = todo_status_history::Entity::find()
+            .filter(todo_status_history::Column::TodoId.eq(&id_value))
+            .filter(todo_status_history::Column::UserId.eq(user_id.as_i64()))
+            .order_by_desc(todo_status_history::Column::Sequence)
+            .limit(MAX_STATUS_HISTORY as u64)
+            .all(&transaction)
+            .await?;
+        rows.reverse();
         let status_history = rows
             .into_iter()
             .map(TodoStatusChange::try_from)
@@ -251,23 +275,17 @@ impl TodoStore {
             .transpose()?;
         let key_hash = hash(idempotency_key.as_bytes());
         let payload_hash = update_payload_hash(id, expected_revision, patch);
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        require_active_user(&mut transaction, user_id).await?;
-        if let Some(outcome) = replay_receipt(
-            &mut transaction,
-            user_id,
-            &key_hash,
-            &payload_hash,
-            "update",
-        )
-        .await?
+        let transaction = self.begin_immediate().await?;
+        require_active_user(&transaction, user_id).await?;
+        if let Some(outcome) =
+            replay_receipt(&transaction, user_id, &key_hash, &payload_hash, "update").await?
         {
             transaction.commit().await?;
             return Ok(outcome);
         }
         let user_id_value = user_id.as_i64();
         let id_value = id.to_string();
-        let existing = fetch_todo(&mut transaction, user_id_value, &id_value)
+        let existing = fetch_todo(&transaction, user_id_value, &id_value)
             .await?
             .ok_or(TodoError::NotFound)?;
         require_revision(&existing, expected_revision)?;
@@ -293,43 +311,51 @@ impl TodoStore {
             {
                 return Err(TodoError::InvalidNotificationDueTime);
             }
-            require_owned_target(&mut transaction, user_id, target).await?;
+            require_owned_target(&transaction, user_id, target).await?;
         }
 
         if matches!(
             patch.notification,
             NotificationUpdate::Disable | NotificationUpdate::Replace(_)
         ) {
-            remove_notification(&mut transaction, user_id, &existing, &key_hash, now).await?;
+            remove_notification(&transaction, user_id, &existing, &key_hash, now).await?;
         }
-        let revision = fetch_todo(&mut transaction, user_id_value, &id_value)
+        let revision = fetch_todo(&transaction, user_id_value, &id_value)
             .await?
             .ok_or(TodoError::InvalidStoredValue("todo removed during update"))?
             .revision;
-        let result = sqlx::query(
-            r#"UPDATE todos
-               SET title = ?, notes = ?, priority = ?, due_at_unix = ?,
-                    revision = revision + 1, updated_at_unix = MAX(updated_at_unix, ?)
-                WHERE id = ? AND user_id = ? AND revision = ?"#,
-        )
-        .bind(next_title)
-        .bind(next_notes)
-        .bind(next_priority.as_str())
-        .bind(next_due_at.map(|value| value.timestamp()))
-        .bind(now.timestamp())
-        .bind(&id_value)
-        .bind(user_id_value)
-        .bind(revision_i64(revision)?)
-        .execute(&mut *transaction)
-        .await?;
-        if result.rows_affected() != 1 {
+        let result = todo_entity::Entity::update_many()
+            .col_expr(todo_entity::Column::Title, Expr::value(next_title))
+            .col_expr(todo_entity::Column::Notes, Expr::value(next_notes.clone()))
+            .col_expr(
+                todo_entity::Column::Priority,
+                Expr::value(next_priority.as_str()),
+            )
+            .col_expr(
+                todo_entity::Column::DueAtUnix,
+                Expr::value(next_due_at.map(|value| value.timestamp())),
+            )
+            .col_expr(
+                todo_entity::Column::Revision,
+                Expr::col(todo_entity::Column::Revision).add(1),
+            )
+            .col_expr(
+                todo_entity::Column::UpdatedAtUnix,
+                max_updated_at(now.timestamp()),
+            )
+            .filter(todo_entity::Column::Id.eq(&id_value))
+            .filter(todo_entity::Column::UserId.eq(user_id_value))
+            .filter(todo_entity::Column::Revision.eq(revision_i64(revision)?))
+            .exec(&transaction)
+            .await?;
+        if result.rows_affected != 1 {
             return Err(TodoError::InvalidStoredValue(
                 "todo revision changed in transaction",
             ));
         }
         if let NotificationUpdate::Replace(target) = &patch.notification {
             create_notification(
-                &mut transaction,
+                &transaction,
                 user_id,
                 &id_value,
                 next_title,
@@ -340,11 +366,11 @@ impl TodoStore {
             )
             .await?;
         }
-        let todo = fetch_todo(&mut transaction, user_id_value, &id_value)
+        let todo = fetch_todo(&transaction, user_id_value, &id_value)
             .await?
             .ok_or(TodoError::InvalidStoredValue("updated todo"))?;
         insert_receipt(
-            &mut transaction,
+            &transaction,
             user_id,
             NewReceipt {
                 key_hash: &key_hash,
@@ -481,17 +507,17 @@ impl TodoStore {
         };
         let key_hash = hash(idempotency_key.as_bytes());
         let payload_hash = transition_payload_hash(id, target, expected_revision);
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        require_active_user(&mut transaction, user_id).await?;
+        let transaction = self.begin_immediate().await?;
+        require_active_user(&transaction, user_id).await?;
         if let Some(outcome) =
-            replay_receipt(&mut transaction, user_id, &key_hash, &payload_hash, action).await?
+            replay_receipt(&transaction, user_id, &key_hash, &payload_hash, action).await?
         {
             transaction.commit().await?;
             return Ok(outcome);
         }
         let user_id_value = user_id.as_i64();
         let id_value = id.to_string();
-        let existing = fetch_todo(&mut transaction, user_id_value, &id_value)
+        let existing = fetch_todo(&transaction, user_id_value, &id_value)
             .await?
             .ok_or(TodoError::NotFound)?;
         require_revision(&existing, expected_revision)?;
@@ -509,36 +535,38 @@ impl TodoStore {
             return Err(TodoError::InvalidTransition);
         }
         if target != TodoStatus::Open {
-            remove_notification(&mut transaction, user_id, &existing, &key_hash, now).await?;
+            remove_notification(&transaction, user_id, &existing, &key_hash, now).await?;
         }
-        let revision = fetch_todo(&mut transaction, user_id_value, &id_value)
+        let revision = fetch_todo(&transaction, user_id_value, &id_value)
             .await?
             .ok_or(TodoError::InvalidStoredValue(
                 "todo removed during transition",
             ))?
             .revision;
-        let result = sqlx::query(
-            r#"UPDATE todos
-               SET status = ?, revision = revision + 1,
-                   updated_at_unix = MAX(updated_at_unix, ?)
-               WHERE id = ? AND user_id = ? AND status = ? AND revision = ?"#,
-        )
-        .bind(target.as_str())
-        .bind(now.timestamp())
-        .bind(&id_value)
-        .bind(user_id_value)
-        .bind(existing.status.as_str())
-        .bind(revision_i64(revision)?)
-        .execute(&mut *transaction)
-        .await?;
-        if result.rows_affected() != 1 {
+        let result = todo_entity::Entity::update_many()
+            .col_expr(todo_entity::Column::Status, Expr::value(target.as_str()))
+            .col_expr(
+                todo_entity::Column::Revision,
+                Expr::col(todo_entity::Column::Revision).add(1),
+            )
+            .col_expr(
+                todo_entity::Column::UpdatedAtUnix,
+                max_updated_at(now.timestamp()),
+            )
+            .filter(todo_entity::Column::Id.eq(&id_value))
+            .filter(todo_entity::Column::UserId.eq(user_id_value))
+            .filter(todo_entity::Column::Status.eq(existing.status.as_str()))
+            .filter(todo_entity::Column::Revision.eq(revision_i64(revision)?))
+            .exec(&transaction)
+            .await?;
+        if result.rows_affected != 1 {
             return Err(TodoError::InvalidTransition);
         }
-        let todo = fetch_todo(&mut transaction, user_id_value, &id_value)
+        let todo = fetch_todo(&transaction, user_id_value, &id_value)
             .await?
             .ok_or(TodoError::InvalidStoredValue("transitioned todo"))?;
         insert_receipt(
-            &mut transaction,
+            &transaction,
             user_id,
             NewReceipt {
                 key_hash: &key_hash,
@@ -555,61 +583,44 @@ impl TodoStore {
     }
 }
 
-#[derive(FromRow)]
-struct TodoRow {
-    id: String,
-    user_id: i64,
-    revision: i64,
-    title: String,
-    notes: Option<String>,
-    status: String,
-    priority: String,
-    due_at_unix: Option<i64>,
-    created_at_unix: i64,
-    updated_at_unix: i64,
-    reminder_id: Option<String>,
+async fn todo_from_model<C: ConnectionTrait>(
+    connection: &C,
+    row: todo_entity::Model,
+) -> Result<Todo, TodoError> {
+    let reminder_id = todo_due_notification::Entity::find_by_id(&row.id)
+        .filter(todo_due_notification::Column::UserId.eq(row.user_id))
+        .one(connection)
+        .await?
+        .map(|link| link.reminder_id);
+    todo_from_row(row, reminder_id)
 }
 
-impl TryFrom<TodoRow> for Todo {
+fn todo_from_row(row: todo_entity::Model, reminder_id: Option<String>) -> Result<Todo, TodoError> {
+    let notification = reminder_id
+        .map(|id| Uuid::parse_str(&id).map(|reminder_id| TodoDueNotification { reminder_id }))
+        .transpose()?;
+    Ok(Todo {
+        id: row.id.parse()?,
+        user_id: UserId::from_i64(row.user_id),
+        revision: row
+            .revision
+            .try_into()
+            .map_err(|_| TodoError::InvalidStoredValue("todo revision"))?,
+        title: row.title,
+        notes: row.notes,
+        status: TodoStatus::try_from(row.status.as_str())?,
+        priority: TodoPriority::try_from(row.priority.as_str())?,
+        due_at: optional_timestamp(row.due_at_unix)?,
+        notification,
+        created_at: timestamp(row.created_at_unix)?,
+        updated_at: timestamp(row.updated_at_unix)?,
+    })
+}
+
+impl TryFrom<todo_status_history::Model> for TodoStatusChange {
     type Error = TodoError;
 
-    fn try_from(row: TodoRow) -> Result<Self, Self::Error> {
-        Ok(Self {
-            id: row.id.parse()?,
-            user_id: UserId::from_i64(row.user_id),
-            revision: row
-                .revision
-                .try_into()
-                .map_err(|_| TodoError::InvalidStoredValue("todo revision"))?,
-            title: row.title,
-            notes: row.notes,
-            status: TodoStatus::try_from(row.status.as_str())?,
-            priority: TodoPriority::try_from(row.priority.as_str())?,
-            due_at: optional_timestamp(row.due_at_unix)?,
-            notification: row
-                .reminder_id
-                .map(|id| {
-                    Uuid::parse_str(&id).map(|reminder_id| TodoDueNotification { reminder_id })
-                })
-                .transpose()?,
-            created_at: timestamp(row.created_at_unix)?,
-            updated_at: timestamp(row.updated_at_unix)?,
-        })
-    }
-}
-
-#[derive(FromRow)]
-struct HistoryRow {
-    sequence: i64,
-    from_status: Option<String>,
-    to_status: String,
-    changed_at_unix: i64,
-}
-
-impl TryFrom<HistoryRow> for TodoStatusChange {
-    type Error = TodoError;
-
-    fn try_from(row: HistoryRow) -> Result<Self, Self::Error> {
+    fn try_from(row: todo_status_history::Model) -> Result<Self, Self::Error> {
         Ok(Self {
             sequence: row
                 .sequence
@@ -626,14 +637,6 @@ impl TryFrom<HistoryRow> for TodoStatusChange {
     }
 }
 
-#[derive(FromRow)]
-struct ReceiptRow {
-    payload_sha256: String,
-    action: String,
-    todo_id: String,
-    resulting_revision: i64,
-}
-
 struct NewReceipt<'a> {
     key_hash: &'a str,
     payload_hash: &'a str,
@@ -643,22 +646,17 @@ struct NewReceipt<'a> {
     now: DateTime<Utc>,
 }
 
-async fn replay_receipt(
-    connection: &mut SqliteConnection,
+async fn replay_receipt<C: ConnectionTrait>(
+    connection: &C,
     user_id: UserId,
     key_hash: &str,
     payload_hash: &str,
     action: &str,
 ) -> Result<Option<TodoMutationOutcome>, TodoError> {
-    let receipt = sqlx::query_as::<_, ReceiptRow>(
-        r#"SELECT payload_sha256, action, todo_id, resulting_revision
-           FROM todo_mutation_receipts
-           WHERE user_id = ? AND idempotency_key_sha256 = ?"#,
-    )
-    .bind(user_id.as_i64())
-    .bind(key_hash)
-    .fetch_optional(&mut *connection)
-    .await?;
+    let receipt =
+        todo_mutation_receipt::Entity::find_by_id((user_id.as_i64(), key_hash.to_owned()))
+            .one(connection)
+            .await?;
     let Some(receipt) = receipt else {
         return Ok(None);
     };
@@ -681,32 +679,28 @@ async fn replay_receipt(
     }
 }
 
-async fn insert_receipt(
-    connection: &mut SqliteConnection,
+async fn insert_receipt<C: ConnectionTrait>(
+    connection: &C,
     user_id: UserId,
     receipt: NewReceipt<'_>,
 ) -> Result<(), TodoError> {
-    sqlx::query(
-        r#"INSERT INTO todo_mutation_receipts (
-               user_id, idempotency_key_sha256, payload_sha256, action, todo_id,
-               resulting_revision, handled_at_unix
-           ) VALUES (?, ?, ?, ?, ?, ?, ?)"#,
-    )
-    .bind(user_id.as_i64())
-    .bind(receipt.key_hash)
-    .bind(receipt.payload_hash)
-    .bind(receipt.action)
-    .bind(receipt.todo_id)
-    .bind(revision_i64(receipt.resulting_revision)?)
-    .bind(receipt.now.timestamp())
-    .execute(connection)
+    todo_mutation_receipt::Entity::insert(todo_mutation_receipt::ActiveModel {
+        user_id: Set(user_id.as_i64()),
+        idempotency_key_sha256: Set(receipt.key_hash.to_owned()),
+        payload_sha256: Set(receipt.payload_hash.to_owned()),
+        action: Set(receipt.action.to_owned()),
+        todo_id: Set(receipt.todo_id.to_owned()),
+        resulting_revision: Set(revision_i64(receipt.resulting_revision)?),
+        handled_at_unix: Set(receipt.now.timestamp()),
+    })
+    .exec_without_returning(connection)
     .await?;
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn create_notification(
-    connection: &mut SqliteConnection,
+async fn create_notification<C: ConnectionTrait>(
+    connection: &C,
     user_id: UserId,
     todo_id: &str,
     title: &str,
@@ -732,35 +726,34 @@ async fn create_notification(
             return Err(TodoError::InvalidStoredValue("todo reminder idempotency"));
         }
     };
-    sqlx::query(
-        "INSERT INTO todo_due_notifications (todo_id, user_id, reminder_id) VALUES (?, ?, ?)",
-    )
-    .bind(todo_id)
-    .bind(user_id.as_i64())
-    .bind(reminder.id.to_string())
-    .execute(connection)
+    todo_due_notification::Entity::insert(todo_due_notification::ActiveModel {
+        todo_id: Set(todo_id.to_owned()),
+        user_id: Set(user_id.as_i64()),
+        reminder_id: Set(reminder.id.to_string()),
+    })
+    .exec_without_returning(connection)
     .await?;
     Ok(())
 }
 
-async fn remove_notification(
-    connection: &mut SqliteConnection,
+async fn remove_notification<C: ConnectionTrait>(
+    connection: &C,
     user_id: UserId,
     todo: &Todo,
     key_hash: &str,
     now: DateTime<Utc>,
 ) -> Result<(), TodoError> {
     cancel_linked_notification(connection, user_id, todo, key_hash, now).await?;
-    sqlx::query("DELETE FROM todo_due_notifications WHERE todo_id = ? AND user_id = ?")
-        .bind(todo.id.to_string())
-        .bind(user_id.as_i64())
-        .execute(connection)
+    todo_due_notification::Entity::delete_many()
+        .filter(todo_due_notification::Column::TodoId.eq(todo.id.to_string()))
+        .filter(todo_due_notification::Column::UserId.eq(user_id.as_i64()))
+        .exec(connection)
         .await?;
     Ok(())
 }
 
-async fn cancel_linked_notification(
-    connection: &mut SqliteConnection,
+async fn cancel_linked_notification<C: ConnectionTrait>(
+    connection: &C,
     user_id: UserId,
     todo: &Todo,
     key_hash: &str,
@@ -769,23 +762,20 @@ async fn cancel_linked_notification(
     let Some(notification) = todo.notification.as_ref() else {
         return Ok(());
     };
-    let status = sqlx::query_scalar::<_, String>(
-        "SELECT status FROM reminders WHERE id = ? AND user_id = ?",
-    )
-    .bind(notification.reminder_id.to_string())
-    .bind(user_id.as_i64())
-    .fetch_optional(&mut *connection)
-    .await?
-    .ok_or(TodoError::InvalidStoredValue("linked todo reminder"))?;
-    let status = ReminderStatus::try_from(status.as_str())
+    let status = reminder_entity::Entity::find_by_id(notification.reminder_id.to_string())
+        .filter(reminder_entity::Column::UserId.eq(user_id.as_i64()))
+        .one(connection)
+        .await?
+        .ok_or(TodoError::InvalidStoredValue("linked todo reminder"))?;
+    let status = ReminderStatus::try_from(status.status.as_str())
         .map_err(|_| TodoError::InvalidStoredValue("linked todo reminder status"))?;
     match status {
         ReminderStatus::Pending | ReminderStatus::Queued => {
             // The enclosing todo mutation advances the revision after cancelling the reminder.
-            sqlx::query("DELETE FROM todo_due_notifications WHERE todo_id = ? AND user_id = ?")
-                .bind(todo.id.to_string())
-                .bind(user_id.as_i64())
-                .execute(&mut *connection)
+            todo_due_notification::Entity::delete_many()
+                .filter(todo_due_notification::Column::TodoId.eq(todo.id.to_string()))
+                .filter(todo_due_notification::Column::UserId.eq(user_id.as_i64()))
+                .exec(connection)
                 .await?;
             let cancellation_key = format!("todo:{key_hash}:cancel:{}", notification.reminder_id);
             match ReminderStore::cancel_on(
@@ -823,75 +813,60 @@ fn validate_new_notification(
     }
 }
 
-async fn require_owned_target(
-    connection: &mut SqliteConnection,
+async fn require_owned_target<C: ConnectionTrait>(
+    connection: &C,
     user_id: UserId,
     target: &DeliveryTarget,
 ) -> Result<(), TodoError> {
-    let owned = sqlx::query_scalar::<_, i64>(
-        r#"SELECT EXISTS(
-               SELECT 1 FROM user_identities
-               JOIN users ON users.id = user_identities.user_id AND users.status = 'active'
-               WHERE user_identities.user_id = ? AND user_identities.transport = ?
-                   AND user_identities.external_id = ?
-           )"#,
-    )
-    .bind(user_id.as_i64())
-    .bind(target.transport.as_str())
-    .bind(target.address.as_str())
-    .fetch_one(connection)
-    .await?;
-    if owned == 0 {
+    let owned = user_identity::Entity::find()
+        .filter(user_identity::Column::UserId.eq(user_id.as_i64()))
+        .filter(user_identity::Column::Transport.eq(target.transport.as_str()))
+        .filter(user_identity::Column::ExternalId.eq(target.address.as_str()))
+        .filter(user_identity::Column::UserId.in_subquery(active_user_ids()))
+        .one(connection)
+        .await?;
+    if owned.is_none() {
         Err(TodoError::Forbidden)
     } else {
         Ok(())
     }
 }
 
-async fn require_active_user(
-    connection: &mut SqliteConnection,
+async fn require_active_user<C: ConnectionTrait>(
+    connection: &C,
     user_id: UserId,
 ) -> Result<(), TodoError> {
-    let active = sqlx::query_scalar::<_, i64>(
-        "SELECT EXISTS(SELECT 1 FROM users WHERE id = ? AND status = 'active')",
-    )
-    .bind(user_id.as_i64())
-    .fetch_one(connection)
-    .await?;
-    if active == 0 {
+    let active = user::Entity::find_by_id(user_id.as_i64())
+        .filter(user::Column::Status.eq("active"))
+        .one(connection)
+        .await?;
+    if active.is_none() {
         Err(TodoError::Forbidden)
     } else {
         Ok(())
     }
 }
 
-async fn require_active_user_pool(pool: &SqlitePool, user_id: UserId) -> Result<(), TodoError> {
-    let active = sqlx::query_scalar::<_, i64>(
-        "SELECT EXISTS(SELECT 1 FROM users WHERE id = ? AND status = 'active')",
-    )
-    .bind(user_id.as_i64())
-    .fetch_one(pool)
-    .await?;
-    if active == 0 {
-        Err(TodoError::Forbidden)
-    } else {
-        Ok(())
-    }
-}
-
-async fn fetch_todo(
-    connection: &mut SqliteConnection,
+async fn fetch_todo<C: ConnectionTrait>(
+    connection: &C,
     user_id: i64,
     id: &str,
 ) -> Result<Option<Todo>, TodoError> {
-    let query = format!("{TODO_SELECT} WHERE todos.id = ? AND todos.user_id = ?");
-    sqlx::query_as::<_, TodoRow>(sqlx::AssertSqlSafe(query))
-        .bind(id)
-        .bind(user_id)
-        .fetch_optional(connection)
-        .await?
-        .map(Todo::try_from)
-        .transpose()
+    let row = todo_entity::Entity::find_by_id(id)
+        .filter(todo_entity::Column::UserId.eq(user_id))
+        .one(connection)
+        .await?;
+    match row {
+        Some(row) => todo_from_model(connection, row).await.map(Some),
+        None => Ok(None),
+    }
+}
+
+fn max_updated_at(now_unix: i64) -> Expr {
+    Func::cust(sea_orm::sea_query::Alias::new("MAX"))
+        .arg(Expr::col(todo_entity::Column::UpdatedAtUnix))
+        .arg(now_unix)
+        .into()
 }
 
 fn timestamp(value: i64) -> Result<DateTime<Utc>, TodoError> {
@@ -1046,6 +1021,94 @@ mod tests {
         CreateTodoRequest, NotificationUpdate, TodoError, TodoListFilter, TodoMutationOutcome,
         TodoPatch, TodoPriority, TodoStatus, TodoStore,
     };
+
+    #[tokio::test]
+    async fn lists_due_todos_before_undated_todos_with_owner_scoped_filters() {
+        let (pool, user_id) = test_database().await;
+        let other = add_user(&pool, "other-list").await;
+        let store = TodoStore::new(pool);
+        let mut overdue = CreateTodoRequest::new("Overdue");
+        overdue.due_at = Some(now() - TimeDelta::hours(1));
+        overdue.priority = TodoPriority::High;
+        let overdue = applied(
+            store
+                .create(user_id, &overdue, "overdue", now())
+                .await
+                .unwrap(),
+        );
+        let mut upcoming = CreateTodoRequest::new("Upcoming");
+        upcoming.due_at = Some(now() + TimeDelta::hours(1));
+        upcoming.priority = TodoPriority::High;
+        upcoming.notification_target = Some(test_delivery_target("owner"));
+        let upcoming = applied(
+            store
+                .create(user_id, &upcoming, "upcoming", now())
+                .await
+                .unwrap(),
+        );
+        let undated = applied(
+            store
+                .create(
+                    user_id,
+                    &CreateTodoRequest::new("Undated"),
+                    "undated",
+                    now(),
+                )
+                .await
+                .unwrap(),
+        );
+        store
+            .create(
+                other,
+                &CreateTodoRequest::new("Other owner"),
+                "other",
+                now(),
+            )
+            .await
+            .unwrap();
+
+        let all = TodoListFilter {
+            status: TodoStatusFilter::All,
+            ..Default::default()
+        };
+        let listed = store.list(user_id, all, 10, now()).await.unwrap();
+        assert_eq!(
+            listed.iter().map(|todo| todo.id).collect::<Vec<_>>(),
+            [overdue.id, upcoming.id, undated.id]
+        );
+        assert_eq!(listed[1].notification, upcoming.notification);
+        assert_eq!(store.list(user_id, all, 2, now()).await.unwrap().len(), 2);
+        for (due, expected) in [
+            (TodoDueFilter::Overdue, overdue.id),
+            (TodoDueFilter::Upcoming, upcoming.id),
+            (TodoDueFilter::None, undated.id),
+        ] {
+            let filtered = store
+                .list(user_id, TodoListFilter { due, ..all }, 10, now())
+                .await
+                .unwrap();
+            assert_eq!(
+                filtered.iter().map(|todo| todo.id).collect::<Vec<_>>(),
+                [expected]
+            );
+        }
+        assert_eq!(
+            store
+                .list(
+                    user_id,
+                    TodoListFilter {
+                        priority: Some(TodoPriority::High),
+                        ..all
+                    },
+                    10,
+                    now()
+                )
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+    }
 
     #[tokio::test]
     async fn creates_lists_and_reads_only_owner_todos_with_receipts() {

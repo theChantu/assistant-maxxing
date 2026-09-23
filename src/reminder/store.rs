@@ -1,9 +1,17 @@
 use chrono::{DateTime, Utc};
-use sqlx::{FromRow, SqliteConnection, SqlitePool};
+use sea_orm::{
+    ActiveValue::Set,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter,
+    QueryOrder, QuerySelect, SqliteTransactionMode, SqlxSqliteConnector, TransactionOptions,
+    TransactionTrait,
+    sea_query::{Expr, ExprTrait, Query},
+};
+use sqlx::SqlitePool;
 use thiserror::Error;
 use uuid::Uuid;
 
 use crate::{
+    entity::{delivery_outbox, query::active_user_ids, reminder as reminder_entity, user},
     identity::UserId,
     transport::{DeliveryTarget, ExternalId, Transport},
 };
@@ -17,46 +25,38 @@ pub(crate) const MAX_LIST_LIMIT: u32 = 100;
 
 #[derive(Clone, Debug)]
 pub(crate) struct ReminderStore {
-    pool: SqlitePool,
+    db: DatabaseConnection,
 }
 
 impl ReminderStore {
     pub(crate) fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+        Self {
+            db: SqlxSqliteConnector::from_sqlx_sqlite_pool(pool),
+        }
     }
 
     pub(crate) async fn create_idempotent(
         &self,
         reminder: &NewReminder,
     ) -> Result<CreateReminderOutcome, StoreError> {
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let outcome = Self::create_idempotent_on(&mut transaction, reminder).await?;
+        let transaction = self
+            .db
+            .begin_with_options(TransactionOptions {
+                sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+                ..Default::default()
+            })
+            .await?;
+        let outcome = Self::create_idempotent_on(&transaction, reminder).await?;
         transaction.commit().await?;
         Ok(outcome)
     }
 
-    pub(crate) async fn create_idempotent_on(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn create_idempotent_on<C: ConnectionTrait>(
+        connection: &C,
         reminder: &NewReminder,
     ) -> Result<CreateReminderOutcome, StoreError> {
         let user_id = reminder.user_id.as_i64();
-        let existing = sqlx::query_as::<_, ReminderRow>(
-            r#"
-            SELECT
-                id, user_id, delivery_transport, delivery_address, content, creation_idempotency_key,
-                cancellation_idempotency_key, due_at_unix, status, created_at_unix,
-                delivered_at_unix, failed_at_unix, cancelled_at_unix
-            FROM reminders
-            WHERE user_id = ?
-                AND (creation_idempotency_key = ? OR cancellation_idempotency_key = ?)
-            LIMIT 1
-            "#,
-        )
-        .bind(user_id)
-        .bind(&reminder.idempotency_key)
-        .bind(&reminder.idempotency_key)
-        .fetch_optional(&mut *connection)
-        .await?;
+        let existing = key_lookup(connection, user_id, &reminder.idempotency_key).await?;
 
         if let Some(row) = existing {
             let existing = Reminder::try_from(row)?;
@@ -71,38 +71,22 @@ impl ReminderStore {
         }
 
         let id = reminder.id.to_string();
-        let due_at_unix = reminder.due_at.timestamp();
-        let created_at_unix = reminder.created_at.timestamp();
-
-        sqlx::query(
-            r#"
-            INSERT INTO reminders (
-                id,
-                user_id,
-                delivery_transport,
-                delivery_address,
-                content,
-                creation_idempotency_key,
-                cancellation_idempotency_key,
-                due_at_unix,
-                status,
-                created_at_unix,
-                delivered_at_unix,
-                failed_at_unix,
-                cancelled_at_unix
-            )
-            VALUES (?, ?, ?, ?, ?, ?, NULL, ?, 'pending', ?, NULL, NULL, NULL)
-            "#,
-        )
-        .bind(&id)
-        .bind(user_id)
-        .bind(reminder.delivery_target.transport.as_str())
-        .bind(reminder.delivery_target.address.as_str())
-        .bind(&reminder.content)
-        .bind(&reminder.idempotency_key)
-        .bind(due_at_unix)
-        .bind(created_at_unix)
-        .execute(&mut *connection)
+        reminder_entity::Entity::insert(reminder_entity::ActiveModel {
+            id: Set(id.clone()),
+            user_id: Set(user_id),
+            delivery_transport: Set(reminder.delivery_target.transport.as_str().to_owned()),
+            delivery_address: Set(reminder.delivery_target.address.as_str().to_owned()),
+            content: Set(reminder.content.clone()),
+            creation_idempotency_key: Set(reminder.idempotency_key.clone()),
+            cancellation_idempotency_key: Set(None),
+            due_at_unix: Set(reminder.due_at.timestamp()),
+            status: Set("pending".to_owned()),
+            created_at_unix: Set(reminder.created_at.timestamp()),
+            delivered_at_unix: Set(None),
+            failed_at_unix: Set(None),
+            cancelled_at_unix: Set(None),
+        })
+        .exec_without_returning(connection)
         .await?;
 
         let inserted = fetch_reminder(connection, user_id, &id)
@@ -126,20 +110,10 @@ impl ReminderStore {
     ) -> Result<Option<Reminder>, StoreError> {
         let id = id.to_string();
         let user_id = user_id.as_i64();
-        let row = sqlx::query_as::<_, ReminderRow>(
-            r#"
-            SELECT
-                id, user_id, delivery_transport, delivery_address, content, creation_idempotency_key,
-                cancellation_idempotency_key, due_at_unix, status, created_at_unix,
-                delivered_at_unix, failed_at_unix, cancelled_at_unix
-            FROM reminders
-            WHERE id = ? AND user_id = ?
-            "#,
-        )
-        .bind(id)
-        .bind(user_id)
-        .fetch_optional(&self.pool)
-        .await?;
+        let row = reminder_entity::Entity::find_by_id(id)
+            .filter(reminder_entity::Column::UserId.eq(user_id))
+            .one(&self.db)
+            .await?;
 
         row.map(Reminder::try_from).transpose()
     }
@@ -153,35 +127,25 @@ impl ReminderStore {
         if limit == 0 || limit > MAX_LIST_LIMIT {
             return Err(StoreError::InvalidListLimit(limit));
         }
-        let active = sqlx::query_scalar::<_, i64>(
-            "SELECT EXISTS(SELECT 1 FROM users WHERE id = ? AND status = 'active')",
-        )
-        .bind(user_id.as_i64())
-        .fetch_one(&self.pool)
-        .await?;
-        if active == 0 {
+        let active = user::Entity::find_by_id(user_id.as_i64())
+            .filter(user::Column::Status.eq("active"))
+            .one(&self.db)
+            .await?;
+        if active.is_none() {
             return Err(StoreError::Forbidden);
         }
 
-        let active_only = i64::from(matches!(filter, ReminderListFilter::Active));
-        let rows = sqlx::query_as::<_, ReminderRow>(
-            r#"
-            SELECT
-                id, user_id, delivery_transport, delivery_address, content, creation_idempotency_key,
-                cancellation_idempotency_key, due_at_unix, status, created_at_unix,
-                delivered_at_unix, failed_at_unix, cancelled_at_unix
-            FROM reminders
-            WHERE user_id = ?
-                AND (? = 0 OR status IN ('pending', 'queued'))
-            ORDER BY due_at_unix, created_at_unix, id
-            LIMIT ?
-            "#,
-        )
-        .bind(user_id.as_i64())
-        .bind(active_only)
-        .bind(i64::from(limit))
-        .fetch_all(&self.pool)
-        .await?;
+        let mut query = reminder_entity::Entity::find()
+            .filter(reminder_entity::Column::UserId.eq(user_id.as_i64()))
+            .filter(reminder_entity::Column::UserId.in_subquery(active_user_ids()))
+            .order_by_asc(reminder_entity::Column::DueAtUnix)
+            .order_by_asc(reminder_entity::Column::CreatedAtUnix)
+            .order_by_asc(reminder_entity::Column::Id)
+            .limit(u64::from(limit));
+        if matches!(filter, ReminderListFilter::Active) {
+            query = query.filter(reminder_entity::Column::Status.is_in(["pending", "queued"]));
+        }
+        let rows = query.all(&self.db).await?;
 
         rows.into_iter().map(Reminder::try_from).collect()
     }
@@ -195,15 +159,21 @@ impl ReminderStore {
     ) -> Result<CancelReminderOutcome, StoreError> {
         validate_idempotency_key(idempotency_key).map_err(StoreError::InvalidIdempotencyKey)?;
 
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let transaction = self
+            .db
+            .begin_with_options(TransactionOptions {
+                sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+                ..Default::default()
+            })
+            .await?;
         let outcome =
-            Self::cancel_on(&mut transaction, user_id, id, idempotency_key, cancelled_at).await?;
+            Self::cancel_on(&transaction, user_id, id, idempotency_key, cancelled_at).await?;
         transaction.commit().await?;
         Ok(outcome)
     }
 
-    pub(crate) async fn cancel_on(
-        connection: &mut SqliteConnection,
+    pub(crate) async fn cancel_on<C: ConnectionTrait>(
+        connection: &C,
         user_id: UserId,
         id: Uuid,
         idempotency_key: &str,
@@ -211,33 +181,15 @@ impl ReminderStore {
     ) -> Result<CancelReminderOutcome, StoreError> {
         validate_idempotency_key(idempotency_key).map_err(StoreError::InvalidIdempotencyKey)?;
         let user_id_value = user_id.as_i64();
-        let active = sqlx::query_scalar::<_, i64>(
-            "SELECT EXISTS(SELECT 1 FROM users WHERE id = ? AND status = 'active')",
-        )
-        .bind(user_id_value)
-        .fetch_one(&mut *connection)
-        .await?;
-        if active == 0 {
+        let active = user::Entity::find_by_id(user_id_value)
+            .filter(user::Column::Status.eq("active"))
+            .one(connection)
+            .await?;
+        if active.is_none() {
             return Err(StoreError::Forbidden);
         }
         let id_value = id.to_string();
-        let existing_key = sqlx::query_as::<_, ReminderRow>(
-            r#"
-            SELECT
-                id, user_id, delivery_transport, delivery_address, content, creation_idempotency_key,
-                cancellation_idempotency_key, due_at_unix, status, created_at_unix,
-                delivered_at_unix, failed_at_unix, cancelled_at_unix
-            FROM reminders
-            WHERE user_id = ?
-                AND (creation_idempotency_key = ? OR cancellation_idempotency_key = ?)
-            LIMIT 1
-            "#,
-        )
-        .bind(user_id_value)
-        .bind(idempotency_key)
-        .bind(idempotency_key)
-        .fetch_optional(&mut *connection)
-        .await?;
+        let existing_key = key_lookup(connection, user_id_value, idempotency_key).await?;
 
         if let Some(row) = existing_key {
             let existing = Reminder::try_from(row)?;
@@ -252,73 +204,81 @@ impl ReminderStore {
             return Ok(outcome);
         }
 
-        sqlx::query(
-            r#"
-            UPDATE delivery_outbox
-            SET status = 'cancelled', claim_token = NULL, claimed_at_unix = NULL,
-                terminal_at_unix = ?, failure_kind = NULL
-            WHERE user_id = ? AND source_kind = 'reminder' AND reminder_id = ?
-                AND status = 'pending'
-            "#,
-        )
-        .bind(cancelled_at.timestamp())
-        .bind(user_id_value)
-        .bind(&id_value)
-        .execute(&mut *connection)
-        .await?;
+        delivery_outbox::Entity::update_many()
+            .col_expr(delivery_outbox::Column::Status, Expr::value("cancelled"))
+            .col_expr(
+                delivery_outbox::Column::ClaimToken,
+                Expr::value(None::<String>),
+            )
+            .col_expr(
+                delivery_outbox::Column::ClaimedAtUnix,
+                Expr::value(None::<i64>),
+            )
+            .col_expr(
+                delivery_outbox::Column::TerminalAtUnix,
+                Expr::value(cancelled_at.timestamp()),
+            )
+            .col_expr(
+                delivery_outbox::Column::FailureKind,
+                Expr::value(None::<String>),
+            )
+            .filter(delivery_outbox::Column::UserId.eq(user_id_value))
+            .filter(delivery_outbox::Column::SourceKind.eq("reminder"))
+            .filter(delivery_outbox::Column::ReminderId.eq(&id_value))
+            .filter(delivery_outbox::Column::Status.eq("pending"))
+            .exec(connection)
+            .await?;
 
-        let cancelled = sqlx::query_as::<_, ReminderRow>(
-            r#"
-            UPDATE reminders
-            SET
-                status = 'cancelled',
-                cancellation_idempotency_key = ?,
-                cancelled_at_unix = ?
-            WHERE id = ?
-                AND user_id = ?
-                AND (
-                    status = 'pending'
-                    OR (status = 'queued' AND EXISTS (
-                        SELECT 1 FROM delivery_outbox
-                        WHERE delivery_outbox.user_id = reminders.user_id
-                            AND delivery_outbox.source_kind = 'reminder'
-                            AND delivery_outbox.reminder_id = reminders.id
-                            AND delivery_outbox.status = 'cancelled'
-                    ))
-                )
-            RETURNING
-                id, user_id, delivery_transport, delivery_address, content, creation_idempotency_key,
-                cancellation_idempotency_key, due_at_unix, status, created_at_unix,
-                delivered_at_unix, failed_at_unix, cancelled_at_unix
-            "#,
-        )
-        .bind(idempotency_key)
-        .bind(cancelled_at.timestamp())
-        .bind(&id_value)
-        .bind(user_id_value)
-        .fetch_optional(&mut *connection)
-        .await?;
+        let cancelled_outbox_ids = Query::select()
+            .column(delivery_outbox::Column::ReminderId)
+            .from(delivery_outbox::Entity)
+            .and_where(Expr::col(delivery_outbox::Column::UserId).eq(user_id_value))
+            .and_where(Expr::col(delivery_outbox::Column::SourceKind).eq("reminder"))
+            .and_where(Expr::col(delivery_outbox::Column::Status).eq("cancelled"))
+            .to_owned();
+        let cancelled = reminder_entity::Entity::update_many()
+            .col_expr(reminder_entity::Column::Status, Expr::value("cancelled"))
+            .col_expr(
+                reminder_entity::Column::CancellationIdempotencyKey,
+                Expr::value(idempotency_key),
+            )
+            .col_expr(
+                reminder_entity::Column::CancelledAtUnix,
+                Expr::value(cancelled_at.timestamp()),
+            )
+            .filter(reminder_entity::Column::Id.eq(&id_value))
+            .filter(reminder_entity::Column::UserId.eq(user_id_value))
+            .filter(
+                Condition::any()
+                    .add(reminder_entity::Column::Status.eq("pending"))
+                    .add(
+                        Condition::all()
+                            .add(reminder_entity::Column::Status.eq("queued"))
+                            .add(reminder_entity::Column::Id.in_subquery(cancelled_outbox_ids)),
+                    ),
+            )
+            .exec(connection)
+            .await?;
 
-        let outcome = if let Some(row) = cancelled {
-            Reminder::try_from(row)?;
+        let outcome = if cancelled.rows_affected == 1 {
+            let row = fetch_reminder(connection, user_id_value, &id_value)
+                .await?
+                .ok_or(StoreError::InsertedReminderMissing(id))?;
+            // The status transition can trigger removal of a linked todo notification.
+            debug_assert_eq!(row.status, ReminderStatus::Cancelled);
             CancelReminderOutcome::Cancelled
         } else {
-            let status = sqlx::query_scalar::<_, String>(
-                "SELECT status FROM reminders WHERE id = ? AND user_id = ?",
-            )
-            .bind(&id_value)
-            .bind(user_id_value)
-            .fetch_optional(&mut *connection)
-            .await?;
-            match status.as_deref() {
-                Some("queued") => CancelReminderOutcome::Processing,
-                Some("delivered") => CancelReminderOutcome::Delivered,
-                Some("failed") => CancelReminderOutcome::Failed,
-                Some("cancelled" | "pending") => CancelReminderOutcome::IdempotencyConflict,
-                None => CancelReminderOutcome::NotFound,
-                Some(status) => {
-                    return Err(StoreError::InvalidStatus(ReminderStatusError::new(status)));
+            let status = fetch_reminder(connection, user_id_value, &id_value)
+                .await?
+                .map(|reminder| reminder.status);
+            match status {
+                Some(ReminderStatus::Queued) => CancelReminderOutcome::Processing,
+                Some(ReminderStatus::Delivered) => CancelReminderOutcome::Delivered,
+                Some(ReminderStatus::Failed) => CancelReminderOutcome::Failed,
+                Some(ReminderStatus::Cancelled | ReminderStatus::Pending) => {
+                    CancelReminderOutcome::IdempotencyConflict
                 }
+                None => CancelReminderOutcome::NotFound,
             }
         };
 
@@ -326,27 +286,10 @@ impl ReminderStore {
     }
 }
 
-#[derive(Debug, FromRow)]
-struct ReminderRow {
-    id: String,
-    user_id: i64,
-    delivery_transport: String,
-    delivery_address: String,
-    content: String,
-    creation_idempotency_key: String,
-    cancellation_idempotency_key: Option<String>,
-    due_at_unix: i64,
-    status: String,
-    created_at_unix: i64,
-    delivered_at_unix: Option<i64>,
-    failed_at_unix: Option<i64>,
-    cancelled_at_unix: Option<i64>,
-}
-
-impl TryFrom<ReminderRow> for Reminder {
+impl TryFrom<reminder_entity::Model> for Reminder {
     type Error = StoreError;
 
-    fn try_from(row: ReminderRow) -> Result<Self, Self::Error> {
+    fn try_from(row: reminder_entity::Model) -> Result<Self, Self::Error> {
         Ok(Self {
             id: Uuid::parse_str(&row.id)?,
             user_id: UserId::from_i64(row.user_id),
@@ -367,26 +310,32 @@ impl TryFrom<ReminderRow> for Reminder {
     }
 }
 
-async fn fetch_reminder(
-    connection: &mut SqliteConnection,
+async fn fetch_reminder<C: ConnectionTrait>(
+    connection: &C,
     user_id: i64,
     id: &str,
 ) -> Result<Option<Reminder>, StoreError> {
-    let row = sqlx::query_as::<_, ReminderRow>(
-        r#"
-        SELECT
-            id, user_id, delivery_transport, delivery_address, content, creation_idempotency_key,
-            cancellation_idempotency_key, due_at_unix, status, created_at_unix,
-            delivered_at_unix, failed_at_unix, cancelled_at_unix
-        FROM reminders
-        WHERE id = ? AND user_id = ?
-        "#,
-    )
-    .bind(id)
-    .bind(user_id)
-    .fetch_optional(connection)
-    .await?;
+    let row = reminder_entity::Entity::find_by_id(id)
+        .filter(reminder_entity::Column::UserId.eq(user_id))
+        .one(connection)
+        .await?;
     row.map(Reminder::try_from).transpose()
+}
+
+async fn key_lookup<C: ConnectionTrait>(
+    connection: &C,
+    user_id: i64,
+    key: &str,
+) -> Result<Option<reminder_entity::Model>, sea_orm::DbErr> {
+    reminder_entity::Entity::find()
+        .filter(reminder_entity::Column::UserId.eq(user_id))
+        .filter(
+            Condition::any()
+                .add(reminder_entity::Column::CreationIdempotencyKey.eq(key))
+                .add(reminder_entity::Column::CancellationIdempotencyKey.eq(key)),
+        )
+        .one(connection)
+        .await
 }
 
 fn same_creation(existing: &Reminder, requested: &NewReminder) -> bool {
@@ -410,7 +359,7 @@ fn optional_timestamp(
 #[derive(Debug, Error)]
 pub(crate) enum StoreError {
     #[error("reminder database operation failed")]
-    Database(#[from] sqlx::Error),
+    Database(#[from] sea_orm::DbErr),
 
     #[error("reminder operation requires an active user")]
     Forbidden,
