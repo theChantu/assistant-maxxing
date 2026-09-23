@@ -1,7 +1,8 @@
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
-    QueryOrder, QuerySelect, SqlxSqliteConnector, TransactionTrait, sea_query::Expr,
+    ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, SqliteTransactionMode,
+    SqlxSqliteConnector, TransactionOptions, TransactionTrait, sea_query::Expr,
 };
 use sqlx::{SqliteConnection, SqlitePool};
 use uuid::Uuid;
@@ -38,6 +39,16 @@ impl ConversationStore {
             db: SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone()),
             pool,
         }
+    }
+
+    async fn begin_immediate(&self) -> Result<sea_orm::DatabaseTransaction, ConversationError> {
+        Ok(self
+            .db
+            .begin_with_options(TransactionOptions {
+                sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+                ..Default::default()
+            })
+            .await?)
     }
 
     pub(crate) async fn append_inbound(
@@ -360,39 +371,33 @@ impl ConversationStore {
         origin: &InvocationOrigin,
         now: DateTime<Utc>,
     ) -> Result<String, ConversationError> {
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        require_active_user(&mut transaction, user_id).await?;
+        let transaction = self.begin_immediate().await?;
+        if crate::entity::user::Entity::find_by_id(user_id.as_i64())
+            .filter(crate::entity::user::Column::Status.eq("active"))
+            .one(&transaction)
+            .await?
+            .is_none()
+        {
+            return Err(ConversationError::NotFound);
+        }
         let user_id_value = user_id.as_i64();
-        let owns_input = sqlx::query_scalar!(
-            r#"
-            SELECT EXISTS(
-                SELECT 1 FROM messages
-                WHERE id = ? AND user_id = ? AND conversation_id = ? AND role = 'user'
-            ) AS "owns_input!"
-            "#,
-            input_message_id,
-            user_id_value,
-            conversation_id,
-        )
-        .fetch_one(&mut *transaction)
-        .await?;
-        if owns_input == 0 {
+        let owns_input = message_entity::Entity::find_by_id(input_message_id)
+            .filter(message_entity::Column::UserId.eq(user_id_value))
+            .filter(message_entity::Column::ConversationId.eq(conversation_id))
+            .filter(message_entity::Column::Role.eq("user"))
+            .one(&transaction)
+            .await?
+            .is_some();
+        if !owns_input {
             return Err(ConversationError::NotFound);
         }
 
-        let existing_status = sqlx::query_scalar!(
-            r#"
-            SELECT status
-            FROM model_invocations
-            WHERE input_message_id = ?
-            ORDER BY attempt_number DESC
-            LIMIT 1
-            "#,
-            input_message_id,
-        )
-        .fetch_optional(&mut *transaction)
-        .await?;
-        match existing_status.as_deref() {
+        let existing = model_invocation::Entity::find()
+            .filter(model_invocation::Column::InputMessageId.eq(input_message_id))
+            .order_by_desc(model_invocation::Column::AttemptNumber)
+            .one(&transaction)
+            .await?;
+        match existing.as_ref().map(|row| row.status.as_str()) {
             Some("running" | "awaiting_approval") => {
                 return Err(ConversationError::TurnInProgress);
             }
@@ -401,60 +406,41 @@ impl ConversationStore {
             None => {}
         }
         let now_unix = now.timestamp();
-        let attempt_number = sqlx::query_scalar!(
-            r#"
-            SELECT COALESCE(MAX(attempt_number), 0) + 1 AS "attempt_number!"
-            FROM model_invocations
-            WHERE input_message_id = ?
-            "#,
-            input_message_id,
-        )
-        .fetch_one(&mut *transaction)
-        .await?;
+        let attempt_number = existing.map_or(1, |row| row.attempt_number + 1);
         let invocation_id = Uuid::new_v4().to_string();
         let context_window_tokens = i64::from(plan.context_window_tokens);
         let estimated_input_tokens = i64::from(plan.estimated_input_tokens);
         let requested_output_tokens = i64::from(plan.requested_output_tokens);
         let included_message_count = i64::try_from(plan.included_message_count)
             .map_err(|_| ConversationError::InvalidStoredValue("included message count"))?;
-        sqlx::query!(
-            r#"
-            INSERT INTO model_invocations (
-                id, user_id, conversation_id, input_message_id, attempt_number, status,
-                selected_model_alias, requested_model_id, context_window_tokens,
-                estimated_input_tokens, requested_output_tokens, included_message_count,
-                origin_transport, origin_scope, origin_operation_id, origin_payload_sha256,
-                delivery_transport, delivery_address, timezone,
-                started_at_unix
-            )
-            VALUES (
-                ?, ?, ?, ?, ?, 'running',
-                ?, ?, ?, ?, ?, ?,
-                ?, ?, ?, ?,
-                ?, ?, ?, ?
-            )
-            "#,
-            invocation_id,
-            user_id_value,
-            conversation_id,
-            input_message_id,
-            attempt_number,
-            plan.selected_model_alias,
-            plan.requested_model_id,
-            context_window_tokens,
-            estimated_input_tokens,
-            requested_output_tokens,
-            included_message_count,
-            origin.source.transport.as_str(),
-            origin.source.scope.as_str(),
-            origin.source.operation_id.as_str(),
-            origin.source.payload_sha256(),
-            origin.delivery_target.transport.as_str(),
-            origin.delivery_target.address.as_str(),
-            origin.timezone.name(),
-            now_unix,
-        )
-        .execute(&mut *transaction)
+        model_invocation::Entity::insert(model_invocation::ActiveModel {
+            id: Set(invocation_id.clone()),
+            user_id: Set(user_id_value),
+            conversation_id: Set(conversation_id.to_owned()),
+            input_message_id: Set(input_message_id.to_owned()),
+            output_message_id: Set(None),
+            attempt_number: Set(attempt_number),
+            status: Set("running".to_owned()),
+            selected_model_alias: Set(plan.selected_model_alias.to_owned()),
+            requested_model_id: Set(plan.requested_model_id.to_owned()),
+            context_window_tokens: Set(context_window_tokens),
+            estimated_input_tokens: Set(estimated_input_tokens),
+            requested_output_tokens: Set(requested_output_tokens),
+            included_message_count: Set(included_message_count),
+            origin_transport: Set(origin.source.transport.as_str().to_owned()),
+            origin_scope: Set(origin.source.scope.as_str().to_owned()),
+            origin_operation_id: Set(origin.source.operation_id.as_str().to_owned()),
+            origin_payload_sha256: Set(origin.source.payload_sha256().to_owned()),
+            delivery_transport: Set(origin.delivery_target.transport.as_str().to_owned()),
+            delivery_address: Set(origin.delivery_target.address.as_str().to_owned()),
+            timezone: Set(origin.timezone.name().to_owned()),
+            total_rounds: Set(0),
+            total_tool_calls: Set(0),
+            failure_kind: Set(None),
+            started_at_unix: Set(now_unix),
+            completed_at_unix: Set(None),
+        })
+        .exec_without_returning(&transaction)
         .await?;
         transaction.commit().await?;
         Ok(invocation_id)
@@ -466,51 +452,51 @@ impl ConversationStore {
         invocation_id: &str,
         now: DateTime<Utc>,
     ) -> Result<(String, u32), ConversationError> {
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let transaction = self.begin_immediate().await?;
         let user_id_value = user_id.as_i64();
-        let invocation = sqlx::query!(
-            r#"
-            SELECT conversation_id, total_rounds
-            FROM model_invocations
-            WHERE id = ? AND user_id = ? AND status = 'running'
-            "#,
-            invocation_id,
-            user_id_value,
-        )
-        .fetch_optional(&mut *transaction)
-        .await?
-        .ok_or(ConversationError::NotFound)?;
+        let invocation = model_invocation::Entity::find_by_id(invocation_id)
+            .filter(model_invocation::Column::UserId.eq(user_id_value))
+            .filter(model_invocation::Column::Status.eq("running"))
+            .one(&transaction)
+            .await?
+            .ok_or(ConversationError::NotFound)?;
         let round_number = invocation.total_rounds + 1;
         if round_number > 4 {
             return Err(ConversationError::ToolLimitExceeded);
         }
         let round_id = Uuid::new_v4().to_string();
         let now_unix = now.timestamp();
-        sqlx::query!(
-            r#"
-            INSERT INTO model_invocation_rounds (
-                id, user_id, conversation_id, model_invocation_id,
-                round_number, status, started_at_unix
+        model_invocation_round::Entity::insert(model_invocation_round::ActiveModel {
+            id: Set(round_id.clone()),
+            user_id: Set(user_id_value),
+            conversation_id: Set(invocation.conversation_id),
+            model_invocation_id: Set(invocation_id.to_owned()),
+            round_number: Set(round_number),
+            status: Set("running".to_owned()),
+            assistant_message_id: Set(None),
+            actual_provider_model_id: Set(None),
+            provider_request_id: Set(None),
+            finish_reason: Set(None),
+            prompt_tokens: Set(None),
+            completion_tokens: Set(None),
+            total_tokens: Set(None),
+            provider_cost: Set(None),
+            failure_kind: Set(None),
+            http_status: Set(None),
+            started_at_unix: Set(now_unix),
+            completed_at_unix: Set(None),
+        })
+        .exec_without_returning(&transaction)
+        .await?;
+        model_invocation::Entity::update_many()
+            .col_expr(
+                model_invocation::Column::TotalRounds,
+                Expr::value(round_number),
             )
-            VALUES (?, ?, ?, ?, ?, 'running', ?)
-            "#,
-            round_id,
-            user_id_value,
-            invocation.conversation_id,
-            invocation_id,
-            round_number,
-            now_unix,
-        )
-        .execute(&mut *transaction)
-        .await?;
-        sqlx::query!(
-            "UPDATE model_invocations SET total_rounds = ? WHERE id = ? AND user_id = ?",
-            round_number,
-            invocation_id,
-            user_id_value,
-        )
-        .execute(&mut *transaction)
-        .await?;
+            .filter(model_invocation::Column::Id.eq(invocation_id))
+            .filter(model_invocation::Column::UserId.eq(user_id_value))
+            .exec(&transaction)
+            .await?;
         transaction.commit().await?;
         Ok((
             round_id,
