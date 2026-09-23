@@ -8,6 +8,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use crate::{
     assistant::{Assistant, PreparedAssistantTurn},
+    behavior::BehaviorStore,
     identity::UserId,
     memory::{ContextMemory, MAX_QUERY_BYTES, MemorySource, store::MemoryStore},
     model::types::{ModelMessage, ToolDefinition},
@@ -61,6 +62,7 @@ pub(crate) struct ApprovalRequest<'a> {
 pub(crate) struct ConversationService {
     store: ConversationStore,
     memories: MemoryStore,
+    behaviors: BehaviorStore,
     assistant: Assistant,
     tools: ToolRegistry,
     locks: UserLocks,
@@ -71,6 +73,7 @@ impl ConversationService {
     pub(crate) fn new(
         store: ConversationStore,
         memories: MemoryStore,
+        behaviors: BehaviorStore,
         assistant: Assistant,
         tools: ToolRegistry,
         extractor_version: Option<&'static str>,
@@ -78,6 +81,7 @@ impl ConversationService {
         Self {
             store,
             memories,
+            behaviors,
             assistant,
             tools,
             locks: Arc::new(Mutex::new(HashMap::new())),
@@ -113,6 +117,8 @@ impl ConversationService {
         }
 
         let prepared = self.assistant.prepare(user_id).await?;
+        let behavior = self.behaviors.settings(user_id).await?;
+        let system_prompt = behavior.system_prompt(now);
         let tool_definitions = if prepared.supports_tools() {
             self.tools.definitions()
         } else {
@@ -128,7 +134,7 @@ impl ConversationService {
             .search_context(user_id, bounded_retrieval_query(content), 5, now)
             .await?;
         let context = match build_context(
-            self.assistant.system_prompt(),
+            &system_prompt,
             &history,
             &memory_candidates,
             &tool_definitions,
@@ -138,8 +144,7 @@ impl ConversationService {
             Ok(context) => context,
             Err(ConversationError::InputTooLarge) => {
                 let current = current_messages(&history)?;
-                let unavoidable =
-                    unavoidable_context(self.assistant.system_prompt(), current, &tool_definitions);
+                let unavoidable = unavoidable_context(&system_prompt, current, &tool_definitions);
                 let plan = InvocationPlan {
                     selected_model_alias: prepared.model_alias(),
                     requested_model_id: prepared.requested_model_id(),
@@ -676,8 +681,10 @@ impl ConversationService {
                 return Err(error.into());
             }
         };
+        let behavior = self.behaviors.settings(user_id).await?;
+        let system_prompt = behavior.system_prompt(now);
         let context = match build_context(
-            self.assistant.system_prompt(),
+            &system_prompt,
             &history,
             &pinned_memories,
             &tool_definitions,
@@ -843,6 +850,7 @@ mod tests {
 
     use crate::{
         assistant::Assistant,
+        behavior::BehaviorStore,
         config::InitialModelSettings,
         conversation::{
             ConversationError, ConversationRole, InvocationOrigin, TurnOutcome,
@@ -882,6 +890,58 @@ mod tests {
         assert!(multibyte_query.len() <= crate::memory::MAX_QUERY_BYTES);
         assert!(multibyte_query.starts_with("early-unicode"));
         assert_eq!(bounded_retrieval_query("  \n\t"), "_");
+    }
+
+    #[tokio::test]
+    async fn applies_explicit_companion_profile_and_low_energy_policy_to_model_prompt() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "behavior-request",
+                "model": "actual-model",
+                "choices": [{"finish_reason": "stop", "message": {"content": "Gentle reply"}}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (service, user_id) = service(&server).await;
+        service
+            .behaviors
+            .set_profile(
+                user_id,
+                crate::behavior::CompanionProfile::Warm,
+                timestamp(),
+            )
+            .await
+            .unwrap();
+        service
+            .behaviors
+            .set_low_energy_until(
+                user_id,
+                Some(timestamp() + chrono::TimeDelta::hours(4)),
+                timestamp(),
+            )
+            .await
+            .unwrap();
+
+        service
+            .respond(
+                user_id,
+                origin("behavior", "I feel drained", chrono_tz::UTC, "original"),
+                "I feel drained",
+                timestamp(),
+            )
+            .await
+            .unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        let prompt = body["messages"][0]["content"].as_str().unwrap();
+        assert!(prompt.contains("warm and reassuring"));
+        assert!(prompt.contains("temporary low-energy mode"));
+        assert!(prompt.contains("at most one manageable next step"));
+        assert!(!prompt.contains("I feel drained"));
     }
 
     #[tokio::test]
@@ -2808,7 +2868,8 @@ mod tests {
         (
             ConversationService::new(
                 ConversationStore::new(pool.clone()),
-                MemoryStore::new(pool),
+                MemoryStore::new(pool.clone()),
+                BehaviorStore::new(pool),
                 assistant,
                 registry,
                 None,
@@ -2871,6 +2932,7 @@ mod tests {
             ConversationService::new(
                 ConversationStore::new(pool.clone()),
                 memories.clone(),
+                BehaviorStore::new(pool.clone()),
                 assistant,
                 registry,
                 None,

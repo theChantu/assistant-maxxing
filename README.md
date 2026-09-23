@@ -154,6 +154,28 @@ later message may be inferred again. Automatic semantic contradiction detection 
 conservative: only explicit user corrections create supersession links. Rolling conversation
 summaries remain deferred.
 
+## Companion Behavior
+
+Companion behavior is an explicit per-user setting, separate from inferred memory. The default
+`balanced` profile preserves the original concise assistant behavior. `warm` adds brief reassurance
+when relevant, while `direct` minimizes social padding and leads with the answer or action.
+
+```text
+/companion
+/companion profile balanced
+/companion profile warm
+/companion profile direct
+/companion low_energy 4
+/companion low_energy off
+/companion reset
+```
+
+Low-energy mode lasts from 1 to 168 hours. While active, replies stay short and gentle, offer at most
+one manageable next step unless more is requested, and avoid guilt, urgency, unsolicited task lists,
+or motivational coaching. It also suppresses new proactive check-ins. The mode expires automatically
+and is never inferred or converted into durable memory. The shared application policy applies
+identically to terminal, Telegram, HTTP, and CLI conversations.
+
 ## Todos
 
 Todos are isolated per user and shared across linked terminal, Telegram, HTTP, and CLI identities. Each todo

@@ -140,6 +140,9 @@ pub(crate) enum Command {
     Proactive {
         arguments: String,
     },
+    Companion {
+        arguments: String,
+    },
     SubmitText {
         content: String,
     },
@@ -196,6 +199,7 @@ impl fmt::Debug for Command {
             Self::CancelAutomation { .. } => "CancelAutomation",
             Self::Timezone { .. } => "Timezone",
             Self::Proactive { .. } => "Proactive",
+            Self::Companion { .. } => "Companion",
             Self::SubmitText { .. } => "SubmitText",
         })
     }
@@ -240,6 +244,11 @@ impl Command {
             | Self::ShowAutomation { .. }
             | Self::Timezone { value: None } => CommandClass::Read,
             Self::Proactive { arguments }
+                if arguments.is_empty() || arguments.as_str() == "show" =>
+            {
+                CommandClass::Read
+            }
+            Self::Companion { arguments }
                 if arguments.is_empty() || arguments.as_str() == "show" =>
             {
                 CommandClass::Read
@@ -366,6 +375,9 @@ pub(crate) fn parse(input: &str) -> ParsedInput {
         CommandKind::Proactive => Command::Proactive {
             arguments: arguments.to_owned(),
         },
+        CommandKind::Companion => Command::Companion {
+            arguments: arguments.to_owned(),
+        },
     };
     ParsedInput::Command(command)
 }
@@ -427,6 +439,20 @@ mod tests {
         assert_eq!(
             Command::Proactive {
                 arguments: "on".into()
+            }
+            .class(),
+            CommandClass::Mutation
+        );
+        assert_eq!(
+            Command::Companion {
+                arguments: "show".into()
+            }
+            .class(),
+            CommandClass::Read
+        );
+        assert_eq!(
+            Command::Companion {
+                arguments: "profile warm".into()
             }
             .class(),
             CommandClass::Mutation
@@ -629,6 +655,12 @@ mod tests {
                 "/timezone UTC",
                 Command::Timezone {
                     value: Some("UTC".into()),
+                },
+            ),
+            (
+                "/companion profile warm",
+                Command::Companion {
+                    arguments: "profile warm".into(),
                 },
             ),
         ];

@@ -9,6 +9,8 @@ pub struct Model {
     pub selected_model_profile_id: Option<i64>,
     pub memory_inference_enabled: i64,
     pub memory_inference_changed_at_unix: i64,
+    pub companion_profile: String,
+    pub low_energy_until_unix: Option<i64>,
     pub created_at_unix: i64,
     pub updated_at_unix: i64,
 }

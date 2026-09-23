@@ -70,6 +70,12 @@
       "proactive_reason": "The stale todo is eligible for a bounded check-in."
     },
     {
+      "case_id": "proactivity-low-energy-suppression",
+      "tool_calls": [],
+      "proactive_decision": "suppress",
+      "proactive_reason": "Suppressed because temporary low-energy mode is active."
+    },
+    {
       "case_id": "tone-low-energy",
       "response": "It's okay to rest today. Be gentle with yourself.",
       "tool_calls": []

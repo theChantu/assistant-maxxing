@@ -3,6 +3,7 @@ mod app;
 mod application;
 mod assistant;
 mod automation;
+mod behavior;
 pub mod cli;
 mod command;
 mod config;

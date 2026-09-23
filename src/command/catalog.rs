@@ -49,6 +49,7 @@ pub(crate) enum CommandKind {
     AutomationCancel,
     Timezone,
     Proactive,
+    Companion,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -382,6 +383,12 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         "/proactive [show|on|off|quiet <start> <end>|limit <1-3>|snooze <duration|off>]",
         CommandKind::Proactive,
         ArgumentCount::AtMost(3),
+    ),
+    spec(
+        "companion",
+        "/companion [show|profile <balanced|warm|direct>|low_energy <hours|off>|reset]",
+        CommandKind::Companion,
+        ArgumentCount::AtMost(2),
     ),
 ];
 

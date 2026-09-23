@@ -426,6 +426,9 @@ pub(crate) enum ConversationError {
     Memory(#[from] crate::memory::MemoryError),
 
     #[error(transparent)]
+    Behavior(#[from] crate::behavior::BehaviorError),
+
+    #[error(transparent)]
     Assistant(#[from] crate::assistant::AssistantError),
 }
 

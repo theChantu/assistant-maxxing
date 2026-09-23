@@ -10,8 +10,6 @@ use crate::{
     },
 };
 
-const SYSTEM_PROMPT: &str = "You are a helpful personal assistant. Respond clearly and concisely.";
-
 #[derive(Clone)]
 pub(crate) struct Assistant {
     model_gateway: ModelGateway,
@@ -39,10 +37,6 @@ impl Assistant {
         Ok(PreparedAssistantTurn {
             model: self.model_gateway.prepare_alias(user_id, alias).await?,
         })
-    }
-
-    pub(crate) const fn system_prompt(&self) -> &'static str {
-        SYSTEM_PROMPT
     }
 }
 

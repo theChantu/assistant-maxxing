@@ -63,6 +63,7 @@ Recommended module boundaries:
 | `command` | Shared command catalog, parsing, execution outcomes, and presentation data |
 | `conversation` | Threads, messages, summaries, and context selection |
 | `assistant` | Bounded model and tool orchestration |
+| `behavior` | Explicit companion profiles and temporary interaction modes |
 | `model` | Provider-neutral gateway, model catalog, capabilities, and adapters |
 | `memory` | Explicit and conservatively inferred durable memories |
 | `tools` | Registry, schemas, validation, policy, and execution |
@@ -299,6 +300,14 @@ pins that selection across approval continuation, and runs durable extraction un
 supervision. Contradiction handling is intentionally explicit rather than semantic: the assistant or
 user must identify the exact owned record being replaced. Rolling conversation summaries remain
 deferred.
+
+## Companion Behavior
+
+Companion behavior is explicit per-user state, not inferred memory. The initial preset profiles are
+`balanced`, `warm`, and `direct`; `balanced` preserves the original concise system prompt. A bounded
+temporary low-energy mode adds a gentle-response policy and suppresses proactive check-ins until it
+expires. Behavior policy is resolved through the shared conversation service so every interactive
+transport receives the same prompt contract. No sentiment classifier silently changes these settings.
 
 ## Scheduling And Proactivity
 

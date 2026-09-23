@@ -4,6 +4,7 @@ use chrono_tz::Tz;
 use crate::{
     api_token::ApiTokenMetadata,
     automation::{Automation, AutomationStatus, RecurrenceKind},
+    behavior::BehaviorSettings,
     conversation::{ApprovalSummary, ConversationStatus, ConversationSummary},
     memory::{MemoryOrigin, MemoryRecord},
     model::{ModelProfile, ModelProvider, catalog::SelectableModels},
@@ -13,6 +14,23 @@ use crate::{
 };
 
 use super::outcome::{PlainDisplay, PresentedApproval};
+
+pub(crate) fn companion(settings: &BehaviorSettings, now: DateTime<Utc>) -> String {
+    let low_energy = settings.low_energy_until.map_or_else(
+        || "off".to_owned(),
+        |until| {
+            if settings.low_energy_active(now) {
+                format!("on until {}", until.to_rfc3339())
+            } else {
+                "off".to_owned()
+            }
+        },
+    );
+    format!(
+        "Companion profile: {}\nLow-energy mode: {low_energy}",
+        settings.profile.as_str()
+    )
+}
 
 const REMINDER_PREVIEW_CHARS: usize = 80;
 const MEMORY_PREVIEW_CHARS: usize = 96;

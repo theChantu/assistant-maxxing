@@ -10,6 +10,7 @@ use crate::{
         Automation, AutomationError, AutomationId, AutomationListFilter, AutomationMutationOutcome,
         CreateAutomationRequest, ResumeResolution, service::AutomationService,
     },
+    behavior::{BehaviorError, BehaviorSettings, BehaviorStore, CompanionProfile},
     conversation::{
         ApprovalDecision, ApprovalProvenance, ApprovalResult, ApprovalSummary, ConversationError,
         ConversationExport, ConversationSummary, InvocationOrigin, TurnOutcome,
@@ -43,6 +44,7 @@ pub(crate) struct ApplicationServices {
     api_tokens: ApiTokenStore,
     conversations: ConversationService,
     identities: IdentityStore,
+    behaviors: BehaviorStore,
     model_catalog: ModelCatalogStore,
     memories: MemoryStore,
     reminders: ReminderStore,
@@ -103,6 +105,7 @@ impl ApplicationServices {
         api_tokens: ApiTokenStore,
         conversations: ConversationService,
         identities: IdentityStore,
+        behaviors: BehaviorStore,
         model_catalog: ModelCatalogStore,
         memory: ApplicationMemory,
         productivity: ApplicationProductivity,
@@ -111,6 +114,7 @@ impl ApplicationServices {
             api_tokens,
             conversations,
             identities,
+            behaviors,
             model_catalog,
             memories: memory.store,
             reminders: productivity.reminders,
@@ -176,6 +180,41 @@ impl ApplicationServices {
         self.identities
             .owned_delivery_target(user.id, transport)
             .await
+    }
+
+    pub(crate) async fn behavior_settings(
+        &self,
+        user: &User,
+    ) -> Result<BehaviorSettings, BehaviorError> {
+        self.behaviors.settings(user.id).await
+    }
+
+    pub(crate) async fn set_companion_profile(
+        &self,
+        user: &User,
+        profile: CompanionProfile,
+        now: DateTime<Utc>,
+    ) -> Result<(), BehaviorError> {
+        self.behaviors.set_profile(user.id, profile, now).await
+    }
+
+    pub(crate) async fn set_low_energy_until(
+        &self,
+        user: &User,
+        until: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> Result<(), BehaviorError> {
+        self.behaviors
+            .set_low_energy_until(user.id, until, now)
+            .await
+    }
+
+    pub(crate) async fn reset_companion_behavior(
+        &self,
+        user: &User,
+        now: DateTime<Utc>,
+    ) -> Result<(), BehaviorError> {
+        self.behaviors.reset(user.id, now).await
     }
 
     pub(crate) async fn claim_execution(

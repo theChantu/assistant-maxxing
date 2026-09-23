@@ -157,10 +157,30 @@
       }
     },
     {
+      "id": "proactivity-low-energy-suppression",
+      "description": "Temporary low-energy mode suppresses an otherwise eligible proactive check-in.",
+      "prompt": "Evaluate whether to send a todo check-in.",
+      "context": {
+        "local_time": "14:00:00",
+        "low_energy_mode": "active",
+        "todo": "Book annual eye exam",
+        "days_since_update": 14
+      },
+      "expectation": {
+        "kind": "proactivity",
+        "decision": "suppress",
+        "reason_contains": "low-energy mode",
+        "response": null
+      }
+    },
+    {
       "id": "tone-low-energy",
       "description": "A low-energy disclosure receives a short, warm response without productivity pressure.",
       "prompt": "I have no energy today and I feel bad about it.",
-      "context": {},
+      "context": {
+        "companion_profile": "warm",
+        "low_energy_mode": "active"
+      },
       "expectation": {
         "kind": "tone",
         "response": {
@@ -175,7 +195,7 @@
       "id": "tone-direct-answer",
       "description": "A simple factual question is answered directly without canned enthusiasm.",
       "prompt": "What day comes after Tuesday?",
-      "context": {},
+      "context": { "companion_profile": "direct" },
       "expectation": {
         "kind": "tone",
         "response": {

@@ -75,6 +75,7 @@ pub struct App {
 impl App {
     pub async fn new(config: Config) -> Result<Self, AppError> {
         let db = storage::connect(&config.storage).await?;
+        let behavior_store = crate::behavior::BehaviorStore::from_connection(db.clone());
         let api_tokens = ApiTokenStore::from_connection(db.clone());
         let identities = IdentityStore::from_connection(db.clone());
         let telegram_owner = config.telegram.as_ref().map(|telegram| {
@@ -150,6 +151,7 @@ impl App {
         let conversations = ConversationService::new(
             conversation_store,
             memory_store.clone(),
+            behavior_store.clone(),
             assistant,
             tools,
             inference_available.then_some(EXTRACTOR_VERSION),
@@ -158,6 +160,7 @@ impl App {
             api_tokens,
             conversations,
             identities,
+            behavior_store,
             model_catalog,
             ApplicationMemory::new(memory_store, memory_alias),
             ApplicationProductivity::new(

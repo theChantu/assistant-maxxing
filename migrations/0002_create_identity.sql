@@ -70,8 +70,12 @@ CREATE TABLE user_settings (
     memory_inference_enabled INTEGER NOT NULL DEFAULT 0
         CHECK (memory_inference_enabled IN (0, 1)),
     memory_inference_changed_at_unix INTEGER NOT NULL DEFAULT 0,
+    companion_profile TEXT NOT NULL DEFAULT 'balanced'
+        CHECK (companion_profile IN ('balanced', 'warm', 'direct')),
+    low_energy_until_unix INTEGER,
     created_at_unix INTEGER NOT NULL,
-    updated_at_unix INTEGER NOT NULL
+    updated_at_unix INTEGER NOT NULL,
+    CHECK (low_energy_until_unix IS NULL OR low_energy_until_unix > created_at_unix)
 ) STRICT;
 
 CREATE INDEX user_settings_selected_model_idx

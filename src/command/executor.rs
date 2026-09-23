@@ -11,6 +11,7 @@ use crate::{
         AutomationError, AutomationId, AutomationListFilter, AutomationMutationOutcome,
         CreateAutomationRequest, RecurrenceRule, ResumeResolution,
     },
+    behavior::{BehaviorError, CompanionProfile},
     conversation::{ApprovalProvenance, ConversationError, InvocationOrigin, TurnOutcome},
     identity::{IdentityError, User},
     memory::{
@@ -43,6 +44,7 @@ const HISTORY_LIMIT: u32 = 10;
 const REMINDER_LIST_LIMIT: u32 = 20;
 const MEMORY_LIST_LIMIT: u32 = 20;
 const MAX_MEMORY_EXPIRATION_DAYS: u32 = 3_650;
+const MAX_LOW_ENERGY_HOURS: u32 = 168;
 const TODO_LIST_LIMIT: u32 = 20;
 const AUTOMATION_LIST_LIMIT: u32 = 20;
 const MAX_EXPORT_BYTES: usize = 10 * 1024 * 1024;
@@ -1169,6 +1171,64 @@ pub(crate) async fn execute(
                 _ => Ok(proactive_usage()),
             }
         }
+        Command::Companion { arguments } => {
+            let fields = arguments.split_whitespace().collect::<Vec<_>>();
+            match fields.as_slice() {
+                [] | ["show"] => {
+                    let settings = match services.behavior_settings(user).await {
+                        Ok(settings) => settings,
+                        Err(error) => return behavior_failure(error),
+                    };
+                    Ok(display(presentation::companion(&settings, context.now)))
+                }
+                ["profile", profile] => {
+                    let Ok(profile) = CompanionProfile::try_from(*profile) else {
+                        return Ok(companion_usage());
+                    };
+                    match services
+                        .set_companion_profile(user, profile, context.now)
+                        .await
+                    {
+                        Ok(()) => Ok(mutated(format!(
+                            "Companion profile set to {}.",
+                            profile.as_str()
+                        ))),
+                        Err(error) => behavior_failure(error),
+                    }
+                }
+                ["low_energy", "off"] => {
+                    match services.set_low_energy_until(user, None, context.now).await {
+                        Ok(()) => Ok(mutated("Low-energy mode turned off.")),
+                        Err(error) => behavior_failure(error),
+                    }
+                }
+                ["low_energy", hours] => {
+                    let Some(hours) = hours
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|hours| (1..=MAX_LOW_ENERGY_HOURS).contains(hours))
+                    else {
+                        return Ok(companion_usage());
+                    };
+                    let until = context.occurred_at + TimeDelta::hours(i64::from(hours));
+                    match services
+                        .set_low_energy_until(user, Some(until), context.now)
+                        .await
+                    {
+                        Ok(()) => Ok(mutated(format!(
+                            "Low-energy mode enabled until {}.",
+                            until.with_timezone(&user.timezone).to_rfc3339()
+                        ))),
+                        Err(error) => behavior_failure(error),
+                    }
+                }
+                ["reset"] => match services.reset_companion_behavior(user, context.now).await {
+                    Ok(()) => Ok(mutated("Companion behavior reset to balanced.")),
+                    Err(error) => behavior_failure(error),
+                },
+                _ => Ok(companion_usage()),
+            }
+        }
         Command::SubmitText { content } => {
             if content.trim().is_empty() {
                 return Ok(validation("Message text cannot be blank."));
@@ -1180,6 +1240,22 @@ pub(crate) async fn execute(
             let mut outcome = CommandOutcome::default();
             append_turn_outcome(&mut outcome, turn, user.timezone);
             Ok(outcome)
+        }
+    }
+}
+
+fn companion_usage() -> CommandOutcome {
+    validation(
+        "Usage: /companion [show|profile <balanced|warm|direct>|low_energy <1-168|off>|reset]",
+    )
+}
+
+fn behavior_failure(error: BehaviorError) -> Result<CommandOutcome, CommandError> {
+    match error {
+        BehaviorError::InvalidDuration => Ok(companion_usage()),
+        BehaviorError::Forbidden => Ok(forbidden("Companion settings are unavailable.")),
+        BehaviorError::Orm(_) | BehaviorError::InvalidProfile | BehaviorError::InvalidTimestamp => {
+            Err(CommandError::internal(error))
         }
     }
 }
@@ -1684,6 +1760,7 @@ mod tests {
         api_token::ApiTokenStore,
         application::{ApplicationMemory, ApplicationProductivity, ApplicationServices},
         assistant::Assistant,
+        behavior::CompanionProfile,
         config::InitialModelSettings,
         conversation::{
             ConversationError, InvocationOrigin, service::ConversationService,
@@ -2205,6 +2282,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn configures_companion_profiles_and_temporary_low_energy_mode() {
+        let (_directory, services, user, _memories, _conversation_store) =
+            test_services(false).await;
+
+        let shown = execute(
+            &services,
+            Command::Companion {
+                arguments: "show".into(),
+            },
+            context(&user, "companion-show"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            shown.display.render(),
+            "Companion profile: balanced\nLow-energy mode: off"
+        );
+
+        let profile = execute(
+            &services,
+            Command::Companion {
+                arguments: "profile warm".into(),
+            },
+            context(&user, "companion-profile"),
+        )
+        .await
+        .unwrap();
+        assert!(profile.mutation_performed);
+        assert_eq!(
+            services.behavior_settings(&user).await.unwrap().profile,
+            CompanionProfile::Warm
+        );
+
+        let mut low_energy_context = context(&user, "companion-low-energy");
+        low_energy_context.now += TimeDelta::minutes(5);
+        let expected_until = low_energy_context.occurred_at + TimeDelta::hours(4);
+        let low_energy = execute(
+            &services,
+            Command::Companion {
+                arguments: "low_energy 4".into(),
+            },
+            low_energy_context,
+        )
+        .await
+        .unwrap();
+        assert!(
+            low_energy
+                .display
+                .render()
+                .contains(&expected_until.to_rfc3339())
+        );
+        assert!(
+            services
+                .behavior_settings(&user)
+                .await
+                .unwrap()
+                .low_energy_active(timestamp())
+        );
+
+        execute(
+            &services,
+            Command::Companion {
+                arguments: "reset".into(),
+            },
+            context(&user, "companion-reset"),
+        )
+        .await
+        .unwrap();
+        let reset = services.behavior_settings(&user).await.unwrap();
+        assert_eq!(reset.profile, CompanionProfile::Balanced);
+        assert!(!reset.low_energy_active(timestamp()));
+
+        let invalid = execute(
+            &services,
+            Command::Companion {
+                arguments: "low_energy 169".into(),
+            },
+            context(&user, "companion-invalid"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            invalid.status,
+            crate::command::outcome::CommandStatus::Validation
+        );
+    }
+
+    #[tokio::test]
     async fn configures_proactive_policy_through_shared_commands() {
         let (_directory, services, user, _, _) = test_services(true).await;
         let shown = execute(
@@ -2486,9 +2651,11 @@ mod tests {
             delivery_operation_locks.clone(),
         );
         let conversation_store = ConversationStore::new(pool.clone());
+        let behaviors = crate::behavior::BehaviorStore::new(pool.clone());
         let conversations = ConversationService::new(
             conversation_store.clone(),
             memories.clone(),
+            behaviors.clone(),
             Assistant::new(ModelGateway::new(catalog.clone())),
             ToolRegistry::with_application_tools(
                 reminders.clone(),
@@ -2503,6 +2670,7 @@ mod tests {
             api_tokens,
             conversations,
             identities,
+            behaviors,
             catalog,
             ApplicationMemory::new(
                 memories.clone(),

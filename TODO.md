@@ -45,7 +45,7 @@ The full product and technical plan is in [ROADMAP.md](ROADMAP.md).
 - [x] Add memory provenance, confidence, explicit contradiction handling, and expiration
 - [ ] Add scheduled autonomous agent runs beyond simple reminders
 - [ ] Add resumable tool approvals, idempotency, and execution audit logs
-- [ ] Add configurable companion behavior profiles and low-energy reply flows
+- [x] Add configurable companion behavior profiles and low-energy reply flows
 - [ ] Add usage, cost, and reliability observability
 - [ ] Add user data export, backup, restore, and deletion
 - [x] Add an evaluation harness for memory, tool use, proactivity, and tone

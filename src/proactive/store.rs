@@ -583,6 +583,8 @@ async fn fresh_candidates<C: ConnectionTrait>(
             JOIN proactive_settings ON proactive_settings.user_id = todos.user_id
             WHERE todos.user_id > ?
                 AND users.status = 'active' AND proactive_settings.enabled = 1
+                AND (user_settings.low_energy_until_unix IS NULL
+                    OR user_settings.low_energy_until_unix <= ?)
                 AND proactive_settings.delivery_transport IS NOT NULL
                 AND (proactive_settings.snoozed_until_unix IS NULL
                     OR proactive_settings.snoozed_until_unix <= ?)
@@ -623,6 +625,7 @@ async fn fresh_candidates<C: ConnectionTrait>(
                 now.timestamp().into(),
                 now.timestamp().into(),
                 now.timestamp().into(),
+                now.timestamp().into(),
                 (now + TimeDelta::hours(24)).timestamp().into(),
                 (now - TimeDelta::hours(MIN_INTERVAL_HOURS))
                     .timestamp()
@@ -660,12 +663,15 @@ async fn retry_candidates<C: ConnectionTrait>(
         WHERE proactive_runs.status = 'pending' AND proactive_runs.next_retry_at_unix <= ?
             AND proactive_runs.user_id > ?
             AND users.status = 'active' AND proactive_settings.enabled = 1
+            AND (user_settings.low_energy_until_unix IS NULL
+                OR user_settings.low_energy_until_unix <= ?)
         ORDER BY proactive_runs.user_id
         LIMIT ?
         "#,
         [
             now.timestamp().into(),
             after_user_id.into(),
+            now.timestamp().into(),
             MAX_CANDIDATES.into(),
         ],
     ))
@@ -784,6 +790,8 @@ async fn current_claim_policy<C: ConnectionTrait>(
             AND proactive_runs.status = 'running' AND proactive_runs.claim_token = ?
             AND proactive_runs.attempt_count = ? AND users.status = 'active'
             AND proactive_settings.enabled = 1
+            AND (user_settings.low_energy_until_unix IS NULL
+                OR user_settings.low_energy_until_unix <= ?)
             AND (proactive_settings.snoozed_until_unix IS NULL
                 OR proactive_settings.snoozed_until_unix <= ?)
             AND todos.status = 'open' AND todos.revision = proactive_runs.todo_revision
@@ -799,6 +807,7 @@ async fn current_claim_policy<C: ConnectionTrait>(
             claim.user_id.as_i64().into(),
             claim.claim_token.to_string().into(),
             i64::from(claim.attempt).into(),
+            now.timestamp().into(),
             now.timestamp().into(),
         ],
     ))
@@ -1246,6 +1255,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        behavior::BehaviorStore,
         delivery::{DeliveryFailureKind, store::DeliveryStore},
         identity::IdentityStore,
         storage::connect_with_options,
@@ -1397,6 +1407,46 @@ mod tests {
                 .await
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn temporary_low_energy_mode_suppresses_fresh_proactive_claims() {
+        let now = timestamp();
+        let (_directory, pool, user_id) = test_database(now).await;
+        let store = ProactiveStore::new(pool.clone());
+        store
+            .set_enabled(user_id, true, Some(&test_delivery_target("owner")), now)
+            .await
+            .unwrap();
+        insert_todo(
+            &pool,
+            user_id,
+            "gentle pause",
+            "high",
+            now - TimeDelta::hours(1),
+            now,
+        )
+        .await;
+        let until = now + TimeDelta::hours(4);
+        BehaviorStore::new(pool)
+            .set_low_energy_until(user_id, Some(until), now)
+            .await
+            .unwrap();
+
+        assert!(
+            store
+                .claim_next("checkin", now, now - TimeDelta::minutes(5))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .claim_next("checkin", until, until - TimeDelta::minutes(5))
+                .await
+                .unwrap()
+                .is_some()
         );
     }
 

@@ -1876,9 +1876,11 @@ mod tests {
             delivery_operation_locks.clone(),
         );
         let fixture_pool = pool.clone();
+        let behaviors = crate::behavior::BehaviorStore::new(pool.clone());
         let conversations = ConversationService::new(
             ConversationStore::new(pool.clone()),
             memories.clone(),
+            behaviors.clone(),
             Assistant::new(ModelGateway::new(catalog.clone())),
             ToolRegistry::with_application_tools(
                 reminders.clone(),
@@ -1893,6 +1895,7 @@ mod tests {
             api_tokens,
             conversations,
             identities,
+            behaviors,
             catalog,
             ApplicationMemory::new(memories, Some("default".to_owned())),
             ApplicationProductivity::new(
