@@ -111,8 +111,6 @@ pub(crate) fn is_quiet(time: NaiveTime, start: NaiveTime, end: NaiveTime) -> boo
 #[derive(Debug, Error)]
 pub(crate) enum ProactiveError {
     #[error("proactive database operation failed")]
-    Database(#[from] sqlx::Error),
-    #[error("proactive database operation failed")]
     Orm(#[from] sea_orm::DbErr),
     #[error("proactive check-ins are unavailable")]
     Unavailable,

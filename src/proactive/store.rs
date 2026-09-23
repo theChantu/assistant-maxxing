@@ -6,16 +6,17 @@ use std::sync::{
 use chrono::{DateTime, NaiveDate, NaiveTime, TimeDelta, Utc};
 use chrono_tz::Tz;
 use sea_orm::{
+    ActiveValue::Set,
     ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait,
-    QueryFilter, SqliteTransactionMode, SqlxSqliteConnector, Statement, TransactionOptions,
-    TransactionTrait, UpdateMany, Value,
+    FromQueryResult, QueryFilter, QuerySelect, SqliteTransactionMode, SqlxSqliteConnector,
+    Statement, TransactionOptions, TransactionTrait, UpdateMany, Value,
     sea_query::{Expr, Func},
 };
-use sqlx::{FromRow, SqliteConnection, SqlitePool};
+use sqlx::SqlitePool;
 use uuid::Uuid;
 
 use crate::{
-    entity::{delivery_outbox, proactive_run, proactive_setting, query::active_user_ids},
+    entity::{delivery_outbox, proactive_run, proactive_setting, query::active_user_ids, todo},
     identity::UserId,
     transport::{DeliveryTarget, ExternalId, Transport},
 };
@@ -81,7 +82,6 @@ fn policy_update(
 
 #[derive(Clone, Debug)]
 pub(crate) struct ProactiveStore {
-    pool: SqlitePool,
     db: DatabaseConnection,
     retry_cursor: Arc<AtomicI64>,
     candidate_cursor: Arc<AtomicI64>,
@@ -90,8 +90,7 @@ pub(crate) struct ProactiveStore {
 impl ProactiveStore {
     pub(crate) fn new(pool: SqlitePool) -> Self {
         Self {
-            db: SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone()),
-            pool,
+            db: SqlxSqliteConnector::from_sqlx_sqlite_pool(pool),
             retry_cursor: Arc::new(AtomicI64::new(0)),
             candidate_cursor: Arc::new(AtomicI64::new(0)),
         }
@@ -292,24 +291,24 @@ impl ProactiveStore {
         now: DateTime<Utc>,
         stale_before: DateTime<Utc>,
     ) -> Result<Option<ProactiveClaim>, ProactiveError> {
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        recover_stale(&mut transaction, now, stale_before).await?;
-        suppress_invalid_pending(&mut transaction, now).await?;
-        suppress_changed_alias_pending(&mut transaction, model_alias, now).await?;
+        let transaction = self.begin_immediate().await?;
+        recover_stale(&transaction, now, stale_before).await?;
+        suppress_invalid_pending(&transaction, now).await?;
+        suppress_changed_alias_pending(&transaction, model_alias, now).await?;
 
         let retry_cursor = self.retry_cursor.load(Ordering::Relaxed);
-        let mut rows = retry_candidates(&mut transaction, now, retry_cursor).await?;
+        let mut rows = retry_candidates(&transaction, now, retry_cursor).await?;
         if rows.is_empty() && retry_cursor != 0 {
             self.retry_cursor.store(0, Ordering::Relaxed);
-            rows = retry_candidates(&mut transaction, now, 0).await?;
+            rows = retry_candidates(&transaction, now, 0).await?;
         }
         let retry_page_full = rows.len() == MAX_CANDIDATES as usize;
         for row in rows {
             self.retry_cursor.store(row.user_id, Ordering::Relaxed);
-            if !candidate_policy_allows(&mut transaction, &row, now).await? {
+            if !candidate_policy_allows(&transaction, &row, now).await? {
                 continue;
             }
-            let claim = claim_pending(&mut transaction, row, now).await?;
+            let claim = claim_pending(&transaction, row, now).await?;
             transaction.commit().await?;
             return Ok(Some(claim));
         }
@@ -318,10 +317,10 @@ impl ProactiveStore {
         }
 
         let candidate_cursor = self.candidate_cursor.load(Ordering::Relaxed);
-        let mut candidates = fresh_candidates(&mut transaction, now, candidate_cursor).await?;
+        let mut candidates = fresh_candidates(&transaction, now, candidate_cursor).await?;
         if candidates.is_empty() && candidate_cursor != 0 {
             self.candidate_cursor.store(0, Ordering::Relaxed);
-            candidates = fresh_candidates(&mut transaction, now, 0).await?;
+            candidates = fresh_candidates(&transaction, now, 0).await?;
         }
         let candidate_page_full = candidates.len() == MAX_CANDIDATES as usize;
         for candidate in candidates {
@@ -337,7 +336,7 @@ impl ProactiveStore {
             }
             let local_date = now.with_timezone(&policy.timezone).date_naive();
             let used = local_day_usage(
-                &mut transaction,
+                &transaction,
                 candidate.user_id,
                 policy.timezone,
                 local_date,
@@ -348,7 +347,7 @@ impl ProactiveStore {
                 continue;
             }
             let claim = insert_claim(
-                &mut transaction,
+                &transaction,
                 candidate,
                 policy.timezone,
                 local_date,
@@ -382,51 +381,61 @@ impl ProactiveStore {
         {
             return Err(ProactiveError::InvalidSetting);
         }
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let policy = current_claim_policy(&mut transaction, claim, now).await?;
+        let transaction = self.begin_immediate().await?;
+        let policy = current_claim_policy(&transaction, claim, now).await?;
         let Some((transport, address)) = policy else {
-            let _ = suppress_claim(&mut transaction, claim, "policy_changed", now).await?;
+            let _ = suppress_claim(&transaction, claim, "policy_changed", now).await?;
             transaction.commit().await?;
             return Ok(false);
         };
 
-        let queued = sqlx::query(
-            r#"
-            UPDATE proactive_runs
-            SET status = 'queued', requested_model_id = ?, claim_token = NULL,
-                claimed_at_unix = NULL, queued_at_unix = ?, failure_kind = NULL
-            WHERE id = ? AND user_id = ? AND status = 'running'
-                AND claim_token = ? AND attempt_count = ?
-            "#,
-        )
-        .bind(requested_model_id)
-        .bind(now.timestamp())
-        .bind(claim.run_id.to_string())
-        .bind(claim.user_id.as_i64())
-        .bind(claim.claim_token.to_string())
-        .bind(i64::from(claim.attempt))
-        .execute(&mut *transaction)
-        .await?;
-        ensure_one(queued.rows_affected())?;
-        sqlx::query(
-            r#"
-            INSERT INTO delivery_outbox (
-                id, user_id, delivery_transport, delivery_address, payload_kind, text_content,
-                source_kind, reminder_id, automation_occurrence_id, proactive_run_id,
-                purpose, status, available_at_unix, created_at_unix
-            ) VALUES (?, ?, ?, ?, 'text', ?, 'proactive_run', NULL, NULL, ?,
-                'notification', 'pending', ?, ?)
-            "#,
-        )
-        .bind(Uuid::new_v4().to_string())
-        .bind(claim.user_id.as_i64())
-        .bind(transport)
-        .bind(address)
-        .bind(message)
-        .bind(claim.run_id.to_string())
-        .bind(now.timestamp())
-        .bind(now.timestamp())
-        .execute(&mut *transaction)
+        let queued = claimed_run_update(claim)
+            .col_expr(proactive_run::Column::Status, Expr::value("queued"))
+            .col_expr(
+                proactive_run::Column::RequestedModelId,
+                Expr::value(requested_model_id),
+            )
+            .col_expr(
+                proactive_run::Column::ClaimToken,
+                Expr::value(None::<String>),
+            )
+            .col_expr(
+                proactive_run::Column::ClaimedAtUnix,
+                Expr::value(None::<i64>),
+            )
+            .col_expr(
+                proactive_run::Column::QueuedAtUnix,
+                Expr::value(now.timestamp()),
+            )
+            .col_expr(
+                proactive_run::Column::FailureKind,
+                Expr::value(None::<String>),
+            )
+            .exec(&transaction)
+            .await?;
+        ensure_one(queued.rows_affected)?;
+        delivery_outbox::Entity::insert(delivery_outbox::ActiveModel {
+            id: Set(Uuid::new_v4().to_string()),
+            user_id: Set(claim.user_id.as_i64()),
+            delivery_transport: Set(transport),
+            delivery_address: Set(address),
+            payload_kind: Set("text".to_owned()),
+            text_content: Set(message.to_owned()),
+            source_kind: Set("proactive_run".to_owned()),
+            reminder_id: Set(None),
+            automation_occurrence_id: Set(None),
+            proactive_run_id: Set(Some(claim.run_id.to_string())),
+            purpose: Set("notification".to_owned()),
+            status: Set("pending".to_owned()),
+            available_at_unix: Set(now.timestamp()),
+            created_at_unix: Set(now.timestamp()),
+            claim_token: Set(None),
+            claimed_at_unix: Set(None),
+            sent_at_unix: Set(None),
+            terminal_at_unix: Set(None),
+            failure_kind: Set(None),
+        })
+        .exec_without_returning(&transaction)
         .await?;
         transaction.commit().await?;
         Ok(true)
@@ -445,26 +454,31 @@ impl ProactiveStore {
             } else {
                 ("failed", None, Some(failed_at.timestamp()))
             };
-        let result = sqlx::query(
-            r#"
-            UPDATE proactive_runs
-            SET status = ?, next_retry_at_unix = ?, claim_token = NULL,
-                claimed_at_unix = NULL, terminal_at_unix = ?, failure_kind = ?
-            WHERE id = ? AND user_id = ? AND status = 'running'
-                AND claim_token = ? AND attempt_count = ?
-            "#,
-        )
-        .bind(status)
-        .bind(effective_retry_at.map(|value| value.timestamp()))
-        .bind(terminal_at)
-        .bind(failure_kind)
-        .bind(claim.run_id.to_string())
-        .bind(claim.user_id.as_i64())
-        .bind(claim.claim_token.to_string())
-        .bind(i64::from(claim.attempt))
-        .execute(&self.pool)
-        .await?;
-        if result.rows_affected() <= 1 {
+        let result = claimed_run_update(claim)
+            .col_expr(proactive_run::Column::Status, Expr::value(status))
+            .col_expr(
+                proactive_run::Column::NextRetryAtUnix,
+                Expr::value(effective_retry_at.map(|value| value.timestamp())),
+            )
+            .col_expr(
+                proactive_run::Column::ClaimToken,
+                Expr::value(None::<String>),
+            )
+            .col_expr(
+                proactive_run::Column::ClaimedAtUnix,
+                Expr::value(None::<i64>),
+            )
+            .col_expr(
+                proactive_run::Column::TerminalAtUnix,
+                Expr::value(terminal_at),
+            )
+            .col_expr(
+                proactive_run::Column::FailureKind,
+                Expr::value(failure_kind),
+            )
+            .exec(&self.db)
+            .await?;
+        if result.rows_affected <= 1 {
             Ok(())
         } else {
             Err(ProactiveError::TransitionConflict)
@@ -472,8 +486,17 @@ impl ProactiveStore {
     }
 }
 
-async fn insert_claim(
-    connection: &mut SqliteConnection,
+fn claimed_run_update(claim: &ProactiveClaim) -> UpdateMany<proactive_run::Entity> {
+    proactive_run::Entity::update_many()
+        .filter(proactive_run::Column::Id.eq(claim.run_id.to_string()))
+        .filter(proactive_run::Column::UserId.eq(claim.user_id.as_i64()))
+        .filter(proactive_run::Column::Status.eq("running"))
+        .filter(proactive_run::Column::ClaimToken.eq(claim.claim_token.to_string()))
+        .filter(proactive_run::Column::AttemptCount.eq(i64::from(claim.attempt)))
+}
+
+async fn insert_claim<C: ConnectionTrait>(
+    connection: &C,
     candidate: CandidateRow,
     timezone: Tz,
     local_date: NaiveDate,
@@ -483,34 +506,31 @@ async fn insert_claim(
     let run_id = Uuid::new_v4();
     let claim_token = Uuid::new_v4();
     let reason = parse_reason(&candidate.reason_kind)?;
-    sqlx::query(
-        r#"
-        INSERT INTO proactive_runs (
-            id, user_id, todo_id, todo_revision, todo_title_snapshot,
-            todo_priority_snapshot, todo_due_at_unix_snapshot, reason_kind, reason_detail,
-            local_date, timezone, model_alias, requested_model_id, status, attempt_count,
-            next_retry_at_unix, claim_token, claimed_at_unix, created_at_unix,
-            queued_at_unix, terminal_at_unix, failure_kind
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'running', 1,
-            NULL, ?, ?, ?, NULL, NULL, NULL)
-        "#,
-    )
-    .bind(run_id.to_string())
-    .bind(candidate.user_id)
-    .bind(&candidate.todo_id)
-    .bind(candidate.todo_revision)
-    .bind(&candidate.todo_title)
-    .bind(&candidate.priority)
-    .bind(candidate.due_at_unix)
-    .bind(reason.as_str())
-    .bind(reason.detail())
-    .bind(local_date.to_string())
-    .bind(timezone.name())
-    .bind(model_alias)
-    .bind(claim_token.to_string())
-    .bind(now.timestamp())
-    .bind(now.timestamp())
-    .execute(&mut *connection)
+    proactive_run::Entity::insert(proactive_run::ActiveModel {
+        id: Set(run_id.to_string()),
+        user_id: Set(candidate.user_id),
+        todo_id: Set(candidate.todo_id.clone()),
+        todo_revision: Set(candidate.todo_revision),
+        todo_title_snapshot: Set(candidate.todo_title.clone()),
+        todo_priority_snapshot: Set(candidate.priority.clone()),
+        todo_due_at_unix_snapshot: Set(candidate.due_at_unix),
+        reason_kind: Set(reason.as_str().to_owned()),
+        reason_detail: Set(reason.detail().to_owned()),
+        local_date: Set(local_date.to_string()),
+        timezone: Set(timezone.name().to_owned()),
+        model_alias: Set(model_alias.to_owned()),
+        requested_model_id: Set(None),
+        status: Set("running".to_owned()),
+        attempt_count: Set(1),
+        next_retry_at_unix: Set(None),
+        claim_token: Set(Some(claim_token.to_string())),
+        claimed_at_unix: Set(Some(now.timestamp())),
+        created_at_unix: Set(now.timestamp()),
+        queued_at_unix: Set(None),
+        terminal_at_unix: Set(None),
+        failure_kind: Set(None),
+    })
+    .exec_without_returning(connection)
     .await?;
     candidate.into_claim(
         run_id,
@@ -522,13 +542,15 @@ async fn insert_claim(
     )
 }
 
-async fn fresh_candidates(
-    connection: &mut SqliteConnection,
+async fn fresh_candidates<C: ConnectionTrait>(
+    connection: &C,
     now: DateTime<Utc>,
     after_user_id: i64,
 ) -> Result<Vec<CandidateRow>, ProactiveError> {
-    Ok(sqlx::query_as::<_, CandidateRow>(
-        r#"
+    Ok(
+        CandidateRow::find_by_statement(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            r#"
         WITH ranked AS (
             SELECT todos.id AS todo_id, todos.user_id,
                 todos.revision AS todo_revision, todos.title AS todo_title,
@@ -583,25 +605,31 @@ async fn fresh_candidates(
         ORDER BY user_id
         LIMIT ?
         "#,
+            [
+                now.timestamp().into(),
+                after_user_id.into(),
+                now.timestamp().into(),
+                now.timestamp().into(),
+                now.timestamp().into(),
+                (now + TimeDelta::hours(24)).timestamp().into(),
+                (now - TimeDelta::hours(MIN_INTERVAL_HOURS))
+                    .timestamp()
+                    .into(),
+                MAX_CANDIDATES.into(),
+            ],
+        ))
+        .all(connection)
+        .await?,
     )
-    .bind(now.timestamp())
-    .bind(after_user_id)
-    .bind(now.timestamp())
-    .bind(now.timestamp())
-    .bind(now.timestamp())
-    .bind((now + TimeDelta::hours(24)).timestamp())
-    .bind((now - TimeDelta::hours(MIN_INTERVAL_HOURS)).timestamp())
-    .bind(MAX_CANDIDATES)
-    .fetch_all(connection)
-    .await?)
 }
 
-async fn retry_candidates(
-    connection: &mut SqliteConnection,
+async fn retry_candidates<C: ConnectionTrait>(
+    connection: &C,
     now: DateTime<Utc>,
     after_user_id: i64,
 ) -> Result<Vec<RetryRow>, ProactiveError> {
-    Ok(sqlx::query_as::<_, RetryRow>(
+    Ok(RetryRow::find_by_statement(Statement::from_sql_and_values(
+        DbBackend::Sqlite,
         r#"
         SELECT proactive_runs.id AS run_id, proactive_runs.user_id,
             proactive_runs.todo_id, proactive_runs.todo_revision,
@@ -623,32 +651,32 @@ async fn retry_candidates(
         ORDER BY proactive_runs.user_id
         LIMIT ?
         "#,
-    )
-    .bind(now.timestamp())
-    .bind(after_user_id)
-    .bind(MAX_CANDIDATES)
-    .fetch_all(connection)
+        [
+            now.timestamp().into(),
+            after_user_id.into(),
+            MAX_CANDIDATES.into(),
+        ],
+    ))
+    .all(connection)
     .await?)
 }
 
-async fn local_day_usage(
-    connection: &mut SqliteConnection,
+async fn local_day_usage<C: ConnectionTrait>(
+    connection: &C,
     user_id: i64,
     timezone: Tz,
     local_date: NaiveDate,
     now: DateTime<Utc>,
 ) -> Result<i64, ProactiveError> {
-    let timestamps = sqlx::query_scalar::<_, i64>(
-        r#"
-        SELECT created_at_unix FROM proactive_runs
-        WHERE user_id = ? AND created_at_unix >= ? AND created_at_unix <= ?
-        "#,
-    )
-    .bind(user_id)
-    .bind((now - TimeDelta::hours(48)).timestamp())
-    .bind(now.timestamp())
-    .fetch_all(connection)
-    .await?;
+    let timestamps = proactive_run::Entity::find()
+        .select_only()
+        .column(proactive_run::Column::CreatedAtUnix)
+        .filter(proactive_run::Column::UserId.eq(user_id))
+        .filter(proactive_run::Column::CreatedAtUnix.gte((now - TimeDelta::hours(48)).timestamp()))
+        .filter(proactive_run::Column::CreatedAtUnix.lte(now.timestamp()))
+        .into_tuple::<i64>()
+        .all(connection)
+        .await?;
     timestamps.into_iter().try_fold(0_i64, |count, timestamp| {
         let created_at =
             DateTime::from_timestamp(timestamp, 0).ok_or(ProactiveError::InvalidTimestamp)?;
@@ -656,8 +684,8 @@ async fn local_day_usage(
     })
 }
 
-async fn candidate_policy_allows(
-    connection: &mut SqliteConnection,
+async fn candidate_policy_allows<C: ConnectionTrait>(
+    connection: &C,
     candidate: &RetryRow,
     now: DateTime<Utc>,
 ) -> Result<bool, ProactiveError> {
@@ -676,58 +704,61 @@ async fn candidate_policy_allows(
     if is_quiet(now.with_timezone(&timezone).time(), start, end) {
         return Ok(false);
     }
-    let current: i64 = sqlx::query_scalar(
-        r#"
-        SELECT EXISTS(
-            SELECT 1 FROM todos
-            WHERE id = ? AND user_id = ? AND revision = ? AND status = 'open'
-        )
-        "#,
-    )
-    .bind(&candidate.todo_id)
-    .bind(candidate.user_id)
-    .bind(candidate.todo_revision)
-    .fetch_one(connection)
-    .await?;
-    Ok(current != 0)
+    Ok(todo::Entity::find_by_id(&candidate.todo_id)
+        .filter(todo::Column::UserId.eq(candidate.user_id))
+        .filter(todo::Column::Revision.eq(candidate.todo_revision))
+        .filter(todo::Column::Status.eq("open"))
+        .one(connection)
+        .await?
+        .is_some())
 }
 
-async fn claim_pending(
-    connection: &mut SqliteConnection,
+async fn claim_pending<C: ConnectionTrait>(
+    connection: &C,
     row: RetryRow,
     now: DateTime<Utc>,
 ) -> Result<ProactiveClaim, ProactiveError> {
     let claim_token = Uuid::new_v4();
     let attempt = row.attempt_count + 1;
-    let result = sqlx::query(
-        r#"
-        UPDATE proactive_runs
-        SET status = 'running', attempt_count = ?, next_retry_at_unix = NULL,
-            claim_token = ?, claimed_at_unix = ?, failure_kind = NULL
-        WHERE id = ? AND user_id = ? AND status = 'pending' AND attempt_count < ?
-        "#,
-    )
-    .bind(attempt)
-    .bind(claim_token.to_string())
-    .bind(now.timestamp())
-    .bind(&row.run_id)
-    .bind(row.user_id)
-    .bind(i64::from(MAX_GENERATION_ATTEMPTS))
-    .execute(&mut *connection)
-    .await?;
-    ensure_one(result.rows_affected())?;
+    let result = proactive_run::Entity::update_many()
+        .col_expr(proactive_run::Column::Status, Expr::value("running"))
+        .col_expr(proactive_run::Column::AttemptCount, Expr::value(attempt))
+        .col_expr(
+            proactive_run::Column::NextRetryAtUnix,
+            Expr::value(None::<i64>),
+        )
+        .col_expr(
+            proactive_run::Column::ClaimToken,
+            Expr::value(claim_token.to_string()),
+        )
+        .col_expr(
+            proactive_run::Column::ClaimedAtUnix,
+            Expr::value(now.timestamp()),
+        )
+        .col_expr(
+            proactive_run::Column::FailureKind,
+            Expr::value(None::<String>),
+        )
+        .filter(proactive_run::Column::Id.eq(&row.run_id))
+        .filter(proactive_run::Column::UserId.eq(row.user_id))
+        .filter(proactive_run::Column::Status.eq("pending"))
+        .filter(proactive_run::Column::AttemptCount.lt(i64::from(MAX_GENERATION_ATTEMPTS)))
+        .exec(connection)
+        .await?;
+    ensure_one(result.rows_affected)?;
     row.into_claim(
         claim_token,
         u32::try_from(attempt).map_err(|_| ProactiveError::InvalidStoredValue("attempt count"))?,
     )
 }
 
-async fn current_claim_policy(
-    connection: &mut SqliteConnection,
+async fn current_claim_policy<C: ConnectionTrait>(
+    connection: &C,
     claim: &ProactiveClaim,
     now: DateTime<Utc>,
 ) -> Result<Option<(String, String)>, ProactiveError> {
-    let row = sqlx::query_as::<_, CurrentPolicyRow>(
+    let row = CurrentPolicyRow::find_by_statement(Statement::from_sql_and_values(
+        DbBackend::Sqlite,
         r#"
         SELECT user_settings.timezone, proactive_settings.quiet_start_local,
             proactive_settings.quiet_end_local, proactive_settings.snoozed_until_unix,
@@ -751,13 +782,15 @@ async fn current_claim_policy(
                     AND user_identities.external_id = proactive_settings.delivery_address
             )
         "#,
-    )
-    .bind(claim.run_id.to_string())
-    .bind(claim.user_id.as_i64())
-    .bind(claim.claim_token.to_string())
-    .bind(i64::from(claim.attempt))
-    .bind(now.timestamp())
-    .fetch_optional(connection)
+        [
+            claim.run_id.to_string().into(),
+            claim.user_id.as_i64().into(),
+            claim.claim_token.to_string().into(),
+            i64::from(claim.attempt).into(),
+            now.timestamp().into(),
+        ],
+    ))
+    .one(connection)
     .await?;
     let Some(row) = row else {
         return Ok(None);
@@ -776,75 +809,96 @@ async fn current_claim_policy(
     Ok(row.delivery_transport.zip(row.delivery_address))
 }
 
-async fn suppress_claim(
-    connection: &mut SqliteConnection,
+async fn suppress_claim<C: ConnectionTrait>(
+    connection: &C,
     claim: &ProactiveClaim,
     reason: &str,
     now: DateTime<Utc>,
 ) -> Result<bool, ProactiveError> {
-    let result = sqlx::query(
-        r#"
-        UPDATE proactive_runs
-        SET status = 'suppressed', claim_token = NULL, claimed_at_unix = NULL,
-            terminal_at_unix = ?, failure_kind = ?
-        WHERE id = ? AND user_id = ? AND status = 'running'
-            AND claim_token = ? AND attempt_count = ?
-        "#,
-    )
-    .bind(now.timestamp())
-    .bind(reason)
-    .bind(claim.run_id.to_string())
-    .bind(claim.user_id.as_i64())
-    .bind(claim.claim_token.to_string())
-    .bind(i64::from(claim.attempt))
-    .execute(connection)
-    .await?;
-    match result.rows_affected() {
+    let result = claimed_run_update(claim)
+        .col_expr(proactive_run::Column::Status, Expr::value("suppressed"))
+        .col_expr(
+            proactive_run::Column::ClaimToken,
+            Expr::value(None::<String>),
+        )
+        .col_expr(
+            proactive_run::Column::ClaimedAtUnix,
+            Expr::value(None::<i64>),
+        )
+        .col_expr(
+            proactive_run::Column::TerminalAtUnix,
+            Expr::value(now.timestamp()),
+        )
+        .col_expr(proactive_run::Column::FailureKind, Expr::value(reason))
+        .exec(connection)
+        .await?;
+    match result.rows_affected {
         0 => Ok(false),
         1 => Ok(true),
         _ => Err(ProactiveError::TransitionConflict),
     }
 }
 
-async fn recover_stale(
-    connection: &mut SqliteConnection,
+async fn recover_stale<C: ConnectionTrait>(
+    connection: &C,
     now: DateTime<Utc>,
     stale_before: DateTime<Utc>,
 ) -> Result<(), ProactiveError> {
-    sqlx::query(
-        r#"
-        UPDATE proactive_runs
-        SET status = 'failed', claim_token = NULL, claimed_at_unix = NULL,
-            terminal_at_unix = ?, failure_kind = 'claim_expired'
-        WHERE status = 'running' AND claimed_at_unix <= ? AND attempt_count >= ?
-        "#,
-    )
-    .bind(now.timestamp())
-    .bind(stale_before.timestamp())
-    .bind(i64::from(MAX_GENERATION_ATTEMPTS))
-    .execute(&mut *connection)
-    .await?;
-    sqlx::query(
-        r#"
-        UPDATE proactive_runs
-        SET status = 'pending', next_retry_at_unix = ?, claim_token = NULL,
-            claimed_at_unix = NULL, failure_kind = 'claim_expired'
-        WHERE status = 'running' AND claimed_at_unix <= ? AND attempt_count < ?
-        "#,
-    )
-    .bind(now.timestamp())
-    .bind(stale_before.timestamp())
-    .bind(i64::from(MAX_GENERATION_ATTEMPTS))
-    .execute(connection)
-    .await?;
+    proactive_run::Entity::update_many()
+        .col_expr(proactive_run::Column::Status, Expr::value("failed"))
+        .col_expr(
+            proactive_run::Column::ClaimToken,
+            Expr::value(None::<String>),
+        )
+        .col_expr(
+            proactive_run::Column::ClaimedAtUnix,
+            Expr::value(None::<i64>),
+        )
+        .col_expr(
+            proactive_run::Column::TerminalAtUnix,
+            Expr::value(now.timestamp()),
+        )
+        .col_expr(
+            proactive_run::Column::FailureKind,
+            Expr::value("claim_expired"),
+        )
+        .filter(proactive_run::Column::Status.eq("running"))
+        .filter(proactive_run::Column::ClaimedAtUnix.lte(stale_before.timestamp()))
+        .filter(proactive_run::Column::AttemptCount.gte(i64::from(MAX_GENERATION_ATTEMPTS)))
+        .exec(connection)
+        .await?;
+    proactive_run::Entity::update_many()
+        .col_expr(proactive_run::Column::Status, Expr::value("pending"))
+        .col_expr(
+            proactive_run::Column::NextRetryAtUnix,
+            Expr::value(now.timestamp()),
+        )
+        .col_expr(
+            proactive_run::Column::ClaimToken,
+            Expr::value(None::<String>),
+        )
+        .col_expr(
+            proactive_run::Column::ClaimedAtUnix,
+            Expr::value(None::<i64>),
+        )
+        .col_expr(
+            proactive_run::Column::FailureKind,
+            Expr::value("claim_expired"),
+        )
+        .filter(proactive_run::Column::Status.eq("running"))
+        .filter(proactive_run::Column::ClaimedAtUnix.lte(stale_before.timestamp()))
+        .filter(proactive_run::Column::AttemptCount.lt(i64::from(MAX_GENERATION_ATTEMPTS)))
+        .exec(connection)
+        .await?;
     Ok(())
 }
 
-async fn suppress_invalid_pending(
-    connection: &mut SqliteConnection,
+async fn suppress_invalid_pending<C: ConnectionTrait>(
+    connection: &C,
     now: DateTime<Utc>,
 ) -> Result<(), ProactiveError> {
-    sqlx::query(
+    execute_orm_sql(
+        connection,
         r#"
         UPDATE proactive_runs
         SET status = 'suppressed', next_retry_at_unix = NULL,
@@ -857,30 +911,35 @@ async fn suppress_invalid_pending(
                 AND todos.status = 'open'
         )
         "#,
+        [now.timestamp().into()],
     )
-    .bind(now.timestamp())
-    .execute(connection)
     .await?;
     Ok(())
 }
 
-async fn suppress_changed_alias_pending(
-    connection: &mut SqliteConnection,
+async fn suppress_changed_alias_pending<C: ConnectionTrait>(
+    connection: &C,
     model_alias: &str,
     now: DateTime<Utc>,
 ) -> Result<(), ProactiveError> {
-    sqlx::query(
-        r#"
-        UPDATE proactive_runs
-        SET status = 'suppressed', next_retry_at_unix = NULL,
-            terminal_at_unix = ?, failure_kind = 'model_alias_changed'
-        WHERE status = 'pending' AND model_alias != ?
-        "#,
-    )
-    .bind(now.timestamp())
-    .bind(model_alias)
-    .execute(connection)
-    .await?;
+    proactive_run::Entity::update_many()
+        .col_expr(proactive_run::Column::Status, Expr::value("suppressed"))
+        .col_expr(
+            proactive_run::Column::NextRetryAtUnix,
+            Expr::value(None::<i64>),
+        )
+        .col_expr(
+            proactive_run::Column::TerminalAtUnix,
+            Expr::value(now.timestamp()),
+        )
+        .col_expr(
+            proactive_run::Column::FailureKind,
+            Expr::value("model_alias_changed"),
+        )
+        .filter(proactive_run::Column::Status.eq("pending"))
+        .filter(proactive_run::Column::ModelAlias.ne(model_alias))
+        .exec(connection)
+        .await?;
     Ok(())
 }
 
@@ -1046,7 +1105,7 @@ struct CandidatePolicy {
     quiet_end: NaiveTime,
 }
 
-#[derive(FromRow)]
+#[derive(FromQueryResult)]
 struct CandidateRow {
     todo_id: String,
     user_id: i64,
@@ -1107,7 +1166,7 @@ impl CandidateRow {
     }
 }
 
-#[derive(FromRow)]
+#[derive(FromQueryResult)]
 struct RetryRow {
     run_id: String,
     user_id: i64,
@@ -1156,7 +1215,7 @@ impl RetryRow {
     }
 }
 
-#[derive(FromRow)]
+#[derive(FromQueryResult)]
 struct CurrentPolicyRow {
     timezone: String,
     quiet_start_local: String,

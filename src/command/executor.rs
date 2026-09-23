@@ -1200,8 +1200,7 @@ fn proactive_failure(error: ProactiveError) -> Result<CommandOutcome, CommandErr
         ProactiveError::TransitionConflict => Ok(conflict(
             "The proactive operation conflicts with its current state.",
         )),
-        ProactiveError::Database(_)
-        | ProactiveError::Orm(_)
+        ProactiveError::Orm(_)
         | ProactiveError::Catalog(_)
         | ProactiveError::Identity(_)
         | ProactiveError::InvalidStoredValue(_)
