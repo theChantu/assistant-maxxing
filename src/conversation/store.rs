@@ -1,8 +1,16 @@
 use chrono::{DateTime, Utc};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
+    QueryOrder, QuerySelect, SqlxSqliteConnector, TransactionTrait,
+};
 use sqlx::{SqliteConnection, SqlitePool};
 use uuid::Uuid;
 
 use crate::{
+    entity::{
+        conversation as conversation_entity, message as message_entity, message_tool_call,
+        model_invocation, query::active_user_ids,
+    },
     identity::UserId,
     transport::{DeliveryTarget, ExternalId, SourceEvent, Transport},
 };
@@ -21,11 +29,15 @@ const MAX_EXPORT_RECORDS: i64 = 10_000;
 #[derive(Clone, Debug)]
 pub(crate) struct ConversationStore {
     pub(super) pool: SqlitePool,
+    db: DatabaseConnection,
 }
 
 impl ConversationStore {
     pub(crate) fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+        Self {
+            db: SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone()),
+            pool,
+        }
     }
 
     pub(crate) async fn append_inbound(
@@ -277,57 +289,47 @@ impl ConversationStore {
         through_message_id: &str,
     ) -> Result<Vec<ContextMessage>, ConversationError> {
         let user_id = user_id.as_i64();
-        let rows = sqlx::query_as!(
-            ContextMessageRow,
-            r#"
-            SELECT id, conversation_id, role, content, tool_call_id
-            FROM messages
-            WHERE user_id = ?
-                AND conversation_id = ?
-                AND sequence <= (
-                    SELECT sequence
-                    FROM messages
-                    WHERE id = ? AND user_id = ? AND conversation_id = ?
-                )
-            ORDER BY sequence DESC
-            LIMIT 41
-            "#,
-            user_id,
-            conversation_id,
-            through_message_id,
-            user_id,
-            conversation_id,
-        )
-        .fetch_all(&self.pool)
-        .await?;
+        let transaction = self.db.begin().await?;
+        let through = message_entity::Entity::find_by_id(through_message_id)
+            .filter(message_entity::Column::UserId.eq(user_id))
+            .filter(message_entity::Column::ConversationId.eq(conversation_id))
+            .one(&transaction)
+            .await?
+            .ok_or(ConversationError::NotFound)?;
+        let rows = message_entity::Entity::find()
+            .filter(message_entity::Column::UserId.eq(user_id))
+            .filter(message_entity::Column::ConversationId.eq(conversation_id))
+            .filter(message_entity::Column::Sequence.lte(through.sequence))
+            .order_by_desc(message_entity::Column::Sequence)
+            .limit(41)
+            .all(&transaction)
+            .await?;
         if rows.is_empty() {
             return Err(ConversationError::NotFound);
         }
 
-        self.hydrate_context_messages(user_id, rows).await
+        let messages = self
+            .hydrate_context_messages(&transaction, user_id, rows)
+            .await?;
+        transaction.commit().await?;
+        Ok(messages)
     }
 
-    async fn hydrate_context_messages(
+    async fn hydrate_context_messages<C: ConnectionTrait>(
         &self,
+        connection: &C,
         user_id: i64,
-        rows: Vec<ContextMessageRow>,
+        rows: Vec<message_entity::Model>,
     ) -> Result<Vec<ContextMessage>, ConversationError> {
         let mut messages = Vec::with_capacity(rows.len());
         for row in rows.into_iter().rev() {
-            let call_rows = sqlx::query_as!(
-                ContextToolCallRow,
-                r#"
-                SELECT provider_tool_call_id, tool_name, arguments_json
-                FROM message_tool_calls
-                WHERE assistant_message_id = ? AND user_id = ? AND conversation_id = ?
-                ORDER BY ordinal
-                "#,
-                row.id,
-                user_id,
-                row.conversation_id,
-            )
-            .fetch_all(&self.pool)
-            .await?;
+            let call_rows = message_tool_call::Entity::find()
+                .filter(message_tool_call::Column::AssistantMessageId.eq(&row.id))
+                .filter(message_tool_call::Column::UserId.eq(user_id))
+                .filter(message_tool_call::Column::ConversationId.eq(&row.conversation_id))
+                .order_by_asc(message_tool_call::Column::Ordinal)
+                .all(connection)
+                .await?;
             let tool_calls = call_rows
                 .into_iter()
                 .map(|call| {
@@ -1306,24 +1308,27 @@ impl ConversationStore {
         invocation_id: &str,
     ) -> Result<Vec<ContextMessage>, ConversationError> {
         let user_id = user_id.as_i64();
-        let rows = sqlx::query_as!(
-            ContextMessageRow,
-            r#"
-            SELECT messages.id, messages.conversation_id, messages.role,
-                messages.content, messages.tool_call_id
-            FROM messages
-            JOIN model_invocations ON model_invocations.conversation_id = messages.conversation_id
-                AND model_invocations.user_id = messages.user_id
-            WHERE model_invocations.id = ? AND messages.user_id = ?
-            ORDER BY messages.sequence DESC
-            LIMIT 41
-            "#,
-            invocation_id,
-            user_id,
-        )
-        .fetch_all(&self.pool)
-        .await?;
-        self.hydrate_context_messages(user_id, rows).await
+        let transaction = self.db.begin().await?;
+        let invocation = model_invocation::Entity::find_by_id(invocation_id)
+            .filter(model_invocation::Column::UserId.eq(user_id))
+            .one(&transaction)
+            .await?;
+        let rows = if let Some(invocation) = invocation {
+            message_entity::Entity::find()
+                .filter(message_entity::Column::UserId.eq(user_id))
+                .filter(message_entity::Column::ConversationId.eq(invocation.conversation_id))
+                .order_by_desc(message_entity::Column::Sequence)
+                .limit(41)
+                .all(&transaction)
+                .await?
+        } else {
+            Vec::new()
+        };
+        let messages = self
+            .hydrate_context_messages(&transaction, user_id, rows)
+            .await?;
+        transaction.commit().await?;
+        Ok(messages)
     }
 
     pub(crate) async fn new_conversation(
@@ -1373,43 +1378,44 @@ impl ConversationStore {
         limit: u32,
     ) -> Result<Vec<ConversationSummary>, ConversationError> {
         let user_id = user_id.as_i64();
-        let limit = i64::from(limit);
-        let rows = sqlx::query_as!(
-            ConversationSummaryRow,
-            r#"
-            SELECT
-                conversations.id,
-                conversations.status,
-                conversations.created_at_unix,
-                conversations.updated_at_unix,
-                COUNT(messages.id) AS "message_count!: i64",
-                (
-                    SELECT substr(first_message.content, 1, 80)
-                    FROM messages AS first_message
-                    WHERE first_message.conversation_id = conversations.id
-                        AND first_message.user_id = conversations.user_id
-                        AND first_message.role = 'user'
-                    ORDER BY first_message.sequence
-                    LIMIT 1
-                ) AS "preview?: String"
-            FROM conversations
-            JOIN users ON users.id = conversations.user_id AND users.status = 'active'
-            LEFT JOIN messages ON messages.conversation_id = conversations.id
-                AND messages.user_id = conversations.user_id
-            WHERE conversations.user_id = ?
-            GROUP BY conversations.id
-            ORDER BY conversations.updated_at_unix DESC, conversations.id
-            LIMIT ?
-            "#,
-            user_id,
-            limit,
-        )
-        .fetch_all(&self.pool)
-        .await?;
-
-        rows.into_iter()
-            .map(ConversationSummary::try_from)
-            .collect()
+        let transaction = self.db.begin().await?;
+        let rows = conversation_entity::Entity::find()
+            .filter(conversation_entity::Column::UserId.eq(user_id))
+            .filter(conversation_entity::Column::UserId.in_subquery(active_user_ids()))
+            .order_by_desc(conversation_entity::Column::UpdatedAtUnix)
+            .order_by_asc(conversation_entity::Column::Id)
+            .limit(u64::from(limit))
+            .all(&transaction)
+            .await?;
+        let mut summaries = Vec::with_capacity(rows.len());
+        for row in rows {
+            let messages = message_entity::Entity::find()
+                .filter(message_entity::Column::ConversationId.eq(&row.id))
+                .filter(message_entity::Column::UserId.eq(user_id));
+            let message_count = messages.clone().count(&transaction).await?;
+            let preview: Option<String> = messages
+                .filter(message_entity::Column::Role.eq("user"))
+                .select_only()
+                .column(message_entity::Column::Content)
+                .order_by_asc(message_entity::Column::Sequence)
+                .into_tuple::<Option<String>>()
+                .one(&transaction)
+                .await?
+                .flatten()
+                .map(|content| content.chars().take(80).collect());
+            summaries.push(ConversationSummary {
+                id: row.id,
+                status: ConversationStatus::try_from(row.status.as_str())?,
+                message_count: message_count
+                    .try_into()
+                    .map_err(|_| ConversationError::InvalidStoredValue("message count"))?,
+                preview,
+                created_at_unix: row.created_at_unix,
+                updated_at_unix: row.updated_at_unix,
+            });
+        }
+        transaction.commit().await?;
+        Ok(summaries)
     }
 
     pub(crate) async fn activate_conversation(
@@ -1679,14 +1685,6 @@ struct ExistingInboundRow {
     existing_attempt_status: Option<String>,
 }
 
-struct ContextMessageRow {
-    id: String,
-    conversation_id: String,
-    role: String,
-    content: Option<String>,
-    tool_call_id: Option<String>,
-}
-
 struct ApprovalSummaryRow {
     id: String,
     approval_summary: String,
@@ -1718,39 +1716,6 @@ struct ApprovalClaimRow {
 struct CompletedToolMessageRow {
     result_json: String,
     provider_tool_call_id: String,
-}
-
-struct ContextToolCallRow {
-    provider_tool_call_id: String,
-    tool_name: String,
-    arguments_json: String,
-}
-
-struct ConversationSummaryRow {
-    id: String,
-    status: String,
-    created_at_unix: i64,
-    updated_at_unix: i64,
-    message_count: i64,
-    preview: Option<String>,
-}
-
-impl TryFrom<ConversationSummaryRow> for ConversationSummary {
-    type Error = ConversationError;
-
-    fn try_from(row: ConversationSummaryRow) -> Result<Self, Self::Error> {
-        Ok(Self {
-            id: row.id,
-            status: ConversationStatus::try_from(row.status.as_str())?,
-            message_count: row
-                .message_count
-                .try_into()
-                .map_err(|_| ConversationError::InvalidStoredValue("message count"))?,
-            preview: row.preview,
-            created_at_unix: row.created_at_unix,
-            updated_at_unix: row.updated_at_unix,
-        })
-    }
 }
 
 #[derive(Debug)]
