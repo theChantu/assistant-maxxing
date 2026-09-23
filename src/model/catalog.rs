@@ -1,9 +1,22 @@
 use chrono::{DateTime, Utc};
 use reqwest::Url;
+use sea_orm::{
+    ActiveValue::Set,
+    ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
+    SqliteTransactionMode, SqlxSqliteConnector, TransactionOptions, TransactionTrait,
+    sea_query::{Expr, ExprTrait, Query, SelectStatement},
+};
 use sqlx::SqlitePool;
 use thiserror::Error;
 
-use crate::{config::InitialModelSettings, identity::UserId};
+use crate::{
+    config::InitialModelSettings,
+    entity::{
+        model_catalog_setting, model_profile, model_provider, query::active_user_ids, user,
+        user_setting,
+    },
+    identity::UserId,
+};
 
 use super::{
     ModelCapabilities, ModelConfigError, ModelProfile, ModelProvider, NewModelProfile, NewProvider,
@@ -15,12 +28,18 @@ const INITIAL_MODEL_ALIAS: &str = "default";
 
 #[derive(Clone, Debug)]
 pub(crate) struct ModelCatalogStore {
+    db: DatabaseConnection,
+    #[cfg(test)]
     pool: SqlitePool,
 }
 
 impl ModelCatalogStore {
     pub(crate) fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+        Self {
+            db: SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone()),
+            #[cfg(test)]
+            pool,
+        }
     }
 
     pub(crate) async fn initialize(
@@ -28,11 +47,16 @@ impl ModelCatalogStore {
         settings: Option<&InitialModelSettings>,
         now: DateTime<Utc>,
     ) -> Result<(), CatalogError> {
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let configured =
-            sqlx::query_scalar!(r#"SELECT COUNT(*) AS "count!" FROM model_catalog_settings"#)
-                .fetch_one(&mut *transaction)
-                .await?;
+        let transaction = self
+            .db
+            .begin_with_options(TransactionOptions {
+                sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+                ..Default::default()
+            })
+            .await?;
+        let configured = model_catalog_setting::Entity::find()
+            .count(&transaction)
+            .await?;
 
         if configured > 0 {
             transaction.commit().await?;
@@ -46,74 +70,26 @@ impl ModelCatalogStore {
             settings.base_url.clone(),
             settings.api_key_env.clone(),
         )?;
-        let kind = initial_provider.kind.as_str();
-        let base_url = initial_provider.base_url.as_str();
-        let api_key_env = initial_provider.api_key_env;
         let capabilities = settings.capabilities;
         let now_unix = now.timestamp();
-        let provider = sqlx::query!(
-            r#"
-            INSERT INTO model_providers (
-                name, kind, base_url, api_key_env, enabled, created_at_unix, updated_at_unix
-            )
-            VALUES (?, ?, ?, ?, 1, ?, ?)
-            "#,
-            INITIAL_PROVIDER_NAME,
-            kind,
-            base_url,
-            api_key_env,
-            now_unix,
-            now_unix,
-        )
-        .execute(&mut *transaction)
-        .await?;
-        let provider_id = provider.last_insert_rowid();
-        let profile = sqlx::query!(
-            r#"
-            INSERT INTO model_profiles (
-                alias,
-                provider_id,
-                model_id,
-                supports_tools,
-                supports_vision,
-                supports_structured_output,
-                supports_streaming,
-                supports_parallel_tools,
-                supports_tool_choice,
-                context_window,
-                max_output_tokens,
-                enabled,
-                created_at_unix,
-                updated_at_unix
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
-            "#,
+        let provider_id = insert_provider(&transaction, &initial_provider, now_unix).await?;
+        let profile_id = insert_profile(
+            &transaction,
             INITIAL_MODEL_ALIAS,
             provider_id,
-            settings.model,
-            capabilities.tools,
-            capabilities.vision,
-            capabilities.structured_output,
-            capabilities.streaming,
-            capabilities.parallel_tools,
-            capabilities.tool_choice,
-            settings.context_window,
-            settings.max_output_tokens,
-            now_unix,
+            &settings.model,
+            capabilities,
+            i64::from(settings.context_window),
+            i64::from(settings.max_output_tokens),
             now_unix,
         )
-        .execute(&mut *transaction)
         .await?;
-        let profile_id = profile.last_insert_rowid();
-        sqlx::query!(
-            r#"
-            INSERT INTO model_catalog_settings (id, default_model_profile_id, updated_at_unix)
-            VALUES (1, ?, ?)
-            "#,
-            profile_id,
-            now_unix,
-        )
-        .execute(&mut *transaction)
+        model_catalog_setting::Entity::insert(model_catalog_setting::ActiveModel {
+            id: Set(1),
+            default_model_profile_id: Set(profile_id),
+            updated_at_unix: Set(now_unix),
+        })
+        .exec_without_returning(&transaction)
         .await?;
 
         transaction.commit().await?;
@@ -121,37 +97,14 @@ impl ModelCatalogStore {
     }
 
     pub(crate) async fn default_model(&self) -> Result<ModelProfile, CatalogError> {
-        let row = sqlx::query_as!(
-            ModelProfileRow,
-            r#"
-            SELECT
-                model_profiles.alias,
-                model_profiles.model_id,
-                model_profiles.supports_tools,
-                model_profiles.supports_vision,
-                model_profiles.supports_structured_output,
-                model_profiles.supports_streaming,
-                model_profiles.supports_parallel_tools,
-                model_profiles.supports_tool_choice,
-                model_profiles.context_window,
-                model_profiles.max_output_tokens,
-                model_profiles.enabled AS model_enabled,
-                model_providers.name AS provider_name,
-                model_providers.kind AS provider_kind,
-                model_providers.base_url,
-                model_providers.api_key_env,
-                model_providers.enabled AS provider_enabled
-            FROM model_catalog_settings
-            JOIN model_profiles
-                ON model_profiles.id = model_catalog_settings.default_model_profile_id
-            JOIN model_providers ON model_providers.id = model_profiles.provider_id
-            WHERE model_catalog_settings.id = 1
-            "#,
-        )
-        .fetch_optional(&self.pool)
-        .await?
-        .ok_or(CatalogError::NoDefaultModel)?;
-        let profile = ModelProfile::try_from(row)?;
+        let settings = model_catalog_setting::Entity::find_by_id(1)
+            .one(&self.db)
+            .await?
+            .ok_or(CatalogError::NoDefaultModel)?;
+        let profile = self
+            .profile_by_id(settings.default_model_profile_id)
+            .await?
+            .ok_or(CatalogError::NoDefaultModel)?;
 
         if !profile.enabled || !profile.provider.enabled {
             return Err(CatalogError::NoDefaultModel);
@@ -165,46 +118,28 @@ impl ModelCatalogStore {
         user_id: UserId,
     ) -> Result<ModelProfile, CatalogError> {
         let user_id = user_id.as_i64();
-        let row = sqlx::query_as!(
-            ModelProfileRow,
-            r#"
-            SELECT
-                model_profiles.alias,
-                model_profiles.model_id,
-                model_profiles.supports_tools,
-                model_profiles.supports_vision,
-                model_profiles.supports_structured_output,
-                model_profiles.supports_streaming,
-                model_profiles.supports_parallel_tools,
-                model_profiles.supports_tool_choice,
-                model_profiles.context_window,
-                model_profiles.max_output_tokens,
-                model_profiles.enabled AS model_enabled,
-                model_providers.name AS provider_name,
-                model_providers.kind AS provider_kind,
-                model_providers.base_url,
-                model_providers.api_key_env,
-                model_providers.enabled AS provider_enabled
-            FROM users
-            JOIN user_settings ON user_settings.user_id = users.id
-            JOIN model_catalog_settings ON model_catalog_settings.id = 1
-            JOIN model_profiles ON model_profiles.id = COALESCE(
-                user_settings.selected_model_profile_id,
-                model_catalog_settings.default_model_profile_id
+        let settings = user_setting::Entity::find_by_id(user_id)
+            .filter(user_setting::Column::UserId.in_subquery(active_user_ids()))
+            .one(&self.db)
+            .await?
+            .ok_or(CatalogError::ModelUnavailable)?;
+        let default = model_catalog_setting::Entity::find_by_id(1)
+            .one(&self.db)
+            .await?
+            .ok_or(CatalogError::ModelUnavailable)?;
+        let profile = self
+            .profile_by_id(
+                settings
+                    .selected_model_profile_id
+                    .unwrap_or(default.default_model_profile_id),
             )
-            JOIN model_providers ON model_providers.id = model_profiles.provider_id
-            WHERE users.id = ?
-                AND users.status = 'active'
-                AND model_profiles.enabled = 1
-                AND model_providers.enabled = 1
-            "#,
-            user_id,
-        )
-        .fetch_optional(&self.pool)
-        .await?
-        .ok_or(CatalogError::ModelUnavailable)?;
-
-        ModelProfile::try_from(row)
+            .await?
+            .ok_or(CatalogError::ModelUnavailable)?;
+        if profile.enabled && profile.provider.enabled {
+            Ok(profile)
+        } else {
+            Err(CatalogError::ModelUnavailable)
+        }
     }
 
     pub(crate) async fn model_for_alias(
@@ -213,42 +148,45 @@ impl ModelCatalogStore {
         alias: &str,
     ) -> Result<ModelProfile, CatalogError> {
         let user_id = user_id.as_i64();
-        let row = sqlx::query_as!(
-            ModelProfileRow,
-            r#"
-            SELECT
-                model_profiles.alias,
-                model_profiles.model_id,
-                model_profiles.supports_tools,
-                model_profiles.supports_vision,
-                model_profiles.supports_structured_output,
-                model_profiles.supports_streaming,
-                model_profiles.supports_parallel_tools,
-                model_profiles.supports_tool_choice,
-                model_profiles.context_window,
-                model_profiles.max_output_tokens,
-                model_profiles.enabled AS model_enabled,
-                model_providers.name AS provider_name,
-                model_providers.kind AS provider_kind,
-                model_providers.base_url,
-                model_providers.api_key_env,
-                model_providers.enabled AS provider_enabled
-            FROM users
-            JOIN model_profiles ON model_profiles.alias = ?
-            JOIN model_providers ON model_providers.id = model_profiles.provider_id
-            WHERE users.id = ?
-                AND users.status = 'active'
-                AND model_profiles.enabled = 1
-                AND model_providers.enabled = 1
-            "#,
-            alias,
-            user_id,
-        )
-        .fetch_optional(&self.pool)
-        .await?
-        .ok_or(CatalogError::ModelUnavailable)?;
+        let active = user::Entity::find_by_id(user_id)
+            .filter(user::Column::Status.eq("active"))
+            .one(&self.db)
+            .await?
+            .is_some();
+        if !active {
+            return Err(CatalogError::ModelUnavailable);
+        }
+        self.enabled_profile_by_alias(alias)
+            .await?
+            .ok_or(CatalogError::ModelUnavailable)
+    }
 
-        ModelProfile::try_from(row)
+    async fn profile_by_id(&self, id: i64) -> Result<Option<ModelProfile>, CatalogError> {
+        let row = model_profile::Entity::find_by_id(id)
+            .find_also_related(model_provider::Entity)
+            .one(&self.db)
+            .await?;
+        row.map(|(profile, provider)| {
+            ModelProfile::try_from((profile, provider.ok_or(CatalogError::ModelUnavailable)?))
+        })
+        .transpose()
+    }
+
+    async fn enabled_profile_by_alias(
+        &self,
+        alias: &str,
+    ) -> Result<Option<ModelProfile>, CatalogError> {
+        let row = model_profile::Entity::find()
+            .filter(model_profile::Column::Alias.eq(alias))
+            .filter(model_profile::Column::Enabled.eq(1))
+            .find_also_related(model_provider::Entity)
+            .filter(model_provider::Column::Enabled.eq(1))
+            .one(&self.db)
+            .await?;
+        row.map(|(profile, provider)| {
+            ModelProfile::try_from((profile, provider.ok_or(CatalogError::ModelUnavailable)?))
+        })
+        .transpose()
     }
 
     pub(crate) async fn select_model(
@@ -259,44 +197,19 @@ impl ModelCatalogStore {
     ) -> Result<(), CatalogError> {
         let user_id = user_id.as_i64();
         let now_unix = now.timestamp();
-        let result = sqlx::query!(
-            r#"
-            UPDATE user_settings
-            SET
-                selected_model_profile_id = (
-                    SELECT model_profiles.id
-                    FROM model_profiles
-                    JOIN model_providers ON model_providers.id = model_profiles.provider_id
-                    WHERE model_profiles.alias = ?
-                        AND model_profiles.enabled = 1
-                        AND model_providers.enabled = 1
-                ),
-                updated_at_unix = ?
-            WHERE user_id = ?
-                AND EXISTS (
-                    SELECT 1
-                    FROM users
-                    WHERE users.id = user_settings.user_id
-                        AND users.status = 'active'
-                )
-                AND EXISTS (
-                    SELECT 1
-                    FROM model_profiles
-                    JOIN model_providers ON model_providers.id = model_profiles.provider_id
-                    WHERE model_profiles.alias = ?
-                        AND model_profiles.enabled = 1
-                        AND model_providers.enabled = 1
-                )
-            "#,
-            alias,
-            now_unix,
-            user_id,
-            alias,
-        )
-        .execute(&self.pool)
-        .await?;
-
-        if result.rows_affected() == 1 {
+        let eligible = enabled_profile_ids(alias);
+        let result = user_setting::Entity::update_many()
+            .col_expr(
+                user_setting::Column::SelectedModelProfileId,
+                Expr::SubQuery(None, Box::new(eligible.clone().into())),
+            )
+            .col_expr(user_setting::Column::UpdatedAtUnix, Expr::value(now_unix))
+            .filter(user_setting::Column::UserId.eq(user_id))
+            .filter(user_setting::Column::UserId.in_subquery(active_user_ids()))
+            .filter(Expr::exists(eligible))
+            .exec(&self.db)
+            .await?;
+        if result.rows_affected == 1 {
             Ok(())
         } else {
             Err(CatalogError::ModelUnavailable)
@@ -310,25 +223,18 @@ impl ModelCatalogStore {
     ) -> Result<(), CatalogError> {
         let user_id = user_id.as_i64();
         let now_unix = now.timestamp();
-        let result = sqlx::query!(
-            r#"
-            UPDATE user_settings
-            SET selected_model_profile_id = NULL, updated_at_unix = ?
-            WHERE user_id = ?
-                AND EXISTS (
-                    SELECT 1
-                    FROM users
-                    WHERE users.id = user_settings.user_id
-                        AND users.status = 'active'
-                )
-            "#,
-            now_unix,
-            user_id,
-        )
-        .execute(&self.pool)
-        .await?;
+        let result = user_setting::Entity::update_many()
+            .col_expr(
+                user_setting::Column::SelectedModelProfileId,
+                Expr::value(None::<i64>),
+            )
+            .col_expr(user_setting::Column::UpdatedAtUnix, Expr::value(now_unix))
+            .filter(user_setting::Column::UserId.eq(user_id))
+            .filter(user_setting::Column::UserId.in_subquery(active_user_ids()))
+            .exec(&self.db)
+            .await?;
 
-        if result.rows_affected() == 1 {
+        if result.rows_affected == 1 {
             Ok(())
         } else {
             Err(CatalogError::ModelUnavailable)
@@ -340,48 +246,41 @@ impl ModelCatalogStore {
         user_id: UserId,
     ) -> Result<SelectableModels, CatalogError> {
         let user_id = user_id.as_i64();
-        let rows = sqlx::query_as!(
-            SelectableModelRow,
-            r#"
-            SELECT
-                model_profiles.alias,
-                model_profiles.supports_tools,
-                model_profiles.supports_vision,
-                model_profiles.supports_structured_output,
-                model_profiles.supports_streaming,
-                model_profiles.supports_parallel_tools,
-                model_profiles.supports_tool_choice,
-                model_profiles.id = model_catalog_settings.default_model_profile_id
-                    AS "is_default!",
-                model_profiles.id = COALESCE(
-                    user_settings.selected_model_profile_id,
-                    model_catalog_settings.default_model_profile_id
-                ) AS "is_current!",
-                user_settings.selected_model_profile_id IS NULL AS "follows_default!"
-            FROM users
-            JOIN user_settings ON user_settings.user_id = users.id
-            JOIN model_catalog_settings ON model_catalog_settings.id = 1
-            CROSS JOIN model_profiles
-            JOIN model_providers ON model_providers.id = model_profiles.provider_id
-            WHERE users.id = ?
-                AND users.status = 'active'
-                AND model_profiles.enabled = 1
-                AND model_providers.enabled = 1
-            ORDER BY model_profiles.alias
-            "#,
-            user_id,
-        )
-        .fetch_all(&self.pool)
-        .await?;
-        let follows_default = rows
-            .first()
-            .ok_or(CatalogError::ModelUnavailable)?
-            .follows_default
-            != 0;
+        let settings = user_setting::Entity::find_by_id(user_id)
+            .filter(user_setting::Column::UserId.in_subquery(active_user_ids()))
+            .one(&self.db)
+            .await?
+            .ok_or(CatalogError::ModelUnavailable)?;
+        let default = model_catalog_setting::Entity::find_by_id(1)
+            .one(&self.db)
+            .await?
+            .ok_or(CatalogError::ModelUnavailable)?;
+        let current_id = settings
+            .selected_model_profile_id
+            .unwrap_or(default.default_model_profile_id);
+        let follows_default = settings.selected_model_profile_id.is_none();
+        let rows = model_profile::Entity::find()
+            .filter(model_profile::Column::Enabled.eq(1))
+            .find_also_related(model_provider::Entity)
+            .filter(model_provider::Column::Enabled.eq(1))
+            .order_by_asc(model_profile::Column::Alias)
+            .all(&self.db)
+            .await?;
         let models = rows
             .into_iter()
-            .map(SelectableModel::from)
+            .map(|(profile, _)| {
+                let capabilities = capabilities_for(&profile);
+                SelectableModel {
+                    is_default: profile.id == default.default_model_profile_id,
+                    is_current: profile.id == current_id,
+                    alias: profile.alias,
+                    capabilities,
+                }
+            })
             .collect::<Vec<_>>();
+        if models.is_empty() {
+            return Err(CatalogError::ModelUnavailable);
+        }
         let selection_unavailable =
             !follows_default && !models.iter().any(|model| model.is_current);
 
@@ -399,25 +298,7 @@ impl ModelCatalogStore {
         now: DateTime<Utc>,
     ) -> Result<(), CatalogError> {
         self.require_admin(actor).await?;
-        let kind = provider.kind.as_str();
-        let base_url = provider.base_url.as_str();
-        let now_unix = now.timestamp();
-        sqlx::query!(
-            r#"
-            INSERT INTO model_providers (
-                name, kind, base_url, api_key_env, enabled, created_at_unix, updated_at_unix
-            )
-            VALUES (?, ?, ?, ?, 1, ?, ?)
-            "#,
-            provider.name,
-            kind,
-            base_url,
-            provider.api_key_env,
-            now_unix,
-            now_unix,
-        )
-        .execute(&self.pool)
-        .await?;
+        insert_provider(&self.db, provider, now.timestamp()).await?;
         Ok(())
     }
 
@@ -428,56 +309,23 @@ impl ModelCatalogStore {
         now: DateTime<Utc>,
     ) -> Result<(), CatalogError> {
         self.require_admin(actor).await?;
-        let provider_id = sqlx::query_scalar!(
-            r#"
-            SELECT id AS "id!"
-            FROM model_providers
-            WHERE name = ? AND enabled = 1
-            "#,
-            model.provider_name,
-        )
-        .fetch_optional(&self.pool)
-        .await?
-        .ok_or(CatalogError::NotFound)?;
-        let capabilities = model.capabilities;
-        let now_unix = now.timestamp();
-        let context_window = i64::from(model.context_window);
-        let max_output_tokens = i64::from(model.max_output_tokens);
-        sqlx::query!(
-            r#"
-            INSERT INTO model_profiles (
-                alias,
-                provider_id,
-                model_id,
-                supports_tools,
-                supports_vision,
-                supports_structured_output,
-                supports_streaming,
-                supports_parallel_tools,
-                supports_tool_choice,
-                context_window,
-                max_output_tokens,
-                enabled,
-                created_at_unix,
-                updated_at_unix
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
-            "#,
-            model.alias,
+        let provider_id = model_provider::Entity::find()
+            .filter(model_provider::Column::Name.eq(&model.provider_name))
+            .filter(model_provider::Column::Enabled.eq(1))
+            .one(&self.db)
+            .await?
+            .ok_or(CatalogError::NotFound)?
+            .id;
+        insert_profile(
+            &self.db,
+            &model.alias,
             provider_id,
-            model.model_id,
-            capabilities.tools,
-            capabilities.vision,
-            capabilities.structured_output,
-            capabilities.streaming,
-            capabilities.parallel_tools,
-            capabilities.tool_choice,
-            context_window,
-            max_output_tokens,
-            now_unix,
-            now_unix,
+            &model.model_id,
+            model.capabilities,
+            i64::from(model.context_window),
+            i64::from(model.max_output_tokens),
+            now.timestamp(),
         )
-        .execute(&self.pool)
         .await?;
         Ok(())
     }
@@ -490,37 +338,22 @@ impl ModelCatalogStore {
     ) -> Result<(), CatalogError> {
         self.require_admin(actor).await?;
         let now_unix = now.timestamp();
-        let result = sqlx::query!(
-            r#"
-            UPDATE model_catalog_settings
-            SET
-                default_model_profile_id = (
-                    SELECT model_profiles.id
-                    FROM model_profiles
-                    JOIN model_providers ON model_providers.id = model_profiles.provider_id
-                    WHERE model_profiles.alias = ?
-                        AND model_profiles.enabled = 1
-                        AND model_providers.enabled = 1
-                ),
-                updated_at_unix = ?
-            WHERE id = 1
-                AND EXISTS (
-                    SELECT 1
-                    FROM model_profiles
-                    JOIN model_providers ON model_providers.id = model_profiles.provider_id
-                    WHERE model_profiles.alias = ?
-                        AND model_profiles.enabled = 1
-                        AND model_providers.enabled = 1
-                )
-            "#,
-            alias,
-            now_unix,
-            alias,
-        )
-        .execute(&self.pool)
-        .await?;
+        let eligible = enabled_profile_ids(alias);
+        let result = model_catalog_setting::Entity::update_many()
+            .col_expr(
+                model_catalog_setting::Column::DefaultModelProfileId,
+                Expr::SubQuery(None, Box::new(eligible.clone().into())),
+            )
+            .col_expr(
+                model_catalog_setting::Column::UpdatedAtUnix,
+                Expr::value(now_unix),
+            )
+            .filter(model_catalog_setting::Column::Id.eq(1))
+            .filter(Expr::exists(eligible))
+            .exec(&self.db)
+            .await?;
 
-        if result.rows_affected() == 1 {
+        if result.rows_affected == 1 {
             Ok(())
         } else {
             Err(CatalogError::NotFound)
@@ -535,24 +368,20 @@ impl ModelCatalogStore {
     ) -> Result<(), CatalogError> {
         self.require_admin(actor).await?;
         let now_unix = now.timestamp();
-        let result = sqlx::query!(
-            r#"
-            UPDATE model_profiles
-            SET enabled = 0, updated_at_unix = ?
-            WHERE alias = ?
-                AND id != (
-                    SELECT default_model_profile_id
-                    FROM model_catalog_settings
-                    WHERE id = 1
-                )
-            "#,
-            now_unix,
-            alias,
-        )
-        .execute(&self.pool)
-        .await?;
+        let default_ids = Query::select()
+            .column(model_catalog_setting::Column::DefaultModelProfileId)
+            .from(model_catalog_setting::Entity)
+            .and_where(Expr::col(model_catalog_setting::Column::Id).eq(1))
+            .to_owned();
+        let result = model_profile::Entity::update_many()
+            .col_expr(model_profile::Column::Enabled, Expr::value(0))
+            .col_expr(model_profile::Column::UpdatedAtUnix, Expr::value(now_unix))
+            .filter(model_profile::Column::Alias.eq(alias))
+            .filter(model_profile::Column::Id.not_in_subquery(default_ids))
+            .exec(&self.db)
+            .await?;
 
-        if result.rows_affected() == 1 {
+        if result.rows_affected == 1 {
             Ok(())
         } else {
             Err(CatalogError::CannotDisableDefault)
@@ -567,26 +396,33 @@ impl ModelCatalogStore {
     ) -> Result<(), CatalogError> {
         self.require_admin(actor).await?;
         let now_unix = now.timestamp();
-        let result = sqlx::query!(
-            r#"
-            UPDATE model_providers
-            SET enabled = 0, updated_at_unix = ?
-            WHERE name = ?
-                AND id != (
-                    SELECT model_profiles.provider_id
-                    FROM model_catalog_settings
-                    JOIN model_profiles
-                        ON model_profiles.id = model_catalog_settings.default_model_profile_id
-                    WHERE model_catalog_settings.id = 1
-                )
-            "#,
-            now_unix,
-            name,
-        )
-        .execute(&self.pool)
-        .await?;
+        let default_provider_ids = Query::select()
+            .column((model_profile::Entity, model_profile::Column::ProviderId))
+            .from(model_profile::Entity)
+            .inner_join(
+                model_catalog_setting::Entity,
+                Expr::col((model_profile::Entity, model_profile::Column::Id)).equals((
+                    model_catalog_setting::Entity,
+                    model_catalog_setting::Column::DefaultModelProfileId,
+                )),
+            )
+            .and_where(
+                Expr::col((
+                    model_catalog_setting::Entity,
+                    model_catalog_setting::Column::Id,
+                ))
+                .eq(1),
+            )
+            .to_owned();
+        let result = model_provider::Entity::update_many()
+            .col_expr(model_provider::Column::Enabled, Expr::value(0))
+            .col_expr(model_provider::Column::UpdatedAtUnix, Expr::value(now_unix))
+            .filter(model_provider::Column::Name.eq(name))
+            .filter(model_provider::Column::Id.not_in_subquery(default_provider_ids))
+            .exec(&self.db)
+            .await?;
 
-        if result.rows_affected() == 1 {
+        if result.rows_affected == 1 {
             Ok(())
         } else {
             Err(CatalogError::CannotDisableDefault)
@@ -598,16 +434,10 @@ impl ModelCatalogStore {
         actor: UserId,
     ) -> Result<Vec<ModelProvider>, CatalogError> {
         self.require_admin(actor).await?;
-        let rows = sqlx::query_as!(
-            ModelProviderRow,
-            r#"
-            SELECT name, kind, base_url, api_key_env, enabled
-            FROM model_providers
-            ORDER BY name
-            "#,
-        )
-        .fetch_all(&self.pool)
-        .await?;
+        let rows = model_provider::Entity::find()
+            .order_by_asc(model_provider::Column::Name)
+            .all(&self.db)
+            .await?;
 
         rows.into_iter().map(ModelProvider::try_from).collect()
     }
@@ -617,52 +447,29 @@ impl ModelCatalogStore {
         actor: UserId,
     ) -> Result<Vec<ModelProfile>, CatalogError> {
         self.require_admin(actor).await?;
-        let rows = sqlx::query_as!(
-            ModelProfileRow,
-            r#"
-            SELECT
-                model_profiles.alias,
-                model_profiles.model_id,
-                model_profiles.supports_tools,
-                model_profiles.supports_vision,
-                model_profiles.supports_structured_output,
-                model_profiles.supports_streaming,
-                model_profiles.supports_parallel_tools,
-                model_profiles.supports_tool_choice,
-                model_profiles.context_window,
-                model_profiles.max_output_tokens,
-                model_profiles.enabled AS model_enabled,
-                model_providers.name AS provider_name,
-                model_providers.kind AS provider_kind,
-                model_providers.base_url,
-                model_providers.api_key_env,
-                model_providers.enabled AS provider_enabled
-            FROM model_profiles
-            JOIN model_providers ON model_providers.id = model_profiles.provider_id
-            ORDER BY model_profiles.alias
-            "#,
-        )
-        .fetch_all(&self.pool)
-        .await?;
+        let rows = model_profile::Entity::find()
+            .find_also_related(model_provider::Entity)
+            .order_by_asc(model_profile::Column::Alias)
+            .all(&self.db)
+            .await?;
 
-        rows.into_iter().map(ModelProfile::try_from).collect()
+        rows.into_iter()
+            .map(|(profile, provider)| {
+                ModelProfile::try_from((profile, provider.ok_or(CatalogError::ModelUnavailable)?))
+            })
+            .collect()
     }
 
     async fn require_admin(&self, actor: UserId) -> Result<(), CatalogError> {
         let actor = actor.as_i64();
-        let authorized = sqlx::query_scalar!(
-            r#"
-            SELECT EXISTS(
-                SELECT 1 FROM users
-                WHERE id = ? AND role = 'admin' AND status = 'active'
-            ) AS "authorized!"
-            "#,
-            actor,
-        )
-        .fetch_one(&self.pool)
-        .await?;
+        let authorized = user::Entity::find_by_id(actor)
+            .filter(user::Column::Role.eq("admin"))
+            .filter(user::Column::Status.eq("active"))
+            .one(&self.db)
+            .await?
+            .is_some();
 
-        if authorized != 0 {
+        if authorized {
             Ok(())
         } else {
             Err(CatalogError::Forbidden)
@@ -670,19 +477,89 @@ impl ModelCatalogStore {
     }
 }
 
-#[derive(Debug)]
-struct ModelProviderRow {
-    name: String,
-    kind: String,
-    base_url: String,
-    api_key_env: Option<String>,
-    enabled: i64,
+async fn insert_provider<C: sea_orm::ConnectionTrait>(
+    db: &C,
+    provider: &NewProvider,
+    now_unix: i64,
+) -> Result<i64, sea_orm::DbErr> {
+    let result = model_provider::Entity::insert(model_provider::ActiveModel {
+        name: Set(provider.name.clone()),
+        kind: Set(provider.kind.as_str().to_owned()),
+        base_url: Set(provider.base_url.as_str().to_owned()),
+        api_key_env: Set(provider.api_key_env.clone()),
+        enabled: Set(1),
+        created_at_unix: Set(now_unix),
+        updated_at_unix: Set(now_unix),
+        ..Default::default()
+    })
+    .exec(db)
+    .await?;
+    Ok(result.last_insert_id)
 }
 
-impl TryFrom<ModelProviderRow> for ModelProvider {
+fn enabled_profile_ids(alias: &str) -> SelectStatement {
+    Query::select()
+        .column((model_profile::Entity, model_profile::Column::Id))
+        .from(model_profile::Entity)
+        .inner_join(
+            model_provider::Entity,
+            Expr::col((model_provider::Entity, model_provider::Column::Id))
+                .equals((model_profile::Entity, model_profile::Column::ProviderId)),
+        )
+        .and_where(Expr::col((model_profile::Entity, model_profile::Column::Alias)).eq(alias))
+        .and_where(Expr::col((model_profile::Entity, model_profile::Column::Enabled)).eq(1))
+        .and_where(Expr::col((model_provider::Entity, model_provider::Column::Enabled)).eq(1))
+        .to_owned()
+}
+
+fn capabilities_for(profile: &model_profile::Model) -> ModelCapabilities {
+    ModelCapabilities {
+        tools: profile.supports_tools != 0,
+        vision: profile.supports_vision != 0,
+        structured_output: profile.supports_structured_output != 0,
+        streaming: profile.supports_streaming != 0,
+        parallel_tools: profile.supports_parallel_tools != 0,
+        tool_choice: profile.supports_tool_choice != 0,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn insert_profile<C: sea_orm::ConnectionTrait>(
+    db: &C,
+    alias: &str,
+    provider_id: i64,
+    model_id: &str,
+    capabilities: ModelCapabilities,
+    context_window: i64,
+    max_output_tokens: i64,
+    now_unix: i64,
+) -> Result<i64, sea_orm::DbErr> {
+    let result = model_profile::Entity::insert(model_profile::ActiveModel {
+        alias: Set(alias.to_owned()),
+        provider_id: Set(provider_id),
+        model_id: Set(model_id.to_owned()),
+        supports_tools: Set(i64::from(capabilities.tools)),
+        supports_vision: Set(i64::from(capabilities.vision)),
+        supports_structured_output: Set(i64::from(capabilities.structured_output)),
+        supports_streaming: Set(i64::from(capabilities.streaming)),
+        supports_parallel_tools: Set(i64::from(capabilities.parallel_tools)),
+        supports_tool_choice: Set(i64::from(capabilities.tool_choice)),
+        context_window: Set(context_window),
+        max_output_tokens: Set(max_output_tokens),
+        enabled: Set(1),
+        created_at_unix: Set(now_unix),
+        updated_at_unix: Set(now_unix),
+        ..Default::default()
+    })
+    .exec(db)
+    .await?;
+    Ok(result.last_insert_id)
+}
+
+impl TryFrom<model_provider::Model> for ModelProvider {
     type Error = CatalogError;
 
-    fn try_from(row: ModelProviderRow) -> Result<Self, Self::Error> {
+    fn try_from(row: model_provider::Model) -> Result<Self, Self::Error> {
         Ok(Self {
             name: row.name,
             kind: ProviderKind::try_from(row.kind.as_str())?,
@@ -693,64 +570,12 @@ impl TryFrom<ModelProviderRow> for ModelProvider {
     }
 }
 
-#[derive(Debug)]
-struct ModelProfileRow {
-    alias: String,
-    model_id: String,
-    supports_tools: i64,
-    supports_vision: i64,
-    supports_structured_output: i64,
-    supports_streaming: i64,
-    supports_parallel_tools: i64,
-    supports_tool_choice: i64,
-    context_window: i64,
-    max_output_tokens: i64,
-    model_enabled: i64,
-    provider_name: String,
-    provider_kind: String,
-    base_url: String,
-    api_key_env: Option<String>,
-    provider_enabled: i64,
-}
-
-#[derive(Debug)]
-struct SelectableModelRow {
-    alias: String,
-    supports_tools: i64,
-    supports_vision: i64,
-    supports_structured_output: i64,
-    supports_streaming: i64,
-    supports_parallel_tools: i64,
-    supports_tool_choice: i64,
-    is_default: i64,
-    is_current: i64,
-    follows_default: i64,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SelectableModel {
     pub(crate) alias: String,
     pub(crate) capabilities: ModelCapabilities,
     pub(crate) is_default: bool,
     pub(crate) is_current: bool,
-}
-
-impl From<SelectableModelRow> for SelectableModel {
-    fn from(row: SelectableModelRow) -> Self {
-        Self {
-            alias: row.alias,
-            capabilities: ModelCapabilities {
-                tools: row.supports_tools != 0,
-                vision: row.supports_vision != 0,
-                structured_output: row.supports_structured_output != 0,
-                streaming: row.supports_streaming != 0,
-                parallel_tools: row.supports_parallel_tools != 0,
-                tool_choice: row.supports_tool_choice != 0,
-            },
-            is_default: row.is_default != 0,
-            is_current: row.is_current != 0,
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -760,31 +585,27 @@ pub(crate) struct SelectableModels {
     pub(crate) selection_unavailable: bool,
 }
 
-impl TryFrom<ModelProfileRow> for ModelProfile {
+impl TryFrom<(model_profile::Model, model_provider::Model)> for ModelProfile {
     type Error = CatalogError;
 
-    fn try_from(row: ModelProfileRow) -> Result<Self, Self::Error> {
+    fn try_from(
+        (profile, provider): (model_profile::Model, model_provider::Model),
+    ) -> Result<Self, Self::Error> {
+        let capabilities = capabilities_for(&profile);
         Ok(Self {
-            alias: row.alias,
+            alias: profile.alias,
             provider: ModelProvider {
-                name: row.provider_name,
-                kind: ProviderKind::try_from(row.provider_kind.as_str())?,
-                base_url: Url::parse(&row.base_url).map_err(|_| ModelConfigError::BaseUrl)?,
-                api_key_env: row.api_key_env,
-                enabled: row.provider_enabled != 0,
+                name: provider.name,
+                kind: ProviderKind::try_from(provider.kind.as_str())?,
+                base_url: Url::parse(&provider.base_url).map_err(|_| ModelConfigError::BaseUrl)?,
+                api_key_env: provider.api_key_env,
+                enabled: provider.enabled != 0,
             },
-            model_id: row.model_id,
-            capabilities: ModelCapabilities {
-                tools: row.supports_tools != 0,
-                vision: row.supports_vision != 0,
-                structured_output: row.supports_structured_output != 0,
-                streaming: row.supports_streaming != 0,
-                parallel_tools: row.supports_parallel_tools != 0,
-                tool_choice: row.supports_tool_choice != 0,
-            },
-            context_window: required_u32("context_window", row.context_window)?,
-            max_output_tokens: required_u32("max_output_tokens", row.max_output_tokens)?,
-            enabled: row.model_enabled != 0,
+            model_id: profile.model_id,
+            capabilities,
+            context_window: required_u32("context_window", profile.context_window)?,
+            max_output_tokens: required_u32("max_output_tokens", profile.max_output_tokens)?,
+            enabled: profile.enabled != 0,
         })
     }
 }
@@ -798,7 +619,7 @@ fn required_u32(field: &'static str, value: i64) -> Result<u32, CatalogError> {
 #[derive(Debug, Error)]
 pub(crate) enum CatalogError {
     #[error("model catalog database operation failed")]
-    Database(#[from] sqlx::Error),
+    Database(#[from] sea_orm::DbErr),
 
     #[error(transparent)]
     InvalidConfiguration(#[from] ModelConfigError),

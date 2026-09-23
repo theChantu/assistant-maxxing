@@ -1,7 +1,13 @@
 pub(crate) mod api_token;
+pub(crate) mod execution_receipt;
+pub(crate) mod invite_code;
+pub(crate) mod model_catalog_setting;
+pub(crate) mod model_profile;
+pub(crate) mod model_provider;
 pub(crate) mod query;
 pub(crate) mod terminal_inbox;
 pub(crate) mod user;
 pub(crate) mod user_identity;
+pub(crate) mod user_setting;
 pub(crate) mod web_daily_usage;
 pub(crate) mod web_fetch_authorization;

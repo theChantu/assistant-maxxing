@@ -130,4 +130,6 @@ pub(crate) enum ProactiveError {
     TransitionConflict,
     #[error("proactive model catalog operation failed")]
     Catalog(#[from] crate::model::catalog::CatalogError),
+    #[error("proactive identity lookup failed")]
+    Identity(#[source] crate::identity::IdentityError),
 }

@@ -364,8 +364,10 @@ and close the database pool. Durable work belongs in SQLite rather than in-memor
 SQLite WAL is the expected production database for a single process and modest user count.
 Reassess PostgreSQL only for multiple application instances or sustained write contention.
 Persistence is migrating incrementally to typed SeaORM entities and queries over the existing shared
-SQLx SQLite pool. Database-specific SQL remains acceptable where FTS5 or atomic scheduler and outbox
-operations are clearer and safer than an ORM expression, but should stay isolated in store modules.
+SQLx SQLite pool. Terminal inbox, API tokens, web usage, identity, and model catalog use SeaORM;
+cross-domain account-disable reconciliation runs isolated SQL through a SeaORM transaction.
+Database-specific SQL remains acceptable where FTS5 or atomic scheduler and outbox operations are
+clearer and safer than an ORM expression, but should stay isolated in store modules.
 
 ## Security And Operations
 

@@ -332,7 +332,7 @@ impl ApplicationServices {
                     .owns_delivery_target(user.id, target)
                     .await
                     .map_err(|error| match error {
-                        IdentityError::Database(error) => ProactiveError::Database(error),
+                        IdentityError::Database(_) => ProactiveError::Identity(error),
                         _ => ProactiveError::Forbidden,
                     })?
             {

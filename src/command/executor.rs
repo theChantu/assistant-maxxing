@@ -1202,6 +1202,7 @@ fn proactive_failure(error: ProactiveError) -> Result<CommandOutcome, CommandErr
         )),
         ProactiveError::Database(_)
         | ProactiveError::Catalog(_)
+        | ProactiveError::Identity(_)
         | ProactiveError::InvalidStoredValue(_)
         | ProactiveError::InvalidTimestamp
         | ProactiveError::InvalidId(_)

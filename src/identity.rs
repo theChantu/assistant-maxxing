@@ -2,12 +2,23 @@ use std::fmt;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use chrono_tz::Tz;
+use sea_orm::{
+    ActiveValue::Set,
+    ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait, QueryFilter,
+    SqliteTransactionMode, SqlxSqliteConnector, Statement, TransactionOptions, TransactionTrait,
+    sea_query::{Expr, Func},
+};
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::transport::{DeliveryTarget, ExternalId, Principal, Transport};
+use crate::{
+    entity::{
+        execution_receipt, invite_code, query::active_user_ids, user, user_identity, user_setting,
+    },
+    transport::{DeliveryTarget, ExternalId, Principal, Transport},
+};
 
 const INVITE_LIFETIME: TimeDelta = TimeDelta::hours(24);
 
@@ -98,12 +109,28 @@ impl TryFrom<&str> for UserStatus {
 
 #[derive(Clone, Debug)]
 pub(crate) struct IdentityStore {
+    #[cfg(test)]
     pool: SqlitePool,
+    db: DatabaseConnection,
 }
 
 impl IdentityStore {
     pub(crate) fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+        Self {
+            db: SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone()),
+            #[cfg(test)]
+            pool,
+        }
+    }
+
+    async fn begin_immediate(&self) -> Result<sea_orm::DatabaseTransaction, IdentityError> {
+        Ok(self
+            .db
+            .begin_with_options(TransactionOptions {
+                sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+                ..Default::default()
+            })
+            .await?)
     }
 
     pub(crate) async fn bootstrap_admin(
@@ -116,85 +143,36 @@ impl IdentityStore {
         let external_id = principal.external_id.as_str();
         let now_unix = now.timestamp();
         let timezone = timezone.name();
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let existing_user_id = sqlx::query_scalar!(
-            r#"
-            SELECT user_id AS "user_id!"
-            FROM user_identities
-            WHERE transport = ? AND external_id = ?
-            "#,
-            transport,
-            external_id,
-        )
-        .fetch_optional(&mut *transaction)
-        .await?;
+        let transaction = self.begin_immediate().await?;
+        let existing_user_id = user_identity::Entity::find()
+            .filter(user_identity::Column::Transport.eq(transport))
+            .filter(user_identity::Column::ExternalId.eq(external_id))
+            .one(&transaction)
+            .await?
+            .map(|identity| identity.user_id);
 
         let user_id = if let Some(user_id) = existing_user_id {
-            sqlx::query!(
-                r#"
-                UPDATE users
-                SET role = 'admin', status = 'active', updated_at_unix = ?
-                WHERE id = ?
-                "#,
-                now_unix,
-                user_id,
-            )
-            .execute(&mut *transaction)
-            .await?;
-
-            sqlx::query!(
-                r#"
-                INSERT INTO user_settings (user_id, timezone, created_at_unix, updated_at_unix)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT (user_id) DO NOTHING
-                "#,
-                user_id,
-                timezone,
-                now_unix,
-                now_unix,
-            )
-            .execute(&mut *transaction)
-            .await?;
+            user::Entity::update_many()
+                .col_expr(user::Column::Role, Expr::value("admin"))
+                .col_expr(user::Column::Status, Expr::value("active"))
+                .col_expr(user::Column::UpdatedAtUnix, Expr::value(now_unix))
+                .filter(user::Column::Id.eq(user_id))
+                .exec(&transaction)
+                .await?;
+            user_setting::Entity::insert(new_settings(user_id, timezone, now_unix))
+                .on_conflict_do_nothing()
+                .exec_without_returning(&transaction)
+                .await?;
 
             user_id
         } else {
-            let result = sqlx::query!(
-                r#"
-                INSERT INTO users (role, status, created_at_unix, updated_at_unix)
-                VALUES ('admin', 'active', ?, ?)
-                "#,
-                now_unix,
-                now_unix,
-            )
-            .execute(&mut *transaction)
-            .await?;
-            let user_id = result.last_insert_rowid();
-
-            sqlx::query!(
-                r#"
-                INSERT INTO user_identities (id, user_id, transport, external_id, created_at_unix)
-                VALUES (?, ?, ?, ?, ?)
-                "#,
-                Uuid::new_v4().to_string(),
-                user_id,
-                transport,
-                external_id,
-                now_unix,
-            )
-            .execute(&mut *transaction)
-            .await?;
-            sqlx::query!(
-                r#"
-                INSERT INTO user_settings (user_id, timezone, created_at_unix, updated_at_unix)
-                VALUES (?, ?, ?, ?)
-                "#,
-                user_id,
-                timezone,
-                now_unix,
-                now_unix,
-            )
-            .execute(&mut *transaction)
-            .await?;
+            let user_id = insert_user(&transaction, "admin", now_unix).await?;
+            user_identity::Entity::insert(new_identity(user_id, transport, external_id, now_unix))
+                .exec_without_returning(&transaction)
+                .await?;
+            user_setting::Entity::insert(new_settings(user_id, timezone, now_unix))
+                .exec_without_returning(&transaction)
+                .await?;
 
             user_id
         };
@@ -211,30 +189,36 @@ impl IdentityStore {
     ) -> Result<Option<User>, IdentityError> {
         let transport = principal.transport.as_str();
         let external_id = principal.external_id.as_str();
-        let row = sqlx::query_as!(
-            UserRow,
-            r#"
-            SELECT
-                users.id,
-                user_identities.id AS identity_id,
-                user_identities.transport,
-                user_identities.external_id,
-                users.role,
-                users.status,
-                user_settings.timezone
-            FROM users
-            JOIN user_identities ON user_identities.user_id = users.id
-            JOIN user_settings ON user_settings.user_id = users.id
-            WHERE user_identities.transport = ?
-                AND user_identities.external_id = ?
-            "#,
-            transport,
-            external_id,
-        )
-        .fetch_optional(&self.pool)
-        .await?;
-
-        row.map(User::try_from).transpose()
+        let Some(identity) = user_identity::Entity::find()
+            .filter(user_identity::Column::Transport.eq(transport))
+            .filter(user_identity::Column::ExternalId.eq(external_id))
+            .one(&self.db)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let Some(account) = user::Entity::find_by_id(identity.user_id)
+            .one(&self.db)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let Some(settings) = user_setting::Entity::find_by_id(identity.user_id)
+            .one(&self.db)
+            .await?
+        else {
+            return Ok(None);
+        };
+        User::try_from(UserRow {
+            id: account.id,
+            identity_id: identity.id,
+            transport: identity.transport,
+            external_id: identity.external_id,
+            role: account.role,
+            status: account.status,
+            timezone: settings.timezone,
+        })
+        .map(Some)
     }
 
     pub(crate) async fn owned_delivery_target(
@@ -244,20 +228,13 @@ impl IdentityStore {
     ) -> Result<Option<DeliveryTarget>, IdentityError> {
         let user_id = user_id.as_i64();
         let transport_value = transport.as_str();
-        let external_id = sqlx::query_scalar!(
-            r#"
-            SELECT user_identities.external_id
-            FROM user_identities
-            JOIN users ON users.id = user_identities.user_id
-            WHERE user_identities.user_id = ?
-                AND user_identities.transport = ?
-                AND users.status = 'active'
-            "#,
-            user_id,
-            transport_value,
-        )
-        .fetch_optional(&self.pool)
-        .await?;
+        let external_id = user_identity::Entity::find()
+            .filter(user_identity::Column::UserId.eq(user_id))
+            .filter(user_identity::Column::Transport.eq(transport_value))
+            .filter(user_identity::Column::UserId.in_subquery(active_user_ids()))
+            .one(&self.db)
+            .await?
+            .map(|identity| identity.external_id);
 
         external_id
             .map(ExternalId::new)
@@ -274,25 +251,14 @@ impl IdentityStore {
         let user_id = user_id.as_i64();
         let transport = target.transport.as_str();
         let external_id = target.address.as_str();
-        sqlx::query_scalar!(
-            r#"
-            SELECT EXISTS(
-                SELECT 1
-                FROM user_identities
-                JOIN users ON users.id = user_identities.user_id
-                WHERE user_identities.user_id = ?
-                    AND user_identities.transport = ?
-                    AND user_identities.external_id = ?
-                    AND users.status = 'active'
-            ) AS "owned!: bool"
-            "#,
-            user_id,
-            transport,
-            external_id,
-        )
-        .fetch_one(&self.pool)
-        .await
-        .map_err(IdentityError::from)
+        Ok(user_identity::Entity::find()
+            .filter(user_identity::Column::UserId.eq(user_id))
+            .filter(user_identity::Column::Transport.eq(transport))
+            .filter(user_identity::Column::ExternalId.eq(external_id))
+            .filter(user_identity::Column::UserId.in_subquery(active_user_ids()))
+            .one(&self.db)
+            .await?
+            .is_some())
     }
 
     pub(crate) async fn claim_execution(
@@ -306,17 +272,12 @@ impl IdentityStore {
         let user_id = user.id.as_i64();
         let identity_id = &user.identity_id;
         let idempotency_key_sha256 = hash_idempotency_key(idempotency_key);
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let existing = sqlx::query!(
-            r#"
-            SELECT payload_sha256, command_class
-            FROM execution_receipts
-            WHERE identity_id = ? AND idempotency_key_sha256 = ?
-            "#,
-            identity_id,
-            idempotency_key_sha256,
-        )
-        .fetch_optional(&mut *transaction)
+        let transaction = self.begin_immediate().await?;
+        let existing = execution_receipt::Entity::find_by_id((
+            identity_id.clone(),
+            idempotency_key_sha256.clone(),
+        ))
+        .one(&transaction)
         .await?;
 
         let claim = if let Some(existing) = existing {
@@ -327,32 +288,24 @@ impl IdentityStore {
                 ExecutionClaim::Conflict
             }
         } else {
-            let inserted = sqlx::query!(
-                r#"
-                INSERT INTO execution_receipts (
-                    identity_id, identity_transport, idempotency_key_sha256,
-                    payload_sha256, command_class, status, started_at_unix, terminal_at_unix
-                )
-                SELECT ?, user_identities.transport, ?, ?, ?, 'running', ?, NULL
-                FROM user_identities
-                JOIN users ON users.id = user_identities.user_id
-                WHERE user_identities.id = ?
-                    AND user_identities.user_id = ?
-                    AND users.status = 'active'
-                "#,
-                identity_id,
-                idempotency_key_sha256,
-                payload_sha256,
-                command_class,
-                now.timestamp(),
-                identity_id,
-                user_id,
-            )
-            .execute(&mut *transaction)
+            let identity = user_identity::Entity::find_by_id(identity_id)
+                .filter(user_identity::Column::UserId.eq(user_id))
+                .filter(user_identity::Column::UserId.in_subquery(active_user_ids()))
+                .one(&transaction)
+                .await?
+                .ok_or(IdentityError::Forbidden)?;
+            execution_receipt::Entity::insert(execution_receipt::ActiveModel {
+                identity_id: Set(identity.id),
+                identity_transport: Set(identity.transport),
+                idempotency_key_sha256: Set(idempotency_key_sha256),
+                payload_sha256: Set(payload_sha256.to_owned()),
+                command_class: Set(command_class.to_owned()),
+                status: Set("running".to_owned()),
+                started_at_unix: Set(now.timestamp()),
+                terminal_at_unix: Set(None),
+            })
+            .exec_without_returning(&transaction)
             .await?;
-            if inserted.rows_affected() != 1 {
-                return Err(IdentityError::Forbidden);
-            }
             ExecutionClaim::Claimed
         };
         transaction.commit().await?;
@@ -391,20 +344,20 @@ impl IdentityStore {
             _ => return Err(IdentityError::InvalidReceiptState),
         }
         let idempotency_key_sha256 = hash_idempotency_key(idempotency_key);
-        let result = sqlx::query!(
-            r#"
-            UPDATE execution_receipts
-            SET status = ?, terminal_at_unix = MAX(started_at_unix, ?)
-            WHERE identity_id = ? AND idempotency_key_sha256 = ?
-            "#,
-            status,
-            now.timestamp(),
-            user.identity_id,
-            idempotency_key_sha256,
-        )
-        .execute(&self.pool)
-        .await?;
-        if result.rows_affected() == 1 {
+        let terminal_at = Func::cust(sea_orm::sea_query::Alias::new("MAX"))
+            .arg(Expr::col(execution_receipt::Column::StartedAtUnix))
+            .arg(now.timestamp());
+        let result = execution_receipt::Entity::update_many()
+            .col_expr(execution_receipt::Column::Status, Expr::value(status))
+            .col_expr(
+                execution_receipt::Column::TerminalAtUnix,
+                terminal_at.into(),
+            )
+            .filter(execution_receipt::Column::IdentityId.eq(&user.identity_id))
+            .filter(execution_receipt::Column::IdempotencyKeySha256.eq(idempotency_key_sha256))
+            .exec(&self.db)
+            .await?;
+        if result.rows_affected == 1 {
             Ok(())
         } else {
             Err(IdentityError::InvalidReceiptState)
@@ -417,22 +370,18 @@ impl IdentityStore {
         idempotency_key: &str,
     ) -> Result<(), IdentityError> {
         let idempotency_key_sha256 = hash_idempotency_key(idempotency_key);
-        sqlx::query!(
-            r#"
-            DELETE FROM execution_receipts
-            WHERE identity_id = ? AND idempotency_key_sha256 = ? AND status = 'running'
-            "#,
-            user.identity_id,
-            idempotency_key_sha256,
-        )
-        .execute(&self.pool)
-        .await?;
+        execution_receipt::Entity::delete_many()
+            .filter(execution_receipt::Column::IdentityId.eq(&user.identity_id))
+            .filter(execution_receipt::Column::IdempotencyKeySha256.eq(idempotency_key_sha256))
+            .filter(execution_receipt::Column::Status.eq("running"))
+            .exec(&self.db)
+            .await?;
         Ok(())
     }
 
     pub(crate) async fn is_ready(&self) -> Result<(), IdentityError> {
-        sqlx::query_scalar::<_, i64>("SELECT 1")
-            .fetch_one(&self.pool)
+        self.db
+            .query_one_raw(Statement::from_string(DbBackend::Sqlite, "SELECT 1"))
             .await?;
         Ok(())
     }
@@ -449,34 +398,27 @@ impl IdentityStore {
         let expires_at = now + INVITE_LIFETIME;
         let expires_at_unix = expires_at.timestamp();
         let creator_id = creator.as_i64();
-        let result = sqlx::query!(
-            r#"
-            INSERT INTO invite_codes (
-                id,
-                token_hash,
-                created_by_user_id,
-                expires_at_unix,
-                redeemed_by_user_id,
-                redeemed_at_unix,
-                created_at_unix
-            )
-            SELECT ?, ?, ?, ?, NULL, NULL, ?
-            FROM users
-            WHERE id = ? AND role = 'admin' AND status = 'active'
-            "#,
-            id,
-            token_hash,
-            creator_id,
-            expires_at_unix,
-            created_at_unix,
-            creator_id,
-        )
-        .execute(&self.pool)
-        .await?;
-
-        if result.rows_affected() != 1 {
+        let transaction = self.begin_immediate().await?;
+        let admin = user::Entity::find_by_id(creator_id)
+            .filter(user::Column::Role.eq("admin"))
+            .filter(user::Column::Status.eq("active"))
+            .one(&transaction)
+            .await?;
+        if admin.is_none() {
             return Err(IdentityError::Forbidden);
         }
+        invite_code::Entity::insert(invite_code::ActiveModel {
+            id: Set(id),
+            token_hash: Set(token_hash),
+            created_by_user_id: Set(creator_id),
+            expires_at_unix: Set(expires_at_unix),
+            redeemed_by_user_id: Set(None),
+            redeemed_at_unix: Set(None),
+            created_at_unix: Set(created_at_unix),
+        })
+        .exec_without_returning(&transaction)
+        .await?;
+        transaction.commit().await?;
 
         Ok(InviteCode { token, expires_at })
     }
@@ -490,21 +432,23 @@ impl IdentityStore {
         let user_id_value = user_id.as_i64();
         let transport = principal.transport.as_str();
         let external_id = principal.external_id.as_str();
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let existing = sqlx::query!(
-            r#"
-            SELECT user_id, transport, external_id
-            FROM user_identities
-            WHERE (transport = ? AND external_id = ?)
-                OR (user_id = ? AND transport = ?)
-            "#,
-            transport,
-            external_id,
-            user_id_value,
-            transport,
-        )
-        .fetch_optional(&mut *transaction)
-        .await?;
+        let transaction = self.begin_immediate().await?;
+        let existing = user_identity::Entity::find()
+            .filter(
+                sea_orm::Condition::any()
+                    .add(
+                        sea_orm::Condition::all()
+                            .add(user_identity::Column::Transport.eq(transport))
+                            .add(user_identity::Column::ExternalId.eq(external_id)),
+                    )
+                    .add(
+                        sea_orm::Condition::all()
+                            .add(user_identity::Column::UserId.eq(user_id_value))
+                            .add(user_identity::Column::Transport.eq(transport)),
+                    ),
+            )
+            .one(&transaction)
+            .await?;
         if let Some(existing) = existing {
             if existing.user_id != user_id_value
                 || existing.transport != transport
@@ -519,25 +463,21 @@ impl IdentityStore {
                 .ok_or(IdentityError::UserMissing(user_id));
         }
 
-        let identity_id = Uuid::new_v4().to_string();
-        let result = sqlx::query!(
-            r#"
-            INSERT INTO user_identities (id, user_id, transport, external_id, created_at_unix)
-            SELECT ?, id, ?, ?, ?
-            FROM users
-            WHERE id = ? AND status = 'active'
-            "#,
-            identity_id,
+        let active = user::Entity::find_by_id(user_id_value)
+            .filter(user::Column::Status.eq("active"))
+            .one(&transaction)
+            .await?;
+        if active.is_none() {
+            return Err(IdentityError::Forbidden);
+        }
+        user_identity::Entity::insert(new_identity(
+            user_id_value,
             transport,
             external_id,
             now.timestamp(),
-            user_id_value,
-        )
-        .execute(&mut *transaction)
+        ))
+        .exec_without_returning(&transaction)
         .await?;
-        if result.rows_affected() != 1 {
-            return Err(IdentityError::Forbidden);
-        }
         transaction.commit().await?;
         self.resolve_principal(principal)
             .await?
@@ -556,91 +496,43 @@ impl IdentityStore {
         let token_hash = hash_token(token);
         let now_unix = now.timestamp();
         let timezone = timezone.name();
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let existing = sqlx::query_scalar!(
-            r#"
-            SELECT user_id AS "user_id!"
-            FROM user_identities
-            WHERE transport = ? AND external_id = ?
-            "#,
-            transport,
-            external_id,
-        )
-        .fetch_optional(&mut *transaction)
-        .await?;
+        let transaction = self.begin_immediate().await?;
+        let existing = user_identity::Entity::find()
+            .filter(user_identity::Column::Transport.eq(transport))
+            .filter(user_identity::Column::ExternalId.eq(external_id))
+            .one(&transaction)
+            .await?;
 
         if existing.is_some() {
             return Err(IdentityError::AlreadyRegistered);
         }
 
-        let claimed = sqlx::query!(
-            r#"
-            UPDATE invite_codes
-            SET redeemed_at_unix = ?
-            WHERE token_hash = ?
-                AND redeemed_at_unix IS NULL
-                AND expires_at_unix > ?
-            "#,
-            now_unix,
-            token_hash,
-            now_unix,
-        )
-        .execute(&mut *transaction)
-        .await?;
+        let claimed = invite_code::Entity::update_many()
+            .col_expr(invite_code::Column::RedeemedAtUnix, Expr::value(now_unix))
+            .filter(invite_code::Column::TokenHash.eq(token_hash.clone()))
+            .filter(invite_code::Column::RedeemedAtUnix.is_null())
+            .filter(invite_code::Column::ExpiresAtUnix.gt(now_unix))
+            .exec(&transaction)
+            .await?;
 
-        if claimed.rows_affected() != 1 {
+        if claimed.rows_affected != 1 {
             transaction.rollback().await?;
             return Err(IdentityError::InvalidInvite);
         }
 
-        let result = sqlx::query!(
-            r#"
-            INSERT INTO users (role, status, created_at_unix, updated_at_unix)
-            VALUES ('member', 'active', ?, ?)
-            "#,
-            now_unix,
-            now_unix,
-        )
-        .execute(&mut *transaction)
-        .await?;
-        let user_id = result.last_insert_rowid();
-        sqlx::query!(
-            r#"
-            INSERT INTO user_identities (id, user_id, transport, external_id, created_at_unix)
-            VALUES (?, ?, ?, ?, ?)
-            "#,
-            Uuid::new_v4().to_string(),
-            user_id,
-            transport,
-            external_id,
-            now_unix,
-        )
-        .execute(&mut *transaction)
-        .await?;
-        sqlx::query!(
-            r#"
-            INSERT INTO user_settings (user_id, timezone, created_at_unix, updated_at_unix)
-            VALUES (?, ?, ?, ?)
-            "#,
-            user_id,
-            timezone,
-            now_unix,
-            now_unix,
-        )
-        .execute(&mut *transaction)
-        .await?;
-        sqlx::query!(
-            r#"
-            UPDATE invite_codes
-            SET redeemed_by_user_id = ?
-            WHERE token_hash = ? AND redeemed_at_unix = ?
-            "#,
-            user_id,
-            token_hash,
-            now_unix,
-        )
-        .execute(&mut *transaction)
-        .await?;
+        let user_id = insert_user(&transaction, "member", now_unix).await?;
+        user_identity::Entity::insert(new_identity(user_id, transport, external_id, now_unix))
+            .exec_without_returning(&transaction)
+            .await?;
+        user_setting::Entity::insert(new_settings(user_id, timezone, now_unix))
+            .exec_without_returning(&transaction)
+            .await?;
+        invite_code::Entity::update_many()
+            .col_expr(invite_code::Column::RedeemedByUserId, Expr::value(user_id))
+            .filter(invite_code::Column::TokenHash.eq(token_hash))
+            .filter(invite_code::Column::RedeemedAtUnix.eq(now_unix))
+            .exec(&transaction)
+            .await?;
 
         transaction.commit().await?;
         self.resolve_principal(principal)
@@ -661,72 +553,71 @@ impl IdentityStore {
         let actor_id = actor.as_i64();
         let target_id = target.as_i64();
         let now_unix = now.timestamp();
-        let disabled = UserStatus::Disabled.as_str();
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let result = sqlx::query!(
-            r#"
-            UPDATE users
-            SET status = ?, updated_at_unix = ?
-            WHERE id = ?
-                AND EXISTS (
-                    SELECT 1
-                    FROM users AS actor
-                    WHERE actor.id = ?
-                        AND actor.role = 'admin'
-                        AND actor.status = 'active'
-                )
-            "#,
-            disabled,
-            now_unix,
-            target_id,
-            actor_id,
-        )
-        .execute(&mut *transaction)
-        .await?;
+        let transaction = self.begin_immediate().await?;
+        let actor_is_admin = user::Entity::find_by_id(actor_id)
+            .filter(user::Column::Role.eq("admin"))
+            .filter(user::Column::Status.eq("active"))
+            .one(&transaction)
+            .await?
+            .is_some();
+        if !actor_is_admin {
+            return Err(IdentityError::Forbidden);
+        }
+        let result = user::Entity::update_many()
+            .col_expr(
+                user::Column::Status,
+                Expr::value(UserStatus::Disabled.as_str()),
+            )
+            .col_expr(user::Column::UpdatedAtUnix, Expr::value(now_unix))
+            .filter(user::Column::Id.eq(target_id))
+            .exec(&transaction)
+            .await?;
 
-        if result.rows_affected() == 1 {
-            sqlx::query!(
-                r#"
+        if result.rows_affected == 1 {
+            // Keep all queued-work state transitions in the same immediate transaction as
+            // disabling the account. These updates span several domain-specific tables.
+            transaction
+                .execute_raw(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    r#"
                 UPDATE delivery_outbox
                 SET status = 'cancelled', claim_token = NULL, claimed_at_unix = NULL,
                     terminal_at_unix = ?, failure_kind = NULL
                 WHERE user_id = ? AND status IN ('pending', 'sending')
                 "#,
-                now_unix,
-                target_id,
-            )
-            .execute(&mut *transaction)
-            .await?;
-            sqlx::query!(
-                r#"
+                    [now_unix.into(), target_id.into()],
+                ))
+                .await?;
+            transaction
+                .execute_raw(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    r#"
                 UPDATE delivery_attempts
                 SET status = 'interrupted', finished_at_unix = ?, failure_kind = 'account_disabled'
                 WHERE user_id = ? AND status = 'running'
                 "#,
-                now_unix,
-                target_id,
-            )
-            .execute(&mut *transaction)
-            .await?;
-            sqlx::query!(
+                    [now_unix.into(), target_id.into()],
+                ))
+                .await?;
+            transaction.execute_raw(Statement::from_sql_and_values(DbBackend::Sqlite,
                 "UPDATE reminders SET status = 'pending' WHERE user_id = ? AND status = 'queued'",
-                target_id,
-            )
-            .execute(&mut *transaction)
-            .await?;
-            sqlx::query!(
-                r#"
+                [target_id.into()],
+            )).await?;
+            transaction
+                .execute_raw(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    r#"
                 UPDATE automation_occurrences
                 SET status = 'cancelled', cancelled_at_unix = ?
                 WHERE user_id = ? AND status = 'queued'
                 "#,
-                now_unix,
-                target_id,
-            )
-            .execute(&mut *transaction)
-            .await?;
-            sqlx::query!(
-                r#"
+                    [now_unix.into(), target_id.into()],
+                ))
+                .await?;
+            transaction
+                .execute_raw(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    r#"
                 UPDATE memory_extraction_jobs
                 SET status = 'cancelled', claim_token = NULL, next_retry_at_unix = NULL,
                     terminal_at_unix = MAX(
@@ -734,23 +625,21 @@ impl IdentityStore {
                     ), failure_kind = NULL
                 WHERE user_id = ? AND status IN ('pending', 'running')
                 "#,
-                now_unix,
-                target_id,
-            )
-            .execute(&mut *transaction)
-            .await?;
-            sqlx::query(
-                r#"
+                    [now_unix.into(), target_id.into()],
+                ))
+                .await?;
+            transaction
+                .execute_raw(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    r#"
                 UPDATE proactive_runs
                 SET status = 'cancelled', next_retry_at_unix = NULL, claim_token = NULL,
                     claimed_at_unix = NULL, terminal_at_unix = ?, failure_kind = NULL
                 WHERE user_id = ? AND status IN ('pending', 'running', 'queued')
                 "#,
-            )
-            .bind(now_unix)
-            .bind(target_id)
-            .execute(&mut *transaction)
-            .await?;
+                    [now_unix.into(), target_id.into()],
+                ))
+                .await?;
             transaction.commit().await?;
             Ok(())
         } else {
@@ -767,27 +656,60 @@ impl IdentityStore {
         let user_id = user_id.as_i64();
         let now_unix = now.timestamp();
         let timezone = timezone.name();
-        let result = sqlx::query!(
-            r#"
-            UPDATE user_settings
-            SET timezone = ?, updated_at_unix = ?
-            WHERE user_id = ?
-                AND EXISTS (
-                    SELECT 1 FROM users
-                    WHERE users.id = user_settings.user_id AND users.status = 'active'
-                )
-            "#,
-            timezone,
-            now_unix,
-            user_id,
-        )
-        .execute(&self.pool)
-        .await?;
-        if result.rows_affected() == 1 {
+        let result = user_setting::Entity::update_many()
+            .col_expr(user_setting::Column::Timezone, Expr::value(timezone))
+            .col_expr(user_setting::Column::UpdatedAtUnix, Expr::value(now_unix))
+            .filter(user_setting::Column::UserId.eq(user_id))
+            .filter(user_setting::Column::UserId.in_subquery(active_user_ids()))
+            .exec(&self.db)
+            .await?;
+        if result.rows_affected == 1 {
             Ok(())
         } else {
             Err(IdentityError::Forbidden)
         }
+    }
+}
+
+async fn insert_user<C: sea_orm::ConnectionTrait>(
+    db: &C,
+    role: &str,
+    now_unix: i64,
+) -> Result<i64, sea_orm::DbErr> {
+    Ok(user::Entity::insert(user::ActiveModel {
+        role: Set(role.to_owned()),
+        status: Set("active".to_owned()),
+        created_at_unix: Set(now_unix),
+        updated_at_unix: Set(now_unix),
+        ..Default::default()
+    })
+    .exec(db)
+    .await?
+    .last_insert_id)
+}
+
+fn new_identity(
+    user_id: i64,
+    transport: &str,
+    external_id: &str,
+    now_unix: i64,
+) -> user_identity::ActiveModel {
+    user_identity::ActiveModel {
+        id: Set(Uuid::new_v4().to_string()),
+        user_id: Set(user_id),
+        transport: Set(transport.to_owned()),
+        external_id: Set(external_id.to_owned()),
+        created_at_unix: Set(now_unix),
+    }
+}
+
+fn new_settings(user_id: i64, timezone: &str, now_unix: i64) -> user_setting::ActiveModel {
+    user_setting::ActiveModel {
+        user_id: Set(user_id),
+        timezone: Set(timezone.to_owned()),
+        created_at_unix: Set(now_unix),
+        updated_at_unix: Set(now_unix),
+        ..Default::default()
     }
 }
 
@@ -851,7 +773,7 @@ fn hash_idempotency_key(key: &str) -> String {
 #[derive(Debug, Error)]
 pub(crate) enum IdentityError {
     #[error("identity database operation failed")]
-    Database(#[from] sqlx::Error),
+    Database(#[from] sea_orm::DbErr),
 
     #[error("stored identity role is invalid")]
     InvalidRole(String),

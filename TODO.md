@@ -18,7 +18,7 @@ The full product and technical plan is in [ROADMAP.md](ROADMAP.md).
 - [x] Add a default Ratatui workspace, terminal-only owner bootstrap, durable terminal inbox, headless mode, and authenticated local reattachment
 - [ ] Migrate persistence to typed SeaORM entities and queries while retaining isolated SQL for SQLite-specific operations
   - [x] Add the shared SQLx-pool bridge and migrate terminal inbox, API token, and web usage stores
-  - [ ] Migrate identity and model catalog stores
+  - [x] Migrate identity and model catalog stores (keep account-disable queue reconciliation as isolated SQL through SeaORM)
   - [ ] Migrate reminder, todo, automation, proactive, and delivery stores
   - [ ] Migrate conversation and memory stores, isolating FTS5 queries
   - [ ] Remove direct SQLx access from non-test application code except database bootstrap and migrations
