@@ -16,6 +16,12 @@ The full product and technical plan is in [ROADMAP.md](ROADMAP.md).
 - [x] Add deterministic daily and selected-weekday notification automations on the durable delivery outbox
 - [x] Add opt-in bounded proactive todo check-ins with quiet hours, local-day limits, snooze, strict model leases, and durable delivery
 - [x] Add a default Ratatui workspace, terminal-only owner bootstrap, durable terminal inbox, headless mode, and authenticated local reattachment
+- [ ] Migrate persistence to typed SeaORM entities and queries while retaining isolated SQL for SQLite-specific operations
+  - [x] Add the shared SQLx-pool bridge and migrate terminal inbox, API token, and web usage stores
+  - [ ] Migrate identity and model catalog stores
+  - [ ] Migrate reminder, todo, automation, proactive, and delivery stores
+  - [ ] Migrate conversation and memory stores, isolating FTS5 queries
+  - [ ] Remove direct SQLx access from non-test application code except database bootstrap and migrations
 
 ## Optional features
 - [ ] Add rolling conversation summaries and explicit per-user state

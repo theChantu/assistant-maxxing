@@ -78,7 +78,7 @@ Recommended module boundaries:
 | `http` | Versioned bearer-authenticated JSON API and health endpoints |
 | `terminal` | Full-screen workspace, authenticated local attachment, and durable notification inbox |
 | `cli` | Standalone HTTP client, terminal presentation, and local artifact writes |
-| `storage` | Database setup and migrations |
+| `storage` | SQLite setup, migrations, and the staged SeaORM persistence boundary |
 | `app` | Worker supervision and coordinated shutdown |
 
 Do not introduce microservices, dynamic plugins, a workflow language, or a vector database
@@ -363,6 +363,9 @@ and close the database pool. Durable work belongs in SQLite rather than in-memor
 
 SQLite WAL is the expected production database for a single process and modest user count.
 Reassess PostgreSQL only for multiple application instances or sustained write contention.
+Persistence is migrating incrementally to typed SeaORM entities and queries over the existing shared
+SQLx SQLite pool. Database-specific SQL remains acceptable where FTS5 or atomic scheduler and outbox
+operations are clearer and safer than an ORM expression, but should stay isolated in store modules.
 
 ## Security And Operations
 

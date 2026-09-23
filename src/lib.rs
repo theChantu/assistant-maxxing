@@ -8,6 +8,7 @@ mod command;
 mod config;
 mod conversation;
 mod delivery;
+mod entity;
 pub mod http;
 mod identity;
 mod memory;

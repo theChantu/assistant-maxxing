@@ -5,12 +5,22 @@ use std::{
 
 use chrono::{DateTime, Utc};
 use reqwest::{Client, StatusCode, Url};
+use sea_orm::{
+    ActiveValue::Set,
+    ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, SqlxSqliteConnector,
+    TransactionTrait, TryInsertResult,
+    sea_query::{Expr, ExprTrait, OnConflict},
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 use thiserror::Error;
 
-use crate::{config::WebSettings, identity::UserId};
+use crate::{
+    config::WebSettings,
+    entity::{web_daily_usage, web_fetch_authorization},
+    identity::UserId,
+};
 
 const TAVILY_BASE_URL: &str = "https://api.tavily.com/";
 const PROVIDER_TIMEOUT: Duration = Duration::from_secs(8);
@@ -90,12 +100,14 @@ impl WebService {
 
 #[derive(Clone, Debug)]
 struct WebQuotaStore {
-    pool: SqlitePool,
+    db: DatabaseConnection,
 }
 
 impl WebQuotaStore {
     fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+        Self {
+            db: SqlxSqliteConnector::from_sqlx_sqlite_pool(pool),
+        }
     }
 
     async fn reserve(
@@ -106,29 +118,47 @@ impl WebQuotaStore {
         now: DateTime<Utc>,
     ) -> Result<(), WebError> {
         let day_start = now.timestamp().div_euclid(86_400) * 86_400;
-        let operation = operation.as_str();
+        let operation = operation.as_str().to_owned();
         let limit = i64::from(limit);
-        let count = sqlx::query_scalar!(
-            r#"
-            INSERT INTO web_daily_usage (
-                user_id, utc_day_start_unix, operation, request_count, updated_at_unix
-            ) VALUES (?, ?, ?, 1, ?)
-            ON CONFLICT (user_id, utc_day_start_unix, operation) DO UPDATE SET
-                request_count = web_daily_usage.request_count + 1,
-                updated_at_unix = excluded.updated_at_unix
-            WHERE web_daily_usage.request_count < ?
-            RETURNING request_count AS "request_count!"
-            "#,
-            user_id.as_i64(),
-            day_start,
-            operation,
-            now.timestamp(),
-            limit,
+        let result = web_daily_usage::Entity::insert(web_daily_usage::ActiveModel {
+            user_id: Set(user_id.as_i64()),
+            utc_day_start_unix: Set(day_start),
+            operation: Set(operation),
+            request_count: Set(1),
+            updated_at_unix: Set(now.timestamp()),
+        })
+        .on_conflict(
+            OnConflict::columns([
+                web_daily_usage::Column::UserId,
+                web_daily_usage::Column::UtcDayStartUnix,
+                web_daily_usage::Column::Operation,
+            ])
+            .value(
+                web_daily_usage::Column::RequestCount,
+                Expr::col((
+                    web_daily_usage::Entity,
+                    web_daily_usage::Column::RequestCount,
+                ))
+                .add(1),
+            )
+            .value(
+                web_daily_usage::Column::UpdatedAtUnix,
+                Expr::value(now.timestamp()),
+            )
+            .action_and_where(
+                Expr::col((
+                    web_daily_usage::Entity,
+                    web_daily_usage::Column::RequestCount,
+                ))
+                .lt(limit),
+            )
+            .to_owned(),
         )
-        .fetch_optional(&self.pool)
+        .try_insert()
+        .exec_with_returning(&self.db)
         .await?;
 
-        if count.is_some() {
+        if matches!(result, TryInsertResult::Inserted(_)) {
             Ok(())
         } else {
             Err(WebError::QuotaExceeded {
@@ -144,30 +174,31 @@ impl WebQuotaStore {
         results: &[WebSearchResult],
         now: DateTime<Utc>,
     ) -> Result<(), WebError> {
-        let mut transaction = self.pool.begin().await?;
-        sqlx::query!(
-            "DELETE FROM web_fetch_authorizations WHERE expires_at_unix <= ?",
-            now.timestamp(),
-        )
-        .execute(&mut *transaction)
-        .await?;
+        let transaction = self.db.begin().await?;
+        web_fetch_authorization::Entity::delete_many()
+            .filter(web_fetch_authorization::Column::ExpiresAtUnix.lte(now.timestamp()))
+            .exec(&transaction)
+            .await?;
         for result in results {
             let url_sha256 = Sha256::digest(result.url.as_bytes()).to_vec();
-            sqlx::query!(
-                r#"
-                INSERT INTO web_fetch_authorizations (
-                    user_id, url_sha256, authorized_at_unix, expires_at_unix
-                ) VALUES (?, ?, ?, ?)
-                ON CONFLICT (user_id, url_sha256) DO UPDATE SET
-                    authorized_at_unix = excluded.authorized_at_unix,
-                    expires_at_unix = excluded.expires_at_unix
-                "#,
-                user_id.as_i64(),
-                url_sha256,
-                now.timestamp(),
-                now.timestamp() + FETCH_AUTHORIZATION_SECONDS,
+            web_fetch_authorization::Entity::insert(web_fetch_authorization::ActiveModel {
+                user_id: Set(user_id.as_i64()),
+                url_sha256: Set(url_sha256),
+                authorized_at_unix: Set(now.timestamp()),
+                expires_at_unix: Set(now.timestamp() + FETCH_AUTHORIZATION_SECONDS),
+            })
+            .on_conflict(
+                OnConflict::columns([
+                    web_fetch_authorization::Column::UserId,
+                    web_fetch_authorization::Column::UrlSha256,
+                ])
+                .update_columns([
+                    web_fetch_authorization::Column::AuthorizedAtUnix,
+                    web_fetch_authorization::Column::ExpiresAtUnix,
+                ])
+                .to_owned(),
             )
-            .execute(&mut *transaction)
+            .exec_without_returning(&transaction)
             .await?;
         }
         transaction.commit().await?;
@@ -181,27 +212,17 @@ impl WebQuotaStore {
         now: DateTime<Utc>,
     ) -> Result<bool, WebError> {
         let url_sha256 = Sha256::digest(url.as_str().as_bytes()).to_vec();
-        let mut transaction = self.pool.begin().await?;
-        sqlx::query!(
-            "DELETE FROM web_fetch_authorizations WHERE expires_at_unix <= ?",
-            now.timestamp(),
-        )
-        .execute(&mut *transaction)
-        .await?;
-        let authorized = sqlx::query_scalar!(
-            r#"
-            SELECT EXISTS(
-                SELECT 1
-                FROM web_fetch_authorizations
-                WHERE user_id = ? AND url_sha256 = ? AND expires_at_unix > ?
-            ) AS "authorized!: bool"
-            "#,
-            user_id.as_i64(),
-            url_sha256,
-            now.timestamp(),
-        )
-        .fetch_one(&mut *transaction)
-        .await?;
+        let transaction = self.db.begin().await?;
+        web_fetch_authorization::Entity::delete_many()
+            .filter(web_fetch_authorization::Column::ExpiresAtUnix.lte(now.timestamp()))
+            .exec(&transaction)
+            .await?;
+        let authorized =
+            web_fetch_authorization::Entity::find_by_id((user_id.as_i64(), url_sha256))
+                .filter(web_fetch_authorization::Column::ExpiresAtUnix.gt(now.timestamp()))
+                .one(&transaction)
+                .await?
+                .is_some();
         transaction.commit().await?;
         Ok(authorized)
     }
@@ -611,7 +632,7 @@ pub(crate) enum WebError {
     #[error("web provider request failed")]
     Provider,
     #[error("web usage persistence failed")]
-    Database(#[from] sqlx::Error),
+    Database(#[from] sea_orm::DbErr),
 }
 
 #[cfg(test)]

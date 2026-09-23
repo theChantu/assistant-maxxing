@@ -1,9 +1,16 @@
 use chrono::{DateTime, Utc};
-use sqlx::{FromRow, SqlitePool};
+use sea_orm::{
+    ActiveValue::Set,
+    ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
+    SqlxSqliteConnector,
+    sea_query::{Alias, Expr, Func},
+};
+use sqlx::SqlitePool;
 use thiserror::Error;
 
 use crate::{
     delivery::{DeliveryAdapter, DeliveryEnvelope, DeliveryFailure, DeliveryFailureKind},
+    entity::{query::active_user_ids, terminal_inbox},
     identity::UserId,
     transport::Transport,
 };
@@ -15,30 +22,29 @@ const MAX_INBOX_ITEMS: u32 = 100;
 
 #[derive(Clone, Debug)]
 pub(crate) struct TerminalInboxStore {
-    pool: SqlitePool,
+    db: DatabaseConnection,
 }
 
 impl TerminalInboxStore {
     pub(crate) fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+        Self {
+            db: SqlxSqliteConnector::from_sqlx_sqlite_pool(pool),
+        }
     }
 
-    async fn deliver(&self, delivery: DeliveryEnvelope<'_>) -> Result<(), sqlx::Error> {
-        sqlx::query(
-            r#"
-            INSERT INTO terminal_inbox (
-                id, user_id, delivery_transport, delivery_address, content,
-                status, created_at_unix, read_at_unix
-            ) VALUES (?, ?, 'terminal', ?, ?, 'unread', ?, NULL)
-            ON CONFLICT (id) DO NOTHING
-            "#,
-        )
-        .bind(delivery.id.to_string())
-        .bind(delivery.user_id.as_i64())
-        .bind(delivery.target.address.as_str())
-        .bind(delivery.content)
-        .bind(Utc::now().timestamp())
-        .execute(&self.pool)
+    async fn deliver(&self, delivery: DeliveryEnvelope<'_>) -> Result<(), sea_orm::DbErr> {
+        terminal_inbox::Entity::insert(terminal_inbox::ActiveModel {
+            id: Set(delivery.id.to_string()),
+            user_id: Set(delivery.user_id.as_i64()),
+            delivery_transport: Set(Transport::terminal().to_string()),
+            delivery_address: Set(delivery.target.address.as_str().to_owned()),
+            content: Set(delivery.content.to_owned()),
+            status: Set("unread".to_owned()),
+            created_at_unix: Set(Utc::now().timestamp()),
+            read_at_unix: Set(None),
+        })
+        .on_conflict_do_nothing()
+        .exec_without_returning(&self.db)
         .await?;
         Ok(())
     }
@@ -51,22 +57,14 @@ impl TerminalInboxStore {
         if limit == 0 || limit > MAX_INBOX_ITEMS {
             return Err(TerminalInboxError::InvalidLimit);
         }
-        let rows = sqlx::query_as::<_, InboxRow>(
-            r#"
-            SELECT terminal_inbox.id, terminal_inbox.user_id, terminal_inbox.content,
-                terminal_inbox.status, terminal_inbox.created_at_unix,
-                terminal_inbox.read_at_unix
-            FROM terminal_inbox
-            JOIN users ON users.id = terminal_inbox.user_id
-            WHERE terminal_inbox.user_id = ? AND users.status = 'active'
-            ORDER BY terminal_inbox.created_at_unix DESC, terminal_inbox.id DESC
-            LIMIT ?
-            "#,
-        )
-        .bind(user_id.as_i64())
-        .bind(i64::from(limit))
-        .fetch_all(&self.pool)
-        .await?;
+        let rows = terminal_inbox::Entity::find()
+            .filter(terminal_inbox::Column::UserId.eq(user_id.as_i64()))
+            .filter(terminal_inbox::Column::UserId.in_subquery(active_user_ids()))
+            .order_by_desc(terminal_inbox::Column::CreatedAtUnix)
+            .order_by_desc(terminal_inbox::Column::Id)
+            .limit(u64::from(limit))
+            .all(&self.db)
+            .await?;
         rows.into_iter().map(TerminalInboxItem::try_from).collect()
     }
 
@@ -76,23 +74,19 @@ impl TerminalInboxStore {
         id: uuid::Uuid,
         now: DateTime<Utc>,
     ) -> Result<bool, TerminalInboxError> {
-        let result = sqlx::query(
-            r#"
-            UPDATE terminal_inbox
-            SET status = 'read', read_at_unix = MAX(created_at_unix, ?)
-            WHERE id = ? AND user_id = ? AND status = 'unread'
-                AND EXISTS (
-                    SELECT 1 FROM users
-                    WHERE users.id = terminal_inbox.user_id AND users.status = 'active'
-                )
-            "#,
-        )
-        .bind(now.timestamp())
-        .bind(id.to_string())
-        .bind(user_id.as_i64())
-        .execute(&self.pool)
-        .await?;
-        Ok(result.rows_affected() == 1)
+        let read_at = Func::cust(Alias::new("MAX"))
+            .arg(Expr::col(terminal_inbox::Column::CreatedAtUnix))
+            .arg(now.timestamp());
+        let result = terminal_inbox::Entity::update_many()
+            .col_expr(terminal_inbox::Column::Status, Expr::value("read"))
+            .col_expr(terminal_inbox::Column::ReadAtUnix, read_at.into())
+            .filter(terminal_inbox::Column::Id.eq(id.to_string()))
+            .filter(terminal_inbox::Column::UserId.eq(user_id.as_i64()))
+            .filter(terminal_inbox::Column::Status.eq("unread"))
+            .filter(terminal_inbox::Column::UserId.in_subquery(active_user_ids()))
+            .exec(&self.db)
+            .await?;
+        Ok(result.rows_affected == 1)
     }
 }
 
@@ -131,20 +125,10 @@ pub(crate) struct TerminalInboxItem {
     pub(crate) read_at: Option<DateTime<Utc>>,
 }
 
-#[derive(FromRow)]
-struct InboxRow {
-    id: String,
-    user_id: i64,
-    content: String,
-    status: String,
-    created_at_unix: i64,
-    read_at_unix: Option<i64>,
-}
-
-impl TryFrom<InboxRow> for TerminalInboxItem {
+impl TryFrom<terminal_inbox::Model> for TerminalInboxItem {
     type Error = TerminalInboxError;
 
-    fn try_from(row: InboxRow) -> Result<Self, Self::Error> {
+    fn try_from(row: terminal_inbox::Model) -> Result<Self, Self::Error> {
         Ok(Self {
             id: row.id.parse()?,
             user_id: if row.user_id > 0 {
@@ -173,7 +157,7 @@ impl TryFrom<InboxRow> for TerminalInboxItem {
 #[derive(Debug, Error)]
 pub(crate) enum TerminalInboxError {
     #[error("database operation failed")]
-    Database(#[from] sqlx::Error),
+    Database(#[from] sea_orm::DbErr),
     #[error("terminal inbox limit is invalid")]
     InvalidLimit,
     #[error("terminal inbox contains an invalid timestamp")]

@@ -2,6 +2,10 @@ use std::fmt;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, TimeDelta, Utc};
+use sea_orm::{
+    ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
+    QueryOrder, SqliteTransactionMode, SqlxSqliteConnector, TransactionOptions, TransactionTrait,
+};
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 use subtle::ConstantTimeEq;
@@ -9,6 +13,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::{
+    entity::{api_token, query::active_user_ids, user, user_identity},
     identity::{IdentityError, IdentityStore, User, UserId},
     transport::{ExternalId, Principal, Transport},
 };
@@ -85,12 +90,18 @@ impl fmt::Debug for CreatedApiToken {
 
 #[derive(Clone, Debug)]
 pub(crate) struct ApiTokenStore {
+    db: DatabaseConnection,
+    #[cfg(test)]
     pool: SqlitePool,
 }
 
 impl ApiTokenStore {
     pub(crate) fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+        Self {
+            db: SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone()),
+            #[cfg(test)]
+            pool,
+        }
     }
 
     pub(crate) async fn create(
@@ -117,78 +128,64 @@ impl ApiTokenStore {
         let expires_at = now + TOKEN_LIFETIME;
         let expires_at_unix = expires_at.timestamp();
         let token_id_value = token_id.to_string();
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let transaction = self
+            .db
+            .begin_with_options(TransactionOptions {
+                sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+                ..Default::default()
+            })
+            .await?;
 
-        let active_user = sqlx::query_scalar!(
-            r#"SELECT EXISTS(SELECT 1 FROM users WHERE id = ? AND status = 'active') AS "active!: bool""#,
-            user_id,
-        )
-        .fetch_one(&mut *transaction)
-        .await?;
-        if !active_user {
+        let active_user = user::Entity::find_by_id(user_id)
+            .filter(user::Column::Status.eq("active"))
+            .one(&transaction)
+            .await?;
+        if active_user.is_none() {
             return Err(ApiTokenError::Forbidden);
         }
 
-        let http_identity_id = sqlx::query_scalar!(
-            r#"
-            SELECT id
-            FROM user_identities
-            WHERE user_id = ? AND transport = 'http'
-            "#,
-            user_id,
-        )
-        .fetch_optional(&mut *transaction)
-        .await?;
-        let http_identity_id = if let Some(id) = http_identity_id {
-            id
+        let http_identity = user_identity::Entity::find()
+            .filter(user_identity::Column::UserId.eq(user_id))
+            .filter(user_identity::Column::Transport.eq("http"))
+            .one(&transaction)
+            .await?;
+        let http_identity_id = if let Some(identity) = http_identity {
+            identity.id
         } else {
-            sqlx::query!(
-                r#"
-                INSERT INTO user_identities (id, user_id, transport, external_id, created_at_unix)
-                VALUES (?, ?, 'http', ?, ?)
-                "#,
-                identity_id,
-                user_id,
-                external_id,
-                created_at_unix,
-            )
-            .execute(&mut *transaction)
+            user_identity::Entity::insert(user_identity::ActiveModel {
+                id: Set(identity_id.clone()),
+                user_id: Set(user_id),
+                transport: Set("http".to_owned()),
+                external_id: Set(external_id),
+                created_at_unix: Set(created_at_unix),
+            })
+            .exec_without_returning(&transaction)
             .await?;
             identity_id
         };
 
-        let active_count = sqlx::query_scalar!(
-            r#"
-            SELECT COUNT(*) AS "count!: i64"
-            FROM api_tokens
-            WHERE user_id = ? AND revoked_at_unix IS NULL AND expires_at_unix > ?
-            "#,
-            user_id,
-            created_at_unix,
-        )
-        .fetch_one(&mut *transaction)
-        .await?;
-        if active_count >= MAX_ACTIVE_TOKENS {
+        let active_count = api_token::Entity::find()
+            .filter(api_token::Column::UserId.eq(user_id))
+            .filter(api_token::Column::RevokedAtUnix.is_null())
+            .filter(api_token::Column::ExpiresAtUnix.gt(created_at_unix))
+            .count(&transaction)
+            .await?;
+        if active_count >= MAX_ACTIVE_TOKENS as u64 {
             return Err(ApiTokenError::ActiveTokenLimit);
         }
 
-        sqlx::query!(
-            r#"
-            INSERT INTO api_tokens (
-                id, user_id, user_identity_id, transport, label, secret_hash,
-                created_at_unix, expires_at_unix, revoked_at_unix
-            )
-            VALUES (?, ?, ?, 'http', ?, ?, ?, ?, NULL)
-            "#,
-            token_id_value,
-            user_id,
-            http_identity_id,
-            label,
-            secret_hash,
-            created_at_unix,
-            expires_at_unix,
-        )
-        .execute(&mut *transaction)
+        api_token::Entity::insert(api_token::ActiveModel {
+            id: Set(token_id_value),
+            user_id: Set(user_id),
+            user_identity_id: Set(http_identity_id),
+            transport: Set("http".to_owned()),
+            label: Set(label.to_owned()),
+            secret_hash: Set(secret_hash),
+            created_at_unix: Set(created_at_unix),
+            expires_at_unix: Set(expires_at_unix),
+            revoked_at_unix: Set(None),
+        })
+        .exec_without_returning(&transaction)
         .await?;
         transaction.commit().await?;
 
@@ -209,24 +206,13 @@ impl ApiTokenStore {
         user_id: UserId,
     ) -> Result<Vec<ApiTokenMetadata>, ApiTokenError> {
         let user_id = user_id.as_i64();
-        let rows = sqlx::query_as!(
-            ApiTokenRow,
-            r#"
-            SELECT
-                api_tokens.id,
-                api_tokens.label,
-                api_tokens.created_at_unix,
-                api_tokens.expires_at_unix,
-                api_tokens.revoked_at_unix
-            FROM api_tokens
-            JOIN users ON users.id = api_tokens.user_id
-            WHERE api_tokens.user_id = ? AND users.status = 'active'
-            ORDER BY api_tokens.created_at_unix DESC, api_tokens.id
-            "#,
-            user_id,
-        )
-        .fetch_all(&self.pool)
-        .await?;
+        let rows = api_token::Entity::find()
+            .filter(api_token::Column::UserId.eq(user_id))
+            .filter(api_token::Column::UserId.in_subquery(active_user_ids()))
+            .order_by_desc(api_token::Column::CreatedAtUnix)
+            .order_by_asc(api_token::Column::Id)
+            .all(&self.db)
+            .await?;
 
         rows.into_iter().map(ApiTokenMetadata::try_from).collect()
     }
@@ -240,23 +226,18 @@ impl ApiTokenStore {
         let user_id = user_id.as_i64();
         let token_id = token_id.to_string();
         let revoked_at_unix = now.timestamp();
-        let result = sqlx::query!(
-            r#"
-            UPDATE api_tokens
-            SET revoked_at_unix = ?
-            WHERE id = ? AND user_id = ? AND revoked_at_unix IS NULL
-                AND EXISTS (
-                    SELECT 1 FROM users
-                    WHERE users.id = api_tokens.user_id AND users.status = 'active'
-                )
-            "#,
-            revoked_at_unix,
-            token_id,
-            user_id,
-        )
-        .execute(&self.pool)
-        .await?;
-        if result.rows_affected() == 1 {
+        let result = api_token::Entity::update_many()
+            .col_expr(
+                api_token::Column::RevokedAtUnix,
+                sea_orm::sea_query::Expr::value(revoked_at_unix),
+            )
+            .filter(api_token::Column::Id.eq(token_id))
+            .filter(api_token::Column::UserId.eq(user_id))
+            .filter(api_token::Column::RevokedAtUnix.is_null())
+            .filter(api_token::Column::UserId.in_subquery(active_user_ids()))
+            .exec(&self.db)
+            .await?;
+        if result.rows_affected == 1 {
             Ok(())
         } else {
             Err(ApiTokenError::NotFound)
@@ -271,25 +252,14 @@ impl ApiTokenStore {
         let parsed = parse_credential(credential);
         let public_id = parsed.as_ref().map(|(id, _)| id.to_string());
         let row = if let Some(public_id) = public_id {
-            sqlx::query!(
-                r#"
-                SELECT
-                    api_tokens.secret_hash,
-                    user_identities.external_id
-                FROM api_tokens
-                JOIN user_identities ON user_identities.id = api_tokens.user_identity_id
-                JOIN users ON users.id = api_tokens.user_id
-                WHERE api_tokens.id = ?
-                    AND api_tokens.revoked_at_unix IS NULL
-                    AND api_tokens.expires_at_unix > ?
-                    AND users.status = 'active'
-                    AND user_identities.transport = 'http'
-                "#,
-                public_id,
-                now.timestamp(),
-            )
-            .fetch_optional(&self.pool)
-            .await?
+            api_token::Entity::find_by_id(public_id)
+                .filter(api_token::Column::RevokedAtUnix.is_null())
+                .filter(api_token::Column::ExpiresAtUnix.gt(now.timestamp()))
+                .filter(api_token::Column::UserId.in_subquery(active_user_ids()))
+                .find_also_related(user_identity::Entity)
+                .filter(user_identity::Column::Transport.eq("http"))
+                .one(&self.db)
+                .await?
         } else {
             None
         };
@@ -299,33 +269,25 @@ impl ApiTokenStore {
             .unwrap_or_else(|| Sha256::digest(credential.as_bytes()).into());
         let stored_hash = row
             .as_ref()
-            .and_then(|row| <[u8; 32]>::try_from(row.secret_hash.as_slice()).ok())
+            .and_then(|(token, _)| <[u8; 32]>::try_from(token.secret_hash.as_slice()).ok())
             .unwrap_or([0_u8; 32]);
         let verified = bool::from(candidate_hash.ct_eq(&stored_hash));
 
         match (verified, row) {
-            (true, Some(row)) => Ok(Principal::new(
+            (true, Some((_, Some(identity)))) => Ok(Principal::new(
                 Transport::new("http").expect("http transport is valid"),
-                ExternalId::new(row.external_id).map_err(|_| ApiTokenError::InvalidStoredValue)?,
+                ExternalId::new(identity.external_id)
+                    .map_err(|_| ApiTokenError::InvalidStoredValue)?,
             )),
             _ => Err(ApiTokenError::AuthenticationFailed),
         }
     }
 }
 
-#[derive(Debug)]
-struct ApiTokenRow {
-    id: String,
-    label: String,
-    created_at_unix: i64,
-    expires_at_unix: i64,
-    revoked_at_unix: Option<i64>,
-}
-
-impl TryFrom<ApiTokenRow> for ApiTokenMetadata {
+impl TryFrom<api_token::Model> for ApiTokenMetadata {
     type Error = ApiTokenError;
 
-    fn try_from(row: ApiTokenRow) -> Result<Self, Self::Error> {
+    fn try_from(row: api_token::Model) -> Result<Self, Self::Error> {
         Ok(Self {
             id: ApiTokenId::try_from(row.id.as_str())
                 .map_err(|_| ApiTokenError::InvalidStoredValue)?,
@@ -371,7 +333,7 @@ fn timestamp(value: i64) -> Result<DateTime<Utc>, ApiTokenError> {
 #[derive(Debug, Error)]
 pub(crate) enum ApiTokenError {
     #[error("API token database operation failed")]
-    Database(#[from] sqlx::Error),
+    Database(#[from] sea_orm::DbErr),
 
     #[error("secure API token generation failed")]
     Random,
