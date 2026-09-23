@@ -34,6 +34,7 @@ The full product and technical plan is in [ROADMAP.md](ROADMAP.md).
   - [x] Migrate bounded memory exports and atomic invocation memory pins through SeaORM
   - [x] Migrate memory creation, editing, extraction completion, and source-aware deduplication
   - [ ] Finish migrating conversation approvals, completion, recovery, and lifecycle operations
+    - [x] Migrate inbound idempotency and conversation create, activate, and delete transitions
   - [ ] Replace the temporary SQLx pool bridge and direct SQLx store calls with one SeaORM connection shared by all stores and workers
   - [ ] Move database initialization and migrations behind SeaORM; remove direct SQLx from application code
 
