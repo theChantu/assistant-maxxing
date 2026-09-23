@@ -10,7 +10,9 @@ use tokio::{
 
 use crate::{
     api_token::ApiTokenStore,
-    application::{ApplicationMemory, ApplicationProductivity, ApplicationServices},
+    application::{
+        ApplicationMemory, ApplicationProductivity, ApplicationServices, ApplicationUserServices,
+    },
     assistant::Assistant,
     automation::{
         AutomationError, service::AutomationService, store::AutomationStore,
@@ -76,6 +78,8 @@ impl App {
     pub async fn new(config: Config) -> Result<Self, AppError> {
         let db = storage::connect(&config.storage).await?;
         let behavior_store = crate::behavior::BehaviorStore::from_connection(db.clone());
+        let observability_store =
+            crate::observability::ObservabilityStore::from_connection(db.clone());
         let api_tokens = ApiTokenStore::from_connection(db.clone());
         let identities = IdentityStore::from_connection(db.clone());
         let telegram_owner = config.telegram.as_ref().map(|telegram| {
@@ -159,8 +163,7 @@ impl App {
         let services = ApplicationServices::new(
             api_tokens,
             conversations,
-            identities,
-            behavior_store,
+            ApplicationUserServices::new(identities, behavior_store, observability_store),
             model_catalog,
             ApplicationMemory::new(memory_store, memory_alias),
             ApplicationProductivity::new(

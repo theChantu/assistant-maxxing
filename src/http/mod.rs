@@ -705,7 +705,10 @@ mod tests {
 
     use crate::{
         api_token::ApiTokenStore,
-        application::{ApplicationMemory, ApplicationProductivity, ApplicationServices},
+        application::{
+            ApplicationMemory, ApplicationProductivity, ApplicationServices,
+            ApplicationUserServices,
+        },
         assistant::Assistant,
         command::{
             CommandContext, ParsedInput, execute,
@@ -1877,6 +1880,7 @@ mod tests {
         );
         let fixture_pool = pool.clone();
         let behaviors = crate::behavior::BehaviorStore::new(pool.clone());
+        let observability = crate::observability::ObservabilityStore::new(pool.clone());
         let conversations = ConversationService::new(
             ConversationStore::new(pool.clone()),
             memories.clone(),
@@ -1894,8 +1898,7 @@ mod tests {
         let services = ApplicationServices::new(
             api_tokens,
             conversations,
-            identities,
-            behaviors,
+            ApplicationUserServices::new(identities, behaviors, observability),
             catalog,
             ApplicationMemory::new(memories, Some("default".to_owned())),
             ApplicationProductivity::new(

@@ -189,6 +189,7 @@ impl ConversationStore {
         now: DateTime<Utc>,
     ) -> Result<u64, ConversationError> {
         let now_unix = now.timestamp();
+        let now_unix_ms = now.timestamp_millis();
         let transaction = self.begin_immediate().await?;
         transaction
             .execute_raw(Statement::from_sql_and_values(
@@ -214,6 +215,10 @@ impl ConversationStore {
             .col_expr(
                 model_invocation_round::Column::CompletedAtUnix,
                 Expr::value(now_unix),
+            )
+            .col_expr(
+                model_invocation_round::Column::CompletedAtUnixMs,
+                Expr::value(now_unix_ms),
             )
             .filter(model_invocation_round::Column::Status.eq("running"))
             .exec(&transaction)
@@ -494,7 +499,9 @@ impl ConversationStore {
             failure_kind: Set(None),
             http_status: Set(None),
             started_at_unix: Set(now_unix),
+            started_at_unix_ms: Set(now.timestamp_millis()),
             completed_at_unix: Set(None),
+            completed_at_unix_ms: Set(None),
         })
         .exec_without_returning(&transaction)
         .await?;
@@ -695,6 +702,10 @@ impl ConversationStore {
             .col_expr(
                 model_invocation_round::Column::CompletedAtUnix,
                 Expr::value(now_unix),
+            )
+            .col_expr(
+                model_invocation_round::Column::CompletedAtUnixMs,
+                Expr::value(now.timestamp_millis()),
             )
             .filter(model_invocation_round::Column::Id.eq(round_id))
             .filter(model_invocation_round::Column::ModelInvocationId.eq(invocation_id))
@@ -917,6 +928,10 @@ impl ConversationStore {
             .col_expr(
                 model_invocation_round::Column::CompletedAtUnix,
                 Expr::value(now_unix),
+            )
+            .col_expr(
+                model_invocation_round::Column::CompletedAtUnixMs,
+                Expr::value(now.timestamp_millis()),
             )
             .filter(model_invocation_round::Column::Id.eq(round_id))
             .filter(model_invocation_round::Column::UserId.eq(user_id))

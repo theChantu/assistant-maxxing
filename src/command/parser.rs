@@ -143,6 +143,10 @@ pub(crate) enum Command {
     Companion {
         arguments: String,
     },
+    Usage {
+        window: Option<String>,
+        all_users: bool,
+    },
     SubmitText {
         content: String,
     },
@@ -200,6 +204,7 @@ impl fmt::Debug for Command {
             Self::Timezone { .. } => "Timezone",
             Self::Proactive { .. } => "Proactive",
             Self::Companion { .. } => "Companion",
+            Self::Usage { .. } => "Usage",
             Self::SubmitText { .. } => "SubmitText",
         })
     }
@@ -243,6 +248,7 @@ impl Command {
             | Self::ListAutomations { .. }
             | Self::ShowAutomation { .. }
             | Self::Timezone { value: None } => CommandClass::Read,
+            Self::Usage { .. } => CommandClass::Read,
             Self::Proactive { arguments }
                 if arguments.is_empty() || arguments.as_str() == "show" =>
             {
@@ -377,6 +383,14 @@ pub(crate) fn parse(input: &str) -> ParsedInput {
         },
         CommandKind::Companion => Command::Companion {
             arguments: arguments.to_owned(),
+        },
+        CommandKind::Usage => Command::Usage {
+            window: first,
+            all_users: false,
+        },
+        CommandKind::Status => Command::Usage {
+            window: first,
+            all_users: true,
         },
     };
     ParsedInput::Command(command)
@@ -661,6 +675,20 @@ mod tests {
                 "/companion profile warm",
                 Command::Companion {
                     arguments: "profile warm".into(),
+                },
+            ),
+            (
+                "/usage 30d",
+                Command::Usage {
+                    window: Some("30d".into()),
+                    all_users: false,
+                },
+            ),
+            (
+                "/status 24h",
+                Command::Usage {
+                    window: Some("24h".into()),
+                    all_users: true,
                 },
             ),
         ];

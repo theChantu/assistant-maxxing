@@ -15,6 +15,7 @@ pub mod http;
 mod identity;
 mod memory;
 mod model;
+mod observability;
 mod proactive;
 #[allow(
     dead_code,

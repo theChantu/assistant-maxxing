@@ -64,6 +64,7 @@ Recommended module boundaries:
 | `conversation` | Threads, messages, summaries, and context selection |
 | `assistant` | Bounded model and tool orchestration |
 | `behavior` | Explicit companion profiles and temporary interaction modes |
+| `observability` | Content-free owner usage and administrator reliability aggregation |
 | `model` | Provider-neutral gateway, model catalog, capabilities, and adapters |
 | `memory` | Explicit and conservatively inferred durable memories |
 | `tools` | Registry, schemas, validation, policy, and execution |
@@ -131,6 +132,16 @@ Provider failures normalize to safe categories: authentication, rate limited, ti
 unavailable, invalid request, unsupported capability, invalid response, content rejected, and
 configuration. Provider response bodies must not appear in errors, logs, Telegram messages, or
 persisted failure details.
+
+### Usage And Reliability Observability
+
+Observability derives bounded 24-hour, 7-day, or 30-day reports from model invocation and round
+metadata rather than copying content into a separate event stream. Owner reports expose invocation,
+round, tool-call, token, provider-reported cost, retry, and model-alias totals. Administrator status
+reports add cross-user success rate, active and failed work, millisecond round latency, and normalized
+failure categories. Prompts, responses, memory content, tool arguments, and tool results are never
+observability dimensions. Token and cost coverage must be explicit because compatible providers may
+omit either. Deleting conversation history removes the associated invocation metadata.
 
 ### Model Catalog
 

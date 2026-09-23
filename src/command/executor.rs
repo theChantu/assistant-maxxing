@@ -22,6 +22,7 @@ use crate::{
         ModelCapabilities, NewModelProfile, NewProvider, ProviderKind, catalog::CatalogError,
         gateway::ModelFailureKind,
     },
+    observability::ObservabilityError,
     proactive::ProactiveError,
     reminder::{CancelReminderOutcome, ReminderListFilter},
     todo::{
@@ -1229,6 +1230,39 @@ pub(crate) async fn execute(
                 _ => Ok(companion_usage()),
             }
         }
+        Command::Usage { window, all_users } => {
+            if all_users && !user.is_admin() {
+                return Ok(forbidden(
+                    "Only administrators can view system reliability.",
+                ));
+            }
+            let window = match window.as_deref().unwrap_or("7d").try_into() {
+                Ok(window) => window,
+                Err(ObservabilityError::InvalidWindow) => {
+                    return Ok(observability_usage(all_users));
+                }
+                Err(error) => return Err(observability_error(error)),
+            };
+            let report = match services
+                .usage_report(user, window, all_users, context.now)
+                .await
+            {
+                Ok(report) => report,
+                Err(ObservabilityError::Forbidden) => {
+                    return Ok(forbidden(if all_users {
+                        "Only administrators can view system reliability."
+                    } else {
+                        "Usage is unavailable."
+                    }));
+                }
+                Err(error) => return Err(observability_error(error)),
+            };
+            if all_users {
+                Ok(display(presentation::reliability(&report)))
+            } else {
+                Ok(display(presentation::usage(&report)))
+            }
+        }
         Command::SubmitText { content } => {
             if content.trim().is_empty() {
                 return Ok(validation("Message text cannot be blank."));
@@ -1248,6 +1282,18 @@ fn companion_usage() -> CommandOutcome {
     validation(
         "Usage: /companion [show|profile <balanced|warm|direct>|low_energy <1-168|off>|reset]",
     )
+}
+
+fn observability_usage(all_users: bool) -> CommandOutcome {
+    validation(if all_users {
+        "Usage: /status [24h|7d|30d]"
+    } else {
+        "Usage: /usage [24h|7d|30d]"
+    })
+}
+
+fn observability_error(error: ObservabilityError) -> CommandError {
+    CommandError::internal(error)
 }
 
 fn behavior_failure(error: BehaviorError) -> Result<CommandOutcome, CommandError> {
@@ -1758,7 +1804,10 @@ mod tests {
 
     use crate::{
         api_token::ApiTokenStore,
-        application::{ApplicationMemory, ApplicationProductivity, ApplicationServices},
+        application::{
+            ApplicationMemory, ApplicationProductivity, ApplicationServices,
+            ApplicationUserServices,
+        },
         assistant::Assistant,
         behavior::CompanionProfile,
         config::InitialModelSettings,
@@ -1787,7 +1836,7 @@ mod tests {
     };
 
     use super::{
-        Command, CommandContext, LimitedWriter, MAX_EXPORT_BYTES, catalog_failure,
+        Command, CommandContext, CommandStatus, LimitedWriter, MAX_EXPORT_BYTES, catalog_failure,
         conversation_error, execute, memory_failure, parse_automation_create, parse_todo_filter,
         positive_u32, todo_failure, todo_idempotency_key, todo_mutation_outcome, valid_uuid,
     };
@@ -2370,6 +2419,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn presents_owner_usage_and_restricts_system_status_to_administrators() {
+        let (_directory, services, user, _memories, _conversations) = test_services(false).await;
+
+        let usage = execute(
+            &services,
+            Command::Usage {
+                window: None,
+                all_users: false,
+            },
+            context(&user, "usage"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(usage.status, CommandStatus::Success);
+        assert!(usage.display.messages[0].starts_with("Usage (7d)"));
+
+        let status = execute(
+            &services,
+            Command::Usage {
+                window: Some("24h".to_owned()),
+                all_users: true,
+            },
+            context(&user, "status"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status.status, CommandStatus::Success);
+        assert!(status.display.messages[0].starts_with("Reliability status (all users, 24h)"));
+
+        let mut member = user.clone();
+        member.role = crate::identity::UserRole::Member;
+        let forbidden_status = execute(
+            &services,
+            Command::Usage {
+                window: None,
+                all_users: true,
+            },
+            context(&member, "forbidden-status"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(forbidden_status.status, CommandStatus::Forbidden);
+
+        let invalid = execute(
+            &services,
+            Command::Usage {
+                window: Some("all".to_owned()),
+                all_users: false,
+            },
+            context(&user, "invalid-usage-window"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(invalid.status, CommandStatus::Validation);
+        assert_eq!(invalid.display.messages, ["Usage: /usage [24h|7d|30d]"]);
+    }
+
+    #[tokio::test]
     async fn configures_proactive_policy_through_shared_commands() {
         let (_directory, services, user, _, _) = test_services(true).await;
         let shown = execute(
@@ -2652,6 +2759,7 @@ mod tests {
         );
         let conversation_store = ConversationStore::new(pool.clone());
         let behaviors = crate::behavior::BehaviorStore::new(pool.clone());
+        let observability = crate::observability::ObservabilityStore::new(pool.clone());
         let conversations = ConversationService::new(
             conversation_store.clone(),
             memories.clone(),
@@ -2669,8 +2777,7 @@ mod tests {
         let services = ApplicationServices::new(
             api_tokens,
             conversations,
-            identities,
-            behaviors,
+            ApplicationUserServices::new(identities, behaviors, observability),
             catalog,
             ApplicationMemory::new(
                 memories.clone(),

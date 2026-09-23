@@ -8,6 +8,7 @@ use crate::{
     conversation::{ApprovalSummary, ConversationStatus, ConversationSummary},
     memory::{MemoryOrigin, MemoryRecord},
     model::{ModelProfile, ModelProvider, catalog::SelectableModels},
+    observability::{UsageGroup, UsageReport},
     proactive::ProactiveSettings,
     reminder::{Reminder, ReminderStatus},
     todo::{Todo, TodoDetails, TodoStatus},
@@ -30,6 +31,74 @@ pub(crate) fn companion(settings: &BehaviorSettings, now: DateTime<Utc>) -> Stri
         "Companion profile: {}\nLow-energy mode: {low_energy}",
         settings.profile.as_str()
     )
+}
+
+pub(crate) fn usage(report: &UsageReport) -> String {
+    let cost = report
+        .reported_cost_usd
+        .map_or_else(|| "unavailable".to_owned(), |cost| format!("${cost:.6}"));
+    format!(
+        "Usage ({})\nInvocations: {} ({} succeeded, {} failed, {} active, {} retries)\nModel rounds: {}\nTool calls: {}\nTokens: {} input + {} output = {} total ({}/{} rounds reported usage)\nProvider-reported cost: {cost} ({}/{} rounds reported cost)\nModels: {}",
+        report.window.as_str(),
+        report.invocations,
+        report.succeeded_invocations,
+        report.failed_invocations,
+        report.active_invocations,
+        report.retry_attempts,
+        report.rounds,
+        report.tool_calls,
+        report.prompt_tokens,
+        report.completion_tokens,
+        report.total_tokens,
+        report.usage_reported_rounds,
+        report.rounds,
+        report.costed_rounds,
+        report.rounds,
+        groups(&report.models),
+    )
+}
+
+pub(crate) fn reliability(report: &UsageReport) -> String {
+    let terminal = report.succeeded_invocations + report.failed_invocations;
+    let success_rate = if terminal == 0 {
+        "n/a".to_owned()
+    } else {
+        format!(
+            "{:.1}%",
+            report.succeeded_invocations as f64 * 100.0 / terminal as f64
+        )
+    };
+    let average_latency = report
+        .average_round_latency_ms
+        .map_or_else(|| "n/a".to_owned(), |latency| format!("{latency:.0} ms"));
+    let maximum_latency = report
+        .maximum_round_latency_ms
+        .map_or_else(|| "n/a".to_owned(), |latency| format!("{latency} ms"));
+    format!(
+        "Reliability status (all users, {})\nUsers with activity: {}\nInvocations: {} ({} succeeded, {} failed, {} active)\nSuccess rate: {success_rate}\nRetry attempts: {}\nModel rounds: {} ({} failed)\nRound latency: {average_latency} average, {maximum_latency} maximum\nFailures: {}\nModels: {}",
+        report.window.as_str(),
+        report.users,
+        report.invocations,
+        report.succeeded_invocations,
+        report.failed_invocations,
+        report.active_invocations,
+        report.retry_attempts,
+        report.rounds,
+        report.failed_rounds,
+        groups(&report.failures),
+        groups(&report.models),
+    )
+}
+
+fn groups(groups: &[UsageGroup]) -> String {
+    if groups.is_empty() {
+        return "none".to_owned();
+    }
+    groups
+        .iter()
+        .map(|group| format!("{} ({})", group.label, group.count))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 const REMINDER_PREVIEW_CHARS: usize = 80;

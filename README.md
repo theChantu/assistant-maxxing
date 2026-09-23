@@ -176,6 +176,23 @@ or motivational coaching. It also suppresses new proactive check-ins. The mode e
 and is never inferred or converted into durable memory. The shared application policy applies
 identically to terminal, Telegram, HTTP, and CLI conversations.
 
+## Usage And Reliability
+
+Usage and reliability reports are derived from content-free model invocation metadata. They never
+copy prompts, responses, memory content, or tool results into a telemetry store.
+
+- `/usage [24h|7d|30d]` shows the current user's invocation counts, model rounds, tool calls, input
+  and output tokens, provider-reported cost coverage, retries, and model aliases. The default is
+  seven days.
+- `/status [24h|7d|30d]` is administrator-only and shows cross-user success rate, active and failed
+  invocations, retry attempts, failed rounds, average and maximum model-round latency, and normalized
+  failure categories. The default is seven days.
+
+Reports are capped at 30 days and query the owner-scoped operational invocation records directly;
+there is no separate unbounded analytics event log. Token usage and cost are shown only when a
+provider returns them, with coverage stated explicitly. Deleting conversation history also deletes
+its invocation metadata.
+
 ## Todos
 
 Todos are isolated per user and shared across linked terminal, Telegram, HTTP, and CLI identities. Each todo

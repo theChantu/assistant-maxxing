@@ -26,6 +26,7 @@ use crate::{
         ModelProfile, ModelProvider, NewModelProfile, NewProvider,
         catalog::{CatalogError, ModelCatalogStore, SelectableModels},
     },
+    observability::{ObservabilityError, ObservabilityStore, UsageReport, UsageWindow},
     proactive::{ProactiveError, ProactiveSettings, store::ProactiveStore},
     reminder::{
         CancelReminderOutcome, Reminder, ReminderListFilter,
@@ -45,6 +46,7 @@ pub(crate) struct ApplicationServices {
     conversations: ConversationService,
     identities: IdentityStore,
     behaviors: BehaviorStore,
+    observability: ObservabilityStore,
     model_catalog: ModelCatalogStore,
     memories: MemoryStore,
     reminders: ReminderStore,
@@ -60,6 +62,12 @@ pub(crate) struct ApplicationServices {
 pub(crate) struct ApplicationMemory {
     store: MemoryStore,
     model_alias: Option<String>,
+}
+
+pub(crate) struct ApplicationUserServices {
+    identities: IdentityStore,
+    behaviors: BehaviorStore,
+    observability: ObservabilityStore,
 }
 
 pub(crate) struct ApplicationProductivity {
@@ -100,12 +108,25 @@ impl ApplicationMemory {
     }
 }
 
+impl ApplicationUserServices {
+    pub(crate) const fn new(
+        identities: IdentityStore,
+        behaviors: BehaviorStore,
+        observability: ObservabilityStore,
+    ) -> Self {
+        Self {
+            identities,
+            behaviors,
+            observability,
+        }
+    }
+}
+
 impl ApplicationServices {
     pub(crate) fn new(
         api_tokens: ApiTokenStore,
         conversations: ConversationService,
-        identities: IdentityStore,
-        behaviors: BehaviorStore,
+        users: ApplicationUserServices,
         model_catalog: ModelCatalogStore,
         memory: ApplicationMemory,
         productivity: ApplicationProductivity,
@@ -113,8 +134,9 @@ impl ApplicationServices {
         Self {
             api_tokens,
             conversations,
-            identities,
-            behaviors,
+            identities: users.identities,
+            behaviors: users.behaviors,
+            observability: users.observability,
             model_catalog,
             memories: memory.store,
             reminders: productivity.reminders,
@@ -215,6 +237,21 @@ impl ApplicationServices {
         now: DateTime<Utc>,
     ) -> Result<(), BehaviorError> {
         self.behaviors.reset(user.id, now).await
+    }
+
+    pub(crate) async fn usage_report(
+        &self,
+        user: &User,
+        window: UsageWindow,
+        all_users: bool,
+        now: DateTime<Utc>,
+    ) -> Result<UsageReport, ObservabilityError> {
+        if all_users && !user.is_admin() {
+            return Err(ObservabilityError::Forbidden);
+        }
+        self.observability
+            .report(user.id, all_users, window, now)
+            .await
     }
 
     pub(crate) async fn claim_execution(

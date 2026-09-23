@@ -120,6 +120,12 @@ CREATE UNIQUE INDEX model_invocations_running_input_idx
     ON model_invocations (input_message_id)
     WHERE status IN ('running', 'awaiting_approval');
 
+CREATE INDEX model_invocations_usage_idx
+    ON model_invocations (user_id, started_at_unix DESC);
+
+CREATE INDEX model_invocations_admin_usage_idx
+    ON model_invocations (started_at_unix DESC);
+
 CREATE TABLE model_invocation_rounds (
     id TEXT PRIMARY KEY NOT NULL CHECK (length(id) = 36),
     user_id INTEGER NOT NULL,
@@ -140,7 +146,9 @@ CREATE TABLE model_invocation_rounds (
     failure_kind TEXT,
     http_status INTEGER CHECK (http_status BETWEEN 100 AND 599),
     started_at_unix INTEGER NOT NULL,
+    started_at_unix_ms INTEGER NOT NULL,
     completed_at_unix INTEGER,
+    completed_at_unix_ms INTEGER,
     FOREIGN KEY (model_invocation_id, user_id, conversation_id)
         REFERENCES model_invocations (id, user_id, conversation_id) ON DELETE CASCADE,
     FOREIGN KEY (assistant_message_id, user_id, conversation_id)
@@ -149,14 +157,23 @@ CREATE TABLE model_invocation_rounds (
     UNIQUE (id, user_id, conversation_id, model_invocation_id),
     CHECK (
         (status = 'running' AND assistant_message_id IS NULL
-            AND failure_kind IS NULL AND completed_at_unix IS NULL)
+            AND failure_kind IS NULL AND completed_at_unix IS NULL
+            AND completed_at_unix_ms IS NULL)
         OR
         (status = 'succeeded' AND assistant_message_id IS NOT NULL
-            AND failure_kind IS NULL AND completed_at_unix IS NOT NULL)
+            AND failure_kind IS NULL AND completed_at_unix IS NOT NULL
+            AND completed_at_unix_ms IS NOT NULL)
         OR
         (status = 'failed' AND assistant_message_id IS NULL
-            AND failure_kind IS NOT NULL AND completed_at_unix IS NOT NULL)
-    )
+            AND failure_kind IS NOT NULL AND completed_at_unix IS NOT NULL
+            AND completed_at_unix_ms IS NOT NULL)
+    ),
+    CHECK (started_at_unix_ms / 1000 = started_at_unix),
+    CHECK (
+        completed_at_unix_ms IS NULL
+        OR completed_at_unix_ms / 1000 = completed_at_unix
+    ),
+    CHECK (completed_at_unix_ms IS NULL OR completed_at_unix_ms >= started_at_unix_ms)
 ) STRICT;
 
 CREATE TABLE message_tool_calls (

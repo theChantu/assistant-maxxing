@@ -21,7 +21,9 @@ pub struct Model {
     pub failure_kind: Option<String>,
     pub http_status: Option<i64>,
     pub started_at_unix: i64,
+    pub started_at_unix_ms: i64,
     pub completed_at_unix: Option<i64>,
+    pub completed_at_unix_ms: Option<i64>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
