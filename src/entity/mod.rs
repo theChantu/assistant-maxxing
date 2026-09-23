@@ -1,4 +1,5 @@
 pub(crate) mod api_token;
+pub(crate) mod approval;
 pub(crate) mod automation;
 pub(crate) mod automation_mutation_receipt;
 pub(crate) mod automation_occurrence;
@@ -29,6 +30,7 @@ pub(crate) mod todo;
 pub(crate) mod todo_due_notification;
 pub(crate) mod todo_mutation_receipt;
 pub(crate) mod todo_status_history;
+pub(crate) mod tool_run;
 pub(crate) mod user;
 pub(crate) mod user_identity;
 pub(crate) mod user_setting;

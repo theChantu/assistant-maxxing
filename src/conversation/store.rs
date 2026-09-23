@@ -4,13 +4,14 @@ use sea_orm::{
     FromQueryResult, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, SqliteTransactionMode,
     SqlxSqliteConnector, Statement, TransactionOptions, TransactionTrait, sea_query::Expr,
 };
-use sqlx::{SqliteConnection, SqlitePool};
+use sqlx::SqlitePool;
 use uuid::Uuid;
 
 use crate::{
     entity::{
-        conversation as conversation_entity, message as message_entity, message_tool_call,
-        model_invocation, model_invocation_round, query::active_user_ids,
+        approval, conversation as conversation_entity, memory_extraction_job,
+        message as message_entity, message_tool_call, model_invocation, model_invocation_round,
+        query::active_user_ids, tool_run, user_setting,
     },
     identity::UserId,
     transport::{DeliveryTarget, ExternalId, SourceEvent, Transport},
@@ -29,6 +30,7 @@ const MAX_EXPORT_RECORDS: i64 = 10_000;
 
 #[derive(Clone, Debug)]
 pub(crate) struct ConversationStore {
+    #[cfg(test)]
     pub(super) pool: SqlitePool,
     db: DatabaseConnection,
 }
@@ -37,6 +39,7 @@ impl ConversationStore {
     pub(crate) fn new(pool: SqlitePool) -> Self {
         Self {
             db: SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone()),
+            #[cfg(test)]
             pool,
         }
     }
@@ -508,34 +511,22 @@ impl ConversationStore {
         success: &RoundSuccess<'_>,
         now: DateTime<Utc>,
     ) -> Result<StoredRound, ConversationError> {
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let transaction = self.begin_immediate().await?;
         let user_id_value = user_id.as_i64();
-        let invocation = sqlx::query!(
-            r#"
-            SELECT conversation_id, total_tool_calls
-            FROM model_invocations
-            WHERE id = ? AND user_id = ? AND status = 'running'
-            "#,
-            invocation_id,
-            user_id_value,
-        )
-        .fetch_optional(&mut *transaction)
-        .await?
-        .ok_or(ConversationError::NotFound)?;
-        let owns_round = sqlx::query_scalar!(
-            r#"
-            SELECT EXISTS(
-                SELECT 1 FROM model_invocation_rounds
-                WHERE id = ? AND model_invocation_id = ? AND user_id = ? AND status = 'running'
-            ) AS "owns_round!"
-            "#,
-            round_id,
-            invocation_id,
-            user_id_value,
-        )
-        .fetch_one(&mut *transaction)
-        .await?;
-        if owns_round == 0 {
+        let invocation = model_invocation::Entity::find_by_id(invocation_id)
+            .filter(model_invocation::Column::UserId.eq(user_id_value))
+            .filter(model_invocation::Column::Status.eq("running"))
+            .one(&transaction)
+            .await?
+            .ok_or(ConversationError::NotFound)?;
+        let owns_round = model_invocation_round::Entity::find_by_id(round_id)
+            .filter(model_invocation_round::Column::ModelInvocationId.eq(invocation_id))
+            .filter(model_invocation_round::Column::UserId.eq(user_id_value))
+            .filter(model_invocation_round::Column::Status.eq("running"))
+            .one(&transaction)
+            .await?
+            .is_some();
+        if !owns_round {
             return Err(ConversationError::NotFound);
         }
         let call_count = i64::try_from(success.tool_calls.len())
@@ -543,26 +534,25 @@ impl ConversationStore {
         if call_count > 4 || invocation.total_tool_calls + call_count > 8 {
             return Err(ConversationError::ToolLimitExceeded);
         }
-        let sequence = next_sequence(&mut transaction, &invocation.conversation_id).await?;
+        let sequence = next_sequence_orm(&transaction, &invocation.conversation_id).await?;
         let assistant_message_id = Uuid::new_v4().to_string();
         let now_unix = now.timestamp();
-        sqlx::query!(
-            r#"
-            INSERT INTO messages (
-                id, user_id, conversation_id, model_invocation_id,
-                sequence, role, content, created_at_unix
-            )
-            VALUES (?, ?, ?, ?, ?, 'assistant', ?, ?)
-            "#,
-            assistant_message_id,
-            user_id_value,
-            invocation.conversation_id,
-            invocation_id,
-            sequence,
-            success.text,
-            now_unix,
-        )
-        .execute(&mut *transaction)
+        message_entity::Entity::insert(message_entity::ActiveModel {
+            id: Set(assistant_message_id.clone()),
+            user_id: Set(user_id_value),
+            conversation_id: Set(invocation.conversation_id.clone()),
+            model_invocation_id: Set(Some(invocation_id.to_owned())),
+            sequence: Set(sequence),
+            role: Set("assistant".to_owned()),
+            content: Set(success.text.map(str::to_owned)),
+            tool_call_id: Set(None),
+            source_transport: Set(None),
+            source_scope: Set(None),
+            source_operation_id: Set(None),
+            source_payload_sha256: Set(None),
+            created_at_unix: Set(now_unix),
+        })
+        .exec_without_returning(&transaction)
         .await?;
         let mut tool_runs = Vec::with_capacity(success.tool_calls.len());
         let mut requires_approval = false;
@@ -570,27 +560,19 @@ impl ConversationStore {
             let ordinal =
                 i64::try_from(ordinal).map_err(|_| ConversationError::ToolLimitExceeded)?;
             let message_tool_call_id = Uuid::new_v4().to_string();
-            sqlx::query!(
-                r#"
-                INSERT INTO message_tool_calls (
-                    id, user_id, conversation_id, model_invocation_id,
-                    assistant_message_id, ordinal, provider_tool_call_id,
-                    tool_name, arguments_json, created_at_unix
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                "#,
-                message_tool_call_id,
-                user_id_value,
-                invocation.conversation_id,
-                invocation_id,
-                assistant_message_id,
-                ordinal,
-                call.provider_call_id,
-                call.name,
-                call.canonical_arguments,
-                now_unix,
-            )
-            .execute(&mut *transaction)
+            message_tool_call::Entity::insert(message_tool_call::ActiveModel {
+                id: Set(message_tool_call_id.clone()),
+                user_id: Set(user_id_value),
+                conversation_id: Set(invocation.conversation_id.clone()),
+                model_invocation_id: Set(invocation_id.to_owned()),
+                assistant_message_id: Set(assistant_message_id.clone()),
+                ordinal: Set(ordinal),
+                provider_tool_call_id: Set(call.provider_call_id.clone()),
+                tool_name: Set(call.name.clone()),
+                arguments_json: Set(call.canonical_arguments.clone()),
+                created_at_unix: Set(now_unix),
+            })
+            .exec_without_returning(&transaction)
             .await?;
             let tool_run_id = Uuid::new_v4().to_string();
             let risk = call.risk.as_str();
@@ -606,64 +588,49 @@ impl ConversationStore {
                 "running"
             };
             let started_at_unix = (!call.risk.requires_approval()).then_some(now_unix);
-            sqlx::query!(
-                r#"
-                INSERT INTO tool_runs (
-                    id, user_id, conversation_id, model_invocation_id,
-                    model_invocation_round_id, message_tool_call_id, ordinal,
-                    tool_name, tool_version, risk, arguments_sha256,
-                    idempotency_key, status, created_at_unix, started_at_unix
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                "#,
-                tool_run_id,
-                user_id_value,
-                invocation.conversation_id,
-                invocation_id,
-                round_id,
-                message_tool_call_id,
-                ordinal,
-                call.name,
-                tool_version,
-                risk,
-                call.arguments_hash,
-                idempotency_key,
-                status,
-                now_unix,
-                started_at_unix,
-            )
-            .execute(&mut *transaction)
+            tool_run::Entity::insert(tool_run::ActiveModel {
+                id: Set(tool_run_id.clone()),
+                user_id: Set(user_id_value),
+                conversation_id: Set(invocation.conversation_id.clone()),
+                model_invocation_id: Set(invocation_id.to_owned()),
+                model_invocation_round_id: Set(round_id.to_owned()),
+                message_tool_call_id: Set(message_tool_call_id),
+                ordinal: Set(ordinal),
+                tool_name: Set(call.name.clone()),
+                tool_version: Set(tool_version),
+                risk: Set(risk.to_owned()),
+                arguments_sha256: Set(call.arguments_hash.clone()),
+                idempotency_key: Set(idempotency_key.clone()),
+                status: Set(status.to_owned()),
+                result_json: Set(None),
+                failure_kind: Set(None),
+                created_at_unix: Set(now_unix),
+                started_at_unix: Set(started_at_unix),
+                completed_at_unix: Set(None),
+            })
+            .exec_without_returning(&transaction)
             .await?;
             if let Some(summary) = call.approval_summary.as_deref() {
                 let approval_id = Uuid::new_v4().to_string();
                 let expires_at_unix = now_unix + 30 * 60;
-                sqlx::query!(
-                    r#"
-                    INSERT INTO approvals (
-                        id, user_id, conversation_id, model_invocation_id,
-                        tool_run_id, provider_tool_call_id, tool_name, tool_version,
-                        risk, arguments_json, arguments_sha256, approval_summary,
-                        idempotency_key, expires_at_unix, created_at_unix
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    "#,
-                    approval_id,
-                    user_id_value,
-                    invocation.conversation_id,
-                    invocation_id,
-                    tool_run_id,
-                    call.provider_call_id,
-                    call.name,
-                    tool_version,
-                    risk,
-                    call.canonical_arguments,
-                    call.arguments_hash,
-                    summary,
-                    idempotency_key,
-                    expires_at_unix,
-                    now_unix,
-                )
-                .execute(&mut *transaction)
+                approval::Entity::insert(approval::ActiveModel {
+                    id: Set(approval_id),
+                    user_id: Set(user_id_value),
+                    conversation_id: Set(invocation.conversation_id.clone()),
+                    model_invocation_id: Set(invocation_id.to_owned()),
+                    tool_run_id: Set(tool_run_id.clone()),
+                    provider_tool_call_id: Set(call.provider_call_id.clone()),
+                    tool_name: Set(call.name.clone()),
+                    tool_version: Set(tool_version),
+                    risk: Set(risk.to_owned()),
+                    arguments_json: Set(call.canonical_arguments.clone()),
+                    arguments_sha256: Set(call.arguments_hash.clone()),
+                    approval_summary: Set(summary.to_owned()),
+                    idempotency_key: Set(idempotency_key.clone()),
+                    expires_at_unix: Set(expires_at_unix),
+                    created_at_unix: Set(now_unix),
+                })
+                .exec_without_returning(&transaction)
                 .await?;
             }
             tool_runs.push(StoredToolRun {
@@ -675,49 +642,73 @@ impl ConversationStore {
         let prompt_tokens = optional_i64(success.prompt_tokens, "prompt tokens")?;
         let completion_tokens = optional_i64(success.completion_tokens, "completion tokens")?;
         let total_tokens = optional_i64(success.total_tokens, "total tokens")?;
-        sqlx::query!(
-            r#"
-            UPDATE model_invocation_rounds
-            SET status = 'succeeded', assistant_message_id = ?,
-                actual_provider_model_id = ?, provider_request_id = ?, finish_reason = ?,
-                prompt_tokens = ?, completion_tokens = ?, total_tokens = ?, provider_cost = ?,
-                completed_at_unix = ?
-            WHERE id = ? AND model_invocation_id = ? AND user_id = ? AND status = 'running'
-            "#,
-            assistant_message_id,
-            success.actual_provider_model_id,
-            success.provider_request_id,
-            success.finish_reason,
-            prompt_tokens,
-            completion_tokens,
-            total_tokens,
-            success.provider_cost,
-            now_unix,
-            round_id,
-            invocation_id,
-            user_id_value,
-        )
-        .execute(&mut *transaction)
-        .await?;
+        model_invocation_round::Entity::update_many()
+            .col_expr(
+                model_invocation_round::Column::Status,
+                Expr::value("succeeded"),
+            )
+            .col_expr(
+                model_invocation_round::Column::AssistantMessageId,
+                Expr::value(&assistant_message_id),
+            )
+            .col_expr(
+                model_invocation_round::Column::ActualProviderModelId,
+                Expr::value(success.actual_provider_model_id),
+            )
+            .col_expr(
+                model_invocation_round::Column::ProviderRequestId,
+                Expr::value(success.provider_request_id),
+            )
+            .col_expr(
+                model_invocation_round::Column::FinishReason,
+                Expr::value(success.finish_reason),
+            )
+            .col_expr(
+                model_invocation_round::Column::PromptTokens,
+                Expr::value(prompt_tokens),
+            )
+            .col_expr(
+                model_invocation_round::Column::CompletionTokens,
+                Expr::value(completion_tokens),
+            )
+            .col_expr(
+                model_invocation_round::Column::TotalTokens,
+                Expr::value(total_tokens),
+            )
+            .col_expr(
+                model_invocation_round::Column::ProviderCost,
+                Expr::value(success.provider_cost),
+            )
+            .col_expr(
+                model_invocation_round::Column::CompletedAtUnix,
+                Expr::value(now_unix),
+            )
+            .filter(model_invocation_round::Column::Id.eq(round_id))
+            .filter(model_invocation_round::Column::ModelInvocationId.eq(invocation_id))
+            .filter(model_invocation_round::Column::UserId.eq(user_id_value))
+            .filter(model_invocation_round::Column::Status.eq("running"))
+            .exec(&transaction)
+            .await?;
         let invocation_status = if requires_approval {
             "awaiting_approval"
         } else {
             "running"
         };
         let total_tool_calls = invocation.total_tool_calls + call_count;
-        sqlx::query!(
-            r#"
-            UPDATE model_invocations
-            SET total_tool_calls = ?, status = ?
-            WHERE id = ? AND user_id = ? AND status = 'running'
-            "#,
-            total_tool_calls,
-            invocation_status,
-            invocation_id,
-            user_id_value,
-        )
-        .execute(&mut *transaction)
-        .await?;
+        model_invocation::Entity::update_many()
+            .col_expr(
+                model_invocation::Column::TotalToolCalls,
+                Expr::value(total_tool_calls),
+            )
+            .col_expr(
+                model_invocation::Column::Status,
+                Expr::value(invocation_status),
+            )
+            .filter(model_invocation::Column::Id.eq(invocation_id))
+            .filter(model_invocation::Column::UserId.eq(user_id_value))
+            .filter(model_invocation::Column::Status.eq("running"))
+            .exec(&transaction)
+            .await?;
         transaction.commit().await?;
         Ok(StoredRound {
             assistant_message_id,
@@ -732,16 +723,14 @@ impl ConversationStore {
         outcomes: &[ToolRunOutcome],
         now: DateTime<Utc>,
     ) -> Result<(), ConversationError> {
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let transaction = self.begin_immediate().await?;
         let user_id_value = user_id.as_i64();
-        let invocation = sqlx::query!(
-            "SELECT conversation_id, status FROM model_invocations WHERE id = ? AND user_id = ? AND status IN ('running', 'awaiting_approval')",
-            invocation_id,
-            user_id_value,
-        )
-        .fetch_optional(&mut *transaction)
-        .await?
-        .ok_or(ConversationError::NotFound)?;
+        let invocation = model_invocation::Entity::find_by_id(invocation_id)
+            .filter(model_invocation::Column::UserId.eq(user_id_value))
+            .filter(model_invocation::Column::Status.is_in(["running", "awaiting_approval"]))
+            .one(&transaction)
+            .await?
+            .ok_or(ConversationError::NotFound)?;
         let now_unix = now.timestamp();
         for outcome in outcomes {
             let status = if outcome.failure_kind.is_some() {
@@ -749,48 +738,46 @@ impl ConversationStore {
             } else {
                 "succeeded"
             };
-            let result = sqlx::query!(
-                r#"
-                UPDATE tool_runs
-                SET status = ?, result_json = ?, failure_kind = ?, completed_at_unix = ?
-                WHERE id = ? AND user_id = ? AND model_invocation_id = ? AND status = 'running'
-                "#,
-                status,
-                outcome.result_json,
-                outcome.failure_kind,
-                now_unix,
-                outcome.tool_run_id,
-                user_id_value,
-                invocation_id,
-            )
-            .execute(&mut *transaction)
-            .await?;
-            if result.rows_affected() != 1 {
+            let result = tool_run::Entity::update_many()
+                .col_expr(tool_run::Column::Status, Expr::value(status))
+                .col_expr(
+                    tool_run::Column::ResultJson,
+                    Expr::value(&outcome.result_json),
+                )
+                .col_expr(
+                    tool_run::Column::FailureKind,
+                    Expr::value(outcome.failure_kind),
+                )
+                .col_expr(tool_run::Column::CompletedAtUnix, Expr::value(now_unix))
+                .filter(tool_run::Column::Id.eq(&outcome.tool_run_id))
+                .filter(tool_run::Column::UserId.eq(user_id_value))
+                .filter(tool_run::Column::ModelInvocationId.eq(invocation_id))
+                .filter(tool_run::Column::Status.eq("running"))
+                .exec(&transaction)
+                .await?;
+            if result.rows_affected != 1 {
                 return Err(ConversationError::NotFound);
             }
             if invocation.status == "awaiting_approval" {
                 continue;
             }
-            let sequence = next_sequence(&mut transaction, &invocation.conversation_id).await?;
-            let message_id = Uuid::new_v4().to_string();
-            sqlx::query!(
-                r#"
-                INSERT INTO messages (
-                    id, user_id, conversation_id, model_invocation_id, sequence,
-                    role, content, tool_call_id, created_at_unix
-                )
-                VALUES (?, ?, ?, ?, ?, 'tool', ?, ?, ?)
-                "#,
-                message_id,
-                user_id_value,
-                invocation.conversation_id,
-                invocation_id,
-                sequence,
-                outcome.result_json,
-                outcome.provider_tool_call_id,
-                now_unix,
-            )
-            .execute(&mut *transaction)
+            let sequence = next_sequence_orm(&transaction, &invocation.conversation_id).await?;
+            message_entity::Entity::insert(message_entity::ActiveModel {
+                id: Set(Uuid::new_v4().to_string()),
+                user_id: Set(user_id_value),
+                conversation_id: Set(invocation.conversation_id.clone()),
+                model_invocation_id: Set(Some(invocation_id.to_owned())),
+                sequence: Set(sequence),
+                role: Set("tool".to_owned()),
+                content: Set(Some(outcome.result_json.clone())),
+                tool_call_id: Set(Some(outcome.provider_tool_call_id.clone())),
+                source_transport: Set(None),
+                source_scope: Set(None),
+                source_operation_id: Set(None),
+                source_payload_sha256: Set(None),
+                created_at_unix: Set(now_unix),
+            })
+            .exec_without_returning(&transaction)
             .await?;
         }
         transaction.commit().await?;
@@ -810,69 +797,82 @@ impl ConversationStore {
                 "memory extractor version",
             ));
         }
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let transaction = self.begin_immediate().await?;
         let user_id_value = user_id.as_i64();
-        let invocation = sqlx::query!(
-            "SELECT conversation_id FROM model_invocations WHERE id = ? AND user_id = ? AND status = 'running'",
-            invocation_id,
-            user_id_value,
-        )
-        .fetch_optional(&mut *transaction)
-        .await?
-        .ok_or(ConversationError::NotFound)?;
+        let invocation = model_invocation::Entity::find_by_id(invocation_id)
+            .filter(model_invocation::Column::UserId.eq(user_id_value))
+            .filter(model_invocation::Column::Status.eq("running"))
+            .one(&transaction)
+            .await?
+            .ok_or(ConversationError::NotFound)?;
         let now_unix = now.timestamp();
-        let result = sqlx::query!(
-            r#"
-            UPDATE model_invocations
-            SET output_message_id = ?, status = 'succeeded', completed_at_unix = ?
-            WHERE id = ? AND user_id = ? AND status = 'running'
-            "#,
-            output_message_id,
-            now_unix,
-            invocation_id,
-            user_id_value,
-        )
-        .execute(&mut *transaction)
-        .await?;
-        if result.rows_affected() != 1 {
+        let result = model_invocation::Entity::update_many()
+            .col_expr(
+                model_invocation::Column::OutputMessageId,
+                Expr::value(output_message_id),
+            )
+            .col_expr(model_invocation::Column::Status, Expr::value("succeeded"))
+            .col_expr(
+                model_invocation::Column::CompletedAtUnix,
+                Expr::value(now_unix),
+            )
+            .filter(model_invocation::Column::Id.eq(invocation_id))
+            .filter(model_invocation::Column::UserId.eq(user_id_value))
+            .filter(model_invocation::Column::Status.eq("running"))
+            .exec(&transaction)
+            .await?;
+        if result.rows_affected != 1 {
             return Err(ConversationError::NotFound);
         }
         if let Some(extractor_version) = extractor_version {
-            sqlx::query(
-                r#"INSERT INTO memory_extraction_jobs (
-                       id, user_id, conversation_id, source_message_id, extractor_version,
-                       status, attempt_count, created_at_unix, next_retry_at_unix
-                   )
-                   SELECT ?, invocations.user_id, invocations.conversation_id,
-                          invocations.input_message_id, ?, 'pending', 0, ?, ?
-                   FROM model_invocations AS invocations
-                   JOIN messages ON messages.id = invocations.input_message_id
-                       AND messages.user_id = invocations.user_id
-                       AND messages.conversation_id = invocations.conversation_id
-                       AND messages.role = 'user'
-                   JOIN user_settings ON user_settings.user_id = invocations.user_id
-                       AND user_settings.memory_inference_enabled = 1
-                   WHERE invocations.id = ? AND invocations.user_id = ?
-                       AND invocations.status = 'succeeded'
-                   ON CONFLICT (source_message_id, extractor_version) DO NOTHING"#,
-            )
-            .bind(Uuid::new_v4().to_string())
-            .bind(extractor_version)
-            .bind(now_unix)
-            .bind(now_unix)
-            .bind(invocation_id)
-            .bind(user_id_value)
-            .execute(&mut *transaction)
-            .await?;
+            let enabled = user_setting::Entity::find_by_id(user_id_value)
+                .one(&transaction)
+                .await?
+                .is_some_and(|settings| settings.memory_inference_enabled != 0);
+            let valid_input = message_entity::Entity::find_by_id(&invocation.input_message_id)
+                .filter(message_entity::Column::UserId.eq(user_id_value))
+                .filter(message_entity::Column::ConversationId.eq(&invocation.conversation_id))
+                .filter(message_entity::Column::Role.eq("user"))
+                .one(&transaction)
+                .await?
+                .is_some();
+            let exists = memory_extraction_job::Entity::find()
+                .filter(
+                    memory_extraction_job::Column::SourceMessageId.eq(&invocation.input_message_id),
+                )
+                .filter(memory_extraction_job::Column::ExtractorVersion.eq(extractor_version))
+                .one(&transaction)
+                .await?
+                .is_some();
+            if enabled && valid_input && !exists {
+                memory_extraction_job::Entity::insert(memory_extraction_job::ActiveModel {
+                    id: Set(Uuid::new_v4().to_string()),
+                    user_id: Set(user_id_value),
+                    conversation_id: Set(invocation.conversation_id.clone()),
+                    source_message_id: Set(invocation.input_message_id.clone()),
+                    extractor_version: Set(extractor_version.to_owned()),
+                    status: Set("pending".to_owned()),
+                    attempt_count: Set(0),
+                    claim_token: Set(None),
+                    created_at_unix: Set(now_unix),
+                    claimed_at_unix: Set(None),
+                    next_retry_at_unix: Set(Some(now_unix)),
+                    terminal_at_unix: Set(None),
+                    failure_kind: Set(None),
+                })
+                .exec_without_returning(&transaction)
+                .await?;
+            }
         }
-        sqlx::query!(
-            "UPDATE conversations SET updated_at_unix = ? WHERE id = ? AND user_id = ?",
-            now_unix,
-            invocation.conversation_id,
-            user_id_value,
-        )
-        .execute(&mut *transaction)
-        .await?;
+        conversation_entity::Entity::update_many()
+            .col_expr(
+                conversation_entity::Column::UpdatedAtUnix,
+                Expr::value(now_unix),
+            )
+            .filter(conversation_entity::Column::Id.eq(invocation.conversation_id))
+            .filter(conversation_entity::Column::UserId.eq(user_id_value))
+            .exec(&transaction)
+            .await?;
         transaction.commit().await?;
         Ok(())
     }
@@ -1478,102 +1478,81 @@ impl ConversationStore {
         conversation_id: Option<&str>,
     ) -> Result<ConversationExport, ConversationError> {
         let user_id_value = user_id.as_i64();
-        let mut transaction = self.pool.begin().await?;
-        let size = sqlx::query!(
+        let transaction = self.db.begin().await?;
+        let size = ExportSizeRow::find_by_statement(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
             r#"
             SELECT
                 COALESCE(SUM(length(CAST(messages.content AS BLOB))), 0)
-                    AS "content_bytes!: i64",
-                COUNT(messages.id) AS "message_count!: i64"
+                    AS content_bytes,
+                COUNT(messages.id) AS message_count
             FROM conversations
             LEFT JOIN messages ON messages.conversation_id = conversations.id
                 AND messages.user_id = conversations.user_id
             WHERE conversations.user_id = ?
                 AND (? IS NULL OR conversations.id = ?)
             "#,
-            user_id_value,
-            conversation_id,
-            conversation_id,
-        )
-        .fetch_one(&mut *transaction)
-        .await?;
-        let invocation_count = sqlx::query_scalar!(
-            r#"
-            SELECT COUNT(model_invocations.id) AS "count!: i64"
-            FROM conversations
-            LEFT JOIN model_invocations
-                ON model_invocations.conversation_id = conversations.id
-                AND model_invocations.user_id = conversations.user_id
-            WHERE conversations.user_id = ?
-                AND (? IS NULL OR conversations.id = ?)
-            "#,
-            user_id_value,
-            conversation_id,
-            conversation_id,
-        )
-        .fetch_one(&mut *transaction)
-        .await?;
-        let conversation_count = sqlx::query_scalar!(
-            r#"
-            SELECT COUNT(id) AS "count!: i64"
-            FROM conversations
-            WHERE user_id = ?
-                AND (? IS NULL OR id = ?)
-            "#,
-            user_id_value,
-            conversation_id,
-            conversation_id,
-        )
-        .fetch_one(&mut *transaction)
-        .await?;
+            [
+                user_id_value.into(),
+                conversation_id.map(str::to_owned).into(),
+                conversation_id.map(str::to_owned).into(),
+            ],
+        ))
+        .one(&transaction)
+        .await?
+        .ok_or(ConversationError::NotFound)?;
+        let mut invocation_query = model_invocation::Entity::find()
+            .filter(model_invocation::Column::UserId.eq(user_id_value));
+        let mut conversation_query = conversation_entity::Entity::find()
+            .filter(conversation_entity::Column::UserId.eq(user_id_value));
+        if let Some(conversation_id) = conversation_id {
+            invocation_query = invocation_query
+                .filter(model_invocation::Column::ConversationId.eq(conversation_id));
+            conversation_query =
+                conversation_query.filter(conversation_entity::Column::Id.eq(conversation_id));
+        }
+        let invocation_count = invocation_query.count(&transaction).await?;
+        let conversation_count = conversation_query.clone().count(&transaction).await?;
         if size.content_bytes > MAX_EXPORT_CONTENT_BYTES
-            || size
-                .message_count
+            || u64::try_from(size.message_count)
+                .unwrap_or(u64::MAX)
                 .saturating_add(invocation_count)
                 .saturating_add(conversation_count)
-                > MAX_EXPORT_RECORDS
+                > u64::try_from(MAX_EXPORT_RECORDS).unwrap_or(u64::MAX)
         {
             return Err(ConversationError::ExportTooLarge);
         }
-        let rows = sqlx::query_as!(
-            ExportConversationRow,
-            r#"
-            SELECT conversations.id, conversations.status,
-                conversations.created_at_unix, conversations.updated_at_unix
-            FROM conversations
-            JOIN users ON users.id = conversations.user_id AND users.status = 'active'
-            WHERE conversations.user_id = ?
-                AND (? IS NULL OR conversations.id = ?)
-            ORDER BY conversations.created_at_unix, conversations.id
-            "#,
-            user_id_value,
-            conversation_id,
-            conversation_id,
-        )
-        .fetch_all(&mut *transaction)
-        .await?;
+        let rows = conversation_query
+            .filter(conversation_entity::Column::UserId.in_subquery(active_user_ids()))
+            .order_by_asc(conversation_entity::Column::CreatedAtUnix)
+            .order_by_asc(conversation_entity::Column::Id)
+            .all(&transaction)
+            .await?;
         if rows.is_empty() {
             return Err(ConversationError::NotFound);
         }
 
         let mut conversations = Vec::with_capacity(rows.len());
         for row in rows {
-            let message_rows = sqlx::query_as!(
-                ExportMessageRow,
-                r#"
-                SELECT id, sequence, role, content, created_at_unix
-                FROM messages
-                WHERE user_id = ? AND conversation_id = ?
-                ORDER BY sequence
-                "#,
-                user_id_value,
-                row.id,
-            )
-            .fetch_all(&mut *transaction)
-            .await?;
-            let invocation_rows = sqlx::query_as!(
-                ExportInvocationRow,
-                r#"
+            let message_rows = message_entity::Entity::find()
+                .filter(message_entity::Column::UserId.eq(user_id_value))
+                .filter(message_entity::Column::ConversationId.eq(&row.id))
+                .order_by_asc(message_entity::Column::Sequence)
+                .all(&transaction)
+                .await?
+                .into_iter()
+                .map(|message| ExportMessageRow {
+                    id: message.id,
+                    sequence: message.sequence,
+                    role: message.role,
+                    content: message.content,
+                    created_at_unix: message.created_at_unix,
+                })
+                .collect::<Vec<_>>();
+            let invocation_rows =
+                ExportInvocationRow::find_by_statement(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    r#"
                 SELECT
                     invocations.id,
                     invocations.status,
@@ -1584,33 +1563,32 @@ impl ConversationStore {
                         WHERE rounds.model_invocation_id = invocations.id
                         ORDER BY rounds.round_number DESC
                         LIMIT 1
-                    ) AS "finish_reason?: String",
+                    ) AS finish_reason,
                     (
                         SELECT SUM(rounds.prompt_tokens)
                         FROM model_invocation_rounds AS rounds
                         WHERE rounds.model_invocation_id = invocations.id
-                    ) AS "prompt_tokens?: i64",
+                    ) AS prompt_tokens,
                     (
                         SELECT SUM(rounds.completion_tokens)
                         FROM model_invocation_rounds AS rounds
                         WHERE rounds.model_invocation_id = invocations.id
-                    ) AS "completion_tokens?: i64",
+                    ) AS completion_tokens,
                     (
                         SELECT SUM(rounds.total_tokens)
                         FROM model_invocation_rounds AS rounds
                         WHERE rounds.model_invocation_id = invocations.id
-                    ) AS "total_tokens?: i64",
+                    ) AS total_tokens,
                     invocations.started_at_unix,
                     invocations.completed_at_unix
                 FROM model_invocations AS invocations
                 WHERE invocations.user_id = ? AND invocations.conversation_id = ?
                 ORDER BY invocations.started_at_unix, invocations.attempt_number
                 "#,
-                user_id_value,
-                row.id,
-            )
-            .fetch_all(&mut *transaction)
-            .await?;
+                    [user_id_value.into(), row.id.clone().into()],
+                ))
+                .all(&transaction)
+                .await?;
             conversations.push(ExportedConversation {
                 id: row.id,
                 status: ConversationStatus::try_from(row.status.as_str())?,
@@ -1682,12 +1660,10 @@ struct ExistsRow {
     value: i64,
 }
 
-#[derive(Debug)]
-struct ExportConversationRow {
-    id: String,
-    status: String,
-    created_at_unix: i64,
-    updated_at_unix: i64,
+#[derive(FromQueryResult)]
+struct ExportSizeRow {
+    content_bytes: i64,
+    message_count: i64,
 }
 
 struct ExportMessageRow {
@@ -1715,7 +1691,7 @@ impl TryFrom<ExportMessageRow> for ExportedMessage {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, FromQueryResult)]
 struct ExportInvocationRow {
     id: String,
     status: String,
@@ -1925,22 +1901,6 @@ async fn next_sequence_orm<C: ConnectionTrait>(
         .one(connection)
         .await?
         .map_or(1, |message| message.sequence + 1))
-}
-
-async fn next_sequence(
-    connection: &mut SqliteConnection,
-    conversation_id: &str,
-) -> Result<i64, ConversationError> {
-    Ok(sqlx::query_scalar!(
-        r#"
-        SELECT COALESCE(MAX(sequence), 0) + 1 AS "sequence!"
-        FROM messages
-        WHERE conversation_id = ?
-        "#,
-        conversation_id,
-    )
-    .fetch_one(connection)
-    .await?)
 }
 
 fn optional_i64(value: Option<u64>, field: &'static str) -> Result<Option<i64>, ConversationError> {
