@@ -18,8 +18,8 @@ use uuid::Uuid;
 
 use crate::{
     entity::{
-        memory as memory_entity, memory_extraction_job, memory_source, message,
-        query::active_user_ids, user_setting,
+        memory as memory_entity, memory_extraction_job, memory_source, message, model_invocation,
+        model_invocation_memory, model_invocation_memory_pin, query::active_user_ids, user_setting,
     },
     identity::UserId,
 };
@@ -274,21 +274,28 @@ impl MemoryStore {
         user_id: UserId,
         id: Option<MemoryId>,
     ) -> Result<MemoryExport, MemoryError> {
-        let mut transaction = self.pool.begin().await?;
-        require_active_user(&mut transaction, user_id).await?;
+        let transaction = self.db.begin().await?;
+        require_active_user_orm(&transaction, user_id).await?;
         let user_id_value = user_id.as_i64();
         let id_value = id.map(|value| value.to_string());
-        let inference_enabled = inference_enabled_on(&mut transaction, user_id).await?;
-        let bounds = sqlx::query_as::<_, ExportBounds>(
+        let inference_enabled = user_setting::Entity::find_by_id(user_id_value)
+            .one(&transaction)
+            .await?
+            .is_some_and(|settings| settings.memory_inference_enabled != 0);
+        let bounds = ExportBounds::find_by_statement(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
             r#"SELECT COUNT(*) AS record_count,
-                      COALESCE(SUM(length(CAST(content AS BLOB))), 0) AS content_bytes
+                       COALESCE(SUM(length(CAST(content AS BLOB))), 0) AS content_bytes
                FROM memories WHERE user_id = ? AND (? IS NULL OR id = ?)"#,
-        )
-        .bind(user_id_value)
-        .bind(id_value.as_deref())
-        .bind(id_value.as_deref())
-        .fetch_one(&mut *transaction)
-        .await?;
+            [
+                user_id_value.into(),
+                id_value.clone().into(),
+                id_value.clone().into(),
+            ],
+        ))
+        .one(&transaction)
+        .await?
+        .ok_or(MemoryError::InvalidStoredValue("export bounds"))?;
         if id.is_some() && bounds.record_count == 0 {
             return Err(MemoryError::NotFound);
         }
@@ -301,12 +308,17 @@ impl MemoryStore {
             "{MEMORY_SELECT} WHERE memories.user_id = ? AND (? IS NULL OR memories.id = ?) \
              ORDER BY memories.created_at_unix, memories.id"
         );
-        let rows = sqlx::query_as::<_, MemoryRow>(AssertSqlSafe(query))
-            .bind(user_id_value)
-            .bind(id_value.as_deref())
-            .bind(id_value.as_deref())
-            .fetch_all(&mut *transaction)
-            .await?;
+        let rows = MemoryRow::find_by_statement(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            query,
+            [
+                user_id_value.into(),
+                id_value.clone().into(),
+                id_value.into(),
+            ],
+        ))
+        .all(&transaction)
+        .await?;
         let records = rows
             .into_iter()
             .map(MemoryRecord::try_from)
@@ -441,28 +453,24 @@ impl MemoryStore {
         now: DateTime<Utc>,
     ) -> Result<(), MemoryError> {
         validate_selection(selected)?;
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        require_active_user(&mut transaction, user_id).await?;
+        let transaction = self.begin_immediate().await?;
+        require_active_user_orm(&transaction, user_id).await?;
         let user_id_value = user_id.as_i64();
-        let conversation_id = sqlx::query_scalar::<_, String>(
-            "SELECT conversation_id FROM model_invocations WHERE id = ? AND user_id = ?",
-        )
-        .bind(invocation_id)
-        .bind(user_id_value)
-        .fetch_optional(&mut *transaction)
-        .await?
-        .ok_or(MemoryError::NotFound)?;
-        let existing_count = sqlx::query_scalar::<_, i64>(
-            "SELECT selected_count FROM model_invocation_memory_pins WHERE model_invocation_id = ? AND user_id = ?",
-        )
-        .bind(invocation_id)
-        .bind(user_id_value)
-        .fetch_optional(&mut *transaction)
-        .await?;
-        if let Some(existing_count) = existing_count {
-            let identical = existing_count == i64::try_from(selected.len()).unwrap_or(i64::MAX)
+        let conversation_id = model_invocation::Entity::find_by_id(invocation_id)
+            .filter(model_invocation::Column::UserId.eq(user_id_value))
+            .one(&transaction)
+            .await?
+            .ok_or(MemoryError::NotFound)?
+            .conversation_id;
+        let existing = model_invocation_memory_pin::Entity::find_by_id(invocation_id)
+            .filter(model_invocation_memory_pin::Column::UserId.eq(user_id_value))
+            .one(&transaction)
+            .await?;
+        if let Some(existing) = existing {
+            let identical = existing.selected_count
+                == i64::try_from(selected.len()).unwrap_or(i64::MAX)
                 && invocation_selection_matches(
-                    &mut transaction,
+                    &transaction,
                     user_id_value,
                     invocation_id,
                     selected,
@@ -475,46 +483,44 @@ impl MemoryStore {
                 Err(MemoryError::InvocationMemoryConflict)
             };
         }
-        sqlx::query(
-            r#"INSERT INTO model_invocation_memory_pins (
-                model_invocation_id, user_id, conversation_id, selected_count, pinned_at_unix
-            ) VALUES (?, ?, ?, ?, ?)"#,
+        model_invocation_memory_pin::Entity::insert(
+            model_invocation_memory_pin::Model {
+                model_invocation_id: invocation_id.to_owned(),
+                user_id: user_id_value,
+                conversation_id: conversation_id.clone(),
+                selected_count: i64::try_from(selected.len())
+                    .map_err(|_| MemoryError::InvalidSelection)?,
+                pinned_at_unix: now.timestamp(),
+            }
+            .into_active_model(),
         )
-        .bind(invocation_id)
-        .bind(user_id_value)
-        .bind(&conversation_id)
-        .bind(i64::try_from(selected.len()).map_err(|_| MemoryError::InvalidSelection)?)
-        .bind(now.timestamp())
-        .execute(&mut *transaction)
+        .exec_without_returning(&transaction)
         .await?;
         for (ordinal, memory) in selected.iter().enumerate() {
-            let owns_memory = sqlx::query_scalar::<_, i64>(
-                "SELECT EXISTS(SELECT 1 FROM memories WHERE id = ? AND user_id = ?)",
-            )
-            .bind(memory.id.to_string())
-            .bind(user_id_value)
-            .fetch_one(&mut *transaction)
-            .await?;
-            if owns_memory == 0 {
+            let owns_memory = memory_entity::Entity::find_by_id(memory.id.to_string())
+                .filter(memory_entity::Column::UserId.eq(user_id_value))
+                .one(&transaction)
+                .await?
+                .is_some();
+            if !owns_memory {
                 return Err(MemoryError::NotFound);
             }
-            sqlx::query(
-                r#"INSERT INTO model_invocation_memories (
-                    model_invocation_id, user_id, conversation_id, ordinal, memory_id,
-                    content_snapshot, origin, category, rank, pinned_at_unix
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
+            model_invocation_memory::Entity::insert(
+                model_invocation_memory::Model {
+                    model_invocation_id: invocation_id.to_owned(),
+                    user_id: user_id_value,
+                    conversation_id: conversation_id.clone(),
+                    ordinal: i64::try_from(ordinal).map_err(|_| MemoryError::InvalidSelection)?,
+                    memory_id: memory.id.to_string(),
+                    content_snapshot: memory.content.clone(),
+                    origin: memory.origin.as_str().to_owned(),
+                    category: memory.category.as_str().to_owned(),
+                    rank: ordinal as f64,
+                    pinned_at_unix: now.timestamp(),
+                }
+                .into_active_model(),
             )
-            .bind(invocation_id)
-            .bind(user_id_value)
-            .bind(&conversation_id)
-            .bind(i64::try_from(ordinal).map_err(|_| MemoryError::InvalidSelection)?)
-            .bind(memory.id.to_string())
-            .bind(&memory.content)
-            .bind(memory.origin.as_str())
-            .bind(memory.category.as_str())
-            .bind(ordinal as f64)
-            .bind(now.timestamp())
-            .execute(&mut *transaction)
+            .exec_without_returning(&transaction)
             .await?;
         }
         transaction.commit().await?;
@@ -526,31 +532,36 @@ impl MemoryStore {
         user_id: UserId,
         invocation_id: &str,
     ) -> Result<Vec<ContextMemory>, MemoryError> {
-        let owns_invocation = sqlx::query_scalar::<_, i64>(
-            r#"SELECT EXISTS(
-                SELECT 1 FROM model_invocations
-                JOIN users ON users.id = model_invocations.user_id AND users.status = 'active'
-                WHERE model_invocations.id = ? AND model_invocations.user_id = ?
-            )"#,
-        )
-        .bind(invocation_id)
-        .bind(user_id.as_i64())
-        .fetch_one(&self.pool)
-        .await?;
-        if owns_invocation == 0 {
-            require_active_user_pool(&self.pool, user_id).await?;
+        let transaction = self.db.begin().await?;
+        let owns_invocation = model_invocation::Entity::find_by_id(invocation_id)
+            .filter(model_invocation::Column::UserId.eq(user_id.as_i64()))
+            .filter(model_invocation::Column::UserId.in_subquery(active_user_ids()))
+            .one(&transaction)
+            .await?
+            .is_some();
+        if !owns_invocation {
+            require_active_user_orm(&transaction, user_id).await?;
             return Err(MemoryError::NotFound);
         }
-        let rows = sqlx::query_as::<_, ContextRow>(
-            r#"SELECT memory_id AS id, content_snapshot AS content, origin, category
-               FROM model_invocation_memories
-               WHERE model_invocation_id = ? AND user_id = ? ORDER BY ordinal"#,
-        )
-        .bind(invocation_id)
-        .bind(user_id.as_i64())
-        .fetch_all(&self.pool)
-        .await?;
-        rows.into_iter().map(ContextMemory::try_from).collect()
+        let rows = model_invocation_memory::Entity::find()
+            .filter(model_invocation_memory::Column::ModelInvocationId.eq(invocation_id))
+            .filter(model_invocation_memory::Column::UserId.eq(user_id.as_i64()))
+            .order_by_asc(model_invocation_memory::Column::Ordinal)
+            .all(&transaction)
+            .await?;
+        let result = rows
+            .into_iter()
+            .map(|row| {
+                ContextMemory::try_from(ContextRow {
+                    id: row.memory_id,
+                    content: row.content_snapshot,
+                    origin: row.origin,
+                    category: row.category,
+                })
+            })
+            .collect();
+        transaction.commit().await?;
+        result
     }
 
     pub(crate) async fn enqueue_extraction(
@@ -1247,7 +1258,7 @@ async fn memory_record<C: sea_orm::ConnectionTrait>(
     })
 }
 
-#[derive(FromRow)]
+#[derive(FromRow, FromQueryResult)]
 struct MemoryRow {
     id: String,
     current_origin: String,
@@ -1342,7 +1353,7 @@ struct ReceiptRow {
     memory_id: Option<String>,
 }
 
-#[derive(FromRow)]
+#[derive(FromQueryResult)]
 struct ExportBounds {
     record_count: i64,
     content_bytes: i64,
@@ -1619,24 +1630,28 @@ fn validate_selection(selected: &[ContextMemory]) -> Result<(), MemoryError> {
     }
 }
 
-async fn invocation_selection_matches(
-    connection: &mut SqliteConnection,
+async fn invocation_selection_matches<C: ConnectionTrait>(
+    connection: &C,
     user_id: i64,
     invocation_id: &str,
     selected: &[ContextMemory],
 ) -> Result<bool, MemoryError> {
-    let rows = sqlx::query_as::<_, ContextRow>(
-        r#"SELECT memory_id AS id, content_snapshot AS content, origin, category
-           FROM model_invocation_memories
-           WHERE model_invocation_id = ? AND user_id = ? ORDER BY ordinal"#,
-    )
-    .bind(invocation_id)
-    .bind(user_id)
-    .fetch_all(connection)
-    .await?;
+    let rows = model_invocation_memory::Entity::find()
+        .filter(model_invocation_memory::Column::ModelInvocationId.eq(invocation_id))
+        .filter(model_invocation_memory::Column::UserId.eq(user_id))
+        .order_by_asc(model_invocation_memory::Column::Ordinal)
+        .all(connection)
+        .await?;
     let stored = rows
         .into_iter()
-        .map(ContextMemory::try_from)
+        .map(|row| {
+            ContextMemory::try_from(ContextRow {
+                id: row.memory_id,
+                content: row.content_snapshot,
+                origin: row.origin,
+                category: row.category,
+            })
+        })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(stored == selected)
 }
