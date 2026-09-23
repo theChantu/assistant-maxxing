@@ -7,8 +7,9 @@ use crate::{
         ApiTokenError, ApiTokenId, ApiTokenMetadata, ApiTokenStore, CreatedApiToken, authenticate,
     },
     automation::{
-        Automation, AutomationError, AutomationId, AutomationListFilter, AutomationMutationOutcome,
-        CreateAutomationRequest, ResumeResolution, service::AutomationService,
+        AgentRoutine, Automation, AutomationError, AutomationId, AutomationListFilter,
+        AutomationMutationOutcome, CreateAutomationRequest, ResumeResolution,
+        service::AutomationService,
     },
     behavior::{BehaviorError, BehaviorSettings, BehaviorStore, CompanionProfile},
     conversation::{
@@ -770,6 +771,41 @@ impl ApplicationServices {
         self.automations
             .create(user.id, request, idempotency_key, now)
             .await
+    }
+
+    pub(crate) async fn create_agent_routine(
+        &self,
+        user: &User,
+        request: &CreateAutomationRequest,
+        idempotency_key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<AutomationMutationOutcome, AutomationError> {
+        self.automations
+            .create(user.id, request, idempotency_key, now)
+            .await
+    }
+
+    pub(crate) async fn selected_model_alias(&self, user: &User) -> Result<String, CatalogError> {
+        Ok(self.model_catalog.model_for_user(user.id).await?.alias)
+    }
+
+    pub(crate) async fn list_agent_routines(
+        &self,
+        user: &User,
+        filter: AutomationListFilter,
+        limit: u32,
+    ) -> Result<Vec<AgentRoutine>, AutomationError> {
+        self.automations
+            .list_agent_routines(user.id, filter, limit)
+            .await
+    }
+
+    pub(crate) async fn show_agent_routine(
+        &self,
+        user: &User,
+        id: AutomationId,
+    ) -> Result<AgentRoutine, AutomationError> {
+        self.automations.show_agent_routine(user.id, id).await
     }
 
     pub(crate) async fn list_automations(

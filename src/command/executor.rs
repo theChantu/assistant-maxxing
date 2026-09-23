@@ -924,6 +924,7 @@ pub(crate) async fn execute(
                 delivery_target: context.origin.delivery_target.clone(),
                 timezone: user.timezone,
                 recurrence: recurrence_and_content.0,
+                agent_model_alias: None,
             };
             let key = automation_idempotency_key(&context.origin.source, "create");
             let outcome = match services
@@ -1020,6 +1021,132 @@ pub(crate) async fn execute(
                 Err(error) => return automation_failure(error),
             };
             Ok(automation_mutation_outcome(outcome, "Automation cancelled"))
+        }
+        Command::CreateRoutine { arguments } => {
+            let Some((recurrence, goal)) = parse_automation_create(&arguments) else {
+                return Ok(validation(
+                    "Usage: /routine_create <daily HH:MM|weekly mon,wed HH:MM> <goal>",
+                ));
+            };
+            let model_alias = match services.selected_model_alias(user).await {
+                Ok(alias) => alias,
+                Err(error) => return catalog_failure(error),
+            };
+            let request = CreateAutomationRequest {
+                content: goal,
+                delivery_target: context.origin.delivery_target.clone(),
+                timezone: user.timezone,
+                recurrence,
+                agent_model_alias: Some(model_alias),
+            };
+            let key = automation_idempotency_key(&context.origin.source, "routine_create");
+            let outcome = match services
+                .create_agent_routine(user, &request, &key, context.now)
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(error) => return automation_failure(error),
+            };
+            Ok(automation_mutation_outcome(outcome, "Routine created"))
+        }
+        Command::ListRoutines { filter } => {
+            let filter = match filter.as_deref().unwrap_or("active") {
+                "active" => AutomationListFilter::Active,
+                "all" => AutomationListFilter::All,
+                _ => return Ok(validation("Usage: /routines [active|all]")),
+            };
+            let routines = match services
+                .list_agent_routines(user, filter, AUTOMATION_LIST_LIMIT)
+                .await
+            {
+                Ok(routines) => routines,
+                Err(error) => return automation_failure(error),
+            };
+            Ok(display(presentation::agent_routines(&routines)))
+        }
+        Command::ShowRoutine { id } => {
+            let Some(id) = id.and_then(|value| value.parse::<AutomationId>().ok()) else {
+                return Ok(validation("Usage: /routine_show <routine-id>"));
+            };
+            let routine = match services.show_agent_routine(user, id).await {
+                Ok(routine) => routine,
+                Err(error) => return automation_failure(error),
+            };
+            Ok(display(presentation::agent_routine(&routine)))
+        }
+        Command::PauseRoutine { id } => {
+            let Some(id) = id.and_then(|value| value.parse::<AutomationId>().ok()) else {
+                return Ok(validation("Usage: /routine_pause <routine-id>"));
+            };
+            if let Err(error) = services.show_agent_routine(user, id).await {
+                return automation_failure(error);
+            }
+            let key = automation_idempotency_key(&context.origin.source, "routine_pause");
+            let outcome = match services
+                .pause_automation(user, id, None, &key, context.now)
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(error) => return automation_failure(error),
+            };
+            Ok(automation_mutation_outcome(outcome, "Routine paused"))
+        }
+        Command::ResumeRoutine { arguments } => {
+            let fields = arguments.split_whitespace().collect::<Vec<_>>();
+            let (id, resolution) = match fields.as_slice() {
+                [id] => (*id, None),
+                [id, resolution] => {
+                    let Ok(resolution) = resolution.parse::<ResumeResolution>() else {
+                        return Ok(validation(
+                            "Usage: /routine_resume <routine-id> [earlier|later|skip]",
+                        ));
+                    };
+                    (*id, Some(resolution))
+                }
+                _ => {
+                    return Ok(validation(
+                        "Usage: /routine_resume <routine-id> [earlier|later|skip]",
+                    ));
+                }
+            };
+            let Ok(id) = id.parse::<AutomationId>() else {
+                return Ok(validation(
+                    "Usage: /routine_resume <routine-id> [earlier|later|skip]",
+                ));
+            };
+            if let Err(error) = services.show_agent_routine(user, id).await {
+                return automation_failure(error);
+            }
+            let key = automation_idempotency_key(&context.origin.source, "routine_resume");
+            let outcome = match services
+                .resume_automation(user, id, None, resolution, &key, context.now)
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(error) => return automation_failure(error),
+            };
+            Ok(automation_mutation_outcome(outcome, "Routine resumed"))
+        }
+        Command::CancelRoutine { arguments } => {
+            let fields = arguments.split_whitespace().collect::<Vec<_>>();
+            let [id, "confirm"] = fields.as_slice() else {
+                return Ok(validation("Usage: /routine_cancel <routine-id> confirm"));
+            };
+            let Ok(id) = id.parse::<AutomationId>() else {
+                return Ok(validation("Usage: /routine_cancel <routine-id> confirm"));
+            };
+            if let Err(error) = services.show_agent_routine(user, id).await {
+                return automation_failure(error);
+            }
+            let key = automation_idempotency_key(&context.origin.source, "routine_cancel");
+            let outcome = match services
+                .cancel_automation(user, id, None, &key, context.now)
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(error) => return automation_failure(error),
+            };
+            Ok(automation_mutation_outcome(outcome, "Routine cancelled"))
         }
         Command::Timezone { value } => {
             let Some(value) = value else {
@@ -1536,6 +1663,9 @@ fn automation_failure(error: AutomationError) -> Result<CommandOutcome, CommandE
         AutomationError::ActiveLimit => {
             Ok(conflict("The active automation limit has been reached."))
         }
+        AutomationError::AgentRoutineLimit => Ok(conflict(
+            "The active autonomous routine limit has been reached.",
+        )),
         AutomationError::NotFound => Ok(not_found("Automation not found.")),
         AutomationError::Forbidden => Ok(forbidden("This automation operation is not permitted.")),
         AutomationError::InvalidTransition

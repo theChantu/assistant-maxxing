@@ -3,7 +3,7 @@ use chrono_tz::Tz;
 
 use crate::{
     api_token::ApiTokenMetadata,
-    automation::{Automation, AutomationStatus, RecurrenceKind},
+    automation::{AgentRoutine, Automation, AutomationStatus, RecurrenceKind},
     behavior::BehaviorSettings,
     conversation::{ApprovalAuditEvent, ApprovalSummary, ConversationStatus, ConversationSummary},
     memory::{MemoryOrigin, MemoryRecord},
@@ -353,6 +353,52 @@ pub(crate) fn automation(automation: &Automation) -> String {
             .unwrap_or_else(|| "none".to_owned()),
         safe_content(&automation.content),
         attention
+    )
+}
+
+pub(crate) fn agent_routines(routines: &[AgentRoutine]) -> String {
+    if routines.is_empty() {
+        return "No matching autonomous routines.".to_owned();
+    }
+    let mut output = String::from("Autonomous routines:");
+    for routine in routines {
+        let automation = &routine.automation;
+        output.push_str(&format!(
+            "\n{} | {} | {} | model {} | last run {} | {}",
+            automation.id,
+            automation.status.as_str(),
+            recurrence(automation),
+            routine.model_alias,
+            routine
+                .latest_run
+                .as_ref()
+                .map_or("never", |run| run.status.as_str()),
+            truncate_chars(&safe_content(&automation.content), 120)
+        ));
+    }
+    output
+}
+
+pub(crate) fn agent_routine(routine: &AgentRoutine) -> String {
+    let latest_run = routine.latest_run.as_ref().map_or_else(
+        || "Last run: never".to_owned(),
+        |run| {
+            format!(
+                "Last run: {} | scheduled {} | attempts {}{}",
+                run.status,
+                run.scheduled_for.to_rfc3339(),
+                run.attempt_count,
+                run.failure_kind
+                    .as_deref()
+                    .map_or_else(String::new, |kind| format!(" | failure {kind}"))
+            )
+        },
+    );
+    format!(
+        "Autonomous routine\nModel: {}\n{}\n{}",
+        routine.model_alias,
+        latest_run,
+        automation(&routine.automation)
     )
 }
 

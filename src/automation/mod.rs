@@ -14,7 +14,9 @@ pub(crate) mod worker;
 
 pub(crate) const MAX_AUTOMATION_CONTENT_BYTES: usize = 1_500;
 pub(crate) const MAX_ACTIVE_AUTOMATIONS: i64 = 20;
+pub(crate) const MAX_ACTIVE_AGENT_ROUTINES: i64 = 5;
 pub(crate) const MAX_LIST_LIMIT: u32 = 100;
+pub(crate) const MAX_AGENT_RUN_ATTEMPTS: u32 = 5;
 const MAX_IDEMPOTENCY_KEY_BYTES: usize = 512;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -244,6 +246,7 @@ pub(crate) struct CreateAutomationRequest {
     pub(crate) delivery_target: DeliveryTarget,
     pub(crate) timezone: Tz,
     pub(crate) recurrence: RecurrenceRule,
+    pub(crate) agent_model_alias: Option<String>,
 }
 
 impl fmt::Debug for CreateAutomationRequest {
@@ -254,6 +257,68 @@ impl fmt::Debug for CreateAutomationRequest {
             .field("delivery_target", &"[REDACTED]")
             .field("timezone", &self.timezone)
             .field("recurrence", &self.recurrence)
+            .field("agent_model_alias", &self.agent_model_alias)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct AgentRoutine {
+    pub(crate) automation: Automation,
+    pub(crate) model_alias: String,
+    pub(crate) latest_run: Option<AgentRunSummary>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AgentRunSummary {
+    pub(crate) status: String,
+    pub(crate) scheduled_for: DateTime<Utc>,
+    pub(crate) attempt_count: u32,
+    pub(crate) failure_kind: Option<String>,
+}
+
+#[derive(Clone)]
+pub(crate) struct AgentRunClaim {
+    pub(crate) run_id: String,
+    pub(crate) user_id: UserId,
+    pub(crate) automation_id: String,
+    pub(crate) occurrence_id: String,
+    pub(crate) model_alias: String,
+    pub(crate) goal: String,
+    pub(crate) context_json: String,
+    pub(crate) scheduled_for: DateTime<Utc>,
+    pub(crate) timezone: Tz,
+    pub(crate) delivery_target: DeliveryTarget,
+    pub(crate) claim_token: String,
+    pub(crate) attempt: u32,
+}
+
+impl fmt::Debug for AgentRunClaim {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AgentRunClaim")
+            .field("run_id", &self.run_id)
+            .field("user_id", &self.user_id)
+            .field("automation_id", &self.automation_id)
+            .field("occurrence_id", &self.occurrence_id)
+            .field("model_alias", &self.model_alias)
+            .field("goal", &"[REDACTED]")
+            .field("context_json", &"[REDACTED]")
+            .field("scheduled_for", &self.scheduled_for)
+            .field("timezone", &self.timezone)
+            .field("delivery_target", &"[REDACTED]")
+            .field("attempt", &self.attempt)
+            .finish()
+    }
+}
+
+impl fmt::Debug for AgentRoutine {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AgentRoutine")
+            .field("automation", &self.automation)
+            .field("model_alias", &self.model_alias)
+            .field("latest_run", &self.latest_run)
             .finish()
     }
 }
@@ -308,6 +373,8 @@ pub(crate) enum AutomationError {
     InvalidListLimit,
     #[error("the active automation limit is {MAX_ACTIVE_AUTOMATIONS}")]
     ActiveLimit,
+    #[error("the active autonomous routine limit is {MAX_ACTIVE_AGENT_ROUTINES}")]
+    AgentRoutineLimit,
     #[error("the automation cannot transition from its current state")]
     InvalidTransition,
     #[error("the automation has an in-flight delivery")]
@@ -339,6 +406,7 @@ impl fmt::Debug for AutomationError {
             Self::InvalidIdempotencyKey => "InvalidIdempotencyKey",
             Self::InvalidListLimit => "InvalidListLimit",
             Self::ActiveLimit => "ActiveLimit",
+            Self::AgentRoutineLimit => "AgentRoutineLimit",
             Self::InvalidTransition => "InvalidTransition",
             Self::DeliveryBusy => "DeliveryBusy",
             Self::InvalidResolution => "InvalidResolution",

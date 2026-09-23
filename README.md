@@ -316,13 +316,38 @@ nonexistent DST occurrences put the automation into `needs_attention`; ambiguous
 pauses the automation. Delivery is at least once under the same claim, retry, and attempt-history
 rules as reminders.
 
+## Autonomous routines
+
+Autonomous routines run one bounded, advisory model review on a daily or selected-weekday schedule.
+Each run snapshots at most 20 open todos, uses the model alias selected when the routine is created,
+makes one tool-free model request, and delivers the result through the durable outbox. Runs cannot
+modify data, contact third parties, browse, or execute destructive actions. At most five
+non-cancelled routines may exist per user, and a routine never has more than one nonterminal run.
+
+- `/routine_create daily <HH:MM> <goal>` creates a daily routine.
+- `/routine_create weekly <mon,wed> <HH:MM> <goal>` creates a selected-weekday routine.
+- `/routines [active|all]` lists routines.
+- `/routine_show <routine-id>` shows its schedule, model alias, state, and revision.
+- `/routine_pause <routine-id>` pauses it and cancels pending work.
+- `/routine_resume <routine-id> [earlier|later|skip]` resumes it with explicit DST resolution.
+- `/routine_cancel <routine-id> confirm` permanently cancels it.
+
+The schedule and todo snapshot are immutable for a run. Claim tokens prevent duplicate completion;
+stale claims recover after ten minutes, transient model failures retry at most five times with
+bounded backoff, and a terminal generation or delivery failure is not silently replayed. Delivery
+remains at least once. Content-free run transition events are retained for 90 days; goals, snapshots,
+and generated text are never copied into audit or telemetry records. Portable export and restore
+preserve routine definitions but intentionally exclude run, claim, attempt, event, and delivery
+history.
+
 ## Architecture
 
 Transport adapters authenticate principals and map input through the shared command parser and
 executor into `ApplicationServices`. The core owns authorization, shared conversation locking,
-approvals, models, memories, todos, reminders, automations, proactivity, and durable notification
-delivery. `App` supervises the reminder queue, automation scheduler, proactive generation, memory
-extraction, and outbox delivery workers with the other runtime components. The terminal adapter owns
+approvals, models, memories, todos, reminders, automations, autonomous routines, proactivity, and
+durable notification delivery. `App` supervises the reminder queue, automation scheduler, autonomous
+routine generation, proactive generation, memory extraction, and outbox delivery workers with the
+other runtime components. The terminal adapter owns
 the local workspace, authenticated reattachment, and durable inbox; Telegram retains onboarding,
 bot-target parsing, inline keyboards, document delivery, and provider errors; HTTP owns bearer
 authentication and versioned JSON; the standalone CLI owns terminal output and local artifact writes.

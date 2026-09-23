@@ -147,6 +147,7 @@ impl Tool for CreateAutomationTool {
                 delivery_target: context.delivery_target,
                 timezone: context.timezone,
                 recurrence,
+                agent_model_alias: None,
             };
             let outcome = self
                 .service
@@ -996,6 +997,7 @@ mod tests {
             recurrence: crate::automation::RecurrenceRule::daily(
                 chrono::NaiveTime::from_hms_opt(2, 30, 0).unwrap(),
             ),
+            agent_model_alias: None,
         };
         let created = store
             .create(user_id, &request, "dst-create", before)

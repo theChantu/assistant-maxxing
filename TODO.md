@@ -43,7 +43,7 @@ The full product and technical plan is in [ROADMAP.md](ROADMAP.md).
 ## Optional features
 - [x] Add rolling conversation summaries and explicit per-user state
 - [x] Add memory provenance, confidence, explicit contradiction handling, and expiration
-- [ ] Add scheduled autonomous agent runs beyond simple reminders
+- [x] Add bounded daily and weekly autonomous routines with durable claims, advisory model runs, lifecycle controls, and outbox delivery
 - [x] Add resumable tool approvals, idempotency, and execution audit logs
 - [x] Add configurable companion behavior profiles and low-energy reply flows
 - [x] Add content-free owner usage and administrator reliability observability with bounded windows

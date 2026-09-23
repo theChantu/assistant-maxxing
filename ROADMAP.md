@@ -338,8 +338,15 @@ later shared model may use:
 - `job_attempts` for outcomes and retry history
 - `outbox` for durable channel delivery
 
-Generic jobs, cron/RRULE expressions, high-frequency schedules, automation editing, and unrestricted
-model-driven runs remain deferred.
+Autonomous routines now add a third deliberately narrow shape: user-owned daily or selected-weekday
+goals, one immutable todo snapshot and model alias per occurrence, one tool-free advisory model
+request, durable claim recovery, bounded transient retries, and outbox delivery. Each user may keep
+five non-cancelled routines and each routine may have only one nonterminal run. Pause, resume,
+cancel, DST handling, owner isolation, portable definition restore, and content-free 90-day run
+events reuse the established boundaries. Routine runs never perform writes or external actions.
+
+Generic jobs, cron/RRULE expressions, high-frequency schedules, automation editing, multi-step agent
+loops, unattended writes, and unrestricted model-driven runs remain deferred.
 
 Proactive check-ins are opt-in and bounded by per-user overnight-capable quiet hours, local-day
 initiation limits, six-hour minimum spacing, snooze or disable controls, one nonterminal run per user,
@@ -375,7 +382,8 @@ the exact todo revision are rechecked before durable enqueue.
 ## Runtime
 
 `App` is the central supervisor for Telegram, HTTP, reminder queuing, automation materialization,
-proactive generation, outbox delivery, memory extraction, and coordinated shutdown. As workers are
+autonomous routine generation, proactive generation, outbox delivery, memory extraction, and
+coordinated shutdown. As workers are
 added, it should also supervise:
 
 - Telegram dispatch

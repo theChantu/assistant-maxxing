@@ -184,11 +184,16 @@ impl UserDataStore {
         let automations = AutomationRow::find_by_statement(Statement::from_sql_and_values(
             DbBackend::Sqlite,
             r#"
-            SELECT id AS archive_id, revision, content, delivery_transport, timezone,
+            SELECT automations.id AS archive_id, revision, content, delivery_transport, timezone,
                 recurrence_kind, local_time, weekdays_mask, status, next_local_date,
                 next_run_at_unix, attention_local_date, attention_reason,
-                created_at_unix, updated_at_unix, paused_at_unix, cancelled_at_unix
-            FROM automations WHERE user_id = ? ORDER BY created_at_unix, id LIMIT ?
+                automations.created_at_unix, updated_at_unix, paused_at_unix, cancelled_at_unix,
+                agent_routines.model_alias AS agent_model_alias
+            FROM automations
+            LEFT JOIN agent_routines ON agent_routines.automation_id = automations.id
+                AND agent_routines.user_id = automations.user_id
+            WHERE automations.user_id = ?
+            ORDER BY automations.created_at_unix, automations.id LIMIT ?
             "#,
             [user_id.into(), limit_value()],
         ))
@@ -1040,6 +1045,7 @@ pub(crate) struct ArchivedAutomation {
     pub(crate) updated_at_unix: i64,
     pub(crate) paused_at_unix: Option<i64>,
     pub(crate) cancelled_at_unix: Option<i64>,
+    pub(crate) agent_model_alias: Option<String>,
 }
 
 impl fmt::Debug for ArchivedAutomation {
@@ -1056,6 +1062,13 @@ impl fmt::Debug for ArchivedAutomation {
 
 impl ArchivedAutomation {
     fn validate(&self) -> Result<(), UserDataError> {
+        if self
+            .agent_model_alias
+            .as_deref()
+            .is_some_and(|alias| alias.trim().is_empty() || alias.len() > 128)
+        {
+            return Err(UserDataError::InvalidArchive("automation model alias"));
+        }
         let state_matches = match self.status.as_str() {
             "active" => {
                 self.next_local_date.is_some()
@@ -1336,6 +1349,7 @@ struct AutomationRow {
     updated_at_unix: i64,
     paused_at_unix: Option<i64>,
     cancelled_at_unix: Option<i64>,
+    agent_model_alias: Option<String>,
 }
 impl From<AutomationRow> for ArchivedAutomation {
     fn from(row: AutomationRow) -> Self {
@@ -1357,6 +1371,7 @@ impl From<AutomationRow> for ArchivedAutomation {
             updated_at_unix: row.updated_at_unix,
             paused_at_unix: row.paused_at_unix,
             cancelled_at_unix: row.cancelled_at_unix,
+            agent_model_alias: row.agent_model_alias,
         }
     }
 }
@@ -1814,6 +1829,7 @@ async fn restore_automations<C: ConnectionTrait>(
         let address = delivery_targets.get(&automation.delivery_transport).ok_or(
             UserDataError::InvalidArchive("automation delivery transport"),
         )?;
+        let automation_id = Uuid::new_v4().to_string();
         connection
             .execute_raw(Statement::from_sql_and_values(
                 DbBackend::Sqlite,
@@ -1826,7 +1842,7 @@ async fn restore_automations<C: ConnectionTrait>(
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
                 [
-                    Uuid::new_v4().to_string().into(),
+                    automation_id.clone().into(),
                     user_id.into(),
                     i64::from(automation.revision).into(),
                     automation.content.clone().into(),
@@ -1848,6 +1864,20 @@ async fn restore_automations<C: ConnectionTrait>(
                 ],
             ))
             .await?;
+        if let Some(model_alias) = automation.agent_model_alias.as_deref() {
+            connection
+                .execute_raw(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    "INSERT INTO agent_routines (automation_id, user_id, model_alias, created_at_unix) VALUES (?, ?, ?, ?)",
+                    [
+                        automation_id.into(),
+                        user_id.into(),
+                        model_alias.into(),
+                        automation.created_at_unix.into(),
+                    ],
+                ))
+                .await?;
+        }
     }
     Ok(())
 }
@@ -1960,6 +1990,10 @@ mod tests {
         assert_eq!(exported.reminders[0].content, "private reminder");
         assert_eq!(exported.todos[0].title, "private todo");
         assert_eq!(exported.automations[0].content, "private automation");
+        assert_eq!(
+            exported.automations[0].agent_model_alias.as_deref(),
+            Some("companion")
+        );
     }
 
     #[tokio::test]
@@ -2256,6 +2290,7 @@ mod tests {
             updated_at_unix: now.timestamp(),
             paused_at_unix: Some(now.timestamp()),
             cancelled_at_unix: None,
+            agent_model_alias: Some("companion".to_owned()),
         });
         archive
     }

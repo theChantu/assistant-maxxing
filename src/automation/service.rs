@@ -3,8 +3,8 @@ use chrono::{DateTime, Utc};
 use crate::{delivery::DeliveryOperationLocks, identity::UserId};
 
 use super::{
-    Automation, AutomationError, AutomationId, AutomationListFilter, AutomationMutationOutcome,
-    CreateAutomationRequest, ResumeResolution, store::AutomationStore,
+    AgentRoutine, Automation, AutomationError, AutomationId, AutomationListFilter,
+    AutomationMutationOutcome, CreateAutomationRequest, ResumeResolution, store::AutomationStore,
 };
 
 #[derive(Clone)]
@@ -52,6 +52,23 @@ impl AutomationService {
         id: AutomationId,
     ) -> Result<Automation, AutomationError> {
         self.store.show(user_id, id).await
+    }
+
+    pub(crate) async fn list_agent_routines(
+        &self,
+        user_id: UserId,
+        filter: AutomationListFilter,
+        limit: u32,
+    ) -> Result<Vec<AgentRoutine>, AutomationError> {
+        self.store.list_agent_routines(user_id, filter, limit).await
+    }
+
+    pub(crate) async fn show_agent_routine(
+        &self,
+        user_id: UserId,
+        id: AutomationId,
+    ) -> Result<AgentRoutine, AutomationError> {
+        self.store.show_agent_routine(user_id, id).await
     }
 
     pub(crate) async fn pause(

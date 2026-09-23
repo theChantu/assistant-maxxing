@@ -15,8 +15,10 @@ use crate::{
     },
     assistant::Assistant,
     automation::{
-        AutomationError, service::AutomationService, store::AutomationStore,
-        worker::AutomationWorker,
+        AutomationError,
+        service::AutomationService,
+        store::AutomationStore,
+        worker::{AgentRoutineWorker, AgentRoutineWorkerError, AutomationWorker},
     },
     config::Config,
     conversation::{
@@ -71,6 +73,7 @@ pub struct App {
     http_server: HttpServer,
     reminder_worker: ReminderWorker,
     automation_worker: AutomationWorker,
+    agent_routine_worker: AgentRoutineWorker,
     delivery_worker: DeliveryWorker<DeliveryRouter>,
     memory_worker: Option<MemoryWorker>,
     summary_worker: Option<SummaryWorker>,
@@ -153,7 +156,7 @@ impl App {
             )
         });
         let inference_available = memory_alias.is_some();
-        let assistant = Assistant::new(model_gateway);
+        let assistant = Assistant::new(model_gateway.clone());
         let tools = if let Some(web_settings) = config.web {
             ToolRegistry::with_web_application_tools(
                 reminder_store.clone(),
@@ -208,7 +211,8 @@ impl App {
             )
         });
         let reminder_worker = ReminderWorker::new(delivery_store.clone());
-        let automation_worker = AutomationWorker::new(automation_store);
+        let automation_worker = AutomationWorker::new(automation_store.clone());
+        let agent_routine_worker = AgentRoutineWorker::new(automation_store, model_gateway);
         let delivery_router = DeliveryRouter::new(
             telegram_bot.as_ref().map(TelegramBot::client),
             TerminalDelivery::new(terminal_inbox),
@@ -235,6 +239,7 @@ impl App {
             http_server,
             reminder_worker,
             automation_worker,
+            agent_routine_worker,
             delivery_worker,
             memory_worker,
             summary_worker,
@@ -262,6 +267,7 @@ impl App {
             http_server,
             reminder_worker,
             automation_worker,
+            agent_routine_worker,
             delivery_worker,
             memory_worker,
             summary_worker,
@@ -361,6 +367,17 @@ impl App {
                 Component::Automation,
                 automation_worker
                     .run(automation_shutdown)
+                    .await
+                    .map_err(AppError::from),
+            )
+        });
+
+        let agent_routine_shutdown = shutdown_rx.clone();
+        tasks.spawn(async move {
+            (
+                Component::AgentRoutine,
+                agent_routine_worker
+                    .run(agent_routine_shutdown)
                     .await
                     .map_err(AppError::from),
             )
@@ -541,6 +558,7 @@ enum Component {
     Http,
     Reminder,
     Automation,
+    AgentRoutine,
     Delivery,
     Memory,
     Summary,
@@ -555,6 +573,7 @@ impl fmt::Display for Component {
             Self::Http => formatter.write_str("HTTP server"),
             Self::Reminder => formatter.write_str("reminder worker"),
             Self::Automation => formatter.write_str("automation worker"),
+            Self::AgentRoutine => formatter.write_str("autonomous routine worker"),
             Self::Delivery => formatter.write_str("delivery outbox worker"),
             Self::Memory => formatter.write_str("memory extraction worker"),
             Self::Summary => formatter.write_str("conversation summary worker"),
@@ -715,6 +734,9 @@ enum AppErrorKind {
     Automation(#[from] AutomationError),
 
     #[error(transparent)]
+    AgentRoutineWorker(#[from] AgentRoutineWorkerError),
+
+    #[error(transparent)]
     DeliveryWorker(#[from] DeliveryStoreError),
 
     #[error("failed to listen for Ctrl-C")]
@@ -802,6 +824,12 @@ impl From<SummaryWorkerError> for AppError {
 impl From<ProactiveWorkerError> for AppError {
     fn from(error: ProactiveWorkerError) -> Self {
         Self(AppErrorKind::ProactiveWorker(error))
+    }
+}
+
+impl From<AgentRoutineWorkerError> for AppError {
+    fn from(error: AgentRoutineWorkerError) -> Self {
+        Self(AppErrorKind::AgentRoutineWorker(error))
     }
 }
 

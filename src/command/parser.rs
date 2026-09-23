@@ -138,6 +138,24 @@ pub(crate) enum Command {
     CancelAutomation {
         arguments: String,
     },
+    CreateRoutine {
+        arguments: String,
+    },
+    ListRoutines {
+        filter: Option<String>,
+    },
+    ShowRoutine {
+        id: Option<String>,
+    },
+    PauseRoutine {
+        id: Option<String>,
+    },
+    ResumeRoutine {
+        arguments: String,
+    },
+    CancelRoutine {
+        arguments: String,
+    },
     Timezone {
         value: Option<String>,
     },
@@ -206,6 +224,12 @@ impl fmt::Debug for Command {
             Self::PauseAutomation { .. } => "PauseAutomation",
             Self::ResumeAutomation { .. } => "ResumeAutomation",
             Self::CancelAutomation { .. } => "CancelAutomation",
+            Self::CreateRoutine { .. } => "CreateRoutine",
+            Self::ListRoutines { .. } => "ListRoutines",
+            Self::ShowRoutine { .. } => "ShowRoutine",
+            Self::PauseRoutine { .. } => "PauseRoutine",
+            Self::ResumeRoutine { .. } => "ResumeRoutine",
+            Self::CancelRoutine { .. } => "CancelRoutine",
             Self::Timezone { .. } => "Timezone",
             Self::Proactive { .. } => "Proactive",
             Self::Companion { .. } => "Companion",
@@ -253,6 +277,8 @@ impl Command {
             | Self::ShowTodo { .. }
             | Self::ListAutomations { .. }
             | Self::ShowAutomation { .. }
+            | Self::ListRoutines { .. }
+            | Self::ShowRoutine { .. }
             | Self::Timezone { value: None } => CommandClass::Read,
             Self::Usage { .. } => CommandClass::Read,
             Self::Proactive { arguments }
@@ -389,6 +415,18 @@ pub(crate) fn parse(input: &str) -> ParsedInput {
             arguments: arguments.to_owned(),
         },
         CommandKind::AutomationCancel => Command::CancelAutomation {
+            arguments: arguments.to_owned(),
+        },
+        CommandKind::RoutineCreate => Command::CreateRoutine {
+            arguments: arguments.to_owned(),
+        },
+        CommandKind::Routines => Command::ListRoutines { filter: first },
+        CommandKind::RoutineShow => Command::ShowRoutine { id: first },
+        CommandKind::RoutinePause => Command::PauseRoutine { id: first },
+        CommandKind::RoutineResume => Command::ResumeRoutine {
+            arguments: arguments.to_owned(),
+        },
+        CommandKind::RoutineCancel => Command::CancelRoutine {
             arguments: arguments.to_owned(),
         },
         CommandKind::Timezone => Command::Timezone { value: first },
