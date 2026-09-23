@@ -368,8 +368,8 @@ the target is one SeaORM connection and transaction API shared by all stores and
 database initialization and migrations behind the same boundary. Terminal inbox, API tokens, web
 usage, identity, model catalog, reminders, todos, and automations already use SeaORM. Todo
 notifications and reminder writes share an immediate transaction; automation scheduling and its
-outbox insertion also commit together. Delivery's reminder enqueue and eligibility checks run through
-SeaORM; claim recovery and completion still need migration. Database-specific SQL for FTS5 and atomic
+outbox insertion also commit together. Delivery enqueue, claims, recovery, and completion run
+through SeaORM transactions. Database-specific SQL for FTS5 and atomic
 scheduler, outbox, or cross-domain state transitions runs through SeaORM and stays inside store
 modules. No other application code should depend directly on SQLx after the migration.
 
