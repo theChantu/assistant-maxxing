@@ -9,7 +9,8 @@ use crate::{
     automation::{
         AgentActionDecisionRequest, AgentActionSummary, AgentRoutine, Automation, AutomationError,
         AutomationId, AutomationListFilter, AutomationMutationOutcome, CreateAutomationRequest,
-        ResumeResolution, RoutineActionPolicy, RoutineActionScope, service::AutomationService,
+        RecurrenceRule, ResumeResolution, RoutineActionPolicy, RoutineActionScope,
+        service::AutomationService,
     },
     behavior::{BehaviorError, BehaviorSettings, BehaviorStore, CompanionProfile},
     conversation::{
@@ -829,6 +830,51 @@ impl ApplicationServices {
     ) -> Result<AgentRoutine, AutomationError> {
         self.automations
             .set_agent_routine_action_scope(user.id, id, scope, now)
+            .await
+    }
+
+    pub(crate) async fn set_agent_routine_goal(
+        &self,
+        user: &User,
+        id: AutomationId,
+        goal: &str,
+        now: DateTime<Utc>,
+    ) -> Result<AgentRoutine, AutomationError> {
+        self.automations
+            .set_agent_routine_goal(user.id, id, goal, now)
+            .await
+    }
+
+    pub(crate) async fn set_agent_routine_schedule(
+        &self,
+        user: &User,
+        id: AutomationId,
+        recurrence: RecurrenceRule,
+        now: DateTime<Utc>,
+    ) -> Result<AgentRoutine, AutomationError> {
+        self.automations
+            .set_agent_routine_schedule(user.id, id, recurrence, now)
+            .await
+    }
+
+    pub(crate) async fn validate_model_alias(
+        &self,
+        user: &User,
+        alias: &str,
+    ) -> Result<(), CatalogError> {
+        self.model_catalog.model_for_alias(user.id, alias).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn set_agent_routine_model(
+        &self,
+        user: &User,
+        id: AutomationId,
+        model_alias: &str,
+        now: DateTime<Utc>,
+    ) -> Result<AgentRoutine, AutomationError> {
+        self.automations
+            .set_agent_routine_model(user.id, id, model_alias, now)
             .await
     }
 

@@ -98,6 +98,45 @@ impl AutomationService {
             .await
     }
 
+    pub(crate) async fn set_agent_routine_goal(
+        &self,
+        user_id: UserId,
+        id: AutomationId,
+        goal: &str,
+        now: DateTime<Utc>,
+    ) -> Result<AgentRoutine, AutomationError> {
+        let _guard = self.delivery_operation_locks.guard(user_id).await;
+        self.store
+            .set_agent_routine_goal(user_id, id, goal, now)
+            .await
+    }
+
+    pub(crate) async fn set_agent_routine_schedule(
+        &self,
+        user_id: UserId,
+        id: AutomationId,
+        recurrence: super::RecurrenceRule,
+        now: DateTime<Utc>,
+    ) -> Result<AgentRoutine, AutomationError> {
+        let _guard = self.delivery_operation_locks.guard(user_id).await;
+        self.store
+            .set_agent_routine_schedule(user_id, id, recurrence, now)
+            .await
+    }
+
+    pub(crate) async fn set_agent_routine_model(
+        &self,
+        user_id: UserId,
+        id: AutomationId,
+        model_alias: &str,
+        now: DateTime<Utc>,
+    ) -> Result<AgentRoutine, AutomationError> {
+        let _guard = self.delivery_operation_locks.guard(user_id).await;
+        self.store
+            .set_agent_routine_model(user_id, id, model_alias, now)
+            .await
+    }
+
     pub(crate) async fn list_agent_actions(
         &self,
         user_id: UserId,

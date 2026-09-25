@@ -147,6 +147,15 @@ pub(crate) enum Command {
     ShowRoutine {
         id: Option<String>,
     },
+    SetRoutineGoal {
+        arguments: String,
+    },
+    SetRoutineSchedule {
+        arguments: String,
+    },
+    SetRoutineModel {
+        arguments: String,
+    },
     SetRoutinePolicy {
         arguments: String,
     },
@@ -243,6 +252,9 @@ impl fmt::Debug for Command {
             Self::CreateRoutine { .. } => "CreateRoutine",
             Self::ListRoutines { .. } => "ListRoutines",
             Self::ShowRoutine { .. } => "ShowRoutine",
+            Self::SetRoutineGoal { .. } => "SetRoutineGoal",
+            Self::SetRoutineSchedule { .. } => "SetRoutineSchedule",
+            Self::SetRoutineModel { .. } => "SetRoutineModel",
             Self::SetRoutinePolicy { .. } => "SetRoutinePolicy",
             Self::SetRoutineScope { .. } => "SetRoutineScope",
             Self::PauseRoutine { .. } => "PauseRoutine",
@@ -445,6 +457,15 @@ pub(crate) fn parse(input: &str) -> ParsedInput {
         },
         CommandKind::Routines => Command::ListRoutines { filter: first },
         CommandKind::RoutineShow => Command::ShowRoutine { id: first },
+        CommandKind::RoutineGoal => Command::SetRoutineGoal {
+            arguments: arguments.to_owned(),
+        },
+        CommandKind::RoutineSchedule => Command::SetRoutineSchedule {
+            arguments: arguments.to_owned(),
+        },
+        CommandKind::RoutineModel => Command::SetRoutineModel {
+            arguments: arguments.to_owned(),
+        },
         CommandKind::RoutinePolicy => Command::SetRoutinePolicy {
             arguments: arguments.to_owned(),
         },
@@ -774,6 +795,24 @@ mod tests {
                 "/routine_policy id external_write",
                 Command::SetRoutinePolicy {
                     arguments: "id external_write".into(),
+                },
+            ),
+            (
+                "/routine_goal id Review the next milestone",
+                Command::SetRoutineGoal {
+                    arguments: "id Review the next milestone".into(),
+                },
+            ),
+            (
+                "/routine_schedule id weekly mon,fri 17:00",
+                Command::SetRoutineSchedule {
+                    arguments: "id weekly mon,fri 17:00".into(),
+                },
+            ),
+            (
+                "/routine_model id local-tools",
+                Command::SetRoutineModel {
+                    arguments: "id local-tools".into(),
                 },
             ),
             (

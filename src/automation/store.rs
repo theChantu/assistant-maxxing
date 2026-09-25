@@ -438,6 +438,160 @@ impl AutomationStore {
         self.show_agent_routine(user_id, id).await
     }
 
+    pub(crate) async fn set_agent_routine_goal(
+        &self,
+        user_id: UserId,
+        id: AutomationId,
+        goal: &str,
+        now: DateTime<Utc>,
+    ) -> Result<AgentRoutine, AutomationError> {
+        let goal = validate_content(goal)?;
+        let transaction = self.begin_immediate().await?;
+        require_active_user(&transaction, user_id).await?;
+        let existing = editable_agent_routine(&transaction, user_id, &id.to_string()).await?;
+        let updated = automation_entity::Entity::update_many()
+            .col_expr(automation_entity::Column::Content, Expr::value(goal))
+            .col_expr(
+                automation_entity::Column::Revision,
+                Expr::col(automation_entity::Column::Revision).add(1),
+            )
+            .col_expr(
+                automation_entity::Column::UpdatedAtUnix,
+                max_updated_at(now.timestamp()),
+            )
+            .filter(automation_entity::Column::Id.eq(id.to_string()))
+            .filter(automation_entity::Column::UserId.eq(user_id.as_i64()))
+            .filter(automation_entity::Column::Revision.eq(revision_i64(existing.revision)?))
+            .filter(automation_entity::Column::Status.ne("cancelled"))
+            .exec(&transaction)
+            .await?;
+        if updated.rows_affected != 1 {
+            return Err(AutomationError::InvalidTransition);
+        }
+        transaction.commit().await?;
+        self.show_agent_routine(user_id, id).await
+    }
+
+    pub(crate) async fn set_agent_routine_schedule(
+        &self,
+        user_id: UserId,
+        id: AutomationId,
+        recurrence: RecurrenceRule,
+        now: DateTime<Utc>,
+    ) -> Result<AgentRoutine, AutomationError> {
+        validate_rule(recurrence)?;
+        let transaction = self.begin_immediate().await?;
+        require_active_user(&transaction, user_id).await?;
+        let existing = editable_agent_routine(&transaction, user_id, &id.to_string()).await?;
+        let (status, next_local_date, next_run_at) = if existing.status == AutomationStatus::Paused
+        {
+            (AutomationStatus::Paused, None, None)
+        } else {
+            let next = first_after(recurrence, existing.timezone, now)?;
+            (
+                AutomationStatus::Active,
+                Some(next.local_date),
+                Some(next.instant),
+            )
+        };
+        let updated = automation_entity::Entity::update_many()
+            .col_expr(
+                automation_entity::Column::RecurrenceKind,
+                Expr::value(recurrence.kind.as_str()),
+            )
+            .col_expr(
+                automation_entity::Column::LocalTime,
+                Expr::value(recurrence.local_time.format("%H:%M:%S").to_string()),
+            )
+            .col_expr(
+                automation_entity::Column::WeekdaysMask,
+                Expr::value(i64::from(recurrence.weekdays_mask)),
+            )
+            .col_expr(
+                automation_entity::Column::Status,
+                Expr::value(status.as_str()),
+            )
+            .col_expr(
+                automation_entity::Column::NextLocalDate,
+                Expr::value(next_local_date.map(format_date)),
+            )
+            .col_expr(
+                automation_entity::Column::NextRunAtUnix,
+                Expr::value(next_run_at.map(|value| value.timestamp())),
+            )
+            .col_expr(
+                automation_entity::Column::AttentionLocalDate,
+                Expr::value(None::<String>),
+            )
+            .col_expr(
+                automation_entity::Column::AttentionReason,
+                Expr::value(None::<String>),
+            )
+            .col_expr(
+                automation_entity::Column::Revision,
+                Expr::col(automation_entity::Column::Revision).add(1),
+            )
+            .col_expr(
+                automation_entity::Column::UpdatedAtUnix,
+                max_updated_at(now.timestamp()),
+            )
+            .filter(automation_entity::Column::Id.eq(id.to_string()))
+            .filter(automation_entity::Column::UserId.eq(user_id.as_i64()))
+            .filter(automation_entity::Column::Revision.eq(revision_i64(existing.revision)?))
+            .filter(automation_entity::Column::Status.ne("cancelled"))
+            .exec(&transaction)
+            .await?;
+        if updated.rows_affected != 1 {
+            return Err(AutomationError::InvalidTransition);
+        }
+        transaction.commit().await?;
+        self.show_agent_routine(user_id, id).await
+    }
+
+    pub(crate) async fn set_agent_routine_model(
+        &self,
+        user_id: UserId,
+        id: AutomationId,
+        model_alias: &str,
+        now: DateTime<Utc>,
+    ) -> Result<AgentRoutine, AutomationError> {
+        if model_alias.trim().is_empty() || model_alias.len() > 128 {
+            return Err(AutomationError::InvalidStoredValue("agent model alias"));
+        }
+        let transaction = self.begin_immediate().await?;
+        require_active_user(&transaction, user_id).await?;
+        let existing = editable_agent_routine(&transaction, user_id, &id.to_string()).await?;
+        let updated = agent_routine::Entity::update_many()
+            .col_expr(agent_routine::Column::ModelAlias, Expr::value(model_alias))
+            .filter(agent_routine::Column::AutomationId.eq(id.to_string()))
+            .filter(agent_routine::Column::UserId.eq(user_id.as_i64()))
+            .exec(&transaction)
+            .await?;
+        if updated.rows_affected != 1 {
+            return Err(AutomationError::InvalidTransition);
+        }
+        let revision = automation_entity::Entity::update_many()
+            .col_expr(
+                automation_entity::Column::Revision,
+                Expr::col(automation_entity::Column::Revision).add(1),
+            )
+            .col_expr(
+                automation_entity::Column::UpdatedAtUnix,
+                max_updated_at(now.timestamp()),
+            )
+            .filter(automation_entity::Column::Id.eq(id.to_string()))
+            .filter(automation_entity::Column::UserId.eq(user_id.as_i64()))
+            .filter(automation_entity::Column::Revision.eq(revision_i64(existing.revision)?))
+            .filter(automation_entity::Column::Status.ne("cancelled"))
+            .exec(&transaction)
+            .await?;
+        if revision.rows_affected != 1 {
+            return Err(AutomationError::InvalidTransition);
+        }
+        transaction.commit().await?;
+        self.show_agent_routine(user_id, id).await
+    }
+
     pub(crate) async fn pause(
         &self,
         user_id: UserId,
@@ -1802,6 +1956,28 @@ async fn fetch_automation<C: ConnectionTrait>(
         .transpose()
 }
 
+async fn editable_agent_routine<C: ConnectionTrait>(
+    connection: &C,
+    user_id: UserId,
+    id: &str,
+) -> Result<Automation, AutomationError> {
+    let routine_exists = agent_routine::Entity::find_by_id(id)
+        .filter(agent_routine::Column::UserId.eq(user_id.as_i64()))
+        .one(connection)
+        .await?
+        .is_some();
+    if !routine_exists {
+        return Err(AutomationError::NotFound);
+    }
+    let automation = fetch_automation(connection, user_id, id)
+        .await?
+        .ok_or(AutomationError::NotFound)?;
+    if automation.status == AutomationStatus::Cancelled {
+        return Err(AutomationError::NotFound);
+    }
+    Ok(automation)
+}
+
 async fn fetch_latest_agent_run<C: ConnectionTrait>(
     connection: &C,
     user_id: UserId,
@@ -2052,7 +2228,7 @@ impl From<crate::transport::TransportValueError> for AutomationError {
 
 #[cfg(test)]
 mod tests {
-    use chrono::{NaiveTime, TimeDelta, TimeZone, Utc};
+    use chrono::{NaiveTime, TimeDelta, TimeZone, Timelike, Utc};
     use sqlx::{SqlitePool, sqlite::SqliteConnectOptions};
 
     use crate::{
@@ -2067,7 +2243,8 @@ mod tests {
     use super::{
         AgentActionCompletion, AgentActionDecisionRequest, AgentRunResult, AutomationError,
         AutomationListFilter, AutomationMutationOutcome, AutomationStatus, AutomationStore,
-        CreateAutomationRequest, RecurrenceRule, ResumeResolution, RoutineActionPolicy,
+        CreateAutomationRequest, RecurrenceKind, RecurrenceRule, ResumeResolution,
+        RoutineActionPolicy,
     };
 
     #[tokio::test]
@@ -2706,7 +2883,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn agent_routine_action_controls_are_owner_scoped_and_snapshotted_per_run() {
+    async fn agent_routine_edits_are_owner_scoped_and_snapshotted_per_run() {
         let (pool, owner) = test_database_at(now()).await;
         let other = add_user(&pool, "other-policy", now()).await;
         let store = AutomationStore::new(pool.clone());
@@ -2747,6 +2924,12 @@ mod tests {
                 .await,
             Err(AutomationError::NotFound)
         ));
+        assert!(matches!(
+            store
+                .set_agent_routine_goal(other, routine.id, "Unowned edit", now())
+                .await,
+            Err(AutomationError::NotFound)
+        ));
 
         TodoStore::new(pool)
             .create(
@@ -2759,6 +2942,23 @@ mod tests {
             .unwrap();
         store
             .set_agent_routine_action_scope(owner, routine.id, "todos".parse().unwrap(), now())
+            .await
+            .unwrap();
+        store
+            .set_agent_routine_goal(owner, routine.id, "Queued goal", now())
+            .await
+            .unwrap();
+        store
+            .set_agent_routine_model(owner, routine.id, "queued-model", now())
+            .await
+            .unwrap();
+        store
+            .set_agent_routine_schedule(
+                owner,
+                routine.id,
+                RecurrenceRule::weekly(NaiveTime::from_hms_opt(13, 0, 0).unwrap(), 1 << 3).unwrap(),
+                now(),
+            )
             .await
             .unwrap();
 
@@ -2779,6 +2979,26 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(current.action_scope.as_str(), "reminders");
+        store
+            .set_agent_routine_goal(owner, routine.id, "Future goal", due)
+            .await
+            .unwrap();
+        store
+            .set_agent_routine_model(owner, routine.id, "future-model", due)
+            .await
+            .unwrap();
+        let current = store
+            .set_agent_routine_schedule(
+                owner,
+                routine.id,
+                RecurrenceRule::daily(NaiveTime::from_hms_opt(15, 0, 0).unwrap()),
+                due,
+            )
+            .await
+            .unwrap();
+        assert_eq!(current.automation.content, "Future goal");
+        assert_eq!(current.model_alias, "future-model");
+        assert_eq!(current.automation.recurrence.kind, RecurrenceKind::Daily);
         let claim = store
             .claim_next_agent_run(due, due - TimeDelta::minutes(10))
             .await
@@ -2786,8 +3006,82 @@ mod tests {
             .unwrap();
         assert_eq!(claim.action_policy, RoutineActionPolicy::ExternalWrite);
         assert_eq!(claim.action_scope.as_str(), "todos");
+        assert_eq!(claim.goal, "Queued goal");
+        assert_eq!(claim.model_alias, "queued-model");
+        assert_eq!(claim.scheduled_for, due);
         let context: serde_json::Value = serde_json::from_str(&claim.context_json).unwrap();
         assert_eq!(context[0]["revision"], 1);
+    }
+
+    #[tokio::test]
+    async fn schedule_edits_preserve_paused_state_and_cancelled_routines_are_immutable() {
+        let (pool, owner) = test_database_at(now()).await;
+        let store = AutomationStore::new(pool);
+        let mut request = daily_request("owner", 13, 0);
+        request.agent_model_alias = Some("companion".to_owned());
+        let routine = applied(
+            store
+                .create(owner, &request, "editable-routine", now())
+                .await
+                .unwrap(),
+        );
+        applied(
+            store
+                .pause(owner, routine.id, None, "pause-editable", now())
+                .await
+                .unwrap(),
+        );
+
+        let edited = store
+            .set_agent_routine_schedule(
+                owner,
+                routine.id,
+                RecurrenceRule::daily(NaiveTime::from_hms_opt(16, 0, 0).unwrap()),
+                now(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(edited.automation.status, AutomationStatus::Paused);
+        assert!(edited.automation.next_run_at.is_none());
+
+        let resumed = applied(
+            store
+                .resume(owner, routine.id, None, None, "resume-edited", now())
+                .await
+                .unwrap(),
+        );
+        assert_eq!(resumed.recurrence.local_time.hour(), 16);
+        assert_eq!(resumed.next_run_at, Some(now() + TimeDelta::hours(4)));
+        applied(
+            store
+                .cancel(owner, routine.id, None, "cancel-edited", now())
+                .await
+                .unwrap(),
+        );
+
+        assert!(matches!(
+            store
+                .set_agent_routine_goal(owner, routine.id, "Too late", now())
+                .await,
+            Err(AutomationError::NotFound)
+        ));
+        assert!(matches!(
+            store
+                .set_agent_routine_model(owner, routine.id, "other", now())
+                .await,
+            Err(AutomationError::NotFound)
+        ));
+        assert!(matches!(
+            store
+                .set_agent_routine_schedule(
+                    owner,
+                    routine.id,
+                    RecurrenceRule::daily(NaiveTime::from_hms_opt(17, 0, 0).unwrap()),
+                    now(),
+                )
+                .await,
+            Err(AutomationError::NotFound)
+        ));
     }
 
     #[tokio::test]

@@ -1086,6 +1086,68 @@ pub(crate) async fn execute(
             };
             Ok(display(presentation::agent_routine(&routine)))
         }
+        Command::SetRoutineGoal { arguments } => {
+            let Some((id, goal)) = split_argument(&arguments) else {
+                return Ok(routine_goal_usage());
+            };
+            let Ok(id) = id.parse::<AutomationId>() else {
+                return Ok(routine_goal_usage());
+            };
+            let routine = match services
+                .set_agent_routine_goal(user, id, goal, context.now)
+                .await
+            {
+                Ok(routine) => routine,
+                Err(error) => return automation_failure(error),
+            };
+            Ok(mutated(format!(
+                "Routine goal updated (revision {}).",
+                routine.automation.revision
+            )))
+        }
+        Command::SetRoutineSchedule { arguments } => {
+            let Some((id, recurrence)) = parse_routine_schedule(&arguments) else {
+                return Ok(routine_schedule_usage());
+            };
+            let routine = match services
+                .set_agent_routine_schedule(user, id, recurrence, context.now)
+                .await
+            {
+                Ok(routine) => routine,
+                Err(error) => return automation_failure(error),
+            };
+            Ok(mutated(format!(
+                "Routine schedule updated (revision {}).",
+                routine.automation.revision
+            )))
+        }
+        Command::SetRoutineModel { arguments } => {
+            let fields = arguments.split_whitespace().collect::<Vec<_>>();
+            let [id, alias] = fields.as_slice() else {
+                return Ok(routine_model_usage());
+            };
+            let Ok(id) = id.parse::<AutomationId>() else {
+                return Ok(routine_model_usage());
+            };
+            match services.validate_model_alias(user, alias).await {
+                Ok(()) => {}
+                Err(CatalogError::ModelUnavailable) => {
+                    return Ok(not_found("Model alias is unavailable."));
+                }
+                Err(error) => return catalog_failure(error),
+            }
+            let routine = match services
+                .set_agent_routine_model(user, id, alias, context.now)
+                .await
+            {
+                Ok(routine) => routine,
+                Err(error) => return automation_failure(error),
+            };
+            Ok(mutated(format!(
+                "Routine model set to {} (revision {}).",
+                routine.model_alias, routine.automation.revision
+            )))
+        }
         Command::SetRoutinePolicy { arguments } => {
             let fields = arguments.split_whitespace().collect::<Vec<_>>();
             let [id, policy] = fields.as_slice() else {
@@ -1771,10 +1833,10 @@ fn automation_failure(error: AutomationError) -> Result<CommandOutcome, CommandE
             "Automation input is invalid or exceeds its limit.",
         )),
         AutomationError::AmbiguousLocalTime => Ok(conflict(
-            "That local time is ambiguous because of daylight saving time. Choose an unambiguous creation time.",
+            "That local time is ambiguous because of daylight saving time. Choose an unambiguous schedule time.",
         )),
         AutomationError::NonexistentLocalTime => Ok(conflict(
-            "That local time does not exist because of daylight saving time. Choose another creation time.",
+            "That local time does not exist because of daylight saving time. Choose another schedule time.",
         )),
         AutomationError::ActiveLimit => {
             Ok(conflict("The active automation limit has been reached."))
@@ -1831,46 +1893,66 @@ fn automation_mutation_outcome(
     }
 }
 
-fn parse_automation_create(arguments: &str) -> Option<(RecurrenceRule, String)> {
+fn parse_recurrence_prefix(arguments: &str) -> Option<(RecurrenceRule, &str)> {
     let (cadence, remainder) = split_argument(arguments)?;
-    let (time, content, weekdays) = match cadence {
+    let (time, remainder, weekdays) = match cadence {
         "daily" => {
-            let (time, content) = split_argument(remainder)?;
-            (time, content, None)
+            let (time, remainder) = split_argument(remainder)?;
+            (time, remainder, None)
         }
         "weekly" => {
             let (weekdays, remainder) = split_argument(remainder)?;
-            let (time, content) = split_argument(remainder)?;
-            (time, content, Some(weekdays))
+            let (time, remainder) = split_argument(remainder)?;
+            (time, remainder, Some(weekdays))
         }
         _ => return None,
     };
+    let recurrence = parse_recurrence_rule(time, weekdays)?;
+    Some((recurrence, remainder))
+}
+
+fn parse_recurrence_rule(time: &str, weekdays: Option<&str>) -> Option<RecurrenceRule> {
+    let time = NaiveTime::parse_from_str(time, "%H:%M")
+        .or_else(|_| NaiveTime::parse_from_str(time, "%H:%M:%S"))
+        .ok()?;
+    let Some(weekdays) = weekdays else {
+        return Some(RecurrenceRule::daily(time));
+    };
+    let mut mask = 0_u8;
+    for weekday in weekdays.split(',') {
+        mask |= match weekday.to_ascii_lowercase().as_str() {
+            "mon" | "monday" => 1,
+            "tue" | "tuesday" => 1 << 1,
+            "wed" | "wednesday" => 1 << 2,
+            "thu" | "thursday" => 1 << 3,
+            "fri" | "friday" => 1 << 4,
+            "sat" | "saturday" => 1 << 5,
+            "sun" | "sunday" => 1 << 6,
+            _ => return None,
+        };
+    }
+    RecurrenceRule::weekly(time, mask).ok()
+}
+
+fn parse_automation_create(arguments: &str) -> Option<(RecurrenceRule, String)> {
+    let (recurrence, content) = parse_recurrence_prefix(arguments)?;
     let content = content.trim().to_owned();
     if content.is_empty() {
         return None;
     }
-    let time = NaiveTime::parse_from_str(time, "%H:%M")
-        .or_else(|_| NaiveTime::parse_from_str(time, "%H:%M:%S"))
-        .ok()?;
-    let recurrence = if let Some(weekdays) = weekdays {
-        let mut mask = 0_u8;
-        for weekday in weekdays.split(',') {
-            mask |= match weekday.to_ascii_lowercase().as_str() {
-                "mon" | "monday" => 1,
-                "tue" | "tuesday" => 1 << 1,
-                "wed" | "wednesday" => 1 << 2,
-                "thu" | "thursday" => 1 << 3,
-                "fri" | "friday" => 1 << 4,
-                "sat" | "saturday" => 1 << 5,
-                "sun" | "sunday" => 1 << 6,
-                _ => return None,
-            };
-        }
-        RecurrenceRule::weekly(time, mask).ok()?
-    } else {
-        RecurrenceRule::daily(time)
-    };
     Some((recurrence, content))
+}
+
+fn parse_routine_schedule(arguments: &str) -> Option<(AutomationId, RecurrenceRule)> {
+    let fields = arguments.split_whitespace().collect::<Vec<_>>();
+    match fields.as_slice() {
+        [id, "daily", time] => Some((id.parse().ok()?, parse_recurrence_rule(time, None)?)),
+        [id, "weekly", weekdays, time] => Some((
+            id.parse().ok()?,
+            parse_recurrence_rule(time, Some(weekdays))?,
+        )),
+        _ => None,
+    }
 }
 
 fn parse_routine_create(
@@ -1913,6 +1995,18 @@ fn routine_create_usage() -> CommandOutcome {
     validation(
         "Usage: /routine_create <daily HH:MM|weekly mon,wed HH:MM> [actions=<policy>] [tools=<scope>] <goal>",
     )
+}
+
+fn routine_goal_usage() -> CommandOutcome {
+    validation("Usage: /routine_goal <routine-id> <goal>")
+}
+
+fn routine_schedule_usage() -> CommandOutcome {
+    validation("Usage: /routine_schedule <routine-id> <daily HH:MM|weekly mon,wed HH:MM>")
+}
+
+fn routine_model_usage() -> CommandOutcome {
+    validation("Usage: /routine_model <routine-id> <model-alias>")
 }
 
 fn routine_scope_usage() -> CommandOutcome {
@@ -2177,8 +2271,8 @@ mod tests {
     use super::{
         Command, CommandContext, CommandStatus, LimitedWriter, MAX_EXPORT_BYTES, catalog_failure,
         conversation_error, execute, memory_failure, parse_automation_create, parse_routine_create,
-        parse_todo_filter, positive_u32, todo_failure, todo_idempotency_key, todo_mutation_outcome,
-        valid_uuid,
+        parse_routine_schedule, parse_todo_filter, positive_u32, todo_failure,
+        todo_idempotency_key, todo_mutation_outcome, valid_uuid,
     };
 
     #[test]
@@ -2245,6 +2339,18 @@ mod tests {
         assert!(parse_routine_create("daily 09:30 actions=unbounded Review work").is_none());
         assert!(parse_routine_create("daily 09:30 actions=read_only").is_none());
         assert!(parse_routine_create("daily 09:30 tools=todos,todos Review work").is_none());
+    }
+
+    #[test]
+    fn parses_bounded_routine_schedule_edits() {
+        let id = crate::automation::AutomationId::new();
+        let (_, daily) = parse_routine_schedule(&format!("{id} daily 09:30")).unwrap();
+        assert_eq!(daily.kind, crate::automation::RecurrenceKind::Daily);
+        let (_, weekly) =
+            parse_routine_schedule(&format!("{id} weekly mon,wed,fri 17:05")).unwrap();
+        assert_eq!(weekly.weekdays_mask, 0b001_0101);
+        assert!(parse_routine_schedule(&format!("{id} hourly 09:30")).is_none());
+        assert!(parse_routine_schedule(&format!("{id} daily 09:30 extra")).is_none());
     }
 
     #[test]

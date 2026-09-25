@@ -340,6 +340,11 @@ routine never has more than one nonterminal run.
   omitting it uses `internal_write`. Scope defaults to `all`.
 - `/routines [active|all]` lists routines.
 - `/routine_show <routine-id>` shows its schedule, model alias, action policy, tool scope, state, and revision.
+- `/routine_goal <routine-id> <goal>` changes the goal for future runs.
+- `/routine_schedule <routine-id> daily <HH:MM>` or `/routine_schedule <routine-id> weekly
+  <mon,wed> <HH:MM>` changes the future schedule.
+- `/routine_model <routine-id> <model-alias>` changes the model used by future runs after verifying
+  that the alias is currently available.
 - `/routine_policy <routine-id> <read_only|internal_write|external_write|destructive>` changes which
   action risk classes future runs may propose.
 - `/routine_scope <routine-id> <all|todos[,reminders,automations]>` changes which write-tool families
@@ -352,8 +357,9 @@ routine never has more than one nonterminal run.
 - `/routine_action_approve <action-id>` approves one proposal for durable execution.
 - `/routine_action_reject <action-id>` permanently rejects one proposal.
 
-The schedule, todo snapshot, action policy, tool scope, and budgets are immutable for a queued run. Claim
-tokens prevent duplicate completion;
+The scheduled occurrence, goal, model alias, todo snapshot, action policy, tool scope, and budgets
+are immutable for a queued run. Configuration edits affect only future runs. Claim tokens prevent
+duplicate completion;
 stale claims recover after ten minutes, transient model failures retry at most five times with
 bounded backoff, and a terminal generation or delivery failure is not silently replayed. Delivery
 remains at least once. Content-free run transition events are retained for 90 days; goals, snapshots,
