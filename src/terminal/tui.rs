@@ -17,6 +17,7 @@ use thiserror::Error;
 
 use super::control::{
     InboxControlItem, LocalControlClient, LocalControlError, RoutineActionControlItem,
+    RoutineRunControlItem,
 };
 
 const EVENT_POLL: Duration = Duration::from_millis(100);
@@ -28,6 +29,7 @@ const TABS: &[&str] = &[
     "Schedule",
     "Approvals",
     "Actions",
+    "Runs",
     "Inbox",
     "Memory",
     "Status",
@@ -281,6 +283,7 @@ async fn refresh_current(client: &LocalControlClient, state: &mut WorkspaceState
             refresh_actions(client, state).await;
             None
         }
+        Tab::Runs => Some(routine_runs_text(client).await),
         Tab::Inbox => Some(inbox_text(client).await),
         Tab::Memory => Some(command_text(client, "/memories all").await),
         Tab::Status => {
@@ -341,6 +344,46 @@ async fn inbox_text(client: &LocalControlClient) -> String {
         }
         Err(error) => format!("Error: {error}"),
     }
+}
+
+async fn routine_runs_text(client: &LocalControlClient) -> String {
+    match client.routine_runs().await {
+        Ok(response) => {
+            if let Some(error) = response.error {
+                return error;
+            }
+            if response.items.is_empty() {
+                return "No routine runs.".to_owned();
+            }
+            response
+                .items
+                .iter()
+                .map(format_routine_run)
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        }
+        Err(error) => format!("Error: {error}"),
+    }
+}
+
+fn format_routine_run(run: &RoutineRunControlItem) -> String {
+    format!(
+        "{} | {} | {}\nRoutine: {} | Scheduled: {} | Created: {} | Terminal: {}\nAttempts: {} | Next retry: {} | Model requests: {} | Tool calls: {} | Proposals: {}\nDelivery: {} | Failure: {}",
+        run.id,
+        run.trigger,
+        run.status,
+        run.routine_id,
+        run.scheduled_for,
+        run.created_at,
+        run.terminal_at.as_deref().unwrap_or("none"),
+        run.attempt_count,
+        run.next_retry_at.as_deref().unwrap_or("none"),
+        run.model_request_count,
+        run.tool_call_count,
+        run.proposal_count,
+        run.delivery_status.as_deref().unwrap_or("not_queued"),
+        run.failure_kind.as_deref().unwrap_or("none")
+    )
 }
 
 fn format_inbox_item(item: &InboxControlItem) -> String {
@@ -501,6 +544,7 @@ enum Tab {
     Schedule,
     Approvals,
     Actions,
+    Runs,
     Inbox,
     Memory,
     Status,
@@ -521,7 +565,8 @@ impl Tab {
             Self::Todos => Self::Schedule,
             Self::Schedule => Self::Approvals,
             Self::Approvals => Self::Actions,
-            Self::Actions => Self::Inbox,
+            Self::Actions => Self::Runs,
+            Self::Runs => Self::Inbox,
             Self::Inbox => Self::Memory,
             Self::Memory => Self::Status,
             Self::Status => Self::Chat,
@@ -535,14 +580,15 @@ impl Tab {
             Self::Schedule => Self::Todos,
             Self::Approvals => Self::Schedule,
             Self::Actions => Self::Approvals,
-            Self::Inbox => Self::Actions,
+            Self::Runs => Self::Actions,
+            Self::Inbox => Self::Runs,
             Self::Memory => Self::Inbox,
             Self::Status => Self::Memory,
         }
     }
 
     const fn refreshes_live(self) -> bool {
-        matches!(self, Self::Actions | Self::Inbox)
+        matches!(self, Self::Actions | Self::Runs | Self::Inbox)
     }
 }
 
@@ -687,7 +733,8 @@ impl TuiError {
 #[cfg(test)]
 mod tests {
     use super::{
-        RoutineActionControlItem, Tab, WorkspaceState, action_decision_command, format_actions,
+        RoutineActionControlItem, RoutineRunControlItem, Tab, WorkspaceState,
+        action_decision_command, format_actions, format_routine_run,
     };
 
     #[test]
@@ -696,7 +743,8 @@ mod tests {
         assert_eq!(Tab::Status.next(), Tab::Chat);
         assert_eq!(Tab::Todos.previous(), Tab::Chat);
         assert_eq!(Tab::Approvals.next(), Tab::Actions);
-        assert_eq!(Tab::Inbox.previous(), Tab::Actions);
+        assert_eq!(Tab::Actions.next(), Tab::Runs);
+        assert_eq!(Tab::Inbox.previous(), Tab::Runs);
     }
 
     #[test]
@@ -741,6 +789,32 @@ mod tests {
             Some("/routine_action_reject action-id")
         );
         assert!(action_decision_command(&action("action-id", "running"), true).is_none());
+    }
+
+    #[test]
+    fn routine_runs_format_only_status_metadata() {
+        let text = format_routine_run(&RoutineRunControlItem {
+            id: "run-id".to_owned(),
+            routine_id: "routine-id".to_owned(),
+            trigger: "manual".to_owned(),
+            status: "queued".to_owned(),
+            scheduled_for: "2026-09-25T12:00:00Z".to_owned(),
+            created_at: "2026-09-25T12:00:00Z".to_owned(),
+            terminal_at: None,
+            attempt_count: 1,
+            next_retry_at: None,
+            failure_kind: None,
+            model_request_count: 2,
+            tool_call_count: 1,
+            proposal_count: 1,
+            delivery_status: Some("pending".to_owned()),
+        });
+
+        assert!(text.contains("run-id | manual | queued"));
+        assert!(text.contains("Model requests: 2 | Tool calls: 1 | Proposals: 1"));
+        assert!(!text.contains("goal"));
+        assert!(!text.contains("arguments"));
+        assert!(!text.contains("result"));
     }
 
     fn action(id: &str, status: &str) -> RoutineActionControlItem {

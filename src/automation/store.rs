@@ -26,11 +26,13 @@ use crate::{
 
 use super::{
     AgentActionClaim, AgentActionCompletion, AgentActionDecisionRequest, AgentActionSummary,
-    AgentRoutine, AgentRunClaim, AgentRunResult, AgentRunSummary, AttentionReason, Automation,
-    AutomationError, AutomationId, AutomationListFilter, AutomationMutationOutcome,
-    AutomationStatus, CreateAutomationRequest, MAX_ACTIVE_AGENT_ROUTINES, MAX_ACTIVE_AUTOMATIONS,
-    MAX_AGENT_ACTION_ATTEMPTS, MAX_AGENT_RUN_ATTEMPTS, MAX_LIST_LIMIT, MAX_PENDING_AGENT_ACTIONS,
-    RecurrenceKind, RecurrenceRule, ResumeResolution, RoutineActionPolicy, RoutineActionScope,
+    AgentRoutine, AgentRunActionActivity, AgentRunActivity, AgentRunActivityDetail, AgentRunClaim,
+    AgentRunResult, AgentRunSummary, AgentRunTrigger, AttentionReason, Automation, AutomationError,
+    AutomationId, AutomationListFilter, AutomationMutationOutcome, AutomationStatus,
+    CreateAutomationRequest, MAX_ACTIVE_AGENT_ROUTINES, MAX_ACTIVE_AUTOMATIONS,
+    MAX_AGENT_ACTION_ATTEMPTS, MAX_AGENT_RUN_ATTEMPTS, MAX_AGENT_RUN_LIST_LIMIT, MAX_LIST_LIMIT,
+    MAX_PENDING_AGENT_ACTIONS, RecurrenceKind, RecurrenceRule, ResumeResolution,
+    RoutineActionPolicy, RoutineActionScope,
     recurrence::{
         LocalResolution, NextSchedule, ResolvedOccurrence, advance_due, first_after, resolve,
         schedule_after_date,
@@ -324,6 +326,69 @@ impl AutomationStore {
                 .map_err(|_| AutomationError::InvalidStoredValue("routine action scope"))?,
             latest_run: fetch_latest_agent_run(&self.db, user_id, &row.automation_id).await?,
         })
+    }
+
+    pub(crate) async fn list_agent_runs(
+        &self,
+        user_id: UserId,
+        automation_id: Option<AutomationId>,
+        limit: u32,
+    ) -> Result<Vec<AgentRunActivity>, AutomationError> {
+        if limit == 0 || limit > MAX_AGENT_RUN_LIST_LIMIT {
+            return Err(AutomationError::InvalidListLimit);
+        }
+        require_active_user(&self.db, user_id).await?;
+        if let Some(id) = automation_id {
+            agent_routine::Entity::find_by_id(id.to_string())
+                .filter(agent_routine::Column::UserId.eq(user_id.as_i64()))
+                .one(&self.db)
+                .await?
+                .ok_or(AutomationError::NotFound)?;
+        }
+        let mut query = agent_run::Entity::find()
+            .filter(agent_run::Column::UserId.eq(user_id.as_i64()))
+            .order_by_desc(agent_run::Column::CreatedAtUnix)
+            .order_by_desc(agent_run::Column::Id)
+            .limit(u64::from(limit));
+        if let Some(id) = automation_id {
+            query = query.filter(agent_run::Column::AutomationId.eq(id.to_string()));
+        }
+        let rows = query.all(&self.db).await?;
+        let mut activities = Vec::with_capacity(rows.len());
+        for row in rows {
+            activities.push(agent_run_activity(&self.db, row).await?);
+        }
+        Ok(activities)
+    }
+
+    pub(crate) async fn show_agent_run(
+        &self,
+        user_id: UserId,
+        id: &str,
+    ) -> Result<AgentRunActivityDetail, AutomationError> {
+        require_active_user(&self.db, user_id).await?;
+        let row = agent_run::Entity::find_by_id(id)
+            .filter(agent_run::Column::UserId.eq(user_id.as_i64()))
+            .one(&self.db)
+            .await?
+            .ok_or(AutomationError::NotFound)?;
+        let run = agent_run_activity(&self.db, row).await?;
+        let actions = AgentRunActionActivityRow::find_by_statement(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            r#"
+                SELECT id, tool_name, risk, status, attempt_count, failure_kind
+                FROM agent_action_proposals
+                WHERE user_id = ? AND agent_run_id = ?
+                ORDER BY ordinal, id
+                "#,
+            [user_id.as_i64().into(), id.into()],
+        ))
+        .all(&self.db)
+        .await?
+        .into_iter()
+        .map(AgentRunActionActivityRow::into_activity)
+        .collect::<Result<Vec<_>, _>>()?;
+        Ok(AgentRunActivityDetail { run, actions })
     }
 
     pub(crate) async fn set_agent_routine_action_policy(
@@ -648,6 +713,7 @@ impl AutomationStore {
             &routine,
             &automation,
             &occurrence_id,
+            AgentRunTrigger::Manual,
             now,
             now,
         )
@@ -909,6 +975,7 @@ impl AutomationStore {
                 &routine,
                 &automation,
                 &occurrence_id,
+                AgentRunTrigger::Scheduled,
                 advanced.occurrence.instant,
                 now,
             )
@@ -1544,6 +1611,32 @@ struct AgentRunClaimRow {
     attempt_count: i64,
 }
 
+#[derive(FromQueryResult)]
+struct AgentRunActionActivityRow {
+    id: String,
+    tool_name: String,
+    risk: String,
+    status: String,
+    attempt_count: i64,
+    failure_kind: Option<String>,
+}
+
+impl AgentRunActionActivityRow {
+    fn into_activity(self) -> Result<AgentRunActionActivity, AutomationError> {
+        Ok(AgentRunActionActivity {
+            id: self.id,
+            tool_name: self.tool_name,
+            risk: self.risk,
+            status: self.status,
+            attempt_count: self
+                .attempt_count
+                .try_into()
+                .map_err(|_| AutomationError::InvalidStoredValue("agent action attempt"))?,
+            failure_kind: self.failure_kind,
+        })
+    }
+}
+
 impl AgentRunClaimRow {
     fn into_claim(self, claim_token: String) -> Result<AgentRunClaim, AutomationError> {
         Ok(AgentRunClaim {
@@ -2055,6 +2148,56 @@ async fn fetch_latest_agent_run<C: ConnectionTrait>(
         .transpose()
 }
 
+async fn agent_run_activity<C: ConnectionTrait>(
+    connection: &C,
+    run: agent_run::Model,
+) -> Result<AgentRunActivity, AutomationError> {
+    let proposal_count = agent_action_proposal::Entity::find()
+        .filter(agent_action_proposal::Column::UserId.eq(run.user_id))
+        .filter(agent_action_proposal::Column::AgentRunId.eq(&run.id))
+        .count(connection)
+        .await?
+        .try_into()
+        .map_err(|_| AutomationError::InvalidStoredValue("agent run proposal count"))?;
+    let delivery_status = delivery_outbox::Entity::find()
+        .select_only()
+        .column(delivery_outbox::Column::Status)
+        .filter(delivery_outbox::Column::UserId.eq(run.user_id))
+        .filter(delivery_outbox::Column::AutomationOccurrenceId.eq(&run.automation_occurrence_id))
+        .order_by_desc(delivery_outbox::Column::CreatedAtUnix)
+        .into_tuple::<String>()
+        .one(connection)
+        .await?;
+    Ok(AgentRunActivity {
+        id: run.id,
+        automation_id: run.automation_id,
+        trigger: run
+            .trigger_kind
+            .parse()
+            .map_err(|_| AutomationError::InvalidStoredValue("agent run trigger"))?,
+        status: run.status,
+        scheduled_for: timestamp(run.scheduled_for_unix)?,
+        created_at: timestamp(run.created_at_unix)?,
+        terminal_at: run.terminal_at_unix.map(timestamp).transpose()?,
+        attempt_count: run
+            .attempt_count
+            .try_into()
+            .map_err(|_| AutomationError::InvalidStoredValue("agent run attempt"))?,
+        next_retry_at: run.next_retry_at_unix.map(timestamp).transpose()?,
+        failure_kind: run.failure_kind,
+        model_request_count: run
+            .model_request_count
+            .try_into()
+            .map_err(|_| AutomationError::InvalidStoredValue("agent run model request count"))?,
+        tool_call_count: run
+            .tool_call_count
+            .try_into()
+            .map_err(|_| AutomationError::InvalidStoredValue("agent run tool call count"))?,
+        proposal_count,
+        delivery_status,
+    })
+}
+
 async fn require_active_user<C: ConnectionTrait>(
     connection: &C,
     user_id: UserId,
@@ -2188,6 +2331,7 @@ async fn insert_agent_run<C: ConnectionTrait>(
     routine: &agent_routine::Model,
     automation: &Automation,
     occurrence_id: &str,
+    trigger: AgentRunTrigger,
     scheduled_for: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> Result<(), AutomationError> {
@@ -2200,6 +2344,7 @@ async fn insert_agent_run<C: ConnectionTrait>(
         model_alias: Set(routine.model_alias.clone()),
         action_policy: Set(routine.action_policy.clone()),
         action_scope: Set(routine.action_scope.clone()),
+        trigger_kind: Set(trigger.as_str().to_owned()),
         goal_snapshot: Set(automation.content.clone()),
         context_json: Set(context_json),
         scheduled_for_unix: Set(scheduled_for.timestamp()),
@@ -2325,10 +2470,10 @@ mod tests {
     };
 
     use super::{
-        AgentActionCompletion, AgentActionDecisionRequest, AgentRunResult, AutomationError,
-        AutomationListFilter, AutomationMutationOutcome, AutomationStatus, AutomationStore,
-        CreateAutomationRequest, RecurrenceKind, RecurrenceRule, ResumeResolution,
-        RoutineActionPolicy,
+        AgentActionCompletion, AgentActionDecisionRequest, AgentRunResult, AgentRunTrigger,
+        AutomationError, AutomationListFilter, AutomationMutationOutcome, AutomationStatus,
+        AutomationStore, CreateAutomationRequest, MAX_AGENT_RUN_LIST_LIMIT, RecurrenceKind,
+        RecurrenceRule, ResumeResolution, RoutineActionPolicy,
     };
 
     #[tokio::test]
@@ -3204,6 +3349,36 @@ mod tests {
         assert_eq!(queued.automation.revision, paused.revision);
         assert!(queued.automation.next_run_at.is_none());
         assert_eq!(queued.latest_run.as_ref().unwrap().status, "pending");
+        let activities = store
+            .list_agent_runs(owner, Some(routine.id), 10)
+            .await
+            .unwrap();
+        assert_eq!(activities.len(), 1);
+        assert_eq!(activities[0].trigger, AgentRunTrigger::Manual);
+        assert_eq!(activities[0].status, "pending");
+        assert_eq!(activities[0].proposal_count, 0);
+        assert!(activities[0].delivery_status.is_none());
+        assert!(
+            store
+                .list_agent_runs(other, None, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(matches!(
+            store.show_agent_run(other, &activities[0].id).await,
+            Err(AutomationError::NotFound)
+        ));
+        assert!(matches!(
+            store.list_agent_runs(owner, None, 0).await,
+            Err(AutomationError::InvalidListLimit)
+        ));
+        assert!(matches!(
+            store
+                .list_agent_runs(owner, None, MAX_AGENT_RUN_LIST_LIMIT + 1)
+                .await,
+            Err(AutomationError::InvalidListLimit)
+        ));
         assert!(matches!(
             store
                 .run_agent_routine_now(owner, routine.id, run_at + TimeDelta::seconds(1))
@@ -3223,6 +3398,10 @@ mod tests {
         assert_eq!(claim.action_scope.as_str(), "todos");
         assert_eq!(claim.goal, "Review the current plan");
         assert_eq!(claim.scheduled_for, run_at);
+        let detail = store.show_agent_run(owner, &claim.run_id).await.unwrap();
+        assert_eq!(detail.run.trigger, AgentRunTrigger::Manual);
+        assert_eq!(detail.run.status, "running");
+        assert!(detail.actions.is_empty());
     }
 
     #[tokio::test]
@@ -3357,6 +3536,17 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        let detail = store.show_agent_run(owner, &run.run_id).await.unwrap();
+        assert_eq!(detail.run.trigger, AgentRunTrigger::Scheduled);
+        assert_eq!(detail.run.status, "queued");
+        assert_eq!(detail.run.model_request_count, 2);
+        assert_eq!(detail.run.tool_call_count, 2);
+        assert_eq!(detail.run.proposal_count, 2);
+        assert_eq!(detail.run.delivery_status.as_deref(), Some("pending"));
+        assert_eq!(detail.actions.len(), 2);
+        assert_eq!(detail.actions[0].id, proposals[0].id);
+        assert_eq!(detail.actions[0].tool_name, "create_todo");
+        assert_eq!(detail.actions[0].status, "pending_decision");
         let delivery_preview = DeliveryStore::new(pool.clone());
         let preview_claim = delivery_preview
             .claim_next(due, due - TimeDelta::minutes(10))

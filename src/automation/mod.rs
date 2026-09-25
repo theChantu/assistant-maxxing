@@ -18,6 +18,7 @@ pub(crate) const MAX_ACTIVE_AGENT_ROUTINES: i64 = 5;
 pub(crate) const MAX_LIST_LIMIT: u32 = 100;
 pub(crate) const MAX_AGENT_RUN_ATTEMPTS: u32 = 5;
 pub(crate) const MAX_PENDING_AGENT_ACTIONS: u64 = 10;
+pub(crate) const MAX_AGENT_RUN_LIST_LIMIT: u32 = 50;
 pub(crate) const MAX_AGENT_ACTION_ATTEMPTS: u32 = 5;
 const MAX_IDEMPOTENCY_KEY_BYTES: usize = 512;
 
@@ -410,6 +411,67 @@ pub(crate) struct AgentRunSummary {
     pub(crate) failure_kind: Option<String>,
     pub(crate) model_request_count: u32,
     pub(crate) tool_call_count: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AgentRunTrigger {
+    Scheduled,
+    Manual,
+}
+
+impl AgentRunTrigger {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Scheduled => "scheduled",
+            Self::Manual => "manual",
+        }
+    }
+}
+
+impl FromStr for AgentRunTrigger {
+    type Err = ();
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "scheduled" => Ok(Self::Scheduled),
+            "manual" => Ok(Self::Manual),
+            _ => Err(()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AgentRunActivity {
+    pub(crate) id: String,
+    pub(crate) automation_id: String,
+    pub(crate) trigger: AgentRunTrigger,
+    pub(crate) status: String,
+    pub(crate) scheduled_for: DateTime<Utc>,
+    pub(crate) created_at: DateTime<Utc>,
+    pub(crate) terminal_at: Option<DateTime<Utc>>,
+    pub(crate) attempt_count: u32,
+    pub(crate) next_retry_at: Option<DateTime<Utc>>,
+    pub(crate) failure_kind: Option<String>,
+    pub(crate) model_request_count: u32,
+    pub(crate) tool_call_count: u32,
+    pub(crate) proposal_count: u32,
+    pub(crate) delivery_status: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AgentRunActionActivity {
+    pub(crate) id: String,
+    pub(crate) tool_name: String,
+    pub(crate) risk: String,
+    pub(crate) status: String,
+    pub(crate) attempt_count: u32,
+    pub(crate) failure_kind: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AgentRunActivityDetail {
+    pub(crate) run: AgentRunActivity,
+    pub(crate) actions: Vec<AgentRunActionActivity>,
 }
 
 #[derive(Clone)]

@@ -49,6 +49,7 @@ const MAX_MEMORY_EXPIRATION_DAYS: u32 = 3_650;
 const MAX_LOW_ENERGY_HOURS: u32 = 168;
 const TODO_LIST_LIMIT: u32 = 20;
 const AUTOMATION_LIST_LIMIT: u32 = 20;
+const ROUTINE_RUN_LIST_LIMIT: u32 = 20;
 const MAX_EXPORT_BYTES: usize = 10 * 1024 * 1024;
 const ASSISTANT_FAILURE_MESSAGE: &str = "I couldn't reach the model just now. Please try again.";
 
@@ -1094,6 +1095,29 @@ pub(crate) async fn execute(
                 Ok(_) => Ok(mutated("Routine run queued.")),
                 Err(error) => automation_failure(error),
             }
+        }
+        Command::ListRoutineRuns { id } => {
+            let Some(id) = id.and_then(|value| value.parse::<AutomationId>().ok()) else {
+                return Ok(validation("Usage: /routine_runs <routine-id>"));
+            };
+            let runs = match services
+                .list_agent_runs(user, Some(id), ROUTINE_RUN_LIST_LIMIT)
+                .await
+            {
+                Ok(runs) => runs,
+                Err(error) => return automation_failure(error),
+            };
+            Ok(display(presentation::agent_runs(&runs)))
+        }
+        Command::ShowRoutineRun { id } => {
+            let Some(id) = id.filter(|value| Uuid::parse_str(value).is_ok()) else {
+                return Ok(validation("Usage: /routine_run_show <run-id>"));
+            };
+            let run = match services.show_agent_run(user, &id).await {
+                Ok(run) => run,
+                Err(error) => return automation_failure(error),
+            };
+            Ok(display(presentation::agent_run(&run)))
         }
         Command::SetRoutineGoal { arguments } => {
             let Some((id, goal)) = split_argument(&arguments) else {

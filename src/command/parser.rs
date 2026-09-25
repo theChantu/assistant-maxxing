@@ -150,6 +150,12 @@ pub(crate) enum Command {
     RunRoutine {
         id: Option<String>,
     },
+    ListRoutineRuns {
+        id: Option<String>,
+    },
+    ShowRoutineRun {
+        id: Option<String>,
+    },
     SetRoutineGoal {
         arguments: String,
     },
@@ -256,6 +262,8 @@ impl fmt::Debug for Command {
             Self::ListRoutines { .. } => "ListRoutines",
             Self::ShowRoutine { .. } => "ShowRoutine",
             Self::RunRoutine { .. } => "RunRoutine",
+            Self::ListRoutineRuns { .. } => "ListRoutineRuns",
+            Self::ShowRoutineRun { .. } => "ShowRoutineRun",
             Self::SetRoutineGoal { .. } => "SetRoutineGoal",
             Self::SetRoutineSchedule { .. } => "SetRoutineSchedule",
             Self::SetRoutineModel { .. } => "SetRoutineModel",
@@ -316,6 +324,8 @@ impl Command {
             | Self::ShowAutomation { .. }
             | Self::ListRoutines { .. }
             | Self::ShowRoutine { .. }
+            | Self::ListRoutineRuns { .. }
+            | Self::ShowRoutineRun { .. }
             | Self::ListRoutineActions { .. }
             | Self::ShowRoutineAction { .. }
             | Self::Timezone { value: None } => CommandClass::Read,
@@ -462,6 +472,8 @@ pub(crate) fn parse(input: &str) -> ParsedInput {
         CommandKind::Routines => Command::ListRoutines { filter: first },
         CommandKind::RoutineShow => Command::ShowRoutine { id: first },
         CommandKind::RoutineRun => Command::RunRoutine { id: first },
+        CommandKind::RoutineRuns => Command::ListRoutineRuns { id: first },
+        CommandKind::RoutineRunShow => Command::ShowRoutineRun { id: first },
         CommandKind::RoutineGoal => Command::SetRoutineGoal {
             arguments: arguments.to_owned(),
         },
@@ -812,6 +824,18 @@ mod tests {
                 "/routine_run id",
                 Command::RunRoutine {
                     id: Some("id".into()),
+                },
+            ),
+            (
+                "/routine_runs id",
+                Command::ListRoutineRuns {
+                    id: Some("id".into()),
+                },
+            ),
+            (
+                "/routine_run_show run-id",
+                Command::ShowRoutineRun {
+                    id: Some("run-id".into()),
                 },
             ),
             (

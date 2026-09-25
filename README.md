@@ -40,14 +40,16 @@ cargo run -- --headless
 cargo run -- --attach
 ```
 
-The workspace provides Chat, Todos, Schedule, Approvals, Actions, Inbox, Memory, and Status tabs over
-the same application services as Telegram and HTTP. The Actions tab shows safe metadata for active
-routine proposals without exposing raw tool arguments; use the arrow keys to select an action, `F6`
-to approve it, or `F7` to reject it. Decisions use the same owner-scoped command boundary as other
-transports and recheck state before changing anything. `Tab` and `Shift+Tab` change tabs, `F5`
-refreshes, `Ctrl+R` marks terminal inbox notifications as read, `Esc` detaches without stopping
-workers, and `Ctrl+C` requests a coordinated runtime shutdown. Returned artifacts are saved under
-sanitized filenames and never overwrite existing files.
+The workspace provides Chat, Todos, Schedule, Approvals, Actions, Runs, Inbox, Memory, and Status
+tabs over the same application services as Telegram and HTTP. The Actions tab shows safe metadata
+for active routine proposals without exposing raw tool arguments; use the arrow keys to select an
+action, `F6` to approve it, or `F7` to reject it. The live Runs tab shows status-only routine run
+history, including scheduled versus manual origin, budgets, proposal counts, failures, and delivery
+state. Decisions use the same owner-scoped command boundary as other transports and recheck state
+before changing anything. `Tab` and `Shift+Tab` change tabs, `F5` refreshes, `Ctrl+R` marks terminal
+inbox notifications as read, `Esc` detaches without stopping workers, and `Ctrl+C` requests a
+coordinated runtime shutdown. Returned artifacts are saved under sanitized filenames and never
+overwrite existing files.
 
 The runtime prints a random attach code at startup. A later default invocation detects the local
 runtime automatically, while `--attach` requires one; both prompt for that code before opening the
@@ -342,6 +344,10 @@ routine never has more than one nonterminal run.
 - `/routine_show <routine-id>` shows its schedule, model alias, action policy, tool scope, state, and revision.
 - `/routine_run <routine-id>` queues one immediate bounded run without changing the recurring schedule;
   it is rejected while another run for that routine is nonterminal.
+- `/routine_runs <routine-id>` lists up to 20 recent status-only runs, including scheduled versus
+  manual origin.
+- `/routine_run_show <run-id>` shows timestamps, retry and failure state, consumed budgets, proposal
+  IDs and states, and delivery status without goals, snapshots, output, or raw tool arguments/results.
 - `/routine_goal <routine-id> <goal>` changes the goal for future runs.
 - `/routine_schedule <routine-id> daily <HH:MM>` or `/routine_schedule <routine-id> weekly
   <mon,wed> <HH:MM>` changes the future schedule.

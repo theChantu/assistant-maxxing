@@ -91,6 +91,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0018_add_agent_routine_action_scope",
         include_str!("../migrations/0018_add_agent_routine_action_scope.sql"),
     ),
+    (
+        "0019_add_agent_run_trigger_kind",
+        include_str!("../migrations/0019_add_agent_run_trigger_kind.sql"),
+    ),
 ];
 
 pub(crate) async fn connect(

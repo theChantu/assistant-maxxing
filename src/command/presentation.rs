@@ -3,7 +3,10 @@ use chrono_tz::Tz;
 
 use crate::{
     api_token::ApiTokenMetadata,
-    automation::{AgentActionSummary, AgentRoutine, Automation, AutomationStatus, RecurrenceKind},
+    automation::{
+        AgentActionSummary, AgentRoutine, AgentRunActivity, AgentRunActivityDetail, Automation,
+        AutomationStatus, RecurrenceKind,
+    },
     behavior::BehaviorSettings,
     conversation::{ApprovalAuditEvent, ApprovalSummary, ConversationStatus, ConversationSummary},
     memory::{MemoryOrigin, MemoryRecord},
@@ -406,6 +409,66 @@ pub(crate) fn agent_routine(routine: &AgentRoutine) -> String {
         latest_run,
         automation(&routine.automation)
     )
+}
+
+pub(crate) fn agent_runs(runs: &[AgentRunActivity]) -> String {
+    if runs.is_empty() {
+        return "No routine runs.".to_owned();
+    }
+    let mut output = format!("Routine runs ({})", runs.len());
+    for run in runs {
+        output.push_str(&format!(
+            "\n{} | {} | {} | scheduled {} | attempts {} | proposals {} | delivery {}",
+            run.id,
+            run.trigger.as_str(),
+            run.status,
+            run.scheduled_for.to_rfc3339(),
+            run.attempt_count,
+            run.proposal_count,
+            run.delivery_status.as_deref().unwrap_or("not_queued")
+        ));
+    }
+    output
+}
+
+pub(crate) fn agent_run(detail: &AgentRunActivityDetail) -> String {
+    let run = &detail.run;
+    let mut output = format!(
+        "Routine run\nID: {}\nRoutine: {}\nTrigger: {}\nStatus: {}\nScheduled: {}\nCreated: {}\nTerminal: {}\nAttempts: {}\nNext retry: {}\nModel requests: {}\nTool calls: {}\nProposals: {}\nDelivery: {}\nFailure: {}",
+        run.id,
+        run.automation_id,
+        run.trigger.as_str(),
+        run.status,
+        run.scheduled_for.to_rfc3339(),
+        run.created_at.to_rfc3339(),
+        run.terminal_at
+            .map(|value| value.to_rfc3339())
+            .unwrap_or_else(|| "none".to_owned()),
+        run.attempt_count,
+        run.next_retry_at
+            .map(|value| value.to_rfc3339())
+            .unwrap_or_else(|| "none".to_owned()),
+        run.model_request_count,
+        run.tool_call_count,
+        run.proposal_count,
+        run.delivery_status.as_deref().unwrap_or("not_queued"),
+        run.failure_kind.as_deref().unwrap_or("none")
+    );
+    if !detail.actions.is_empty() {
+        output.push_str("\nActions:");
+        for action in &detail.actions {
+            output.push_str(&format!(
+                "\n{} | {} | {} | {} | attempts {} | failure {}",
+                action.id,
+                action.tool_name,
+                action.risk,
+                action.status,
+                action.attempt_count,
+                action.failure_kind.as_deref().unwrap_or("none")
+            ));
+        }
+    }
+    output
 }
 
 pub(crate) fn agent_actions(actions: &[AgentActionSummary], timezone: Tz) -> String {

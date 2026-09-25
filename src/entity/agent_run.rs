@@ -11,6 +11,7 @@ pub struct Model {
     pub model_alias: String,
     pub action_policy: String,
     pub action_scope: String,
+    pub trigger_kind: String,
     pub goal_snapshot: String,
     pub context_json: String,
     pub scheduled_for_unix: i64,

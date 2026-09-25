@@ -141,6 +141,7 @@ impl LocalControlServer {
             .route("/execute", post(execute_input))
             .route("/inbox", get(inbox))
             .route("/routine-actions", get(routine_actions))
+            .route("/routine-runs", get(routine_runs))
             .route("/inbox/{id}/read", post(mark_inbox_read))
             .route("/shutdown", post(request_shutdown))
             .route_layer(middleware::from_fn_with_state(
@@ -451,6 +452,46 @@ async fn routine_actions(State(state): State<ControlState>) -> Json<RoutineActio
     }
 }
 
+async fn routine_runs(State(state): State<ControlState>) -> Json<RoutineRunsControlResponse> {
+    let user = match state.services.resolve_principal(&state.principal).await {
+        Ok(Some(user)) => user,
+        Ok(None) | Err(_) => {
+            return Json(RoutineRunsControlResponse {
+                error: Some("The local terminal identity is unavailable.".to_owned()),
+                items: Vec::new(),
+            });
+        }
+    };
+    match state.services.list_agent_runs(&user, None, 50).await {
+        Ok(runs) => Json(RoutineRunsControlResponse {
+            error: None,
+            items: runs
+                .into_iter()
+                .map(|run| RoutineRunControlItem {
+                    id: run.id,
+                    routine_id: run.automation_id,
+                    trigger: run.trigger.as_str().to_owned(),
+                    status: run.status,
+                    scheduled_for: run.scheduled_for.to_rfc3339(),
+                    created_at: run.created_at.to_rfc3339(),
+                    terminal_at: run.terminal_at.map(|value| value.to_rfc3339()),
+                    attempt_count: run.attempt_count,
+                    next_retry_at: run.next_retry_at.map(|value| value.to_rfc3339()),
+                    failure_kind: run.failure_kind,
+                    model_request_count: run.model_request_count,
+                    tool_call_count: run.tool_call_count,
+                    proposal_count: run.proposal_count,
+                    delivery_status: run.delivery_status,
+                })
+                .collect(),
+        }),
+        Err(_) => Json(RoutineRunsControlResponse {
+            error: Some("Unable to load routine runs.".to_owned()),
+            items: Vec::new(),
+        }),
+    }
+}
+
 async fn mark_inbox_read(State(state): State<ControlState>, Path(id): Path<String>) -> StatusCode {
     let Ok(id) = id.parse() else {
         return StatusCode::BAD_REQUEST;
@@ -611,6 +652,16 @@ impl LocalControlClient {
     ) -> Result<RoutineActionsControlResponse, LocalControlError> {
         let response = self
             .authenticated(self.client.get(self.url("routine-actions")?))?
+            .send()
+            .await?;
+        decode(response).await
+    }
+
+    pub(crate) async fn routine_runs(
+        &self,
+    ) -> Result<RoutineRunsControlResponse, LocalControlError> {
+        let response = self
+            .authenticated(self.client.get(self.url("routine-runs")?))?
             .send()
             .await?;
         decode(response).await
@@ -781,6 +832,30 @@ pub(crate) struct RoutineActionControlItem {
     pub(crate) created_at: String,
 }
 
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct RoutineRunsControlResponse {
+    pub(crate) error: Option<String>,
+    pub(crate) items: Vec<RoutineRunControlItem>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct RoutineRunControlItem {
+    pub(crate) id: String,
+    pub(crate) routine_id: String,
+    pub(crate) trigger: String,
+    pub(crate) status: String,
+    pub(crate) scheduled_for: String,
+    pub(crate) created_at: String,
+    pub(crate) terminal_at: Option<String>,
+    pub(crate) attempt_count: u32,
+    pub(crate) next_retry_at: Option<String>,
+    pub(crate) failure_kind: Option<String>,
+    pub(crate) model_request_count: u32,
+    pub(crate) tool_call_count: u32,
+    pub(crate) proposal_count: u32,
+    pub(crate) delivery_status: Option<String>,
+}
+
 #[derive(Debug, Error)]
 pub(crate) enum LocalControlError {
     #[error("local control listener must use a loopback address")]
@@ -807,7 +882,9 @@ mod tests {
 
     use axum::http::{HeaderMap, HeaderValue, header};
 
-    use super::{AttachmentLease, RoutineActionControlItem, has_valid_credential};
+    use super::{
+        AttachmentLease, RoutineActionControlItem, RoutineRunControlItem, has_valid_credential,
+    };
 
     #[test]
     fn attach_lease_allows_one_ui_and_can_be_released() {
@@ -877,6 +954,34 @@ mod tests {
         assert_eq!(value["summary"], "Set priority to high");
         assert!(value.get("arguments").is_none());
         assert!(value.get("arguments_json").is_none());
+        assert!(value.get("result").is_none());
+    }
+
+    #[test]
+    fn routine_run_control_items_are_content_free() {
+        let item = RoutineRunControlItem {
+            id: "run-id".to_owned(),
+            routine_id: "routine-id".to_owned(),
+            trigger: "manual".to_owned(),
+            status: "queued".to_owned(),
+            scheduled_for: "2026-09-25T12:00:00Z".to_owned(),
+            created_at: "2026-09-25T12:00:00Z".to_owned(),
+            terminal_at: None,
+            attempt_count: 1,
+            next_retry_at: None,
+            failure_kind: None,
+            model_request_count: 2,
+            tool_call_count: 1,
+            proposal_count: 1,
+            delivery_status: Some("pending".to_owned()),
+        };
+
+        let value = serde_json::to_value(item).unwrap();
+
+        assert!(value.get("goal").is_none());
+        assert!(value.get("context").is_none());
+        assert!(value.get("response").is_none());
+        assert!(value.get("arguments").is_none());
         assert!(value.get("result").is_none());
     }
 }

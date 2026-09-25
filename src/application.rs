@@ -7,10 +7,10 @@ use crate::{
         ApiTokenError, ApiTokenId, ApiTokenMetadata, ApiTokenStore, CreatedApiToken, authenticate,
     },
     automation::{
-        AgentActionDecisionRequest, AgentActionSummary, AgentRoutine, Automation, AutomationError,
-        AutomationId, AutomationListFilter, AutomationMutationOutcome, CreateAutomationRequest,
-        RecurrenceRule, ResumeResolution, RoutineActionPolicy, RoutineActionScope,
-        service::AutomationService,
+        AgentActionDecisionRequest, AgentActionSummary, AgentRoutine, AgentRunActivity,
+        AgentRunActivityDetail, Automation, AutomationError, AutomationId, AutomationListFilter,
+        AutomationMutationOutcome, CreateAutomationRequest, RecurrenceRule, ResumeResolution,
+        RoutineActionPolicy, RoutineActionScope, service::AutomationService,
     },
     behavior::{BehaviorError, BehaviorSettings, BehaviorStore, CompanionProfile},
     conversation::{
@@ -807,6 +807,25 @@ impl ApplicationServices {
         id: AutomationId,
     ) -> Result<AgentRoutine, AutomationError> {
         self.automations.show_agent_routine(user.id, id).await
+    }
+
+    pub(crate) async fn list_agent_runs(
+        &self,
+        user: &User,
+        automation_id: Option<AutomationId>,
+        limit: u32,
+    ) -> Result<Vec<AgentRunActivity>, AutomationError> {
+        self.automations
+            .list_agent_runs(user.id, automation_id, limit)
+            .await
+    }
+
+    pub(crate) async fn show_agent_run(
+        &self,
+        user: &User,
+        id: &str,
+    ) -> Result<AgentRunActivityDetail, AutomationError> {
+        self.automations.show_agent_run(user.id, id).await
     }
 
     pub(crate) async fn set_agent_routine_action_policy(
