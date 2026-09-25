@@ -135,8 +135,19 @@ async fn handle_key(
         KeyCode::F(7) if state.tab == Tab::Actions => {
             start_action_decision(client, state, false);
         }
+        KeyCode::F(6) if state.tab == Tab::Routines => {
+            start_routine_operation(client, state, RoutineOperation::Run);
+        }
+        KeyCode::F(7) if state.tab == Tab::Routines => {
+            start_routine_operation(client, state, RoutineOperation::Pause);
+        }
+        KeyCode::F(8) if state.tab == Tab::Routines => {
+            start_routine_operation(client, state, RoutineOperation::Resume);
+        }
         KeyCode::Up if state.tab == Tab::Actions => state.select_previous_action(),
         KeyCode::Down if state.tab == Tab::Actions => state.select_next_action(),
+        KeyCode::Up if state.tab == Tab::Routines => state.select_previous_routine(),
+        KeyCode::Down if state.tab == Tab::Routines => state.select_next_routine(),
         KeyCode::Up => state.scroll = state.scroll.saturating_sub(1),
         KeyCode::Down => state.scroll = state.scroll.saturating_add(1),
         KeyCode::PageUp => state.scroll = state.scroll.saturating_sub(10),
@@ -146,7 +157,9 @@ async fn handle_key(
             state.retry_operation_id = None;
         }
         KeyCode::Enter => {
-            if state.input.trim().is_empty() {
+            if state.input.trim().is_empty() && state.tab == Tab::Routines {
+                start_routine_operation(client, state, RoutineOperation::History);
+            } else if state.input.trim().is_empty() {
                 refresh_current(client, state).await;
             } else if state.pending.is_none() {
                 let input = std::mem::take(&mut state.input);
@@ -192,13 +205,16 @@ async fn finish_pending(
                 state.retry_operation_id = Some(operation_id);
                 format!("Error: {error}\nPress Enter to retry this exact operation.")
             } else {
-                format!("Error: {error}\nRefresh the action list before retrying.")
+                format!("Error: {error}\nRefresh this view before retrying.")
             }
         }
     };
     if destination == Tab::Actions {
         state.action_notice = Some(text);
         refresh_actions(client, state).await;
+    } else if destination == Tab::Routines {
+        state.routine_notice = Some(text);
+        refresh_routines(client, state).await;
     } else {
         state.chat.insert(0, format!("> {input}\n\n{text}"));
         state.tab = Tab::Chat;
@@ -243,6 +259,75 @@ fn action_decision_command(action: &RoutineActionControlItem, approve: bool) -> 
     })
 }
 
+#[derive(Clone, Copy)]
+enum RoutineOperation {
+    Run,
+    Pause,
+    Resume,
+    History,
+}
+
+impl RoutineOperation {
+    const fn progress(self) -> &'static str {
+        match self {
+            Self::Run => "Queuing a run for",
+            Self::Pause => "Pausing",
+            Self::Resume => "Resuming",
+            Self::History => "Loading history for",
+        }
+    }
+}
+
+fn start_routine_operation(
+    client: &LocalControlClient,
+    state: &mut WorkspaceState,
+    operation: RoutineOperation,
+) {
+    if state.pending.is_some() {
+        return;
+    }
+    let Some(routine) = state.selected_routine() else {
+        state.routine_notice = Some("No routine is selected.".to_owned());
+        return;
+    };
+    let command = match routine_operation_command(routine, operation) {
+        Ok(command) => command,
+        Err(message) => {
+            state.routine_notice = Some(message.to_owned());
+            return;
+        }
+    };
+    let routine_id = routine.routine_id.clone();
+    state.routine_notice = Some(format!("{} {}...", operation.progress(), routine_id));
+    state.start_command(
+        client,
+        command,
+        uuid::Uuid::new_v4().to_string(),
+        Tab::Routines,
+    );
+}
+
+fn routine_operation_command(
+    routine: &RoutineDashboardControlItem,
+    operation: RoutineOperation,
+) -> Result<String, &'static str> {
+    match operation {
+        RoutineOperation::Run => Ok(format!("/routine_run {}", routine.routine_id)),
+        RoutineOperation::Pause if routine.routine_status != "paused" => {
+            Ok(format!("/routine_pause {}", routine.routine_id))
+        }
+        RoutineOperation::Pause => Err("The selected routine is already paused."),
+        RoutineOperation::Resume if routine.routine_status == "paused" => {
+            Ok(format!("/routine_resume {}", routine.routine_id))
+        }
+        RoutineOperation::Resume if routine.routine_status == "needs_attention" => Err(
+            "This routine needs an explicit DST choice. Use /routine_resume <routine-id> earlier, later, or skip.",
+        ),
+        RoutineOperation::Resume => Err("Only paused routines can be resumed."),
+        RoutineOperation::History => Ok(format!("/routine_runs {}", routine.routine_id)),
+    }
+}
+
 fn format_response(response: super::control::ExecuteControlResponse) -> String {
     let mut text = response.text;
     for approval in response.approvals {
@@ -283,7 +368,10 @@ async fn refresh_current(client: &LocalControlClient, state: &mut WorkspaceState
             refresh_actions(client, state).await;
             None
         }
-        Tab::Routines => Some(routine_dashboard_text(client).await),
+        Tab::Routines => {
+            refresh_routines(client, state).await;
+            None
+        }
         Tab::Inbox => Some(inbox_text(client).await),
         Tab::Memory => Some(command_text(client, "/memories all").await),
         Tab::Status => {
@@ -346,45 +434,61 @@ async fn inbox_text(client: &LocalControlClient) -> String {
     }
 }
 
-async fn routine_dashboard_text(client: &LocalControlClient) -> String {
+async fn refresh_routines(client: &LocalControlClient, state: &mut WorkspaceState) {
     match client.routine_dashboard().await {
         Ok(response) => {
             if let Some(error) = response.error {
-                return error;
-            }
-            let mut sections = Vec::new();
-            if response.routines.is_empty() {
-                sections.push("No active routines.".to_owned());
+                state.routines.clear();
+                state.routine_runs.clear();
+                state.selected_routine = 0;
+                state.routine_error = Some(error);
             } else {
-                sections.push(
-                    response
-                        .routines
-                        .iter()
-                        .map(format_routine_dashboard_item)
-                        .collect::<Vec<_>>()
-                        .join("\n\n"),
-                );
+                state.routine_error = None;
+                state.replace_routines(response.routines);
+                state.routine_runs = response.recent_runs;
             }
-            if !response.recent_runs.is_empty() {
-                sections.push(format!(
-                    "RECENT RUNS\n\n{}",
-                    response
-                        .recent_runs
-                        .iter()
-                        .map(format_routine_run)
-                        .collect::<Vec<_>>()
-                        .join("\n\n")
-                ));
-            }
-            sections.join("\n\n")
         }
-        Err(error) => format!("Error: {error}"),
+        Err(error) => {
+            state.routines.clear();
+            state.routine_runs.clear();
+            state.selected_routine = 0;
+            state.routine_error = Some(format!("Error: {error}"));
+        }
     }
 }
 
-fn format_routine_dashboard_item(item: &RoutineDashboardControlItem) -> String {
+fn format_routines(state: &WorkspaceState) -> String {
+    let mut sections = Vec::new();
+    if let Some(error) = state.routine_error.as_deref() {
+        sections.push(error.to_owned());
+    } else if state.routines.is_empty() {
+        sections.push("No active routines.".to_owned());
+    } else {
+        sections.extend(state.routines.iter().enumerate().map(|(index, routine)| {
+            format_routine_dashboard_item(routine, index == state.selected_routine)
+        }));
+    }
+    if let Some(notice) = state.routine_notice.as_deref() {
+        sections.push(notice.to_owned());
+    }
+    if !state.routine_runs.is_empty() {
+        sections.push(format!(
+            "RECENT RUNS\n\n{}",
+            state
+                .routine_runs
+                .iter()
+                .map(format_routine_run)
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        ));
+    }
+    sections.join("\n\n")
+}
+
+fn format_routine_dashboard_item(item: &RoutineDashboardControlItem, selected: bool) -> String {
     format!(
-        "{} | {} | {}\nNext: {} | Latest: {}\nRecent: {} delivered, {} failed, {} total | Pending actions: {}",
+        "{} {} | {} | {}\nNext: {} | Latest: {}\nRecent: {} delivered, {} failed, {} total | Pending actions: {}",
+        if selected { ">" } else { " " },
         item.routine_id,
         item.health,
         item.routine_status,
@@ -507,6 +611,8 @@ fn draw(frame: &mut ratatui::Frame<'_>, state: &WorkspaceState) {
     );
     let help = if state.tab == Tab::Actions {
         "↑/↓: select  F6: approve  F7: reject  F5: refresh  Tab: navigate  Esc: detach  Ctrl+C: shutdown"
+    } else if state.tab == Tab::Routines {
+        "↑/↓: select  Enter: history  F6: run  F7: pause  F8: resume  F5: refresh  Tab: navigate"
     } else {
         "Tab: navigate  F5: refresh  Ctrl+R: read inbox  Esc: detach  Ctrl+C: shutdown"
     };
@@ -631,6 +737,11 @@ struct WorkspaceState {
     selected_action: usize,
     action_notice: Option<String>,
     action_error: Option<String>,
+    routines: Vec<RoutineDashboardControlItem>,
+    routine_runs: Vec<RoutineRunControlItem>,
+    selected_routine: usize,
+    routine_notice: Option<String>,
+    routine_error: Option<String>,
     panels: [String; TABS.len()],
     scroll: u16,
     busy: bool,
@@ -655,6 +766,11 @@ impl Default for WorkspaceState {
             selected_action: 0,
             action_notice: None,
             action_error: None,
+            routines: Vec::new(),
+            routine_runs: Vec::new(),
+            selected_routine: 0,
+            routine_notice: None,
+            routine_error: None,
             panels: std::array::from_fn(|_| String::new()),
             scroll: 0,
             busy: false,
@@ -674,6 +790,8 @@ impl WorkspaceState {
             }
         } else if self.tab == Tab::Actions {
             format_actions(self)
+        } else if self.tab == Tab::Routines {
+            format_routines(self)
         } else {
             self.panels[self.tab.index()].clone()
         }
@@ -728,6 +846,52 @@ impl WorkspaceState {
         self.scroll = u16::try_from(self.selected_action.saturating_mul(4)).unwrap_or(u16::MAX);
     }
 
+    fn selected_routine(&self) -> Option<&RoutineDashboardControlItem> {
+        self.routines.get(self.selected_routine)
+    }
+
+    fn select_previous_routine(&mut self) {
+        let previous = self.selected_routine;
+        self.selected_routine = self.selected_routine.saturating_sub(1);
+        if self.selected_routine != previous {
+            self.routine_notice = None;
+        }
+        self.align_routine_scroll();
+    }
+
+    fn select_next_routine(&mut self) {
+        let previous = self.selected_routine;
+        if self.selected_routine + 1 < self.routines.len() {
+            self.selected_routine += 1;
+        }
+        if self.selected_routine != previous {
+            self.routine_notice = None;
+        }
+        self.align_routine_scroll();
+    }
+
+    fn replace_routines(&mut self, routines: Vec<RoutineDashboardControlItem>) {
+        let selected_id = self
+            .selected_routine()
+            .map(|routine| routine.routine_id.clone());
+        self.routines = routines;
+        self.selected_routine = selected_id
+            .and_then(|id| {
+                self.routines
+                    .iter()
+                    .position(|routine| routine.routine_id == id)
+            })
+            .unwrap_or_else(|| {
+                self.selected_routine
+                    .min(self.routines.len().saturating_sub(1))
+            });
+        self.align_routine_scroll();
+    }
+
+    fn align_routine_scroll(&mut self) {
+        self.scroll = u16::try_from(self.selected_routine.saturating_mul(4)).unwrap_or(u16::MAX);
+    }
+
     fn cancel_pending(&mut self) {
         if let Some(task) = self.pending.take() {
             task.abort();
@@ -764,9 +928,10 @@ impl TuiError {
 #[cfg(test)]
 mod tests {
     use super::{
-        RoutineActionControlItem, RoutineDashboardControlItem, RoutineRunControlItem, Tab,
-        WorkspaceState, action_decision_command, format_actions, format_routine_dashboard_item,
-        format_routine_run,
+        RoutineActionControlItem, RoutineDashboardControlItem, RoutineOperation,
+        RoutineRunControlItem, Tab, WorkspaceState, action_decision_command, format_actions,
+        format_routine_dashboard_item, format_routine_run, format_routines,
+        routine_operation_command,
     };
 
     #[test]
@@ -851,9 +1016,63 @@ mod tests {
 
     #[test]
     fn routine_dashboard_formats_health_without_content() {
-        let text = format_routine_dashboard_item(&RoutineDashboardControlItem {
-            routine_id: "routine-id".to_owned(),
-            routine_status: "active".to_owned(),
+        let text = format_routine_dashboard_item(&routine("routine-id", "active"), true);
+
+        assert!(text.contains("> routine-id | healthy | active"));
+        assert!(text.contains("3 delivered, 1 failed, 4 total"));
+        assert!(!text.contains("goal"));
+        assert!(!text.contains("output"));
+    }
+
+    #[test]
+    fn routine_selection_survives_refresh_and_formats_the_selected_item() {
+        let mut state = WorkspaceState::default();
+        state.tab = Tab::Routines;
+        state.replace_routines(vec![
+            routine("first", "active"),
+            routine("second", "paused"),
+        ]);
+        state.select_next_routine();
+        state.replace_routines(vec![
+            routine("second", "paused"),
+            routine("third", "active"),
+        ]);
+
+        assert_eq!(state.selected_routine().unwrap().routine_id, "second");
+        assert!(format_routines(&state).contains("> second | healthy | paused"));
+    }
+
+    #[test]
+    fn routine_shortcuts_use_shared_commands_and_require_explicit_dst_resolution() {
+        let active = routine("routine-id", "active");
+        let paused = routine("routine-id", "paused");
+        let attention = routine("routine-id", "needs_attention");
+
+        assert_eq!(
+            routine_operation_command(&active, RoutineOperation::Run).unwrap(),
+            "/routine_run routine-id"
+        );
+        assert_eq!(
+            routine_operation_command(&active, RoutineOperation::Pause).unwrap(),
+            "/routine_pause routine-id"
+        );
+        assert_eq!(
+            routine_operation_command(&paused, RoutineOperation::Resume).unwrap(),
+            "/routine_resume routine-id"
+        );
+        assert_eq!(
+            routine_operation_command(&active, RoutineOperation::History).unwrap(),
+            "/routine_runs routine-id"
+        );
+        assert!(routine_operation_command(&attention, RoutineOperation::Resume).is_err());
+        assert!(routine_operation_command(&active, RoutineOperation::Resume).is_err());
+        assert!(routine_operation_command(&paused, RoutineOperation::Pause).is_err());
+    }
+
+    fn routine(id: &str, status: &str) -> RoutineDashboardControlItem {
+        RoutineDashboardControlItem {
+            routine_id: id.to_owned(),
+            routine_status: status.to_owned(),
             health: "healthy".to_owned(),
             next_run_at: Some("2026-09-26T12:00:00Z".to_owned()),
             latest_run_status: Some("delivered".to_owned()),
@@ -861,12 +1080,7 @@ mod tests {
             recent_delivered_count: 3,
             recent_failed_count: 1,
             pending_action_count: 2,
-        });
-
-        assert!(text.contains("routine-id | healthy | active"));
-        assert!(text.contains("3 delivered, 1 failed, 4 total"));
-        assert!(!text.contains("goal"));
-        assert!(!text.contains("output"));
+        }
     }
 
     fn action(id: &str, status: &str) -> RoutineActionControlItem {

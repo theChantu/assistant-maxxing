@@ -45,11 +45,14 @@ tabs over the same application services as Telegram and HTTP. The Actions tab sh
 for active routine proposals without exposing raw tool arguments; use the arrow keys to select an
 action, `F6` to approve it, or `F7` to reject it. The live Routines dashboard highlights healthy,
 running, degraded, paused, and attention-needed routines alongside recent status-only run history,
-budgets, proposal counts, failures, and delivery state. Decisions use the same owner-scoped command
-boundary as other transports and recheck state before changing anything. `Tab` and `Shift+Tab`
-change tabs, `F5` refreshes, `Ctrl+R` marks terminal inbox notifications as read, `Esc` detaches
-without stopping workers, and `Ctrl+C` requests a coordinated runtime shutdown. Returned artifacts
-are saved under sanitized filenames and never overwrite existing files.
+budgets, proposal counts, failures, and delivery state. Select a routine with the arrow keys, press
+`Enter` for its history, `F6` to run it now, `F7` to pause it, or `F8` to resume it. DST attention
+still requires an explicit `earlier`, `later`, or `skip` choice through `/routine_resume`. Decisions
+use the same owner-scoped command boundary as other transports and recheck state before changing
+anything. `Tab` and `Shift+Tab` change tabs, `F5` refreshes, `Ctrl+R` marks terminal inbox
+notifications as read, `Esc` detaches without stopping workers, and `Ctrl+C` requests a coordinated
+runtime shutdown. Returned artifacts are saved under sanitized filenames and never overwrite
+existing files.
 
 The runtime prints a random attach code at startup. A later default invocation detects the local
 runtime automatically, while `--attach` requires one; both prompt for that code before opening the
