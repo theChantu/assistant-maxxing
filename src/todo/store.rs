@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 #[cfg(test)]
@@ -28,10 +28,10 @@ use crate::{
 };
 
 use super::{
-    CreateTodoRequest, MAX_LIST_LIMIT, NotificationUpdate, Todo, TodoDetails, TodoDueFilter,
-    TodoDueNotification, TodoError, TodoId, TodoListFilter, TodoMutationOutcome, TodoPatch,
-    TodoPriority, TodoStatus, TodoStatusChange, validate_idempotency_key, validate_notes,
-    validate_title,
+    CompletedTodo, CreateTodoRequest, MAX_LIST_LIMIT, NotificationUpdate, Todo, TodoDetails,
+    TodoDueFilter, TodoDueNotification, TodoError, TodoId, TodoListFilter, TodoMutationOutcome,
+    TodoPatch, TodoPriority, TodoStatus, TodoStatusChange, validate_idempotency_key,
+    validate_notes, validate_title,
 };
 
 const MAX_STATUS_HISTORY: i64 = 100;
@@ -231,6 +231,55 @@ impl TodoStore {
         };
         transaction.commit().await?;
         Ok(details)
+    }
+
+    pub(crate) async fn recent_completed(
+        &self,
+        user_id: UserId,
+        limit: u32,
+    ) -> Result<Vec<CompletedTodo>, TodoError> {
+        if limit == 0 || limit > MAX_LIST_LIMIT {
+            return Err(TodoError::InvalidListLimit);
+        }
+        let transaction = self.db.begin().await?;
+        require_active_user(&transaction, user_id).await?;
+        let history = todo_status_history::Entity::find()
+            .filter(todo_status_history::Column::UserId.eq(user_id.as_i64()))
+            .filter(todo_status_history::Column::ToStatus.eq("completed"))
+            .order_by_desc(todo_status_history::Column::ChangedAtUnix)
+            .order_by_desc(todo_status_history::Column::Sequence)
+            .limit(u64::from(limit))
+            .all(&transaction)
+            .await?;
+        let mut seen = HashSet::new();
+        let completions = history
+            .into_iter()
+            .filter(|row| seen.insert(row.todo_id.clone()))
+            .collect::<Vec<_>>();
+        let rows = todo_entity::Entity::find()
+            .filter(todo_entity::Column::UserId.eq(user_id.as_i64()))
+            .filter(todo_entity::Column::Status.eq("completed"))
+            .filter(
+                todo_entity::Column::Id.is_in(completions.iter().map(|row| row.todo_id.clone())),
+            )
+            .all(&transaction)
+            .await?;
+        let mut todos = rows
+            .into_iter()
+            .map(|row| (row.id.clone(), row))
+            .collect::<HashMap<_, _>>();
+        let mut result = Vec::with_capacity(todos.len());
+        for completion in completions {
+            let Some(row) = todos.remove(&completion.todo_id) else {
+                continue;
+            };
+            result.push(CompletedTodo {
+                todo: todo_from_row(row, None)?,
+                completed_at: timestamp(completion.changed_at_unix)?,
+            });
+        }
+        transaction.commit().await?;
+        Ok(result)
     }
 
     pub(crate) async fn update(
@@ -1350,6 +1399,17 @@ mod tests {
                 .await
                 .unwrap(),
         );
+        assert!(
+            store
+                .recent_completed(user_id, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(matches!(
+            store.recent_completed(user_id, 0).await,
+            Err(TodoError::InvalidListLimit)
+        ));
 
         let completed = applied(
             store
@@ -1358,6 +1418,10 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(completed.status, TodoStatus::Completed);
+        let recent = store.recent_completed(user_id, 10).await.unwrap();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].todo.id, todo.id);
+        assert_eq!(recent[0].completed_at, now() + TimeDelta::minutes(1));
         assert!(matches!(
             store
                 .complete(user_id, todo.id, "complete-again", now())
@@ -1376,6 +1440,13 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(reopened_completed.status, TodoStatus::Open);
+        assert!(
+            store
+                .recent_completed(user_id, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         let cancelled = applied(
             store
                 .cancel(user_id, todo.id, "cancel", now() + TimeDelta::minutes(3))

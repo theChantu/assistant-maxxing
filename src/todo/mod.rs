@@ -126,6 +126,12 @@ pub(crate) struct Todo {
     pub(crate) updated_at: DateTime<Utc>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct CompletedTodo {
+    pub(crate) todo: Todo,
+    pub(crate) completed_at: DateTime<Utc>,
+}
+
 impl fmt::Debug for Todo {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter

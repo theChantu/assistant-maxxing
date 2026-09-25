@@ -200,6 +200,7 @@ pub(crate) enum Command {
     Companion {
         arguments: String,
     },
+    Today,
     Usage {
         window: Option<String>,
         all_users: bool,
@@ -280,6 +281,7 @@ impl fmt::Debug for Command {
             Self::Timezone { .. } => "Timezone",
             Self::Proactive { .. } => "Proactive",
             Self::Companion { .. } => "Companion",
+            Self::Today => "Today",
             Self::Usage { .. } => "Usage",
             Self::SubmitText { .. } => "SubmitText",
         })
@@ -332,7 +334,7 @@ impl Command {
             | Self::ListRoutineActions { .. }
             | Self::ShowRoutineAction { .. }
             | Self::Timezone { value: None } => CommandClass::Read,
-            Self::Usage { .. } => CommandClass::Read,
+            Self::Today | Self::Usage { .. } => CommandClass::Read,
             Self::Proactive { arguments }
                 if arguments.is_empty() || arguments.as_str() == "show" =>
             {
@@ -517,6 +519,7 @@ pub(crate) fn parse(input: &str) -> ParsedInput {
         CommandKind::Companion => Command::Companion {
             arguments: arguments.to_owned(),
         },
+        CommandKind::Today => Command::Today,
         CommandKind::Usage => Command::Usage {
             window: first,
             all_users: false,
@@ -899,6 +902,7 @@ mod tests {
                     arguments: "profile warm".into(),
                 },
             ),
+            ("/today", Command::Today),
             (
                 "/usage 30d",
                 Command::Usage {

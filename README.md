@@ -40,8 +40,10 @@ cargo run -- --headless
 cargo run -- --attach
 ```
 
-The workspace provides Chat, Todos, Schedule, Approvals, Actions, Routines, Inbox, Memory, and Status
-tabs over the same application services as Telegram and HTTP. The Actions tab shows safe metadata
+The workspace provides Chat, Today, Todos, Schedule, Approvals, Actions, Routines, Inbox, Memory, and
+Status tabs over the same application services as Telegram and HTTP. The Today tab refreshes a
+deterministic local-day briefing every 30 seconds without calling a model or storing generated text.
+The Actions tab shows safe metadata
 for active routine proposals without exposing raw tool arguments; use the arrow keys to select an
 action, `F6` to approve it, or `F7` to reject it. The live Routines dashboard highlights healthy,
 running, degraded, paused, and attention-needed routines alongside recent status-only run history,
@@ -224,6 +226,13 @@ Reports are capped at 30 days and query the owner-scoped operational invocation 
 there is no separate unbounded analytics event log. Token usage and cost are shown only when a
 provider returns them, with coverage stated explicitly. Deleting conversation history also deletes
 its invocation metadata.
+
+## Today
+
+`/today` builds a bounded, deterministic briefing directly from current owner-scoped data. It shows
+pending approvals and routine actions, unhealthy routines, overdue and due-today todos,
+high-priority undated work, active reminders already due or due within 24 hours, and todos completed during the current
+local calendar day. It makes no model request and does not persist the rendered briefing.
 
 ## Todos
 

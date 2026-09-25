@@ -3,8 +3,8 @@ use chrono::{DateTime, Utc};
 use crate::{delivery::DeliveryOperationLocks, identity::UserId};
 
 use super::{
-    CreateTodoRequest, Todo, TodoDetails, TodoError, TodoId, TodoListFilter, TodoMutationOutcome,
-    TodoPatch, store::TodoStore,
+    CompletedTodo, CreateTodoRequest, Todo, TodoDetails, TodoError, TodoId, TodoListFilter,
+    TodoMutationOutcome, TodoPatch, store::TodoStore,
 };
 
 #[derive(Clone, Debug)]
@@ -57,6 +57,14 @@ impl TodoService {
 
     pub(crate) async fn show(&self, user_id: UserId, id: TodoId) -> Result<TodoDetails, TodoError> {
         self.store.show(user_id, id).await
+    }
+
+    pub(crate) async fn recent_completed(
+        &self,
+        user_id: UserId,
+        limit: u32,
+    ) -> Result<Vec<CompletedTodo>, TodoError> {
+        self.store.recent_completed(user_id, limit).await
     }
 
     pub(crate) async fn update(

@@ -36,7 +36,7 @@ use crate::{
     },
     terminal::{TerminalInboxError, TerminalInboxItem, TerminalInboxStore},
     todo::{
-        CreateTodoRequest, Todo, TodoDetails, TodoError, TodoId, TodoListFilter,
+        CompletedTodo, CreateTodoRequest, Todo, TodoDetails, TodoError, TodoId, TodoListFilter,
         TodoMutationOutcome, TodoPatch, service::TodoService,
     },
     transport::{DeliveryTarget, Principal, SourceEvent, Transport},
@@ -1050,6 +1050,14 @@ impl ApplicationServices {
         id: TodoId,
     ) -> Result<TodoDetails, TodoError> {
         self.todos.show(user.id, id).await
+    }
+
+    pub(crate) async fn recent_completed_todos(
+        &self,
+        user: &User,
+        limit: u32,
+    ) -> Result<Vec<CompletedTodo>, TodoError> {
+        self.todos.recent_completed(user.id, limit).await
     }
 
     pub(crate) async fn update_todo(

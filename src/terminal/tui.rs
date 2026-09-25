@@ -22,9 +22,11 @@ use super::control::{
 
 const EVENT_POLL: Duration = Duration::from_millis(100);
 const LIVE_REFRESH: Duration = Duration::from_secs(2);
+const TODAY_REFRESH: Duration = Duration::from_secs(30);
 const ATTACHMENT_HEARTBEAT: Duration = Duration::from_secs(2);
 const TABS: &[&str] = &[
     "Chat",
+    "Today",
     "Todos",
     "Schedule",
     "Approvals",
@@ -76,7 +78,11 @@ async fn run_attached(client: &LocalControlClient) -> Result<Exit, TuiError> {
         .await
         .map_err(TuiError::Join)??;
         let Some(Event::Key(key)) = event else {
-            if state.tab.refreshes_live() && last_live_refresh.elapsed() >= LIVE_REFRESH {
+            if state
+                .tab
+                .refresh_interval()
+                .is_some_and(|interval| last_live_refresh.elapsed() >= interval)
+            {
                 refresh_current(client, &mut state).await;
                 last_live_refresh = tokio::time::Instant::now();
             }
@@ -88,7 +94,7 @@ async fn run_attached(client: &LocalControlClient) -> Result<Exit, TuiError> {
         if let Some(exit) = handle_key(client, &mut state, key).await? {
             return Ok(exit);
         }
-        if state.tab.refreshes_live() {
+        if state.tab.refresh_interval().is_some() {
             last_live_refresh = tokio::time::Instant::now();
         }
     }
@@ -355,6 +361,7 @@ async fn refresh_current(client: &LocalControlClient, state: &mut WorkspaceState
     state.busy = true;
     let content = match state.tab {
         Tab::Chat => None,
+        Tab::Today => Some(command_text(client, "/today").await),
         Tab::Todos => Some(command_text(client, "/todos all any any").await),
         Tab::Schedule => {
             let reminders = command_text(client, "/reminders all").await;
@@ -677,6 +684,7 @@ impl Drop for TerminalGuard {
 enum Tab {
     #[default]
     Chat,
+    Today,
     Todos,
     Schedule,
     Approvals,
@@ -698,7 +706,8 @@ impl Tab {
 
     const fn next(self) -> Self {
         match self {
-            Self::Chat => Self::Todos,
+            Self::Chat => Self::Today,
+            Self::Today => Self::Todos,
             Self::Todos => Self::Schedule,
             Self::Schedule => Self::Approvals,
             Self::Approvals => Self::Actions,
@@ -713,7 +722,8 @@ impl Tab {
     const fn previous(self) -> Self {
         match self {
             Self::Chat => Self::Status,
-            Self::Todos => Self::Chat,
+            Self::Today => Self::Chat,
+            Self::Todos => Self::Today,
             Self::Schedule => Self::Todos,
             Self::Approvals => Self::Schedule,
             Self::Actions => Self::Approvals,
@@ -724,8 +734,12 @@ impl Tab {
         }
     }
 
-    const fn refreshes_live(self) -> bool {
-        matches!(self, Self::Actions | Self::Routines | Self::Inbox)
+    const fn refresh_interval(self) -> Option<Duration> {
+        match self {
+            Self::Today => Some(TODAY_REFRESH),
+            Self::Actions | Self::Routines | Self::Inbox => Some(LIVE_REFRESH),
+            _ => None,
+        }
     }
 }
 
@@ -938,7 +952,8 @@ mod tests {
     fn tabs_cycle_in_both_directions() {
         assert_eq!(Tab::Chat.previous(), Tab::Status);
         assert_eq!(Tab::Status.next(), Tab::Chat);
-        assert_eq!(Tab::Todos.previous(), Tab::Chat);
+        assert_eq!(Tab::Chat.next(), Tab::Today);
+        assert_eq!(Tab::Todos.previous(), Tab::Today);
         assert_eq!(Tab::Approvals.next(), Tab::Actions);
         assert_eq!(Tab::Actions.next(), Tab::Routines);
         assert_eq!(Tab::Inbox.previous(), Tab::Routines);

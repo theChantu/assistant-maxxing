@@ -71,6 +71,7 @@ pub(crate) enum CommandKind {
     Timezone,
     Proactive,
     Companion,
+    Today,
     Usage,
     Status,
 }
@@ -538,6 +539,12 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         "/companion [show|profile <balanced|warm|direct>|low_energy <hours|off>|reset]",
         CommandKind::Companion,
         ArgumentCount::AtMost(2),
+    ),
+    spec(
+        "today",
+        "/today",
+        CommandKind::Today,
+        ArgumentCount::Exactly(0),
     ),
     spec(
         "usage",

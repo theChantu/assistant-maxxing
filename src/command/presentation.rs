@@ -14,10 +14,202 @@ use crate::{
     observability::{UsageGroup, UsageReport},
     proactive::ProactiveSettings,
     reminder::{Reminder, ReminderStatus},
-    todo::{Todo, TodoDetails, TodoStatus},
+    todo::{CompletedTodo, Todo, TodoDetails, TodoPriority, TodoStatus},
 };
 
 use super::outcome::{PlainDisplay, PresentedApproval};
+
+const TODAY_SECTION_LIMIT: usize = 5;
+const TODAY_ATTENTION_LIMIT: usize = 8;
+const TODAY_PREVIEW_CHARS: usize = 120;
+
+pub(crate) struct TodayBriefing<'a> {
+    pub(crate) todos: &'a [Todo],
+    pub(crate) completed: &'a [CompletedTodo],
+    pub(crate) reminders: &'a [Reminder],
+    pub(crate) approvals: &'a [ApprovalSummary],
+    pub(crate) routine_actions: &'a [AgentActionSummary],
+    pub(crate) routines: &'a [AgentRoutineDashboardItem],
+    pub(crate) timezone: Tz,
+    pub(crate) now: DateTime<Utc>,
+}
+
+pub(crate) fn today(briefing: TodayBriefing<'_>) -> String {
+    let local_now = briefing.now.with_timezone(&briefing.timezone);
+    let local_date = local_now.date_naive();
+    let mut attention = briefing
+        .approvals
+        .iter()
+        .map(|approval| {
+            format!(
+                "Approval {} | expires {} | {}",
+                approval.id,
+                DateTime::from_timestamp(approval.expires_at_unix, 0)
+                    .map(|value| value.with_timezone(&briefing.timezone).to_rfc3339())
+                    .unwrap_or_else(|| "invalid".to_owned()),
+                today_preview(&approval.summary)
+            )
+        })
+        .collect::<Vec<_>>();
+    attention.extend(
+        briefing
+            .routine_actions
+            .iter()
+            .filter(|action| action.status == "pending_decision")
+            .map(|action| {
+                format!(
+                    "Routine action {} | {} | {} | {}",
+                    action.id,
+                    action.risk,
+                    action.tool_name,
+                    today_preview(&action.summary)
+                )
+            }),
+    );
+    attention.extend(
+        briefing
+            .routines
+            .iter()
+            .filter(|routine| {
+                matches!(
+                    routine.health,
+                    AgentRoutineHealth::Degraded | AgentRoutineHealth::NeedsAttention
+                )
+            })
+            .map(|routine| {
+                format!(
+                    "Routine {} | {}",
+                    routine.routine_id,
+                    routine.health.as_str()
+                )
+            }),
+    );
+
+    let overdue = briefing
+        .todos
+        .iter()
+        .filter(|todo| todo.due_at.is_some_and(|due| due < briefing.now))
+        .map(|todo| today_todo(todo, briefing.timezone))
+        .collect::<Vec<_>>();
+    let due_today = briefing
+        .todos
+        .iter()
+        .filter(|todo| {
+            todo.due_at.is_some_and(|due| {
+                due >= briefing.now
+                    && due.with_timezone(&briefing.timezone).date_naive() == local_date
+            })
+        })
+        .map(|todo| today_todo(todo, briefing.timezone))
+        .collect::<Vec<_>>();
+    let focus = briefing
+        .todos
+        .iter()
+        .filter(|todo| todo.priority == TodoPriority::High && todo.due_at.is_none())
+        .map(|todo| today_todo(todo, briefing.timezone))
+        .collect::<Vec<_>>();
+    let reminder_horizon = briefing.now + chrono::TimeDelta::hours(24);
+    let reminders = briefing
+        .reminders
+        .iter()
+        .filter(|reminder| reminder.due_at <= reminder_horizon)
+        .map(|reminder| {
+            format!(
+                "{} | {} | {}",
+                reminder.id,
+                reminder
+                    .due_at
+                    .with_timezone(&briefing.timezone)
+                    .to_rfc3339(),
+                today_preview(&reminder.content)
+            )
+        })
+        .collect::<Vec<_>>();
+    let completed = briefing
+        .completed
+        .iter()
+        .filter(|completed| {
+            completed
+                .completed_at
+                .with_timezone(&briefing.timezone)
+                .date_naive()
+                == local_date
+        })
+        .map(|completed| {
+            format!(
+                "{} | {} | {}",
+                completed.todo.id,
+                completed
+                    .completed_at
+                    .with_timezone(&briefing.timezone)
+                    .format("%H:%M"),
+                today_preview(&completed.todo.title)
+            )
+        })
+        .collect::<Vec<_>>();
+
+    let mut output = format!("Today — {} ({})", local_date, briefing.timezone.name());
+    push_today_section(
+        &mut output,
+        "NEEDS ATTENTION",
+        &attention,
+        TODAY_ATTENTION_LIMIT,
+    );
+    push_today_section(&mut output, "OVERDUE", &overdue, TODAY_SECTION_LIMIT);
+    push_today_section(&mut output, "DUE TODAY", &due_today, TODAY_SECTION_LIMIT);
+    push_today_section(
+        &mut output,
+        "HIGH-PRIORITY FOCUS",
+        &focus,
+        TODAY_SECTION_LIMIT,
+    );
+    push_today_section(
+        &mut output,
+        "REMINDERS — DUE OR NEXT 24 HOURS",
+        &reminders,
+        TODAY_SECTION_LIMIT,
+    );
+    push_today_section(
+        &mut output,
+        "COMPLETED TODAY",
+        &completed,
+        TODAY_SECTION_LIMIT,
+    );
+    output
+}
+
+fn today_todo(todo: &Todo, timezone: Tz) -> String {
+    format!(
+        "{} | {} | {} | {}",
+        todo.id,
+        todo.priority.as_str(),
+        todo.due_at
+            .map(|due| due.with_timezone(&timezone).to_rfc3339())
+            .unwrap_or_else(|| "no due date".to_owned()),
+        today_preview(&todo.title)
+    )
+}
+
+fn today_preview(value: &str) -> String {
+    let line = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    truncate_chars(&safe_content(&line), TODAY_PREVIEW_CHARS)
+}
+
+fn push_today_section(output: &mut String, title: &str, lines: &[String], limit: usize) {
+    output.push_str("\n\n");
+    output.push_str(title);
+    if lines.is_empty() {
+        output.push_str("\nNone.");
+        return;
+    }
+    for line in lines.iter().take(limit) {
+        output.push_str("\n- ");
+        output.push_str(line);
+    }
+    if lines.len() > limit {
+        output.push_str(&format!("\n- …and {} more", lines.len() - limit));
+    }
+}
 
 pub(crate) fn companion(settings: &BehaviorSettings, now: DateTime<Utc>) -> String {
     let low_energy = settings.low_energy_until.map_or_else(
@@ -887,15 +1079,15 @@ mod tests {
         },
         reminder::{Reminder, ReminderStatus},
         todo::{
-            Todo, TodoDetails, TodoDueNotification, TodoId, TodoPriority, TodoStatus,
-            TodoStatusChange,
+            CompletedTodo, Todo, TodoDetails, TodoDueNotification, TodoId, TodoPriority,
+            TodoStatus, TodoStatusChange,
         },
         transport::test_delivery_target,
     };
 
     use super::{
-        agent_routine_dashboard, api_tokens, approval_audit, approvals, history, memories, memory,
-        reminders, selectable_models, todo, todos, truncate_chars,
+        TodayBriefing, agent_routine_dashboard, api_tokens, approval_audit, approvals, history,
+        memories, memory, reminders, selectable_models, today, todo, todos, truncate_chars,
     };
 
     #[test]
@@ -1156,5 +1348,89 @@ mod tests {
         assert!(!detail.contains(&reminder_id.to_string()));
         assert!(!detail.contains('\u{1b}'));
         assert!(detail.len() <= 12 * 1024);
+    }
+
+    #[test]
+    fn today_groups_bounded_local_work_without_a_model() {
+        let now = Utc
+            .with_ymd_and_hms(2026, 8, 20, 12, 0, 0)
+            .single()
+            .unwrap();
+        let base = Todo {
+            id: TodoId::new(),
+            user_id: UserId::from_i64(1),
+            revision: 1,
+            title: "Finish report".to_owned(),
+            notes: None,
+            status: TodoStatus::Open,
+            priority: TodoPriority::High,
+            due_at: Some(now + chrono::TimeDelta::hours(1)),
+            notification: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let mut overdue = base.clone();
+        overdue.id = TodoId::new();
+        overdue.title = "Overdue task".to_owned();
+        overdue.due_at = Some(now - chrono::TimeDelta::hours(1));
+        let mut completed_todo = base.clone();
+        completed_todo.id = TodoId::new();
+        completed_todo.title = "Shipped feature".to_owned();
+        completed_todo.status = TodoStatus::Completed;
+        let reminder = Reminder {
+            id: uuid::Uuid::new_v4(),
+            user_id: UserId::from_i64(1),
+            delivery_target: test_delivery_target("owner"),
+            content: "Call the dentist".to_owned(),
+            creation_idempotency_key: "create".to_owned(),
+            cancellation_idempotency_key: None,
+            due_at: now + chrono::TimeDelta::hours(2),
+            status: ReminderStatus::Pending,
+            created_at: now,
+            delivered_at: None,
+            failed_at: None,
+            cancelled_at: None,
+        };
+        let approvals = [ApprovalSummary {
+            id: "approval-id".to_owned(),
+            summary: "Send update".to_owned(),
+            expires_at_unix: (now + chrono::TimeDelta::hours(1)).timestamp(),
+            status: "pending".to_owned(),
+        }];
+        let routines = [AgentRoutineDashboardItem {
+            routine_id: "routine-id".to_owned(),
+            routine_status: AutomationStatus::Active,
+            health: AgentRoutineHealth::Degraded,
+            next_run_at: None,
+            latest_run_id: None,
+            latest_run_status: Some("failed".to_owned()),
+            latest_run_trigger: Some(AgentRunTrigger::Scheduled),
+            latest_run_at: Some(now),
+            recent_run_count: 1,
+            recent_delivered_count: 0,
+            recent_failed_count: 1,
+            pending_action_count: 0,
+        }];
+        let output = today(TodayBriefing {
+            todos: &[base, overdue],
+            completed: &[CompletedTodo {
+                todo: completed_todo,
+                completed_at: now,
+            }],
+            reminders: &[reminder],
+            approvals: &approvals,
+            routine_actions: &[],
+            routines: &routines,
+            timezone: chrono_tz::America::New_York,
+            now,
+        });
+
+        assert!(output.starts_with("Today — 2026-08-20 (America/New_York)"));
+        assert!(output.contains("Approval approval-id"));
+        assert!(output.contains("Routine routine-id | degraded"));
+        assert!(output.contains("OVERDUE\n- "));
+        assert!(output.contains("DUE TODAY\n- "));
+        assert!(output.contains("Call the dentist"));
+        assert!(output.contains("Shipped feature"));
     }
 }
