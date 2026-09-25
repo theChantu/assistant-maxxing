@@ -206,6 +206,29 @@ impl ToolRegistry {
         definitions
     }
 
+    pub(crate) fn read_only_definitions(&self) -> Vec<ToolDefinition> {
+        let mut definitions = self
+            .tools
+            .values()
+            .filter(|tool| tool.risk() == ToolRisk::ReadOnly)
+            .map(|tool| tool.definition())
+            .collect::<Vec<_>>();
+        definitions.sort_by(|left, right| left.name.cmp(&right.name));
+        definitions
+    }
+
+    pub(crate) async fn prepare_read_only(
+        &self,
+        call: ToolCall,
+        context: ToolRequestContext,
+    ) -> Result<PreparedToolCall, ToolError> {
+        let tool = self.tools.get(&call.name).ok_or(ToolError::UnknownTool)?;
+        if tool.risk() != ToolRisk::ReadOnly {
+            return Err(ToolError::ApprovalRequired);
+        }
+        self.prepare(call, context).await
+    }
+
     pub(crate) async fn prepare(
         &self,
         call: ToolCall,
@@ -381,6 +404,8 @@ pub(crate) enum ToolError {
     ResultTooLarge,
     #[error("tool request is rate limited")]
     RateLimited,
+    #[error("tool requires explicit approval")]
+    ApprovalRequired,
     #[error("web fetch URL is not authorized")]
     UrlNotAuthorized,
     #[error("tool execution failed")]
@@ -401,6 +426,7 @@ impl ToolError {
             Self::InvalidResult => "invalid_result",
             Self::ResultTooLarge => "result_too_large",
             Self::RateLimited => "rate_limited",
+            Self::ApprovalRequired => "approval_required",
             Self::UrlNotAuthorized => "url_not_authorized",
             Self::Execution => "execution_failed",
         }

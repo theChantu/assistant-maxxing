@@ -384,10 +384,12 @@ pub(crate) fn agent_routine(routine: &AgentRoutine) -> String {
         || "Last run: never".to_owned(),
         |run| {
             format!(
-                "Last run: {} | scheduled {} | attempts {}{}",
+                "Last run: {} | scheduled {} | attempts {} | model requests {} | tools {}{}",
                 run.status,
                 run.scheduled_for.to_rfc3339(),
                 run.attempt_count,
+                run.model_request_count,
+                run.tool_call_count,
                 run.failure_kind
                     .as_deref()
                     .map_or_else(String::new, |kind| format!(" | failure {kind}"))

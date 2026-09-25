@@ -320,9 +320,11 @@ rules as reminders.
 
 Autonomous routines run one bounded, advisory model review on a daily or selected-weekday schedule.
 Each run snapshots at most 20 open todos, uses the model alias selected when the routine is created,
-makes one tool-free model request, and delivers the result through the durable outbox. Runs cannot
-modify data, contact third parties, browse, or execute destructive actions. At most five
-non-cancelled routines may exist per user, and a routine never has more than one nonterminal run.
+and delivers the result through the durable outbox. Tool-capable models may make one read-only tool
+round containing at most two calls; the second model request receives those results with no tools,
+so a run is capped at two model requests. Write and destructive tools are never advertised and are
+rejected by the execution boundary. At most five non-cancelled routines may exist per user, and a
+routine never has more than one nonterminal run.
 
 - `/routine_create daily <HH:MM> <goal>` creates a daily routine.
 - `/routine_create weekly <mon,wed> <HH:MM> <goal>` creates a selected-weekday routine.
@@ -332,7 +334,7 @@ non-cancelled routines may exist per user, and a routine never has more than one
 - `/routine_resume <routine-id> [earlier|later|skip]` resumes it with explicit DST resolution.
 - `/routine_cancel <routine-id> confirm` permanently cancels it.
 
-The schedule and todo snapshot are immutable for a run. Claim tokens prevent duplicate completion;
+The schedule, todo snapshot, and budgets are immutable for a completed run. Claim tokens prevent duplicate completion;
 stale claims recover after ten minutes, transient model failures retry at most five times with
 bounded backoff, and a terminal generation or delivery failure is not silently replayed. Delivery
 remains at least once. Content-free run transition events are retained for 90 days; goals, snapshots,

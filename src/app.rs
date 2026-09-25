@@ -173,6 +173,7 @@ impl App {
                 automation_service.clone(),
             )?
         };
+        let routine_tools = tools.clone();
         let conversations = ConversationService::new(
             conversation_store,
             memory_store.clone(),
@@ -212,7 +213,8 @@ impl App {
         });
         let reminder_worker = ReminderWorker::new(delivery_store.clone());
         let automation_worker = AutomationWorker::new(automation_store.clone());
-        let agent_routine_worker = AgentRoutineWorker::new(automation_store, model_gateway);
+        let agent_routine_worker =
+            AgentRoutineWorker::new(automation_store, model_gateway, routine_tools);
         let delivery_router = DeliveryRouter::new(
             telegram_bot.as_ref().map(TelegramBot::client),
             TerminalDelivery::new(terminal_inbox),

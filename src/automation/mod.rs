@@ -275,6 +275,8 @@ pub(crate) struct AgentRunSummary {
     pub(crate) scheduled_for: DateTime<Utc>,
     pub(crate) attempt_count: u32,
     pub(crate) failure_kind: Option<String>,
+    pub(crate) model_request_count: u32,
+    pub(crate) tool_call_count: u32,
 }
 
 #[derive(Clone)]

@@ -23,6 +23,8 @@ pub struct Model {
     pub created_at_unix: i64,
     pub queued_at_unix: Option<i64>,
     pub terminal_at_unix: Option<i64>,
+    pub model_request_count: i64,
+    pub tool_call_count: i64,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

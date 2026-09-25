@@ -831,7 +831,33 @@ mod tests {
         transport::{test_delivery_target, test_principal},
     };
 
-    use super::super::{ToolCall, ToolContext, ToolRegistry, ToolRequestContext, ToolRisk};
+    use super::super::{
+        ToolCall, ToolContext, ToolError, ToolRegistry, ToolRequestContext, ToolRisk,
+    };
+
+    #[tokio::test]
+    async fn autonomous_view_exposes_reads_and_rejects_write_calls() {
+        let (registry, user_id, _) = registry().await;
+        let names = registry
+            .read_only_definitions()
+            .into_iter()
+            .map(|definition| definition.name)
+            .collect::<Vec<_>>();
+        assert!(names.contains(&"list_automations".to_owned()));
+        assert!(!names.contains(&"create_automation".to_owned()));
+
+        let result = registry
+            .prepare_read_only(
+                ToolCall {
+                    id: "write".to_owned(),
+                    name: "create_automation".to_owned(),
+                    arguments: json!({}),
+                },
+                request_context(user_id, timestamp()),
+            )
+            .await;
+        assert!(matches!(result, Err(ToolError::ApprovalRequired)));
+    }
 
     #[tokio::test]
     async fn creates_lists_and_pauses_with_revision_approval() {

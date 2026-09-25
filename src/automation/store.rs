@@ -562,6 +562,8 @@ impl AutomationStore {
                 created_at_unix: Set(now.timestamp()),
                 queued_at_unix: Set(None),
                 terminal_at_unix: Set(None),
+                model_request_count: Set(0),
+                tool_call_count: Set(0),
             })
             .exec_without_returning(&transaction)
             .await?;
@@ -725,9 +727,17 @@ impl AutomationStore {
         claim: &AgentRunClaim,
         message: &str,
         requested_model_id: &str,
+        model_request_count: u32,
+        tool_call_count: u32,
         now: DateTime<Utc>,
     ) -> Result<(), AutomationError> {
-        if message.trim().is_empty() || message.len() > 3_000 || requested_model_id.len() > 512 {
+        if message.trim().is_empty()
+            || message.len() > 3_000
+            || requested_model_id.len() > 512
+            || !(1..=2).contains(&model_request_count)
+            || tool_call_count > 2
+            || (tool_call_count > 0 && model_request_count != 2)
+        {
             return Err(AutomationError::InvalidStoredValue("agent run output"));
         }
         let text = format!(
@@ -746,12 +756,15 @@ impl AutomationStore {
                 r#"
             UPDATE agent_runs
             SET status = 'queued', claim_token = NULL, claimed_at_unix = NULL,
-                requested_model_id = ?, queued_at_unix = ?
+                requested_model_id = ?, queued_at_unix = ?, model_request_count = ?,
+                tool_call_count = ?
             WHERE id = ? AND user_id = ? AND status = 'running' AND claim_token = ?
             "#,
                 [
                     requested_model_id.into(),
                     now.timestamp().into(),
+                    i64::from(model_request_count).into(),
+                    i64::from(tool_call_count).into(),
                     claim.run_id.clone().into(),
                     claim.user_id.as_i64().into(),
                     claim.claim_token.clone().into(),
@@ -1224,6 +1237,12 @@ async fn fetch_latest_agent_run<C: ConnectionTrait>(
                     .try_into()
                     .map_err(|_| AutomationError::InvalidStoredValue("agent run attempt"))?,
                 failure_kind: run.failure_kind,
+                model_request_count: run.model_request_count.try_into().map_err(|_| {
+                    AutomationError::InvalidStoredValue("agent run model request count")
+                })?,
+                tool_call_count: run.tool_call_count.try_into().map_err(|_| {
+                    AutomationError::InvalidStoredValue("agent run tool call count")
+                })?,
             })
         })
         .transpose()
@@ -1975,7 +1994,14 @@ mod tests {
                 .is_none()
         );
         store
-            .queue_agent_run_result(&claim, "Start with the urgent report.", "model-id", due)
+            .queue_agent_run_result(
+                &claim,
+                "Start with the urgent report.",
+                "model-id",
+                1,
+                0,
+                due,
+            )
             .await
             .unwrap();
 
@@ -1997,7 +2023,10 @@ mod tests {
             "delivered"
         );
         let shown = store.show_agent_routine(owner, routine.id).await.unwrap();
-        assert_eq!(shown.latest_run.unwrap().status, "delivered");
+        let latest_run = shown.latest_run.unwrap();
+        assert_eq!(latest_run.status, "delivered");
+        assert_eq!(latest_run.model_request_count, 1);
+        assert_eq!(latest_run.tool_call_count, 0);
         assert_eq!(
             sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM agent_run_events")
                 .fetch_one(&pool)
@@ -2033,7 +2062,7 @@ mod tests {
         assert_eq!(second.attempt, 2);
         assert!(
             store
-                .queue_agent_run_result(&first, "stale", "model-id", recovered_at)
+                .queue_agent_run_result(&first, "stale", "model-id", 1, 0, recovered_at)
                 .await
                 .is_err()
         );
