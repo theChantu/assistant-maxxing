@@ -14,6 +14,7 @@ pub struct Model {
     pub reminder_id: Option<String>,
     pub automation_occurrence_id: Option<String>,
     pub proactive_run_id: Option<String>,
+    pub agent_action_proposal_id: Option<String>,
     pub purpose: String,
     pub status: String,
     pub available_at_unix: i64,

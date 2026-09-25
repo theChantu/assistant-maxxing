@@ -353,7 +353,10 @@ rate-limit retries, and content-free 90-day events. A timeout, shutdown during e
 running claim becomes terminal `outcome_unknown` and is never replayed automatically. Routine or
 account cancellation cancels work that has not started; an in-flight action is recorded as unknown.
 At most ten undecided routine actions may exist per user. Tool arguments, summaries, and results are
-not copied into audit or telemetry records.
+not copied into audit or telemetry records. Terminal action states enqueue one durable, status-only
+notification to the destination captured with the proposal. The notification includes only the
+state, action ID, and `/routine_action_show` command; delivery uses the standard bounded outbox
+retries and never changes or replays the completed action.
 
 ## Architecture
 

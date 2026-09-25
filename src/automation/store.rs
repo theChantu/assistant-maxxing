@@ -589,6 +589,7 @@ impl AutomationStore {
                 reminder_id: Set(None),
                 automation_occurrence_id: Set(Some(occurrence_id)),
                 proactive_run_id: Set(None),
+                agent_action_proposal_id: Set(None),
                 purpose: Set("notification".to_owned()),
                 status: Set("pending".to_owned()),
                 available_at_unix: Set(now.timestamp()),
@@ -848,6 +849,7 @@ impl AutomationStore {
             reminder_id: Set(None),
             automation_occurrence_id: Set(Some(claim.occurrence_id.clone())),
             proactive_run_id: Set(None),
+            agent_action_proposal_id: Set(None),
             purpose: Set("notification".to_owned()),
             status: Set("pending".to_owned()),
             available_at_unix: Set(now.timestamp()),
@@ -2681,6 +2683,58 @@ mod tests {
                 .status,
             "outcome_unknown"
         );
+        store
+            .finish_agent_action(&second, AgentActionCompletion::Succeeded, recovered_at)
+            .await
+            .unwrap();
+        let notifications = sqlx::query_as::<_, (String, String)>(
+            r#"
+            SELECT agent_action_proposal_id, text_content
+            FROM delivery_outbox
+            WHERE source_kind = 'agent_action' AND user_id = ?
+            ORDER BY agent_action_proposal_id
+            "#,
+        )
+        .bind(owner.as_i64())
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(notifications.len(), 2);
+        assert!(notifications.iter().any(|(id, text)| {
+            id == &first.id
+                && text.contains("Routine action succeeded.")
+                && text.contains(&format!("/routine_action_show {}", first.id))
+        }));
+        assert!(notifications.iter().any(|(id, text)| {
+            id == &second.id
+                && text.contains("outcome is unknown")
+                && text.contains(&format!("/routine_action_show {}", second.id))
+        }));
+        assert!(
+            notifications
+                .iter()
+                .all(|(_, text)| !text.contains("Create todo"))
+        );
+
+        let delivery = DeliveryStore::new(pool.clone());
+        let mut delivered_actions = Vec::new();
+        while let Some(delivery_claim) = delivery
+            .claim_next(recovered_at, recovered_at - TimeDelta::minutes(10))
+            .await
+            .unwrap()
+        {
+            if let crate::delivery::store::DeliverySource::AgentAction(id) = delivery_claim.source {
+                delivered_actions.push(id.to_string());
+            }
+            delivery
+                .mark_sent(&delivery_claim, recovered_at)
+                .await
+                .unwrap();
+        }
+        delivered_actions.sort();
+        let mut expected_actions = vec![first.id, second.id];
+        expected_actions.sort();
+        assert_eq!(delivered_actions, expected_actions);
     }
 
     fn applied(outcome: AutomationMutationOutcome) -> super::Automation {

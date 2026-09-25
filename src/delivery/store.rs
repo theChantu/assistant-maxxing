@@ -97,6 +97,7 @@ impl DeliveryStore {
             reminder_id: Set(Some(candidate.id)),
             automation_occurrence_id: Set(None),
             proactive_run_id: Set(None),
+            agent_action_proposal_id: Set(None),
             purpose: Set("notification".to_owned()),
             status: Set("pending".to_owned()),
             available_at_unix: Set(now.timestamp()),
@@ -378,6 +379,15 @@ impl DeliveryStore {
                                         AND user_identities.external_id = delivery_outbox.delivery_address
                                 )
                         ))
+                        OR (delivery_outbox.source_kind = 'agent_action' AND EXISTS (
+                            SELECT 1 FROM agent_action_proposals
+                            WHERE agent_action_proposals.id = delivery_outbox.agent_action_proposal_id
+                                AND agent_action_proposals.user_id = delivery_outbox.user_id
+                                AND agent_action_proposals.status IN (
+                                    'succeeded', 'failed', 'rejected', 'expired',
+                                    'cancelled', 'outcome_unknown'
+                                )
+                        ))
                     )
             )
             "#,
@@ -644,6 +654,11 @@ impl DeliveryClaim {
                         DeliveryStoreError::InvalidSourceKind(row.source_kind.clone()),
                     )?,
                 )?),
+                "agent_action" => DeliverySource::AgentAction(Uuid::parse_str(
+                    row.agent_action_proposal_id.as_deref().ok_or(
+                        DeliveryStoreError::InvalidSourceKind(row.source_kind.clone()),
+                    )?,
+                )?),
                 _ => return Err(DeliveryStoreError::InvalidSourceKind(row.source_kind)),
             };
         Ok(Self {
@@ -666,6 +681,7 @@ pub(crate) enum DeliverySource {
     Reminder(Uuid),
     AutomationOccurrence(Uuid),
     ProactiveRun(Uuid),
+    AgentAction(Uuid),
 }
 
 // Lease recovery and cross-source reconciliation need correlated SQLite predicates.
@@ -743,6 +759,9 @@ async fn complete_source<C: ConnectionTrait>(
     claim: &DeliveryClaim,
     completed_at: DateTime<Utc>,
 ) -> Result<(), DeliveryStoreError> {
+    if matches!(claim.source, DeliverySource::AgentAction(_)) {
+        return Ok(());
+    }
     let (rows, operation) = match claim.source {
         DeliverySource::Reminder(id) => (
             reminder_entity::Entity::update_many()
@@ -792,6 +811,7 @@ async fn complete_source<C: ConnectionTrait>(
                 .rows_affected,
             "complete proactive delivery",
         ),
+        DeliverySource::AgentAction(_) => unreachable!("handled before source transition"),
     };
     ensure_one(rows, operation)
 }
@@ -861,6 +881,7 @@ async fn fail_source<C: ConnectionTrait>(
                 .await?;
             ensure_one(result.rows_affected, "fail proactive delivery")
         }
+        DeliverySource::AgentAction(_) => Ok(()),
     }
 }
 

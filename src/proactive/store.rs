@@ -437,6 +437,7 @@ impl ProactiveStore {
             reminder_id: Set(None),
             automation_occurrence_id: Set(None),
             proactive_run_id: Set(Some(claim.run_id.to_string())),
+            agent_action_proposal_id: Set(None),
             purpose: Set("notification".to_owned()),
             status: Set("pending".to_owned()),
             available_at_unix: Set(now.timestamp()),

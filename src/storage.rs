@@ -79,6 +79,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0015_create_agent_action_proposals",
         include_str!("../migrations/0015_create_agent_action_proposals.sql"),
     ),
+    (
+        "0016_add_agent_action_notifications",
+        include_str!("../migrations/0016_add_agent_action_notifications.sql"),
+    ),
 ];
 
 pub(crate) async fn connect(
@@ -361,8 +365,8 @@ pub enum OperatorStorageError {
 
 #[cfg(test)]
 mod tests {
-    use sea_orm::{ConnectionTrait, DbBackend, Statement};
-    use sqlx::sqlite::SqliteConnectOptions;
+    use sea_orm::{ConnectionTrait, DbBackend, SqlxSqliteConnector, Statement};
+    use sqlx::{SqlitePool, sqlite::SqliteConnectOptions};
 
     use crate::config::StorageSettings;
 
@@ -426,6 +430,118 @@ mod tests {
             MIGRATIONS.len() as i64
         );
         reopened.close().await;
+    }
+
+    #[tokio::test]
+    async fn action_notification_migration_preserves_delivery_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let pool = SqlitePool::connect_with(
+            SqliteConnectOptions::new()
+                .filename(directory.path().join("assistant.db"))
+                .create_if_missing(true)
+                .foreign_keys(true),
+        )
+        .await
+        .unwrap();
+        let db = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone());
+        for &(version, sql) in MIGRATIONS {
+            if version == "0016_add_agent_action_notifications" {
+                break;
+            }
+            db.execute_unprepared(sql).await.unwrap();
+        }
+        db.execute_unprepared(
+            r#"
+            INSERT INTO users (id, role, status, created_at_unix, updated_at_unix)
+                VALUES (1, 'member', 'active', 1, 1);
+            INSERT INTO user_identities (id, user_id, transport, external_id, created_at_unix)
+                VALUES ('00000000-0000-0000-0000-000000000001', 1, 'terminal', 'owner', 1);
+            INSERT INTO reminders (
+                id, user_id, delivery_transport, delivery_address, content,
+                creation_idempotency_key, due_at_unix, status, created_at_unix
+            ) VALUES (
+                '00000000-0000-0000-0000-000000000002', 1, 'terminal', 'owner',
+                'private reminder', 'create-reminder', 2, 'queued', 1
+            );
+            INSERT INTO delivery_outbox (
+                id, user_id, delivery_transport, delivery_address, payload_kind, text_content,
+                source_kind, reminder_id, automation_occurrence_id, proactive_run_id,
+                purpose, status, available_at_unix, claim_token, claimed_at_unix,
+                created_at_unix, sent_at_unix, terminal_at_unix, failure_kind
+            ) VALUES (
+                '00000000-0000-0000-0000-000000000003', 1, 'terminal', 'owner', 'text',
+                'private reminder', 'reminder', '00000000-0000-0000-0000-000000000002',
+                NULL, NULL, 'notification', 'sending', 2,
+                '00000000-0000-0000-0000-000000000004', 2, 2, NULL, NULL, NULL
+            );
+            INSERT INTO delivery_attempts (
+                id, outbox_id, user_id, attempt_number, claim_token, status,
+                started_at_unix, finished_at_unix, failure_kind
+            ) VALUES (
+                '00000000-0000-0000-0000-000000000005',
+                '00000000-0000-0000-0000-000000000003', 1, 1,
+                '00000000-0000-0000-0000-000000000004', 'running', 2, NULL, NULL
+            );
+            INSERT INTO terminal_inbox (
+                id, user_id, delivery_transport, delivery_address, content,
+                status, created_at_unix, read_at_unix
+            ) VALUES (
+                '00000000-0000-0000-0000-000000000003', 1, 'terminal', 'owner',
+                'private reminder', 'unread', 2, NULL
+            );
+            "#,
+        )
+        .await
+        .unwrap();
+
+        let notification_migration = MIGRATIONS
+            .iter()
+            .find(|(version, _)| *version == "0016_add_agent_action_notifications")
+            .unwrap();
+        db.execute_unprepared(notification_migration.1)
+            .await
+            .unwrap();
+
+        for table in ["delivery_outbox", "delivery_attempts", "terminal_inbox"] {
+            let row = db
+                .query_one_raw(Statement::from_string(
+                    DbBackend::Sqlite,
+                    format!("SELECT COUNT(*) AS count FROM {table}"),
+                ))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.try_get::<i64>("", "count").unwrap(), 1, "{table}");
+        }
+        let outbox = db
+            .query_one_raw(Statement::from_string(
+                DbBackend::Sqlite,
+                "SELECT text_content, status, agent_action_proposal_id FROM delivery_outbox"
+                    .to_owned(),
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            outbox.try_get::<String>("", "text_content").unwrap(),
+            "private reminder"
+        );
+        assert_eq!(outbox.try_get::<String>("", "status").unwrap(), "sending");
+        assert!(
+            outbox
+                .try_get::<Option<String>>("", "agent_action_proposal_id")
+                .unwrap()
+                .is_none()
+        );
+        let violations = db
+            .query_all_raw(Statement::from_string(
+                DbBackend::Sqlite,
+                "PRAGMA foreign_key_check".to_owned(),
+            ))
+            .await
+            .unwrap();
+        assert!(violations.is_empty());
+        pool.close().await;
     }
 
     #[tokio::test]
