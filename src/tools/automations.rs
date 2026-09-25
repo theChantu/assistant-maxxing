@@ -831,32 +831,37 @@ mod tests {
         transport::{test_delivery_target, test_principal},
     };
 
-    use super::super::{
-        ToolCall, ToolContext, ToolError, ToolRegistry, ToolRequestContext, ToolRisk,
-    };
+    use super::super::{ToolCall, ToolContext, ToolRegistry, ToolRequestContext, ToolRisk};
 
     #[tokio::test]
-    async fn autonomous_view_exposes_reads_and_rejects_write_calls() {
+    async fn autonomous_view_exposes_reads_and_prepares_writes_without_execution() {
         let (registry, user_id, _) = registry().await;
         let names = registry
-            .read_only_definitions()
+            .autonomous_definitions()
             .into_iter()
             .map(|definition| definition.name)
             .collect::<Vec<_>>();
         assert!(names.contains(&"list_automations".to_owned()));
-        assert!(!names.contains(&"create_automation".to_owned()));
+        assert!(names.contains(&"create_automation".to_owned()));
 
-        let result = registry
-            .prepare_read_only(
+        let prepared = registry
+            .prepare_autonomous(
                 ToolCall {
                     id: "write".to_owned(),
                     name: "create_automation".to_owned(),
-                    arguments: json!({}),
+                    arguments: json!({
+                        "content": "Review the plan",
+                        "cadence": "daily",
+                        "local_time": "09:00:00",
+                        "timezone": "America/New_York"
+                    }),
                 },
                 request_context(user_id, timestamp()),
             )
-            .await;
-        assert!(matches!(result, Err(ToolError::ApprovalRequired)));
+            .await
+            .unwrap();
+        assert_eq!(prepared.risk, ToolRisk::InternalWrite);
+        assert!(prepared.approval_summary.is_some());
     }
 
     #[tokio::test]

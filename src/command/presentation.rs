@@ -3,7 +3,7 @@ use chrono_tz::Tz;
 
 use crate::{
     api_token::ApiTokenMetadata,
-    automation::{AgentRoutine, Automation, AutomationStatus, RecurrenceKind},
+    automation::{AgentActionSummary, AgentRoutine, Automation, AutomationStatus, RecurrenceKind},
     behavior::BehaviorSettings,
     conversation::{ApprovalAuditEvent, ApprovalSummary, ConversationStatus, ConversationSummary},
     memory::{MemoryOrigin, MemoryRecord},
@@ -401,6 +401,39 @@ pub(crate) fn agent_routine(routine: &AgentRoutine) -> String {
         routine.model_alias,
         latest_run,
         automation(&routine.automation)
+    )
+}
+
+pub(crate) fn agent_actions(actions: &[AgentActionSummary], timezone: Tz) -> String {
+    if actions.is_empty() {
+        return "No matching routine actions.".to_owned();
+    }
+    let mut output = String::from("Routine actions:");
+    for action in actions {
+        output.push_str(&format!(
+            "\n{} | {} | {} | {} | expires {}",
+            action.id,
+            action.status,
+            action.risk,
+            action.tool_name,
+            action.expires_at.with_timezone(&timezone).to_rfc3339()
+        ));
+    }
+    output
+}
+
+pub(crate) fn agent_action(action: &AgentActionSummary, timezone: Tz) -> String {
+    format!(
+        "Routine action\nID: {}\nStatus: {}\nTool: {}\nRisk: {}\nAttempts: {}\nCreated: {}\nExpires: {}\nFailure: {}\n\n{}",
+        action.id,
+        action.status,
+        action.tool_name,
+        action.risk,
+        action.attempt_count,
+        action.created_at.with_timezone(&timezone).to_rfc3339(),
+        action.expires_at.with_timezone(&timezone).to_rfc3339(),
+        action.failure_kind.as_deref().unwrap_or("none"),
+        safe_content(&action.summary)
     )
 }
 

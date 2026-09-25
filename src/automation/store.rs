@@ -16,18 +16,21 @@ use uuid::Uuid;
 
 use crate::{
     entity::{
-        agent_routine, agent_run, automation as automation_entity, automation_mutation_receipt,
-        automation_occurrence, delivery_outbox, query::active_user_ids, user, user_identity,
+        agent_action_proposal, agent_routine, agent_run, automation as automation_entity,
+        automation_mutation_receipt, automation_occurrence, delivery_outbox,
+        query::active_user_ids, user, user_identity,
     },
     identity::UserId,
     transport::{DeliveryTarget, ExternalId, Transport},
 };
 
 use super::{
-    AgentRoutine, AgentRunClaim, AgentRunSummary, AttentionReason, Automation, AutomationError,
-    AutomationId, AutomationListFilter, AutomationMutationOutcome, AutomationStatus,
-    CreateAutomationRequest, MAX_ACTIVE_AGENT_ROUTINES, MAX_ACTIVE_AUTOMATIONS,
-    MAX_AGENT_RUN_ATTEMPTS, MAX_LIST_LIMIT, RecurrenceKind, RecurrenceRule, ResumeResolution,
+    AgentActionClaim, AgentActionCompletion, AgentActionDecisionRequest, AgentActionSummary,
+    AgentRoutine, AgentRunClaim, AgentRunResult, AgentRunSummary, AttentionReason, Automation,
+    AutomationError, AutomationId, AutomationListFilter, AutomationMutationOutcome,
+    AutomationStatus, CreateAutomationRequest, MAX_ACTIVE_AGENT_ROUTINES, MAX_ACTIVE_AUTOMATIONS,
+    MAX_AGENT_ACTION_ATTEMPTS, MAX_AGENT_RUN_ATTEMPTS, MAX_LIST_LIMIT, MAX_PENDING_AGENT_ACTIONS,
+    RecurrenceKind, RecurrenceRule, ResumeResolution,
     recurrence::{
         LocalResolution, NextSchedule, ResolvedOccurrence, advance_due, first_after, resolve,
         schedule_after_date,
@@ -725,18 +728,23 @@ impl AutomationStore {
     pub(crate) async fn queue_agent_run_result(
         &self,
         claim: &AgentRunClaim,
-        message: &str,
-        requested_model_id: &str,
-        model_request_count: u32,
-        tool_call_count: u32,
-        now: DateTime<Utc>,
+        result: AgentRunResult<'_>,
     ) -> Result<(), AutomationError> {
+        let AgentRunResult {
+            message,
+            requested_model_id,
+            model_request_count,
+            tool_call_count,
+            action_proposals,
+            now,
+        } = result;
         if message.trim().is_empty()
             || message.len() > 3_000
             || requested_model_id.len() > 512
             || !(1..=2).contains(&model_request_count)
             || tool_call_count > 2
             || (tool_call_count > 0 && model_request_count != 2)
+            || action_proposals.len() > 2
         {
             return Err(AutomationError::InvalidStoredValue("agent run output"));
         }
@@ -750,6 +758,16 @@ impl AutomationStore {
             message.trim()
         );
         let transaction = self.begin_immediate().await?;
+        if !action_proposals.is_empty() {
+            let pending_actions = agent_action_proposal::Entity::find()
+                .filter(agent_action_proposal::Column::UserId.eq(claim.user_id.as_i64()))
+                .filter(agent_action_proposal::Column::Status.eq("pending_decision"))
+                .count(&transaction)
+                .await?;
+            if pending_actions + action_proposals.len() as u64 > MAX_PENDING_AGENT_ACTIONS {
+                return Err(AutomationError::AgentActionLimit);
+            }
+        }
         let updated = transaction
             .execute_raw(Statement::from_sql_and_values(
                 DbBackend::Sqlite,
@@ -773,6 +791,51 @@ impl AutomationStore {
             .await?;
         if updated.rows_affected() != 1 {
             return Err(AutomationError::InvalidStoredValue("agent run completion"));
+        }
+        for proposal in action_proposals {
+            if proposal.ordinal > 1
+                || proposal.tool_version == 0
+                || !matches!(
+                    proposal.risk.as_str(),
+                    "internal_write" | "external_write" | "destructive"
+                )
+            {
+                return Err(AutomationError::InvalidStoredValue("agent action proposal"));
+            }
+            agent_action_proposal::Entity::insert(agent_action_proposal::ActiveModel {
+                id: Set(proposal.id.clone()),
+                user_id: Set(claim.user_id.as_i64()),
+                agent_run_id: Set(claim.run_id.clone()),
+                ordinal: Set(i64::from(proposal.ordinal)),
+                provider_tool_call_id: Set(proposal.provider_tool_call_id.clone()),
+                tool_name: Set(proposal.tool_name.clone()),
+                tool_version: Set(i64::from(proposal.tool_version)),
+                risk: Set(proposal.risk.clone()),
+                arguments_json: Set(proposal.arguments_json.clone()),
+                arguments_sha256: Set(proposal.arguments_sha256.clone()),
+                approval_summary: Set(proposal.approval_summary.clone()),
+                delivery_transport: Set(claim.delivery_target.transport.as_str().to_owned()),
+                delivery_address: Set(claim.delivery_target.address.as_str().to_owned()),
+                timezone: Set(claim.timezone.name().to_owned()),
+                idempotency_key: Set(proposal.idempotency_key.clone()),
+                status: Set("pending_decision".to_owned()),
+                attempt_count: Set(0),
+                next_attempt_at_unix: Set(None),
+                claim_token: Set(None),
+                claimed_at_unix: Set(None),
+                expires_at_unix: Set((now + chrono::TimeDelta::hours(24)).timestamp()),
+                decision: Set(None),
+                decided_by_identity_id: Set(None),
+                decision_transport: Set(None),
+                decision_method: Set(None),
+                decided_at_unix: Set(None),
+                failure_kind: Set(None),
+                created_at_unix: Set(now.timestamp()),
+                state_changed_at_unix: Set(now.timestamp()),
+                terminal_at_unix: Set(None),
+            })
+            .exec_without_returning(&transaction)
+            .await?;
         }
         delivery_outbox::Entity::insert(delivery_outbox::ActiveModel {
             id: Set(Uuid::new_v4().to_string()),
@@ -852,6 +915,269 @@ impl AutomationStore {
         transaction.commit().await?;
         Ok(())
     }
+
+    pub(crate) async fn list_agent_actions(
+        &self,
+        user_id: UserId,
+        active_only: bool,
+        limit: u32,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<AgentActionSummary>, AutomationError> {
+        if limit == 0 || limit > MAX_LIST_LIMIT {
+            return Err(AutomationError::InvalidListLimit);
+        }
+        let transaction = self.begin_immediate().await?;
+        require_active_user(&transaction, user_id).await?;
+        expire_agent_actions(&transaction, Some(user_id), now).await?;
+        let mut query = agent_action_proposal::Entity::find()
+            .filter(agent_action_proposal::Column::UserId.eq(user_id.as_i64()))
+            .order_by_desc(agent_action_proposal::Column::CreatedAtUnix)
+            .order_by_asc(agent_action_proposal::Column::Id)
+            .limit(u64::from(limit));
+        if active_only {
+            query = query.filter(agent_action_proposal::Column::Status.is_in([
+                "pending_decision",
+                "pending_execution",
+                "running",
+                "retry_wait",
+            ]));
+        }
+        let rows = query.all(&transaction).await?;
+        transaction.commit().await?;
+        rows.into_iter().map(agent_action_summary).collect()
+    }
+
+    pub(crate) async fn show_agent_action(
+        &self,
+        user_id: UserId,
+        id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<AgentActionSummary, AutomationError> {
+        let transaction = self.begin_immediate().await?;
+        require_active_user(&transaction, user_id).await?;
+        expire_agent_actions(&transaction, Some(user_id), now).await?;
+        let row = agent_action_proposal::Entity::find_by_id(id)
+            .filter(agent_action_proposal::Column::UserId.eq(user_id.as_i64()))
+            .one(&transaction)
+            .await?
+            .ok_or(AutomationError::NotFound)?;
+        transaction.commit().await?;
+        agent_action_summary(row)
+    }
+
+    pub(crate) async fn decide_agent_action(
+        &self,
+        request: AgentActionDecisionRequest<'_>,
+    ) -> Result<(), AutomationError> {
+        let AgentActionDecisionRequest {
+            user_id,
+            id,
+            approve,
+            identity_id,
+            decision_transport,
+            decision_method,
+            now,
+        } = request;
+        let transaction = self.begin_immediate().await?;
+        require_active_user(&transaction, user_id).await?;
+        expire_agent_actions(&transaction, Some(user_id), now).await?;
+        let (status, decision, next_attempt, terminal_at) = if approve {
+            ("pending_execution", "approved", Some(now.timestamp()), None)
+        } else {
+            ("rejected", "rejected", None, Some(now.timestamp()))
+        };
+        let updated = transaction
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                r#"
+                UPDATE agent_action_proposals
+                SET status = ?, decision = ?, decided_by_identity_id = ?,
+                    decision_transport = ?, decision_method = ?, decided_at_unix = ?,
+                    next_attempt_at_unix = ?, state_changed_at_unix = ?, terminal_at_unix = ?
+                WHERE id = ? AND user_id = ? AND status = 'pending_decision'
+                    AND expires_at_unix > ?
+                    AND EXISTS (
+                        SELECT 1 FROM agent_runs
+                        JOIN automations ON automations.id = agent_runs.automation_id
+                            AND automations.user_id = agent_runs.user_id
+                        WHERE agent_runs.id = agent_action_proposals.agent_run_id
+                            AND agent_runs.user_id = agent_action_proposals.user_id
+                            AND automations.status != 'cancelled'
+                    )
+                "#,
+                [
+                    status.into(),
+                    decision.into(),
+                    identity_id.into(),
+                    decision_transport.into(),
+                    decision_method.into(),
+                    now.timestamp().into(),
+                    next_attempt.into(),
+                    now.timestamp().into(),
+                    terminal_at.into(),
+                    id.into(),
+                    user_id.as_i64().into(),
+                    now.timestamp().into(),
+                ],
+            ))
+            .await?;
+        if updated.rows_affected() != 1 {
+            return Err(AutomationError::AgentActionUnavailable);
+        }
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    pub(crate) async fn claim_next_agent_action(
+        &self,
+        now: DateTime<Utc>,
+        stale_before: DateTime<Utc>,
+    ) -> Result<Option<AgentActionClaim>, AutomationError> {
+        let transaction = self.begin_immediate().await?;
+        expire_agent_actions(&transaction, None, now).await?;
+        transaction
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                r#"
+                UPDATE agent_action_proposals
+                SET status = 'outcome_unknown', claim_token = NULL, claimed_at_unix = NULL,
+                    failure_kind = 'interrupted', state_changed_at_unix = ?, terminal_at_unix = ?
+                WHERE status = 'running' AND claimed_at_unix <= ?
+                "#,
+                [
+                    now.timestamp().into(),
+                    now.timestamp().into(),
+                    stale_before.timestamp().into(),
+                ],
+            ))
+            .await?;
+        transaction
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "DELETE FROM agent_action_events WHERE created_at_unix < ?",
+                [(now - chrono::TimeDelta::days(90)).timestamp().into()],
+            ))
+            .await?;
+        let candidate = AgentActionClaimRow::find_by_statement(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            r#"
+            SELECT proposals.id, proposals.user_id, proposals.tool_name,
+                proposals.tool_version, proposals.risk, proposals.arguments_json,
+                proposals.arguments_sha256, proposals.idempotency_key,
+                proposals.attempt_count, proposals.timezone,
+                proposals.delivery_transport, proposals.delivery_address
+            FROM agent_action_proposals AS proposals
+            JOIN users ON users.id = proposals.user_id AND users.status = 'active'
+            JOIN agent_runs AS runs ON runs.id = proposals.agent_run_id
+                AND runs.user_id = proposals.user_id
+            JOIN automations ON automations.id = runs.automation_id
+                AND automations.user_id = runs.user_id AND automations.status != 'cancelled'
+            WHERE proposals.status IN ('pending_execution', 'retry_wait')
+                AND proposals.next_attempt_at_unix <= ? AND proposals.attempt_count < ?
+            ORDER BY proposals.next_attempt_at_unix, proposals.created_at_unix, proposals.id
+            LIMIT 1
+            "#,
+            [
+                now.timestamp().into(),
+                i64::from(MAX_AGENT_ACTION_ATTEMPTS).into(),
+            ],
+        ))
+        .one(&transaction)
+        .await?;
+        let Some(candidate) = candidate else {
+            transaction.commit().await?;
+            return Ok(None);
+        };
+        let claim_token = Uuid::new_v4().to_string();
+        let updated = transaction
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                r#"
+                UPDATE agent_action_proposals
+                SET status = 'running', attempt_count = attempt_count + 1,
+                    claim_token = ?, claimed_at_unix = ?, next_attempt_at_unix = NULL,
+                    failure_kind = NULL, state_changed_at_unix = ?
+                WHERE id = ? AND user_id = ?
+                    AND status IN ('pending_execution', 'retry_wait')
+                    AND next_attempt_at_unix <= ? AND attempt_count = ?
+                "#,
+                [
+                    claim_token.clone().into(),
+                    now.timestamp().into(),
+                    now.timestamp().into(),
+                    candidate.id.clone().into(),
+                    candidate.user_id.into(),
+                    now.timestamp().into(),
+                    candidate.attempt_count.into(),
+                ],
+            ))
+            .await?;
+        if updated.rows_affected() != 1 {
+            return Err(AutomationError::InvalidStoredValue("agent action claim"));
+        }
+        transaction.commit().await?;
+        Ok(Some(candidate.into_claim(claim_token)?))
+    }
+
+    pub(crate) async fn finish_agent_action(
+        &self,
+        claim: &AgentActionClaim,
+        completion: AgentActionCompletion,
+        now: DateTime<Utc>,
+    ) -> Result<(), AutomationError> {
+        let (status, next_attempt, failure_kind, terminal_at) = match completion {
+            AgentActionCompletion::Succeeded => ("succeeded", None, None, Some(now.timestamp())),
+            AgentActionCompletion::RetryAt(at, kind) => {
+                ("retry_wait", Some(at.timestamp()), Some(kind), None)
+            }
+            AgentActionCompletion::Failed(kind) => {
+                ("failed", None, Some(kind), Some(now.timestamp()))
+            }
+            AgentActionCompletion::OutcomeUnknown(kind) => {
+                ("outcome_unknown", None, Some(kind), Some(now.timestamp()))
+            }
+        };
+        let transaction = self.begin_immediate().await?;
+        let updated = transaction
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                r#"
+                UPDATE agent_action_proposals
+                SET status = ?, next_attempt_at_unix = ?, claim_token = NULL,
+                    claimed_at_unix = NULL, failure_kind = ?, state_changed_at_unix = ?,
+                    terminal_at_unix = ?
+                WHERE id = ? AND user_id = ? AND status = 'running' AND claim_token = ?
+                "#,
+                [
+                    status.into(),
+                    next_attempt.into(),
+                    failure_kind.into(),
+                    now.timestamp().into(),
+                    terminal_at.into(),
+                    claim.id.clone().into(),
+                    claim.user_id.as_i64().into(),
+                    claim.claim_token.clone().into(),
+                ],
+            ))
+            .await?;
+        if updated.rows_affected() != 1 {
+            let status = agent_action_proposal::Entity::find_by_id(&claim.id)
+                .select_only()
+                .column(agent_action_proposal::Column::Status)
+                .into_tuple::<String>()
+                .one(&transaction)
+                .await?;
+            if status.as_deref() == Some("outcome_unknown") {
+                transaction.commit().await?;
+                return Ok(());
+            }
+            return Err(AutomationError::InvalidStoredValue(
+                "agent action completion",
+            ));
+        }
+        transaction.commit().await?;
+        Ok(())
+    }
 }
 
 #[derive(FromQueryResult)]
@@ -895,6 +1221,99 @@ impl AgentRunClaimRow {
                 .map_err(|_| AutomationError::InvalidStoredValue("agent run attempt"))?,
         })
     }
+}
+
+#[derive(FromQueryResult)]
+struct AgentActionClaimRow {
+    id: String,
+    user_id: i64,
+    tool_name: String,
+    tool_version: i64,
+    risk: String,
+    arguments_json: String,
+    arguments_sha256: String,
+    idempotency_key: String,
+    attempt_count: i64,
+    timezone: String,
+    delivery_transport: String,
+    delivery_address: String,
+}
+
+impl AgentActionClaimRow {
+    fn into_claim(self, claim_token: String) -> Result<AgentActionClaim, AutomationError> {
+        Ok(AgentActionClaim {
+            id: self.id,
+            user_id: UserId::from_i64(self.user_id),
+            tool_name: self.tool_name,
+            tool_version: self
+                .tool_version
+                .try_into()
+                .map_err(|_| AutomationError::InvalidStoredValue("agent action tool version"))?,
+            risk: self.risk,
+            arguments: serde_json::from_str(&self.arguments_json)
+                .map_err(|_| AutomationError::InvalidStoredValue("agent action arguments"))?,
+            arguments_sha256: self.arguments_sha256,
+            idempotency_key: self.idempotency_key,
+            delivery_target: DeliveryTarget::new(
+                Transport::new(self.delivery_transport)?,
+                ExternalId::new(self.delivery_address)?,
+            ),
+            timezone: self
+                .timezone
+                .parse()
+                .map_err(|_| AutomationError::InvalidStoredValue("agent action timezone"))?,
+            claim_token,
+            attempt: (self.attempt_count + 1)
+                .try_into()
+                .map_err(|_| AutomationError::InvalidStoredValue("agent action attempt"))?,
+        })
+    }
+}
+
+fn agent_action_summary(
+    row: agent_action_proposal::Model,
+) -> Result<AgentActionSummary, AutomationError> {
+    Ok(AgentActionSummary {
+        id: row.id,
+        tool_name: row.tool_name,
+        risk: row.risk,
+        summary: row.approval_summary,
+        status: row.status,
+        attempt_count: row
+            .attempt_count
+            .try_into()
+            .map_err(|_| AutomationError::InvalidStoredValue("agent action attempt"))?,
+        failure_kind: row.failure_kind,
+        expires_at: timestamp(row.expires_at_unix)?,
+        created_at: timestamp(row.created_at_unix)?,
+    })
+}
+
+async fn expire_agent_actions<C: ConnectionTrait>(
+    connection: &C,
+    user_id: Option<UserId>,
+    now: DateTime<Utc>,
+) -> Result<(), AutomationError> {
+    let mut query = agent_action_proposal::Entity::update_many()
+        .col_expr(
+            agent_action_proposal::Column::Status,
+            Expr::value("expired"),
+        )
+        .col_expr(
+            agent_action_proposal::Column::TerminalAtUnix,
+            Expr::value(now.timestamp()),
+        )
+        .col_expr(
+            agent_action_proposal::Column::StateChangedAtUnix,
+            Expr::value(now.timestamp()),
+        )
+        .filter(agent_action_proposal::Column::Status.eq("pending_decision"))
+        .filter(agent_action_proposal::Column::ExpiresAtUnix.lte(now.timestamp()));
+    if let Some(user_id) = user_id {
+        query = query.filter(agent_action_proposal::Column::UserId.eq(user_id.as_i64()));
+    }
+    query.exec(connection).await?;
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -1453,6 +1872,7 @@ mod tests {
     use sqlx::{SqlitePool, sqlite::SqliteConnectOptions};
 
     use crate::{
+        automation::AgentActionDraft,
         delivery::{DeliveryFailureKind, store::DeliveryStore},
         identity::{IdentityStore, UserId},
         storage::connect_with_options,
@@ -1460,8 +1880,9 @@ mod tests {
     };
 
     use super::{
-        AutomationError, AutomationListFilter, AutomationMutationOutcome, AutomationStatus,
-        AutomationStore, CreateAutomationRequest, RecurrenceRule, ResumeResolution,
+        AgentActionCompletion, AgentActionDecisionRequest, AgentRunResult, AutomationError,
+        AutomationListFilter, AutomationMutationOutcome, AutomationStatus, AutomationStore,
+        CreateAutomationRequest, RecurrenceRule, ResumeResolution,
     };
 
     #[tokio::test]
@@ -1996,11 +2417,14 @@ mod tests {
         store
             .queue_agent_run_result(
                 &claim,
-                "Start with the urgent report.",
-                "model-id",
-                1,
-                0,
-                due,
+                AgentRunResult {
+                    message: "Start with the urgent report.",
+                    requested_model_id: "model-id",
+                    model_request_count: 1,
+                    tool_call_count: 0,
+                    action_proposals: &[],
+                    now: due,
+                },
             )
             .await
             .unwrap();
@@ -2062,7 +2486,17 @@ mod tests {
         assert_eq!(second.attempt, 2);
         assert!(
             store
-                .queue_agent_run_result(&first, "stale", "model-id", 1, 0, recovered_at)
+                .queue_agent_run_result(
+                    &first,
+                    AgentRunResult {
+                        message: "stale",
+                        requested_model_id: "model-id",
+                        model_request_count: 1,
+                        tool_call_count: 0,
+                        action_proposals: &[],
+                        now: recovered_at,
+                    },
+                )
                 .await
                 .is_err()
         );
@@ -2097,6 +2531,156 @@ mod tests {
             store.create(owner, &request, "one-too-many", now()).await,
             Err(AutomationError::AgentRoutineLimit)
         ));
+    }
+
+    #[tokio::test]
+    async fn agent_actions_require_owned_decisions_and_recover_unknown_outcomes() {
+        let (pool, owner) = test_database_at(now()).await;
+        let other = add_user(&pool, "other-actions", now()).await;
+        let store = AutomationStore::new(pool.clone());
+        let mut request = daily_request("owner", 13, 0);
+        request.agent_model_alias = Some("companion".to_owned());
+        store
+            .create(owner, &request, "routine-create", now())
+            .await
+            .unwrap();
+        let due = now() + TimeDelta::hours(1);
+        store.queue_due(due).await.unwrap();
+        let run = store
+            .claim_next_agent_run(due, due - TimeDelta::minutes(10))
+            .await
+            .unwrap()
+            .unwrap();
+        let proposals = [0, 1].map(|ordinal| AgentActionDraft {
+            id: uuid::Uuid::new_v4().to_string(),
+            ordinal,
+            provider_tool_call_id: format!("call-{ordinal}"),
+            tool_name: "create_todo".to_owned(),
+            tool_version: 1,
+            risk: "internal_write".to_owned(),
+            arguments_json: "{}".to_owned(),
+            arguments_sha256: "a".repeat(64),
+            approval_summary: format!("Create todo {ordinal}"),
+            idempotency_key: format!("run:{}:action:{ordinal}", run.run_id),
+        });
+        store
+            .queue_agent_run_result(
+                &run,
+                AgentRunResult {
+                    message: "Two actions proposed.",
+                    requested_model_id: "model-id",
+                    model_request_count: 2,
+                    tool_call_count: 2,
+                    action_proposals: &proposals,
+                    now: due,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .list_agent_actions(owner, true, 10, due)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(
+            store
+                .list_agent_actions(other, true, 10, due)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let identity_id: String = sqlx::query_scalar(
+            "SELECT id FROM user_identities WHERE user_id = ? AND transport = 'test' LIMIT 1",
+        )
+        .bind(owner.as_i64())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(matches!(
+            store
+                .decide_agent_action(AgentActionDecisionRequest {
+                    user_id: other,
+                    id: &proposals[0].id,
+                    approve: true,
+                    identity_id: &identity_id,
+                    decision_transport: "test",
+                    decision_method: "command",
+                    now: due,
+                },)
+                .await,
+            Err(AutomationError::AgentActionUnavailable)
+        ));
+        let first_decision = store.decide_agent_action(AgentActionDecisionRequest {
+            user_id: owner,
+            id: &proposals[0].id,
+            approve: true,
+            identity_id: &identity_id,
+            decision_transport: "test",
+            decision_method: "command",
+            now: due,
+        });
+        let competing_store = store.clone();
+        let competing_decision = competing_store.decide_agent_action(AgentActionDecisionRequest {
+            user_id: owner,
+            id: &proposals[0].id,
+            approve: true,
+            identity_id: &identity_id,
+            decision_transport: "test",
+            decision_method: "command",
+            now: due,
+        });
+        let (first_result, competing_result) = tokio::join!(first_decision, competing_decision);
+        assert!(matches!(
+            (first_result, competing_result),
+            (Ok(()), Err(AutomationError::AgentActionUnavailable))
+                | (Err(AutomationError::AgentActionUnavailable), Ok(()))
+        ));
+        store
+            .decide_agent_action(AgentActionDecisionRequest {
+                user_id: owner,
+                id: &proposals[1].id,
+                approve: true,
+                identity_id: &identity_id,
+                decision_transport: "test",
+                decision_method: "command",
+                now: due,
+            })
+            .await
+            .unwrap();
+        let first = store
+            .claim_next_agent_action(due, due - TimeDelta::minutes(10))
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .finish_agent_action(&first, AgentActionCompletion::Succeeded, due)
+            .await
+            .unwrap();
+        let second = store
+            .claim_next_agent_action(due, due - TimeDelta::minutes(10))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(first.id, second.id);
+        let recovered_at = due + TimeDelta::minutes(11);
+        assert!(
+            store
+                .claim_next_agent_action(recovered_at, due + TimeDelta::minutes(1))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            store
+                .show_agent_action(owner, &second.id, recovered_at)
+                .await
+                .unwrap()
+                .status,
+            "outcome_unknown"
+        );
     }
 
     fn applied(outcome: AutomationMutationOutcome) -> super::Automation {

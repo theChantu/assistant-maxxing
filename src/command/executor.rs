@@ -1148,6 +1148,58 @@ pub(crate) async fn execute(
             };
             Ok(automation_mutation_outcome(outcome, "Routine cancelled"))
         }
+        Command::ListRoutineActions { filter } => {
+            let active_only = match filter.as_deref().unwrap_or("pending") {
+                "pending" => true,
+                "all" => false,
+                _ => return Ok(validation("Usage: /routine_actions [pending|all]")),
+            };
+            let actions = match services
+                .list_agent_actions(user, active_only, AUTOMATION_LIST_LIMIT, context.now)
+                .await
+            {
+                Ok(actions) => actions,
+                Err(error) => return agent_action_failure(error),
+            };
+            Ok(display(presentation::agent_actions(
+                &actions,
+                user.timezone,
+            )))
+        }
+        Command::ShowRoutineAction { id } => {
+            let Some(id) = id.filter(|id| valid_uuid(id)) else {
+                return Ok(validation("Usage: /routine_action_show <action-id>"));
+            };
+            let action = match services.show_agent_action(user, &id, context.now).await {
+                Ok(action) => action,
+                Err(error) => return agent_action_failure(error),
+            };
+            Ok(display(presentation::agent_action(&action, user.timezone)))
+        }
+        Command::DecideRoutineAction { id, approve } => {
+            let usage = if approve {
+                "Usage: /routine_action_approve <action-id>"
+            } else {
+                "Usage: /routine_action_reject <action-id>"
+            };
+            let Some(id) = id.filter(|id| valid_uuid(id)) else {
+                return Ok(validation(usage));
+            };
+            match services
+                .decide_agent_action(
+                    user,
+                    &id,
+                    approve,
+                    context.approval_method.as_str(),
+                    context.now,
+                )
+                .await
+            {
+                Ok(()) if approve => Ok(mutated("Routine action approved for execution.")),
+                Ok(()) => Ok(mutated("Routine action rejected.")),
+                Err(error) => agent_action_failure(error),
+            }
+        }
         Command::Timezone { value } => {
             let Some(value) = value else {
                 return Ok(display(format!(
@@ -1666,6 +1718,12 @@ fn automation_failure(error: AutomationError) -> Result<CommandOutcome, CommandE
         AutomationError::AgentRoutineLimit => Ok(conflict(
             "The active autonomous routine limit has been reached.",
         )),
+        AutomationError::AgentActionLimit => Ok(conflict(
+            "The pending autonomous action limit has been reached.",
+        )),
+        AutomationError::AgentActionUnavailable => Ok(conflict(
+            "That autonomous action is unavailable or was already decided.",
+        )),
         AutomationError::NotFound => Ok(not_found("Automation not found.")),
         AutomationError::Forbidden => Ok(forbidden("This automation operation is not permitted.")),
         AutomationError::InvalidTransition
@@ -1678,6 +1736,16 @@ fn automation_failure(error: AutomationError) -> Result<CommandOutcome, CommandE
         | AutomationError::InvalidStoredValue(_)
         | AutomationError::InvalidTimestamp
         | AutomationError::InvalidId(_) => Err(CommandError::internal(error)),
+    }
+}
+
+fn agent_action_failure(error: AutomationError) -> Result<CommandOutcome, CommandError> {
+    match error {
+        AutomationError::NotFound => Ok(not_found("Routine action not found.")),
+        AutomationError::AgentActionUnavailable => Ok(conflict(
+            "That routine action is unavailable or was already decided.",
+        )),
+        other => automation_failure(other),
     }
 }
 

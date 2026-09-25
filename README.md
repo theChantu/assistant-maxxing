@@ -320,11 +320,12 @@ rules as reminders.
 
 Autonomous routines run one bounded, advisory model review on a daily or selected-weekday schedule.
 Each run snapshots at most 20 open todos, uses the model alias selected when the routine is created,
-and delivers the result through the durable outbox. Tool-capable models may make one read-only tool
-round containing at most two calls; the second model request receives those results with no tools,
-so a run is capped at two model requests. Write and destructive tools are never advertised and are
-rejected by the execution boundary. At most five non-cancelled routines may exist per user, and a
-routine never has more than one nonterminal run.
+and delivers the result through the durable outbox. Tool-capable models may make one tool round
+containing at most two calls; the second model request receives those results with no tools, so a run
+is capped at two model requests. Read-only tools execute automatically. Internal writes, external
+writes, and destructive actions become immutable proposals and cannot execute until explicitly
+approved by the owner. Financial tools and source-bound memory writes are excluded. At most five
+non-cancelled routines may exist per user, and a routine never has more than one nonterminal run.
 
 - `/routine_create daily <HH:MM> <goal>` creates a daily routine.
 - `/routine_create weekly <mon,wed> <HH:MM> <goal>` creates a selected-weekday routine.
@@ -333,6 +334,10 @@ routine never has more than one nonterminal run.
 - `/routine_pause <routine-id>` pauses it and cancels pending work.
 - `/routine_resume <routine-id> [earlier|later|skip]` resumes it with explicit DST resolution.
 - `/routine_cancel <routine-id> confirm` permanently cancels it.
+- `/routine_actions [pending|all]` lists proposed actions and execution states.
+- `/routine_action_show <action-id>` shows the immutable summary, risk, expiry, and attempts.
+- `/routine_action_approve <action-id>` approves one proposal for durable execution.
+- `/routine_action_reject <action-id>` permanently rejects one proposal.
 
 The schedule, todo snapshot, and budgets are immutable for a completed run. Claim tokens prevent duplicate completion;
 stale claims recover after ten minutes, transient model failures retry at most five times with
@@ -341,6 +346,14 @@ remains at least once. Content-free run transition events are retained for 90 da
 and generated text are never copied into audit or telemetry records. Portable export and restore
 preserve routine definitions but intentionally exclude run, claim, attempt, event, and delivery
 history.
+
+Action decisions expire after 24 hours and are owner-scoped across linked transports. Approved
+actions use immutable argument hashes and idempotency keys, random execution claims, at most five
+rate-limit retries, and content-free 90-day events. A timeout, shutdown during execution, or stale
+running claim becomes terminal `outcome_unknown` and is never replayed automatically. Routine or
+account cancellation cancels work that has not started; an in-flight action is recorded as unknown.
+At most ten undecided routine actions may exist per user. Tool arguments, summaries, and results are
+not copied into audit or telemetry records.
 
 ## Architecture
 

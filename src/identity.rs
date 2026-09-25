@@ -653,6 +653,32 @@ impl IdentityStore {
                     [now_unix.into(), target_id.into()],
                 ))
                 .await?;
+            transaction
+                .execute_raw(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    r#"
+                UPDATE agent_action_proposals
+                SET status = 'outcome_unknown', claim_token = NULL, claimed_at_unix = NULL,
+                    failure_kind = 'account_disabled', state_changed_at_unix = ?,
+                    terminal_at_unix = ?
+                WHERE user_id = ? AND status = 'running'
+                "#,
+                    [now_unix.into(), now_unix.into(), target_id.into()],
+                ))
+                .await?;
+            transaction
+                .execute_raw(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    r#"
+                UPDATE agent_action_proposals
+                SET status = 'cancelled', next_attempt_at_unix = NULL,
+                    state_changed_at_unix = ?, terminal_at_unix = ?
+                WHERE user_id = ?
+                    AND status IN ('pending_decision', 'pending_execution', 'retry_wait')
+                "#,
+                    [now_unix.into(), now_unix.into(), target_id.into()],
+                ))
+                .await?;
             transaction.commit().await?;
             Ok(())
         } else {

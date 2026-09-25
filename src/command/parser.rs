@@ -156,6 +156,16 @@ pub(crate) enum Command {
     CancelRoutine {
         arguments: String,
     },
+    ListRoutineActions {
+        filter: Option<String>,
+    },
+    ShowRoutineAction {
+        id: Option<String>,
+    },
+    DecideRoutineAction {
+        id: Option<String>,
+        approve: bool,
+    },
     Timezone {
         value: Option<String>,
     },
@@ -230,6 +240,9 @@ impl fmt::Debug for Command {
             Self::PauseRoutine { .. } => "PauseRoutine",
             Self::ResumeRoutine { .. } => "ResumeRoutine",
             Self::CancelRoutine { .. } => "CancelRoutine",
+            Self::ListRoutineActions { .. } => "ListRoutineActions",
+            Self::ShowRoutineAction { .. } => "ShowRoutineAction",
+            Self::DecideRoutineAction { .. } => "DecideRoutineAction",
             Self::Timezone { .. } => "Timezone",
             Self::Proactive { .. } => "Proactive",
             Self::Companion { .. } => "Companion",
@@ -279,6 +292,8 @@ impl Command {
             | Self::ShowAutomation { .. }
             | Self::ListRoutines { .. }
             | Self::ShowRoutine { .. }
+            | Self::ListRoutineActions { .. }
+            | Self::ShowRoutineAction { .. }
             | Self::Timezone { value: None } => CommandClass::Read,
             Self::Usage { .. } => CommandClass::Read,
             Self::Proactive { arguments }
@@ -428,6 +443,16 @@ pub(crate) fn parse(input: &str) -> ParsedInput {
         },
         CommandKind::RoutineCancel => Command::CancelRoutine {
             arguments: arguments.to_owned(),
+        },
+        CommandKind::RoutineActions => Command::ListRoutineActions { filter: first },
+        CommandKind::RoutineActionShow => Command::ShowRoutineAction { id: first },
+        CommandKind::RoutineActionApprove => Command::DecideRoutineAction {
+            id: first,
+            approve: true,
+        },
+        CommandKind::RoutineActionReject => Command::DecideRoutineAction {
+            id: first,
+            approve: false,
         },
         CommandKind::Timezone => Command::Timezone { value: first },
         CommandKind::Proactive => Command::Proactive {
@@ -729,6 +754,32 @@ mod tests {
                 "/todo_cancel id confirm",
                 Command::CancelTodo {
                     arguments: "id confirm".into(),
+                },
+            ),
+            (
+                "/routine_actions all",
+                Command::ListRoutineActions {
+                    filter: Some("all".into()),
+                },
+            ),
+            (
+                "/routine_action_show id",
+                Command::ShowRoutineAction {
+                    id: Some("id".into()),
+                },
+            ),
+            (
+                "/routine_action_approve id",
+                Command::DecideRoutineAction {
+                    id: Some("id".into()),
+                    approve: true,
+                },
+            ),
+            (
+                "/routine_action_reject id",
+                Command::DecideRoutineAction {
+                    id: Some("id".into()),
+                    approve: false,
                 },
             ),
             (

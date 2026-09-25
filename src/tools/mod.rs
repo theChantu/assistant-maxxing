@@ -206,24 +206,24 @@ impl ToolRegistry {
         definitions
     }
 
-    pub(crate) fn read_only_definitions(&self) -> Vec<ToolDefinition> {
+    pub(crate) fn autonomous_definitions(&self) -> Vec<ToolDefinition> {
         let mut definitions = self
             .tools
             .values()
-            .filter(|tool| tool.risk() == ToolRisk::ReadOnly)
+            .filter(|tool| tool.risk() != ToolRisk::Financial && tool.name() != "remember_memory")
             .map(|tool| tool.definition())
             .collect::<Vec<_>>();
         definitions.sort_by(|left, right| left.name.cmp(&right.name));
         definitions
     }
 
-    pub(crate) async fn prepare_read_only(
+    pub(crate) async fn prepare_autonomous(
         &self,
         call: ToolCall,
         context: ToolRequestContext,
     ) -> Result<PreparedToolCall, ToolError> {
         let tool = self.tools.get(&call.name).ok_or(ToolError::UnknownTool)?;
-        if tool.risk() != ToolRisk::ReadOnly {
+        if tool.risk() == ToolRisk::Financial || tool.name() == "remember_memory" {
             return Err(ToolError::ApprovalRequired);
         }
         self.prepare(call, context).await

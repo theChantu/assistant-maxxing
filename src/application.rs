@@ -7,9 +7,9 @@ use crate::{
         ApiTokenError, ApiTokenId, ApiTokenMetadata, ApiTokenStore, CreatedApiToken, authenticate,
     },
     automation::{
-        AgentRoutine, Automation, AutomationError, AutomationId, AutomationListFilter,
-        AutomationMutationOutcome, CreateAutomationRequest, ResumeResolution,
-        service::AutomationService,
+        AgentActionDecisionRequest, AgentActionSummary, AgentRoutine, Automation, AutomationError,
+        AutomationId, AutomationListFilter, AutomationMutationOutcome, CreateAutomationRequest,
+        ResumeResolution, service::AutomationService,
     },
     behavior::{BehaviorError, BehaviorSettings, BehaviorStore, CompanionProfile},
     conversation::{
@@ -806,6 +806,48 @@ impl ApplicationServices {
         id: AutomationId,
     ) -> Result<AgentRoutine, AutomationError> {
         self.automations.show_agent_routine(user.id, id).await
+    }
+
+    pub(crate) async fn list_agent_actions(
+        &self,
+        user: &User,
+        active_only: bool,
+        limit: u32,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<AgentActionSummary>, AutomationError> {
+        self.automations
+            .list_agent_actions(user.id, active_only, limit, now)
+            .await
+    }
+
+    pub(crate) async fn show_agent_action(
+        &self,
+        user: &User,
+        id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<AgentActionSummary, AutomationError> {
+        self.automations.show_agent_action(user.id, id, now).await
+    }
+
+    pub(crate) async fn decide_agent_action(
+        &self,
+        user: &User,
+        id: &str,
+        approve: bool,
+        method: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), AutomationError> {
+        self.automations
+            .decide_agent_action(AgentActionDecisionRequest {
+                user_id: user.id,
+                id,
+                approve,
+                identity_id: &user.identity_id,
+                decision_transport: user.principal.transport.as_str(),
+                decision_method: method,
+                now,
+            })
+            .await
     }
 
     pub(crate) async fn list_automations(

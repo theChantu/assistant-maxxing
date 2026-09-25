@@ -17,6 +17,8 @@ pub(crate) const MAX_ACTIVE_AUTOMATIONS: i64 = 20;
 pub(crate) const MAX_ACTIVE_AGENT_ROUTINES: i64 = 5;
 pub(crate) const MAX_LIST_LIMIT: u32 = 100;
 pub(crate) const MAX_AGENT_RUN_ATTEMPTS: u32 = 5;
+pub(crate) const MAX_PENDING_AGENT_ACTIONS: u64 = 10;
+pub(crate) const MAX_AGENT_ACTION_ATTEMPTS: u32 = 5;
 const MAX_IDEMPOTENCY_KEY_BYTES: usize = 512;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -295,6 +297,107 @@ pub(crate) struct AgentRunClaim {
     pub(crate) attempt: u32,
 }
 
+#[derive(Clone)]
+pub(crate) struct AgentActionDraft {
+    pub(crate) id: String,
+    pub(crate) ordinal: u32,
+    pub(crate) provider_tool_call_id: String,
+    pub(crate) tool_name: String,
+    pub(crate) tool_version: u32,
+    pub(crate) risk: String,
+    pub(crate) arguments_json: String,
+    pub(crate) arguments_sha256: String,
+    pub(crate) approval_summary: String,
+    pub(crate) idempotency_key: String,
+}
+
+pub(crate) struct AgentRunResult<'a> {
+    pub(crate) message: &'a str,
+    pub(crate) requested_model_id: &'a str,
+    pub(crate) model_request_count: u32,
+    pub(crate) tool_call_count: u32,
+    pub(crate) action_proposals: &'a [AgentActionDraft],
+    pub(crate) now: DateTime<Utc>,
+}
+
+pub(crate) struct AgentActionDecisionRequest<'a> {
+    pub(crate) user_id: UserId,
+    pub(crate) id: &'a str,
+    pub(crate) approve: bool,
+    pub(crate) identity_id: &'a str,
+    pub(crate) decision_transport: &'a str,
+    pub(crate) decision_method: &'a str,
+    pub(crate) now: DateTime<Utc>,
+}
+
+impl fmt::Debug for AgentActionDraft {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AgentActionDraft")
+            .field("id", &self.id)
+            .field("ordinal", &self.ordinal)
+            .field("tool_name", &self.tool_name)
+            .field("tool_version", &self.tool_version)
+            .field("risk", &self.risk)
+            .field("arguments", &"[REDACTED]")
+            .field("approval_summary", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AgentActionSummary {
+    pub(crate) id: String,
+    pub(crate) tool_name: String,
+    pub(crate) risk: String,
+    pub(crate) summary: String,
+    pub(crate) status: String,
+    pub(crate) attempt_count: u32,
+    pub(crate) failure_kind: Option<String>,
+    pub(crate) expires_at: DateTime<Utc>,
+    pub(crate) created_at: DateTime<Utc>,
+}
+
+#[derive(Clone)]
+pub(crate) struct AgentActionClaim {
+    pub(crate) id: String,
+    pub(crate) user_id: UserId,
+    pub(crate) tool_name: String,
+    pub(crate) tool_version: u32,
+    pub(crate) risk: String,
+    pub(crate) arguments: serde_json::Value,
+    pub(crate) arguments_sha256: String,
+    pub(crate) idempotency_key: String,
+    pub(crate) delivery_target: DeliveryTarget,
+    pub(crate) timezone: Tz,
+    pub(crate) claim_token: String,
+    pub(crate) attempt: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AgentActionCompletion {
+    Succeeded,
+    RetryAt(DateTime<Utc>, &'static str),
+    Failed(&'static str),
+    OutcomeUnknown(&'static str),
+}
+
+impl fmt::Debug for AgentActionClaim {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AgentActionClaim")
+            .field("id", &self.id)
+            .field("user_id", &self.user_id)
+            .field("tool_name", &self.tool_name)
+            .field("tool_version", &self.tool_version)
+            .field("risk", &self.risk)
+            .field("arguments", &"[REDACTED]")
+            .field("delivery_target", &"[REDACTED]")
+            .field("attempt", &self.attempt)
+            .finish()
+    }
+}
+
 impl fmt::Debug for AgentRunClaim {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -377,6 +480,10 @@ pub(crate) enum AutomationError {
     ActiveLimit,
     #[error("the active autonomous routine limit is {MAX_ACTIVE_AGENT_ROUTINES}")]
     AgentRoutineLimit,
+    #[error("the pending autonomous action limit is {MAX_PENDING_AGENT_ACTIONS}")]
+    AgentActionLimit,
+    #[error("the autonomous action is unavailable or already decided")]
+    AgentActionUnavailable,
     #[error("the automation cannot transition from its current state")]
     InvalidTransition,
     #[error("the automation has an in-flight delivery")]
@@ -409,6 +516,8 @@ impl fmt::Debug for AutomationError {
             Self::InvalidListLimit => "InvalidListLimit",
             Self::ActiveLimit => "ActiveLimit",
             Self::AgentRoutineLimit => "AgentRoutineLimit",
+            Self::AgentActionLimit => "AgentActionLimit",
+            Self::AgentActionUnavailable => "AgentActionUnavailable",
             Self::InvalidTransition => "InvalidTransition",
             Self::DeliveryBusy => "DeliveryBusy",
             Self::InvalidResolution => "InvalidResolution",

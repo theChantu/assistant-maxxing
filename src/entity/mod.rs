@@ -1,3 +1,4 @@
+pub(crate) mod agent_action_proposal;
 pub(crate) mod agent_routine;
 pub(crate) mod agent_run;
 pub(crate) mod api_token;

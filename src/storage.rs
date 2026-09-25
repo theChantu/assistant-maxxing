@@ -75,6 +75,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0014_add_agent_run_budgets",
         include_str!("../migrations/0014_add_agent_run_budgets.sql"),
     ),
+    (
+        "0015_create_agent_action_proposals",
+        include_str!("../migrations/0015_create_agent_action_proposals.sql"),
+    ),
 ];
 
 pub(crate) async fn connect(

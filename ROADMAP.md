@@ -340,11 +340,13 @@ later shared model may use:
 
 Autonomous routines now add a third deliberately narrow shape: user-owned daily or selected-weekday
 goals, one immutable todo snapshot and model alias per occurrence, at most two model requests around
-one read-only tool round of at most two calls, durable claim recovery, bounded transient retries, and
-outbox delivery. Write tools are excluded and rejected at the worker boundary. Each user may keep
-five non-cancelled routines and each routine may have only one nonterminal run. Pause, resume,
-cancel, DST handling, owner isolation, portable definition restore, and content-free 90-day run
-events reuse the established boundaries. Routine runs never perform writes or external actions.
+one tool round of at most two calls, durable claim recovery, bounded transient retries, and outbox
+delivery. Reads execute automatically. Write and destructive calls become immutable owner-scoped
+action proposals with 24-hour decisions, durable execution claims, rate-limit-only retries, explicit
+unknown outcomes, and content-free 90-day events; financial and source-bound memory tools remain
+excluded. Each user may keep five non-cancelled routines, ten undecided actions, and only one
+nonterminal run per routine. Pause, resume, cancel, DST handling, owner isolation, and portable
+definition restore reuse the established boundaries. No unattended write can execute.
 
 Generic jobs, cron/RRULE expressions, high-frequency schedules, automation editing, multi-step agent
 loops, unattended writes, and unrestricted model-driven runs remain deferred.

@@ -3,8 +3,9 @@ use chrono::{DateTime, Utc};
 use crate::{delivery::DeliveryOperationLocks, identity::UserId};
 
 use super::{
-    AgentRoutine, Automation, AutomationError, AutomationId, AutomationListFilter,
-    AutomationMutationOutcome, CreateAutomationRequest, ResumeResolution, store::AutomationStore,
+    AgentActionDecisionRequest, AgentActionSummary, AgentRoutine, Automation, AutomationError,
+    AutomationId, AutomationListFilter, AutomationMutationOutcome, CreateAutomationRequest,
+    ResumeResolution, store::AutomationStore,
 };
 
 #[derive(Clone)]
@@ -69,6 +70,34 @@ impl AutomationService {
         id: AutomationId,
     ) -> Result<AgentRoutine, AutomationError> {
         self.store.show_agent_routine(user_id, id).await
+    }
+
+    pub(crate) async fn list_agent_actions(
+        &self,
+        user_id: UserId,
+        active_only: bool,
+        limit: u32,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<AgentActionSummary>, AutomationError> {
+        self.store
+            .list_agent_actions(user_id, active_only, limit, now)
+            .await
+    }
+
+    pub(crate) async fn show_agent_action(
+        &self,
+        user_id: UserId,
+        id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<AgentActionSummary, AutomationError> {
+        self.store.show_agent_action(user_id, id, now).await
+    }
+
+    pub(crate) async fn decide_agent_action(
+        &self,
+        request: AgentActionDecisionRequest<'_>,
+    ) -> Result<(), AutomationError> {
+        self.store.decide_agent_action(request).await
     }
 
     pub(crate) async fn pause(
