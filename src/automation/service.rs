@@ -5,7 +5,7 @@ use crate::{delivery::DeliveryOperationLocks, identity::UserId};
 use super::{
     AgentActionDecisionRequest, AgentActionSummary, AgentRoutine, Automation, AutomationError,
     AutomationId, AutomationListFilter, AutomationMutationOutcome, CreateAutomationRequest,
-    ResumeResolution, RoutineActionPolicy, store::AutomationStore,
+    ResumeResolution, RoutineActionPolicy, RoutineActionScope, store::AutomationStore,
 };
 
 #[derive(Clone)]
@@ -82,6 +82,19 @@ impl AutomationService {
         let _guard = self.delivery_operation_locks.guard(user_id).await;
         self.store
             .set_agent_routine_action_policy(user_id, id, policy, now)
+            .await
+    }
+
+    pub(crate) async fn set_agent_routine_action_scope(
+        &self,
+        user_id: UserId,
+        id: AutomationId,
+        scope: RoutineActionScope,
+        now: DateTime<Utc>,
+    ) -> Result<AgentRoutine, AutomationError> {
+        let _guard = self.delivery_operation_locks.guard(user_id).await;
+        self.store
+            .set_agent_routine_action_scope(user_id, id, scope, now)
             .await
     }
 

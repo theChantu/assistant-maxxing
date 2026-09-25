@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::{
-    automation::{RoutineActionPolicy, service::AutomationService},
+    automation::{RoutineActionPolicy, RoutineActionScope, service::AutomationService},
     identity::UserId,
     memory::{MemorySource, store::MemoryStore},
     model::types::{ToolCall, ToolDefinition},
@@ -209,11 +209,12 @@ impl ToolRegistry {
     pub(crate) fn autonomous_definitions(
         &self,
         policy: RoutineActionPolicy,
+        scope: RoutineActionScope,
     ) -> Vec<ToolDefinition> {
         let mut definitions = self
             .tools
             .values()
-            .filter(|tool| autonomous_tool_allowed(tool.as_ref(), policy))
+            .filter(|tool| autonomous_tool_allowed(tool.as_ref(), policy, scope))
             .map(|tool| tool.definition())
             .collect::<Vec<_>>();
         definitions.sort_by(|left, right| left.name.cmp(&right.name));
@@ -225,9 +226,10 @@ impl ToolRegistry {
         call: ToolCall,
         context: ToolRequestContext,
         policy: RoutineActionPolicy,
+        scope: RoutineActionScope,
     ) -> Result<PreparedToolCall, ToolError> {
         let tool = self.tools.get(&call.name).ok_or(ToolError::UnknownTool)?;
-        if !autonomous_tool_allowed(tool.as_ref(), policy) {
+        if !autonomous_tool_allowed(tool.as_ref(), policy, scope) {
             return Err(ToolError::ApprovalRequired);
         }
         self.prepare(call, context).await
@@ -302,14 +304,20 @@ impl ToolRegistry {
     }
 }
 
-fn autonomous_tool_allowed(tool: &dyn Tool, policy: RoutineActionPolicy) -> bool {
+fn autonomous_tool_allowed(
+    tool: &dyn Tool,
+    policy: RoutineActionPolicy,
+    scope: RoutineActionScope,
+) -> bool {
     if tool.name() == "remember_memory" {
         return false;
     }
-    matches!(
+    if tool.risk() == ToolRisk::ReadOnly {
+        return true;
+    }
+    let risk_allowed = matches!(
         (policy, tool.risk()),
-        (_, ToolRisk::ReadOnly)
-            | (RoutineActionPolicy::InternalWrite, ToolRisk::InternalWrite)
+        (RoutineActionPolicy::InternalWrite, ToolRisk::InternalWrite)
             | (
                 RoutineActionPolicy::ExternalWrite,
                 ToolRisk::InternalWrite | ToolRisk::ExternalWrite
@@ -318,7 +326,17 @@ fn autonomous_tool_allowed(tool: &dyn Tool, policy: RoutineActionPolicy) -> bool
                 RoutineActionPolicy::Destructive,
                 ToolRisk::InternalWrite | ToolRisk::ExternalWrite | ToolRisk::Destructive,
             )
-    )
+    );
+    risk_allowed
+        && match tool.name() {
+            "create_todo" | "update_todo" | "complete_todo" | "reopen_todo" | "cancel_todo" => {
+                scope.allows_todos()
+            }
+            "schedule_reminder" | "cancel_reminder" => scope.allows_reminders(),
+            "create_automation" | "pause_automation" | "resume_automation"
+            | "cancel_automation" => scope.allows_automations(),
+            _ => false,
+        }
 }
 
 fn application_tools(

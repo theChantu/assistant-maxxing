@@ -327,19 +327,23 @@ and delivers the result through the durable outbox. Tool-capable models may make
 containing at most two calls; the second model request receives those results with no tools, so a run
 is capped at two model requests. Read-only tools execute automatically. Each routine has an action
 policy: `read_only`, `internal_write` (the conservative default), `external_write`, or `destructive`.
-The policy controls which tools the model can see; every allowed write still becomes an immutable
-proposal and cannot execute until explicitly approved by the owner. Financial tools and source-bound
-memory writes remain excluded under every policy. At most five non-cancelled routines may exist per
-user, and a routine never has more than one nonterminal run.
+The policy controls which risk classes the model can see. A separate tool scope can limit writes to
+todos, reminders, automations, or a comma-separated combination; read-only context tools remain
+available. Every allowed write still becomes an immutable proposal and cannot execute until
+explicitly approved by the owner. Financial tools, source-bound memory writes, and unclassified
+future write tools remain excluded. At most five non-cancelled routines may exist per user, and a
+routine never has more than one nonterminal run.
 
-- `/routine_create daily <HH:MM> [actions=<policy>] <goal>` creates a daily routine.
-- `/routine_create weekly <mon,wed> <HH:MM> [actions=<policy>] <goal>` creates a selected-weekday
+- `/routine_create daily <HH:MM> [actions=<policy>] [tools=<scope>] <goal>` creates a daily routine.
+- `/routine_create weekly <mon,wed> <HH:MM> [actions=<policy>] [tools=<scope>] <goal>` creates a selected-weekday
   routine. The optional policy is `read_only`, `internal_write`, `external_write`, or `destructive`;
-  omitting it uses `internal_write`.
+  omitting it uses `internal_write`. Scope defaults to `all`.
 - `/routines [active|all]` lists routines.
-- `/routine_show <routine-id>` shows its schedule, model alias, action policy, state, and revision.
+- `/routine_show <routine-id>` shows its schedule, model alias, action policy, tool scope, state, and revision.
 - `/routine_policy <routine-id> <read_only|internal_write|external_write|destructive>` changes which
   action risk classes future runs may propose.
+- `/routine_scope <routine-id> <all|todos[,reminders,automations]>` changes which write-tool families
+  future runs may propose.
 - `/routine_pause <routine-id>` pauses it and cancels pending work.
 - `/routine_resume <routine-id> [earlier|later|skip]` resumes it with explicit DST resolution.
 - `/routine_cancel <routine-id> confirm` permanently cancels it.
@@ -348,7 +352,7 @@ user, and a routine never has more than one nonterminal run.
 - `/routine_action_approve <action-id>` approves one proposal for durable execution.
 - `/routine_action_reject <action-id>` permanently rejects one proposal.
 
-The schedule, todo snapshot, action policy, and budgets are immutable for a queued run. Claim
+The schedule, todo snapshot, action policy, tool scope, and budgets are immutable for a queued run. Claim
 tokens prevent duplicate completion;
 stale claims recover after ten minutes, transient model failures retry at most five times with
 bounded backoff, and a terminal generation or delivery failure is not silently replayed. Delivery

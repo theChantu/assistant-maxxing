@@ -10,6 +10,7 @@ use crate::{
     automation::{
         AutomationError, AutomationId, AutomationListFilter, AutomationMutationOutcome,
         CreateAutomationRequest, RecurrenceRule, ResumeResolution, RoutineActionPolicy,
+        RoutineActionScope,
     },
     behavior::{BehaviorError, CompanionProfile},
     conversation::{ApprovalProvenance, ConversationError, InvocationOrigin, TurnOutcome},
@@ -926,6 +927,7 @@ pub(crate) async fn execute(
                 recurrence: recurrence_and_content.0,
                 agent_model_alias: None,
                 agent_action_policy: None,
+                agent_action_scope: None,
             };
             let key = automation_idempotency_key(&context.origin.source, "create");
             let outcome = match services
@@ -1024,7 +1026,9 @@ pub(crate) async fn execute(
             Ok(automation_mutation_outcome(outcome, "Automation cancelled"))
         }
         Command::CreateRoutine { arguments } => {
-            let Some((recurrence, action_policy, goal)) = parse_routine_create(&arguments) else {
+            let Some((recurrence, action_policy, action_scope, goal)) =
+                parse_routine_create(&arguments)
+            else {
                 return Ok(routine_create_usage());
             };
             let model_alias = match services.selected_model_alias(user).await {
@@ -1038,6 +1042,7 @@ pub(crate) async fn execute(
                 recurrence,
                 agent_model_alias: Some(model_alias),
                 agent_action_policy: Some(action_policy),
+                agent_action_scope: Some(action_scope),
             };
             let key = automation_idempotency_key(&context.origin.source, "routine_create");
             let outcome = match services
@@ -1049,7 +1054,11 @@ pub(crate) async fn execute(
             };
             Ok(automation_mutation_outcome(
                 outcome,
-                &format!("Routine created (actions {})", action_policy.as_str()),
+                &format!(
+                    "Routine created (actions {}, tools {})",
+                    action_policy.as_str(),
+                    action_scope.as_str()
+                ),
             ))
         }
         Command::ListRoutines { filter } => {
@@ -1102,6 +1111,30 @@ pub(crate) async fn execute(
             Ok(mutated(format!(
                 "Routine action policy set to {} (revision {}).",
                 routine.action_policy.as_str(),
+                routine.automation.revision
+            )))
+        }
+        Command::SetRoutineScope { arguments } => {
+            let fields = arguments.split_whitespace().collect::<Vec<_>>();
+            let [id, scope] = fields.as_slice() else {
+                return Ok(routine_scope_usage());
+            };
+            let (Ok(id), Ok(scope)) = (
+                id.parse::<AutomationId>(),
+                scope.parse::<RoutineActionScope>(),
+            ) else {
+                return Ok(routine_scope_usage());
+            };
+            let routine = match services
+                .set_agent_routine_action_scope(user, id, scope, context.now)
+                .await
+            {
+                Ok(routine) => routine,
+                Err(error) => return automation_failure(error),
+            };
+            Ok(mutated(format!(
+                "Routine action tools set to {} (revision {}).",
+                routine.action_scope.as_str(),
                 routine.automation.revision
             )))
         }
@@ -1840,20 +1873,50 @@ fn parse_automation_create(arguments: &str) -> Option<(RecurrenceRule, String)> 
     Some((recurrence, content))
 }
 
-fn parse_routine_create(arguments: &str) -> Option<(RecurrenceRule, RoutineActionPolicy, String)> {
+fn parse_routine_create(
+    arguments: &str,
+) -> Option<(
+    RecurrenceRule,
+    RoutineActionPolicy,
+    RoutineActionScope,
+    String,
+)> {
     let (recurrence, content) = parse_automation_create(arguments)?;
-    let first = content.split_whitespace().next()?;
-    let Some(policy_name) = first.strip_prefix("actions=") else {
-        return Some((recurrence, RoutineActionPolicy::default(), content));
-    };
-    let (_, goal) = split_argument(&content)?;
-    Some((recurrence, policy_name.parse().ok()?, goal.to_owned()))
+    let mut policy = RoutineActionPolicy::default();
+    let mut scope = RoutineActionScope::default();
+    let mut saw_policy = false;
+    let mut saw_scope = false;
+    let mut remainder = content.as_str();
+    loop {
+        let first = remainder.split_whitespace().next()?;
+        if let Some(value) = first.strip_prefix("actions=") {
+            if saw_policy {
+                return None;
+            }
+            policy = value.parse().ok()?;
+            saw_policy = true;
+        } else if let Some(value) = first.strip_prefix("tools=") {
+            if saw_scope {
+                return None;
+            }
+            scope = value.parse().ok()?;
+            saw_scope = true;
+        } else {
+            return Some((recurrence, policy, scope, remainder.to_owned()));
+        }
+        let (_, next) = split_argument(remainder)?;
+        remainder = next;
+    }
 }
 
 fn routine_create_usage() -> CommandOutcome {
     validation(
-        "Usage: /routine_create <daily HH:MM|weekly mon,wed HH:MM> [actions=<read_only|internal_write|external_write|destructive>] <goal>",
+        "Usage: /routine_create <daily HH:MM|weekly mon,wed HH:MM> [actions=<policy>] [tools=<scope>] <goal>",
     )
+}
+
+fn routine_scope_usage() -> CommandOutcome {
+    validation("Usage: /routine_scope <routine-id> <all|todos[,reminders,automations]>")
 }
 
 fn automation_create_usage() -> CommandOutcome {
@@ -2158,26 +2221,30 @@ mod tests {
     }
 
     #[test]
-    fn parses_explicit_and_default_routine_action_policies() {
-        let (_, default_policy, default_goal) =
+    fn parses_explicit_and_default_routine_action_controls() {
+        let (_, default_policy, default_scope, default_goal) =
             parse_routine_create("daily 09:30 Review the plan").unwrap();
         assert_eq!(
             default_policy,
             crate::automation::RoutineActionPolicy::InternalWrite
         );
+        assert_eq!(default_scope, crate::automation::RoutineActionScope::ALL);
         assert_eq!(default_goal, "Review the plan");
 
-        let (weekly, explicit_policy, explicit_goal) =
-            parse_routine_create("weekly mon,fri 17:05 actions=read_only Review unfinished work")
-                .unwrap();
+        let (weekly, explicit_policy, explicit_scope, explicit_goal) = parse_routine_create(
+            "weekly mon,fri 17:05 tools=todos,reminders actions=read_only Review unfinished work",
+        )
+        .unwrap();
         assert_eq!(weekly.weekdays_mask, 0b001_0001);
         assert_eq!(
             explicit_policy,
             crate::automation::RoutineActionPolicy::ReadOnly
         );
+        assert_eq!(explicit_scope.as_str(), "todos,reminders");
         assert_eq!(explicit_goal, "Review unfinished work");
         assert!(parse_routine_create("daily 09:30 actions=unbounded Review work").is_none());
         assert!(parse_routine_create("daily 09:30 actions=read_only").is_none());
+        assert!(parse_routine_create("daily 09:30 tools=todos,todos Review work").is_none());
     }
 
     #[test]

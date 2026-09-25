@@ -364,12 +364,13 @@ pub(crate) fn agent_routines(routines: &[AgentRoutine]) -> String {
     for routine in routines {
         let automation = &routine.automation;
         output.push_str(&format!(
-            "\n{} | {} | {} | model {} | actions {} | last run {} | {}",
+            "\n{} | {} | {} | model {} | actions {} | tools {} | last run {} | {}",
             automation.id,
             automation.status.as_str(),
             recurrence(automation),
             routine.model_alias,
             routine.action_policy.as_str(),
+            routine.action_scope.as_str(),
             routine
                 .latest_run
                 .as_ref()
@@ -398,9 +399,10 @@ pub(crate) fn agent_routine(routine: &AgentRoutine) -> String {
         },
     );
     format!(
-        "Autonomous routine\nModel: {}\nAction policy: {}\n{}\n{}",
+        "Autonomous routine\nModel: {}\nAction policy: {}\nAction tools: {}\n{}\n{}",
         routine.model_alias,
         routine.action_policy.as_str(),
+        routine.action_scope.as_str(),
         latest_run,
         automation(&routine.automation)
     )

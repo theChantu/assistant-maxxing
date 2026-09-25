@@ -159,6 +159,7 @@ impl AgentRoutineWorker {
                     now: (self.clock)(),
                 },
                 claim.action_policy,
+                claim.action_scope,
             )
             .await
         {
@@ -221,7 +222,8 @@ impl AgentRoutineWorker {
             ModelMessage::text(MessageRole::User, input),
         ];
         let tool_definitions = if prepared.supports_tools() {
-            self.tools.autonomous_definitions(claim.action_policy)
+            self.tools
+                .autonomous_definitions(claim.action_policy, claim.action_scope)
         } else {
             Vec::new()
         };
@@ -266,6 +268,7 @@ impl AgentRoutineWorker {
                             now: claim.scheduled_for,
                         },
                         claim.action_policy,
+                        claim.action_scope,
                     )
                     .await
                     .map_err(|_| GenerationError::InvalidOutput)?;
@@ -689,6 +692,7 @@ mod agent_routine_tests {
             occurrence_id: uuid::Uuid::new_v4().to_string(),
             model_alias: "default".to_owned(),
             action_policy: crate::automation::RoutineActionPolicy::InternalWrite,
+            action_scope: crate::automation::RoutineActionScope::ALL,
             goal: "Review my work".to_owned(),
             context_json: "[]".to_owned(),
             scheduled_for: now,
@@ -724,6 +728,7 @@ mod agent_routine_tests {
             tool_version: draft.tool_version,
             risk: draft.risk.clone(),
             action_policy: crate::automation::RoutineActionPolicy::InternalWrite,
+            action_scope: crate::automation::RoutineActionScope::ALL,
             arguments: serde_json::from_str(&draft.arguments_json).unwrap(),
             arguments_sha256: draft.arguments_sha256.clone(),
             idempotency_key: draft.idempotency_key.clone(),

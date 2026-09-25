@@ -8,6 +8,7 @@ pub struct Model {
     pub user_id: i64,
     pub model_alias: String,
     pub action_policy: String,
+    pub action_scope: String,
     pub created_at_unix: i64,
 }
 

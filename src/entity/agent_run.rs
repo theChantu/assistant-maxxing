@@ -10,6 +10,7 @@ pub struct Model {
     pub automation_occurrence_id: String,
     pub model_alias: String,
     pub action_policy: String,
+    pub action_scope: String,
     pub goal_snapshot: String,
     pub context_json: String,
     pub scheduled_for_unix: i64,

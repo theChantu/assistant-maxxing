@@ -149,6 +149,7 @@ impl Tool for CreateAutomationTool {
                 recurrence,
                 agent_model_alias: None,
                 agent_action_policy: None,
+                agent_action_scope: None,
             };
             let outcome = self
                 .service
@@ -822,7 +823,10 @@ mod tests {
     use sqlx::{SqlitePool, sqlite::SqliteConnectOptions};
 
     use crate::{
-        automation::{RoutineActionPolicy, service::AutomationService, store::AutomationStore},
+        automation::{
+            RoutineActionPolicy, RoutineActionScope, service::AutomationService,
+            store::AutomationStore,
+        },
         delivery::DeliveryOperationLocks,
         identity::{IdentityStore, UserId},
         memory::store::MemoryStore,
@@ -838,7 +842,7 @@ mod tests {
     async fn autonomous_view_exposes_reads_and_prepares_writes_without_execution() {
         let (registry, user_id, _) = registry().await;
         let names = registry
-            .autonomous_definitions(RoutineActionPolicy::InternalWrite)
+            .autonomous_definitions(RoutineActionPolicy::InternalWrite, RoutineActionScope::ALL)
             .into_iter()
             .map(|definition| definition.name)
             .collect::<Vec<_>>();
@@ -847,19 +851,60 @@ mod tests {
         assert!(!names.contains(&"cancel_automation".to_owned()));
 
         let read_only_names = registry
-            .autonomous_definitions(RoutineActionPolicy::ReadOnly)
+            .autonomous_definitions(RoutineActionPolicy::ReadOnly, RoutineActionScope::ALL)
             .into_iter()
             .map(|definition| definition.name)
             .collect::<Vec<_>>();
         assert!(read_only_names.contains(&"list_automations".to_owned()));
         assert!(!read_only_names.contains(&"create_automation".to_owned()));
+        let external_write_names = registry
+            .autonomous_definitions(RoutineActionPolicy::ExternalWrite, RoutineActionScope::ALL)
+            .into_iter()
+            .map(|definition| definition.name)
+            .collect::<Vec<_>>();
+        assert!(external_write_names.contains(&"create_automation".to_owned()));
+        assert!(!external_write_names.contains(&"cancel_automation".to_owned()));
         let destructive_names = registry
-            .autonomous_definitions(RoutineActionPolicy::Destructive)
+            .autonomous_definitions(RoutineActionPolicy::Destructive, RoutineActionScope::ALL)
             .into_iter()
             .map(|definition| definition.name)
             .collect::<Vec<_>>();
         assert!(destructive_names.contains(&"cancel_automation".to_owned()));
         assert!(!destructive_names.contains(&"remember_memory".to_owned()));
+
+        let todo_names = registry
+            .autonomous_definitions(RoutineActionPolicy::InternalWrite, "todos".parse().unwrap())
+            .into_iter()
+            .map(|definition| definition.name)
+            .collect::<Vec<_>>();
+        assert!(todo_names.contains(&"create_todo".to_owned()));
+        assert!(todo_names.contains(&"list_automations".to_owned()));
+        assert!(!todo_names.contains(&"create_automation".to_owned()));
+        assert!(!todo_names.contains(&"schedule_reminder".to_owned()));
+
+        let reminder_names = registry
+            .autonomous_definitions(
+                RoutineActionPolicy::InternalWrite,
+                "reminders".parse().unwrap(),
+            )
+            .into_iter()
+            .map(|definition| definition.name)
+            .collect::<Vec<_>>();
+        assert!(reminder_names.contains(&"schedule_reminder".to_owned()));
+        assert!(!reminder_names.contains(&"create_todo".to_owned()));
+        assert!(!reminder_names.contains(&"create_automation".to_owned()));
+
+        let automation_names = registry
+            .autonomous_definitions(
+                RoutineActionPolicy::InternalWrite,
+                "automations".parse().unwrap(),
+            )
+            .into_iter()
+            .map(|definition| definition.name)
+            .collect::<Vec<_>>();
+        assert!(automation_names.contains(&"create_automation".to_owned()));
+        assert!(!automation_names.contains(&"create_todo".to_owned()));
+        assert!(!automation_names.contains(&"schedule_reminder".to_owned()));
 
         let prepared = registry
             .prepare_autonomous(
@@ -875,6 +920,7 @@ mod tests {
                 },
                 request_context(user_id, timestamp()),
                 RoutineActionPolicy::InternalWrite,
+                RoutineActionScope::ALL,
             )
             .await
             .unwrap();
@@ -895,10 +941,33 @@ mod tests {
                 },
                 request_context(user_id, timestamp()),
                 RoutineActionPolicy::ReadOnly,
+                RoutineActionScope::ALL,
             )
             .await;
         assert!(matches!(
             blocked,
+            Err(super::super::ToolError::ApprovalRequired)
+        ));
+
+        let scope_blocked = registry
+            .prepare_autonomous(
+                ToolCall {
+                    id: "scope-blocked-write".to_owned(),
+                    name: "create_automation".to_owned(),
+                    arguments: json!({
+                        "content": "Review the plan",
+                        "cadence": "daily",
+                        "local_time": "09:00:00",
+                        "timezone": "America/New_York"
+                    }),
+                },
+                request_context(user_id, timestamp()),
+                RoutineActionPolicy::InternalWrite,
+                "todos".parse().unwrap(),
+            )
+            .await;
+        assert!(matches!(
+            scope_blocked,
             Err(super::super::ToolError::ApprovalRequired)
         ));
     }
@@ -1069,6 +1138,7 @@ mod tests {
             ),
             agent_model_alias: None,
             agent_action_policy: None,
+            agent_action_scope: None,
         };
         let created = store
             .create(user_id, &request, "dst-create", before)

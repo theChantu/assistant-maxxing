@@ -151,6 +151,97 @@ impl FromStr for RoutineActionPolicy {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RoutineActionScope(u8);
+
+impl RoutineActionScope {
+    const TODOS: u8 = 1;
+    const REMINDERS: u8 = 1 << 1;
+    const AUTOMATIONS: u8 = 1 << 2;
+
+    pub(crate) const ALL: Self = Self(Self::TODOS | Self::REMINDERS | Self::AUTOMATIONS);
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self.0 {
+            0b001 => "todos",
+            0b010 => "reminders",
+            0b011 => "todos,reminders",
+            0b100 => "automations",
+            0b101 => "todos,automations",
+            0b110 => "reminders,automations",
+            0b111 => "all",
+            _ => "invalid",
+        }
+    }
+
+    pub(crate) const fn allows_todos(self) -> bool {
+        self.0 & Self::TODOS != 0
+    }
+
+    pub(crate) const fn allows_reminders(self) -> bool {
+        self.0 & Self::REMINDERS != 0
+    }
+
+    pub(crate) const fn allows_automations(self) -> bool {
+        self.0 & Self::AUTOMATIONS != 0
+    }
+}
+
+impl Default for RoutineActionScope {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
+impl FromStr for RoutineActionScope {
+    type Err = ();
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if value == "all" {
+            return Ok(Self::ALL);
+        }
+        let mut bits = 0_u8;
+        for part in value.split(',') {
+            let bit = match part {
+                "todos" => Self::TODOS,
+                "reminders" => Self::REMINDERS,
+                "automations" => Self::AUTOMATIONS,
+                _ => return Err(()),
+            };
+            if bits & bit != 0 {
+                return Err(());
+            }
+            bits |= bit;
+        }
+        (bits != 0).then_some(Self(bits)).ok_or(())
+    }
+}
+
+#[cfg(test)]
+mod action_scope_tests {
+    use super::RoutineActionScope;
+
+    #[test]
+    fn action_scope_parsing_is_canonical_and_rejects_duplicates() {
+        assert_eq!(
+            "automations,todos"
+                .parse::<RoutineActionScope>()
+                .unwrap()
+                .as_str(),
+            "todos,automations"
+        );
+        assert_eq!(
+            "reminders,automations,todos"
+                .parse::<RoutineActionScope>()
+                .unwrap(),
+            RoutineActionScope::ALL
+        );
+        assert!("".parse::<RoutineActionScope>().is_err());
+        assert!("todos,todos".parse::<RoutineActionScope>().is_err());
+        assert!("memory".parse::<RoutineActionScope>().is_err());
+    }
+}
+
 impl ResumeResolution {
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
@@ -284,6 +375,7 @@ pub(crate) struct CreateAutomationRequest {
     pub(crate) recurrence: RecurrenceRule,
     pub(crate) agent_model_alias: Option<String>,
     pub(crate) agent_action_policy: Option<RoutineActionPolicy>,
+    pub(crate) agent_action_scope: Option<RoutineActionScope>,
 }
 
 impl fmt::Debug for CreateAutomationRequest {
@@ -296,6 +388,7 @@ impl fmt::Debug for CreateAutomationRequest {
             .field("recurrence", &self.recurrence)
             .field("agent_model_alias", &self.agent_model_alias)
             .field("agent_action_policy", &self.agent_action_policy)
+            .field("agent_action_scope", &self.agent_action_scope)
             .finish()
     }
 }
@@ -305,6 +398,7 @@ pub(crate) struct AgentRoutine {
     pub(crate) automation: Automation,
     pub(crate) model_alias: String,
     pub(crate) action_policy: RoutineActionPolicy,
+    pub(crate) action_scope: RoutineActionScope,
     pub(crate) latest_run: Option<AgentRunSummary>,
 }
 
@@ -326,6 +420,7 @@ pub(crate) struct AgentRunClaim {
     pub(crate) occurrence_id: String,
     pub(crate) model_alias: String,
     pub(crate) action_policy: RoutineActionPolicy,
+    pub(crate) action_scope: RoutineActionScope,
     pub(crate) goal: String,
     pub(crate) context_json: String,
     pub(crate) scheduled_for: DateTime<Utc>,
@@ -404,6 +499,7 @@ pub(crate) struct AgentActionClaim {
     pub(crate) tool_version: u32,
     pub(crate) risk: String,
     pub(crate) action_policy: RoutineActionPolicy,
+    pub(crate) action_scope: RoutineActionScope,
     pub(crate) arguments: serde_json::Value,
     pub(crate) arguments_sha256: String,
     pub(crate) idempotency_key: String,
@@ -431,6 +527,7 @@ impl fmt::Debug for AgentActionClaim {
             .field("tool_version", &self.tool_version)
             .field("risk", &self.risk)
             .field("action_policy", &self.action_policy)
+            .field("action_scope", &self.action_scope)
             .field("arguments", &"[REDACTED]")
             .field("delivery_target", &"[REDACTED]")
             .field("attempt", &self.attempt)
@@ -448,6 +545,7 @@ impl fmt::Debug for AgentRunClaim {
             .field("occurrence_id", &self.occurrence_id)
             .field("model_alias", &self.model_alias)
             .field("action_policy", &self.action_policy)
+            .field("action_scope", &self.action_scope)
             .field("goal", &"[REDACTED]")
             .field("context_json", &"[REDACTED]")
             .field("scheduled_for", &self.scheduled_for)
@@ -465,6 +563,7 @@ impl fmt::Debug for AgentRoutine {
             .field("automation", &self.automation)
             .field("model_alias", &self.model_alias)
             .field("action_policy", &self.action_policy)
+            .field("action_scope", &self.action_scope)
             .field("latest_run", &self.latest_run)
             .finish()
     }

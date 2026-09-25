@@ -189,7 +189,8 @@ impl UserDataStore {
                 next_run_at_unix, attention_local_date, attention_reason,
                 automations.created_at_unix, updated_at_unix, paused_at_unix, cancelled_at_unix,
                 agent_routines.model_alias AS agent_model_alias,
-                agent_routines.action_policy AS agent_action_policy
+                agent_routines.action_policy AS agent_action_policy,
+                agent_routines.action_scope AS agent_action_scope
             FROM automations
             LEFT JOIN agent_routines ON agent_routines.automation_id = automations.id
                 AND agent_routines.user_id = automations.user_id
@@ -1048,6 +1049,7 @@ pub(crate) struct ArchivedAutomation {
     pub(crate) cancelled_at_unix: Option<i64>,
     pub(crate) agent_model_alias: Option<String>,
     pub(crate) agent_action_policy: Option<String>,
+    pub(crate) agent_action_scope: Option<String>,
 }
 
 impl fmt::Debug for ArchivedAutomation {
@@ -1072,6 +1074,7 @@ impl ArchivedAutomation {
             return Err(UserDataError::InvalidArchive("automation model alias"));
         }
         if self.agent_model_alias.is_some() != self.agent_action_policy.is_some()
+            || self.agent_model_alias.is_some() != self.agent_action_scope.is_some()
             || self.agent_action_policy.as_deref().is_some_and(|policy| {
                 !matches!(
                     policy,
@@ -1080,6 +1083,20 @@ impl ArchivedAutomation {
             })
         {
             return Err(UserDataError::InvalidArchive("automation action policy"));
+        }
+        if self.agent_action_scope.as_deref().is_some_and(|scope| {
+            !matches!(
+                scope,
+                "todos"
+                    | "reminders"
+                    | "todos,reminders"
+                    | "automations"
+                    | "todos,automations"
+                    | "reminders,automations"
+                    | "all"
+            )
+        }) {
+            return Err(UserDataError::InvalidArchive("automation action scope"));
         }
         let state_matches = match self.status.as_str() {
             "active" => {
@@ -1363,6 +1380,7 @@ struct AutomationRow {
     cancelled_at_unix: Option<i64>,
     agent_model_alias: Option<String>,
     agent_action_policy: Option<String>,
+    agent_action_scope: Option<String>,
 }
 impl From<AutomationRow> for ArchivedAutomation {
     fn from(row: AutomationRow) -> Self {
@@ -1386,6 +1404,7 @@ impl From<AutomationRow> for ArchivedAutomation {
             cancelled_at_unix: row.cancelled_at_unix,
             agent_model_alias: row.agent_model_alias,
             agent_action_policy: row.agent_action_policy,
+            agent_action_scope: row.agent_action_scope,
         }
     }
 }
@@ -1882,7 +1901,7 @@ async fn restore_automations<C: ConnectionTrait>(
             connection
                 .execute_raw(Statement::from_sql_and_values(
                     DbBackend::Sqlite,
-                    "INSERT INTO agent_routines (automation_id, user_id, model_alias, action_policy, created_at_unix) VALUES (?, ?, ?, ?, ?)",
+                    "INSERT INTO agent_routines (automation_id, user_id, model_alias, action_policy, action_scope, created_at_unix) VALUES (?, ?, ?, ?, ?, ?)",
                     [
                         automation_id.into(),
                         user_id.into(),
@@ -1891,6 +1910,11 @@ async fn restore_automations<C: ConnectionTrait>(
                             .agent_action_policy
                             .as_deref()
                             .expect("validated routine policy")
+                            .into(),
+                        automation
+                            .agent_action_scope
+                            .as_deref()
+                            .expect("validated routine action scope")
                             .into(),
                         automation.created_at_unix.into(),
                     ],
@@ -2016,6 +2040,10 @@ mod tests {
         assert_eq!(
             exported.automations[0].agent_action_policy.as_deref(),
             Some("external_write")
+        );
+        assert_eq!(
+            exported.automations[0].agent_action_scope.as_deref(),
+            Some("todos,reminders")
         );
     }
 
@@ -2315,6 +2343,7 @@ mod tests {
             cancelled_at_unix: None,
             agent_model_alias: Some("companion".to_owned()),
             agent_action_policy: Some("external_write".to_owned()),
+            agent_action_scope: Some("todos,reminders".to_owned()),
         });
         archive
     }

@@ -30,7 +30,7 @@ use super::{
     AutomationError, AutomationId, AutomationListFilter, AutomationMutationOutcome,
     AutomationStatus, CreateAutomationRequest, MAX_ACTIVE_AGENT_ROUTINES, MAX_ACTIVE_AUTOMATIONS,
     MAX_AGENT_ACTION_ATTEMPTS, MAX_AGENT_RUN_ATTEMPTS, MAX_LIST_LIMIT, MAX_PENDING_AGENT_ACTIONS,
-    RecurrenceKind, RecurrenceRule, ResumeResolution, RoutineActionPolicy,
+    RecurrenceKind, RecurrenceRule, ResumeResolution, RoutineActionPolicy, RoutineActionScope,
     recurrence::{
         LocalResolution, NextSchedule, ResolvedOccurrence, advance_due, first_after, resolve,
         schedule_after_date,
@@ -81,9 +81,11 @@ impl AutomationStore {
         {
             return Err(AutomationError::InvalidStoredValue("agent model alias"));
         }
-        if request.agent_model_alias.is_none() && request.agent_action_policy.is_some() {
+        if request.agent_model_alias.is_none()
+            && (request.agent_action_policy.is_some() || request.agent_action_scope.is_some())
+        {
             return Err(AutomationError::InvalidStoredValue(
-                "automation action policy",
+                "automation action controls",
             ));
         }
         validate_rule(request.recurrence)?;
@@ -145,11 +147,13 @@ impl AutomationStore {
         .await?;
         if let Some(model_alias) = request.agent_model_alias.as_deref() {
             let action_policy = request.agent_action_policy.unwrap_or_default();
+            let action_scope = request.agent_action_scope.unwrap_or_default();
             agent_routine::Entity::insert(agent_routine::ActiveModel {
                 automation_id: Set(id_value.clone()),
                 user_id: Set(user_id.as_i64()),
                 model_alias: Set(model_alias.to_owned()),
                 action_policy: Set(action_policy.as_str().to_owned()),
+                action_scope: Set(action_scope.as_str().to_owned()),
                 created_at_unix: Set(now.timestamp()),
             })
             .exec_without_returning(&transaction)
@@ -263,6 +267,10 @@ impl AutomationStore {
                     .action_policy
                     .parse()
                     .map_err(|_| AutomationError::InvalidStoredValue("routine action policy"))?,
+                action_scope: row
+                    .action_scope
+                    .parse()
+                    .map_err(|_| AutomationError::InvalidStoredValue("routine action scope"))?,
                 latest_run: fetch_latest_agent_run(&self.db, user_id, &row.automation_id).await?,
             });
         }
@@ -310,6 +318,10 @@ impl AutomationStore {
                 .action_policy
                 .parse()
                 .map_err(|_| AutomationError::InvalidStoredValue("routine action policy"))?,
+            action_scope: row
+                .action_scope
+                .parse()
+                .map_err(|_| AutomationError::InvalidStoredValue("routine action scope"))?,
             latest_run: fetch_latest_agent_run(&self.db, user_id, &row.automation_id).await?,
         })
     }
@@ -335,6 +347,9 @@ impl AutomationStore {
                     Query::select()
                         .column(automation_entity::Column::Id)
                         .from(automation_entity::Entity)
+                        .and_where(
+                            Expr::col(automation_entity::Column::UserId).eq(user_id.as_i64()),
+                        )
                         .and_where(Expr::col(automation_entity::Column::Status).ne("cancelled"))
                         .to_owned(),
                 ),
@@ -361,6 +376,62 @@ impl AutomationStore {
         if revision.rows_affected != 1 {
             return Err(AutomationError::InvalidStoredValue(
                 "routine policy revision",
+            ));
+        }
+        transaction.commit().await?;
+        self.show_agent_routine(user_id, id).await
+    }
+
+    pub(crate) async fn set_agent_routine_action_scope(
+        &self,
+        user_id: UserId,
+        id: AutomationId,
+        scope: RoutineActionScope,
+        now: DateTime<Utc>,
+    ) -> Result<AgentRoutine, AutomationError> {
+        let transaction = self.begin_immediate().await?;
+        require_active_user(&transaction, user_id).await?;
+        let updated = agent_routine::Entity::update_many()
+            .col_expr(
+                agent_routine::Column::ActionScope,
+                Expr::value(scope.as_str()),
+            )
+            .filter(agent_routine::Column::AutomationId.eq(id.to_string()))
+            .filter(agent_routine::Column::UserId.eq(user_id.as_i64()))
+            .filter(
+                agent_routine::Column::AutomationId.in_subquery(
+                    Query::select()
+                        .column(automation_entity::Column::Id)
+                        .from(automation_entity::Entity)
+                        .and_where(
+                            Expr::col(automation_entity::Column::UserId).eq(user_id.as_i64()),
+                        )
+                        .and_where(Expr::col(automation_entity::Column::Status).ne("cancelled"))
+                        .to_owned(),
+                ),
+            )
+            .exec(&transaction)
+            .await?;
+        if updated.rows_affected != 1 {
+            return Err(AutomationError::NotFound);
+        }
+        let revision = automation_entity::Entity::update_many()
+            .col_expr(
+                automation_entity::Column::Revision,
+                Expr::col(automation_entity::Column::Revision).add(1),
+            )
+            .col_expr(
+                automation_entity::Column::UpdatedAtUnix,
+                max_updated_at(now.timestamp()),
+            )
+            .filter(automation_entity::Column::Id.eq(id.to_string()))
+            .filter(automation_entity::Column::UserId.eq(user_id.as_i64()))
+            .filter(automation_entity::Column::Status.ne("cancelled"))
+            .exec(&transaction)
+            .await?;
+        if revision.rows_affected != 1 {
+            return Err(AutomationError::InvalidStoredValue(
+                "routine scope revision",
             ));
         }
         transaction.commit().await?;
@@ -623,6 +694,7 @@ impl AutomationStore {
                 automation_occurrence_id: Set(occurrence_id),
                 model_alias: Set(routine.model_alias),
                 action_policy: Set(routine.action_policy),
+                action_scope: Set(routine.action_scope),
                 goal_snapshot: Set(automation.content),
                 context_json: Set(context_json),
                 scheduled_for_unix: Set(advanced.occurrence.instant.timestamp()),
@@ -746,7 +818,8 @@ impl AutomationStore {
             r#"
             SELECT runs.id AS run_id, runs.user_id, runs.automation_id,
                 runs.automation_occurrence_id AS occurrence_id, runs.model_alias,
-                runs.action_policy, runs.goal_snapshot AS goal, runs.context_json, runs.scheduled_for_unix,
+                runs.action_policy, runs.action_scope, runs.goal_snapshot AS goal,
+                runs.context_json, runs.scheduled_for_unix,
                 runs.timezone, automations.delivery_transport, automations.delivery_address,
                 runs.attempt_count
             FROM agent_runs AS runs
@@ -1138,7 +1211,7 @@ impl AutomationStore {
             SELECT proposals.id, proposals.user_id, proposals.tool_name,
                 proposals.tool_version, proposals.risk, proposals.arguments_json,
                 proposals.arguments_sha256, proposals.idempotency_key,
-                proposals.attempt_count, proposals.timezone, runs.action_policy,
+                proposals.attempt_count, proposals.timezone, runs.action_policy, runs.action_scope,
                 proposals.delivery_transport, proposals.delivery_address
             FROM agent_action_proposals AS proposals
             JOIN users ON users.id = proposals.user_id AND users.status = 'active'
@@ -1262,6 +1335,7 @@ struct AgentRunClaimRow {
     occurrence_id: String,
     model_alias: String,
     action_policy: String,
+    action_scope: String,
     goal: String,
     context_json: String,
     scheduled_for_unix: i64,
@@ -1283,6 +1357,10 @@ impl AgentRunClaimRow {
                 .action_policy
                 .parse()
                 .map_err(|_| AutomationError::InvalidStoredValue("routine action policy"))?,
+            action_scope: self
+                .action_scope
+                .parse()
+                .map_err(|_| AutomationError::InvalidStoredValue("routine action scope"))?,
             goal: self.goal,
             context_json: self.context_json,
             scheduled_for: timestamp(self.scheduled_for_unix)?,
@@ -1310,6 +1388,7 @@ struct AgentActionClaimRow {
     tool_version: i64,
     risk: String,
     action_policy: String,
+    action_scope: String,
     arguments_json: String,
     arguments_sha256: String,
     idempotency_key: String,
@@ -1334,6 +1413,10 @@ impl AgentActionClaimRow {
                 .action_policy
                 .parse()
                 .map_err(|_| AutomationError::InvalidStoredValue("routine action policy"))?,
+            action_scope: self
+                .action_scope
+                .parse()
+                .map_err(|_| AutomationError::InvalidStoredValue("routine action scope"))?,
             arguments: serde_json::from_str(&self.arguments_json)
                 .map_err(|_| AutomationError::InvalidStoredValue("agent action arguments"))?,
             arguments_sha256: self.arguments_sha256,
@@ -1832,6 +1915,14 @@ fn create_payload_hash(request: &CreateAutomationRequest) -> String {
         request
             .agent_model_alias
             .as_ref()
+            .map(|_| request.agent_action_scope.unwrap_or_default().as_str())
+            .unwrap_or("none")
+            .as_bytes(),
+    );
+    hasher.field(
+        request
+            .agent_model_alias
+            .as_ref()
             .map(|_| request.agent_action_policy.unwrap_or_default().as_str())
             .unwrap_or("none")
             .as_bytes(),
@@ -2114,12 +2205,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn routine_creation_persists_and_hashes_explicit_action_policy() {
+    async fn routine_creation_persists_and_hashes_explicit_action_controls() {
         let (pool, owner) = test_database_at(now()).await;
         let store = AutomationStore::new(pool);
         let mut request = daily_request("owner", 13, 0);
         request.agent_model_alias = Some("companion".to_owned());
         request.agent_action_policy = Some(RoutineActionPolicy::ReadOnly);
+        request.agent_action_scope = Some("todos".parse().unwrap());
 
         let created = applied(
             store
@@ -2129,6 +2221,7 @@ mod tests {
         );
         let shown = store.show_agent_routine(owner, created.id).await.unwrap();
         assert_eq!(shown.action_policy, RoutineActionPolicy::ReadOnly);
+        assert_eq!(shown.action_scope.as_str(), "todos");
         assert!(matches!(
             store
                 .create(owner, &request, "routine-with-policy", now())
@@ -2147,12 +2240,23 @@ mod tests {
             AutomationMutationOutcome::IdempotencyConflict
         );
 
+        let mut changed_scope = request.clone();
+        changed_scope.agent_action_scope = Some("reminders".parse().unwrap());
+        assert_eq!(
+            store
+                .create(owner, &changed_scope, "routine-with-policy", now())
+                .await
+                .unwrap(),
+            AutomationMutationOutcome::IdempotencyConflict
+        );
+
         let mut invalid = daily_request("owner", 14, 0);
         invalid.agent_action_policy = Some(RoutineActionPolicy::ReadOnly);
+        invalid.agent_action_scope = Some("todos".parse().unwrap());
         assert!(matches!(
             store.create(owner, &invalid, "invalid-policy", now()).await,
             Err(AutomationError::InvalidStoredValue(
-                "automation action policy"
+                "automation action controls"
             ))
         ));
     }
@@ -2220,6 +2324,7 @@ mod tests {
             recurrence: RecurrenceRule::daily(NaiveTime::from_hms_opt(1, 30, 0).unwrap()),
             agent_model_alias: None,
             agent_action_policy: None,
+            agent_action_scope: None,
         };
         let automation = applied(
             store
@@ -2601,7 +2706,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn agent_routine_action_policy_is_owner_scoped_and_snapshotted_per_run() {
+    async fn agent_routine_action_controls_are_owner_scoped_and_snapshotted_per_run() {
         let (pool, owner) = test_database_at(now()).await;
         let other = add_user(&pool, "other-policy", now()).await;
         let store = AutomationStore::new(pool.clone());
@@ -2636,6 +2741,12 @@ mod tests {
                 .await,
             Err(AutomationError::NotFound)
         ));
+        assert!(matches!(
+            store
+                .set_agent_routine_action_scope(other, routine.id, "todos".parse().unwrap(), now(),)
+                .await,
+            Err(AutomationError::NotFound)
+        ));
 
         TodoStore::new(pool)
             .create(
@@ -2644,6 +2755,10 @@ mod tests {
                 "routine-policy-todo",
                 now(),
             )
+            .await
+            .unwrap();
+        store
+            .set_agent_routine_action_scope(owner, routine.id, "todos".parse().unwrap(), now())
             .await
             .unwrap();
 
@@ -2659,12 +2774,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(current.action_policy, RoutineActionPolicy::Destructive);
+        let current = store
+            .set_agent_routine_action_scope(owner, routine.id, "reminders".parse().unwrap(), due)
+            .await
+            .unwrap();
+        assert_eq!(current.action_scope.as_str(), "reminders");
         let claim = store
             .claim_next_agent_run(due, due - TimeDelta::minutes(10))
             .await
             .unwrap()
             .unwrap();
         assert_eq!(claim.action_policy, RoutineActionPolicy::ExternalWrite);
+        assert_eq!(claim.action_scope.as_str(), "todos");
         let context: serde_json::Value = serde_json::from_str(&claim.context_json).unwrap();
         assert_eq!(context[0]["revision"], 1);
     }
@@ -2982,6 +3103,7 @@ mod tests {
             recurrence: RecurrenceRule::daily(NaiveTime::from_hms_opt(hour, minute, 0).unwrap()),
             agent_model_alias: None,
             agent_action_policy: None,
+            agent_action_scope: None,
         }
     }
 

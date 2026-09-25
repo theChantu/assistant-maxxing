@@ -150,6 +150,9 @@ pub(crate) enum Command {
     SetRoutinePolicy {
         arguments: String,
     },
+    SetRoutineScope {
+        arguments: String,
+    },
     PauseRoutine {
         id: Option<String>,
     },
@@ -241,6 +244,7 @@ impl fmt::Debug for Command {
             Self::ListRoutines { .. } => "ListRoutines",
             Self::ShowRoutine { .. } => "ShowRoutine",
             Self::SetRoutinePolicy { .. } => "SetRoutinePolicy",
+            Self::SetRoutineScope { .. } => "SetRoutineScope",
             Self::PauseRoutine { .. } => "PauseRoutine",
             Self::ResumeRoutine { .. } => "ResumeRoutine",
             Self::CancelRoutine { .. } => "CancelRoutine",
@@ -442,6 +446,9 @@ pub(crate) fn parse(input: &str) -> ParsedInput {
         CommandKind::Routines => Command::ListRoutines { filter: first },
         CommandKind::RoutineShow => Command::ShowRoutine { id: first },
         CommandKind::RoutinePolicy => Command::SetRoutinePolicy {
+            arguments: arguments.to_owned(),
+        },
+        CommandKind::RoutineScope => Command::SetRoutineScope {
             arguments: arguments.to_owned(),
         },
         CommandKind::RoutinePause => Command::PauseRoutine { id: first },
@@ -767,6 +774,12 @@ mod tests {
                 "/routine_policy id external_write",
                 Command::SetRoutinePolicy {
                     arguments: "id external_write".into(),
+                },
+            ),
+            (
+                "/routine_scope id todos,reminders",
+                Command::SetRoutineScope {
+                    arguments: "id todos,reminders".into(),
                 },
             ),
             (
