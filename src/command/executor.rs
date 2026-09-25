@@ -9,7 +9,7 @@ use crate::{
     application::ApplicationServices,
     automation::{
         AutomationError, AutomationId, AutomationListFilter, AutomationMutationOutcome,
-        CreateAutomationRequest, RecurrenceRule, ResumeResolution,
+        CreateAutomationRequest, RecurrenceRule, ResumeResolution, RoutineActionPolicy,
     },
     behavior::{BehaviorError, CompanionProfile},
     conversation::{ApprovalProvenance, ConversationError, InvocationOrigin, TurnOutcome},
@@ -1073,6 +1073,34 @@ pub(crate) async fn execute(
                 Err(error) => return automation_failure(error),
             };
             Ok(display(presentation::agent_routine(&routine)))
+        }
+        Command::SetRoutinePolicy { arguments } => {
+            let fields = arguments.split_whitespace().collect::<Vec<_>>();
+            let [id, policy] = fields.as_slice() else {
+                return Ok(validation(
+                    "Usage: /routine_policy <routine-id> <read_only|internal_write|external_write|destructive>",
+                ));
+            };
+            let (Ok(id), Ok(policy)) = (
+                id.parse::<AutomationId>(),
+                policy.parse::<RoutineActionPolicy>(),
+            ) else {
+                return Ok(validation(
+                    "Usage: /routine_policy <routine-id> <read_only|internal_write|external_write|destructive>",
+                ));
+            };
+            let routine = match services
+                .set_agent_routine_action_policy(user, id, policy, context.now)
+                .await
+            {
+                Ok(routine) => routine,
+                Err(error) => return automation_failure(error),
+            };
+            Ok(mutated(format!(
+                "Routine action policy set to {} (revision {}).",
+                routine.action_policy.as_str(),
+                routine.automation.revision
+            )))
         }
         Command::PauseRoutine { id } => {
             let Some(id) = id.and_then(|value| value.parse::<AutomationId>().ok()) else {

@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::{
-    automation::service::AutomationService,
+    automation::{RoutineActionPolicy, service::AutomationService},
     identity::UserId,
     memory::{MemorySource, store::MemoryStore},
     model::types::{ToolCall, ToolDefinition},
@@ -206,11 +206,14 @@ impl ToolRegistry {
         definitions
     }
 
-    pub(crate) fn autonomous_definitions(&self) -> Vec<ToolDefinition> {
+    pub(crate) fn autonomous_definitions(
+        &self,
+        policy: RoutineActionPolicy,
+    ) -> Vec<ToolDefinition> {
         let mut definitions = self
             .tools
             .values()
-            .filter(|tool| tool.risk() != ToolRisk::Financial && tool.name() != "remember_memory")
+            .filter(|tool| autonomous_tool_allowed(tool.as_ref(), policy))
             .map(|tool| tool.definition())
             .collect::<Vec<_>>();
         definitions.sort_by(|left, right| left.name.cmp(&right.name));
@@ -221,9 +224,10 @@ impl ToolRegistry {
         &self,
         call: ToolCall,
         context: ToolRequestContext,
+        policy: RoutineActionPolicy,
     ) -> Result<PreparedToolCall, ToolError> {
         let tool = self.tools.get(&call.name).ok_or(ToolError::UnknownTool)?;
-        if tool.risk() == ToolRisk::Financial || tool.name() == "remember_memory" {
+        if !autonomous_tool_allowed(tool.as_ref(), policy) {
             return Err(ToolError::ApprovalRequired);
         }
         self.prepare(call, context).await
@@ -296,6 +300,25 @@ impl ToolRegistry {
         }
         Ok(result)
     }
+}
+
+fn autonomous_tool_allowed(tool: &dyn Tool, policy: RoutineActionPolicy) -> bool {
+    if tool.name() == "remember_memory" {
+        return false;
+    }
+    matches!(
+        (policy, tool.risk()),
+        (_, ToolRisk::ReadOnly)
+            | (RoutineActionPolicy::InternalWrite, ToolRisk::InternalWrite)
+            | (
+                RoutineActionPolicy::ExternalWrite,
+                ToolRisk::InternalWrite | ToolRisk::ExternalWrite
+            )
+            | (
+                RoutineActionPolicy::Destructive,
+                ToolRisk::InternalWrite | ToolRisk::ExternalWrite | ToolRisk::Destructive,
+            )
+    )
 }
 
 fn application_tools(

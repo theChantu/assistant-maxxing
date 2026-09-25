@@ -322,15 +322,19 @@ Autonomous routines run one bounded, advisory model review on a daily or selecte
 Each run snapshots at most 20 open todos, uses the model alias selected when the routine is created,
 and delivers the result through the durable outbox. Tool-capable models may make one tool round
 containing at most two calls; the second model request receives those results with no tools, so a run
-is capped at two model requests. Read-only tools execute automatically. Internal writes, external
-writes, and destructive actions become immutable proposals and cannot execute until explicitly
-approved by the owner. Financial tools and source-bound memory writes are excluded. At most five
-non-cancelled routines may exist per user, and a routine never has more than one nonterminal run.
+is capped at two model requests. Read-only tools execute automatically. Each routine has an action
+policy: `read_only`, `internal_write` (the conservative default), `external_write`, or `destructive`.
+The policy controls which tools the model can see; every allowed write still becomes an immutable
+proposal and cannot execute until explicitly approved by the owner. Financial tools and source-bound
+memory writes remain excluded under every policy. At most five non-cancelled routines may exist per
+user, and a routine never has more than one nonterminal run.
 
 - `/routine_create daily <HH:MM> <goal>` creates a daily routine.
 - `/routine_create weekly <mon,wed> <HH:MM> <goal>` creates a selected-weekday routine.
 - `/routines [active|all]` lists routines.
-- `/routine_show <routine-id>` shows its schedule, model alias, state, and revision.
+- `/routine_show <routine-id>` shows its schedule, model alias, action policy, state, and revision.
+- `/routine_policy <routine-id> <read_only|internal_write|external_write|destructive>` changes which
+  action risk classes future runs may propose.
 - `/routine_pause <routine-id>` pauses it and cancels pending work.
 - `/routine_resume <routine-id> [earlier|later|skip]` resumes it with explicit DST resolution.
 - `/routine_cancel <routine-id> confirm` permanently cancels it.
@@ -339,7 +343,8 @@ non-cancelled routines may exist per user, and a routine never has more than one
 - `/routine_action_approve <action-id>` approves one proposal for durable execution.
 - `/routine_action_reject <action-id>` permanently rejects one proposal.
 
-The schedule, todo snapshot, and budgets are immutable for a completed run. Claim tokens prevent duplicate completion;
+The schedule, todo snapshot, action policy, and budgets are immutable for a queued run. Claim
+tokens prevent duplicate completion;
 stale claims recover after ten minutes, transient model failures retry at most five times with
 bounded backoff, and a terminal generation or delivery failure is not silently replayed. Delivery
 remains at least once. Content-free run transition events are retained for 90 days; goals, snapshots,

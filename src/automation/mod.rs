@@ -117,6 +117,40 @@ pub(crate) enum ResumeResolution {
     Skip,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum RoutineActionPolicy {
+    ReadOnly,
+    #[default]
+    InternalWrite,
+    ExternalWrite,
+    Destructive,
+}
+
+impl RoutineActionPolicy {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::InternalWrite => "internal_write",
+            Self::ExternalWrite => "external_write",
+            Self::Destructive => "destructive",
+        }
+    }
+}
+
+impl FromStr for RoutineActionPolicy {
+    type Err = ();
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "read_only" => Ok(Self::ReadOnly),
+            "internal_write" => Ok(Self::InternalWrite),
+            "external_write" => Ok(Self::ExternalWrite),
+            "destructive" => Ok(Self::Destructive),
+            _ => Err(()),
+        }
+    }
+}
+
 impl ResumeResolution {
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
@@ -268,6 +302,7 @@ impl fmt::Debug for CreateAutomationRequest {
 pub(crate) struct AgentRoutine {
     pub(crate) automation: Automation,
     pub(crate) model_alias: String,
+    pub(crate) action_policy: RoutineActionPolicy,
     pub(crate) latest_run: Option<AgentRunSummary>,
 }
 
@@ -288,6 +323,7 @@ pub(crate) struct AgentRunClaim {
     pub(crate) automation_id: String,
     pub(crate) occurrence_id: String,
     pub(crate) model_alias: String,
+    pub(crate) action_policy: RoutineActionPolicy,
     pub(crate) goal: String,
     pub(crate) context_json: String,
     pub(crate) scheduled_for: DateTime<Utc>,
@@ -365,6 +401,7 @@ pub(crate) struct AgentActionClaim {
     pub(crate) tool_name: String,
     pub(crate) tool_version: u32,
     pub(crate) risk: String,
+    pub(crate) action_policy: RoutineActionPolicy,
     pub(crate) arguments: serde_json::Value,
     pub(crate) arguments_sha256: String,
     pub(crate) idempotency_key: String,
@@ -391,6 +428,7 @@ impl fmt::Debug for AgentActionClaim {
             .field("tool_name", &self.tool_name)
             .field("tool_version", &self.tool_version)
             .field("risk", &self.risk)
+            .field("action_policy", &self.action_policy)
             .field("arguments", &"[REDACTED]")
             .field("delivery_target", &"[REDACTED]")
             .field("attempt", &self.attempt)
@@ -407,6 +445,7 @@ impl fmt::Debug for AgentRunClaim {
             .field("automation_id", &self.automation_id)
             .field("occurrence_id", &self.occurrence_id)
             .field("model_alias", &self.model_alias)
+            .field("action_policy", &self.action_policy)
             .field("goal", &"[REDACTED]")
             .field("context_json", &"[REDACTED]")
             .field("scheduled_for", &self.scheduled_for)
@@ -423,6 +462,7 @@ impl fmt::Debug for AgentRoutine {
             .debug_struct("AgentRoutine")
             .field("automation", &self.automation)
             .field("model_alias", &self.model_alias)
+            .field("action_policy", &self.action_policy)
             .field("latest_run", &self.latest_run)
             .finish()
     }

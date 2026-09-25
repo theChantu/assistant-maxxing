@@ -9,7 +9,7 @@ use crate::{
     automation::{
         AgentActionDecisionRequest, AgentActionSummary, AgentRoutine, Automation, AutomationError,
         AutomationId, AutomationListFilter, AutomationMutationOutcome, CreateAutomationRequest,
-        ResumeResolution, service::AutomationService,
+        ResumeResolution, RoutineActionPolicy, service::AutomationService,
     },
     behavior::{BehaviorError, BehaviorSettings, BehaviorStore, CompanionProfile},
     conversation::{
@@ -806,6 +806,18 @@ impl ApplicationServices {
         id: AutomationId,
     ) -> Result<AgentRoutine, AutomationError> {
         self.automations.show_agent_routine(user.id, id).await
+    }
+
+    pub(crate) async fn set_agent_routine_action_policy(
+        &self,
+        user: &User,
+        id: AutomationId,
+        policy: RoutineActionPolicy,
+        now: DateTime<Utc>,
+    ) -> Result<AgentRoutine, AutomationError> {
+        self.automations
+            .set_agent_routine_action_policy(user.id, id, policy, now)
+            .await
     }
 
     pub(crate) async fn list_agent_actions(

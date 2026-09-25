@@ -52,6 +52,7 @@ pub(crate) enum CommandKind {
     RoutineCreate,
     Routines,
     RoutineShow,
+    RoutinePolicy,
     RoutinePause,
     RoutineResume,
     RoutineCancel,
@@ -415,6 +416,12 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         "/routine_show <routine-id>",
         CommandKind::RoutineShow,
         ArgumentCount::AtMost(1),
+    ),
+    spec(
+        "routine_policy",
+        "/routine_policy <routine-id> <read_only|internal_write|external_write|destructive>",
+        CommandKind::RoutinePolicy,
+        ArgumentCount::Exactly(2),
     ),
     spec(
         "routine_pause",

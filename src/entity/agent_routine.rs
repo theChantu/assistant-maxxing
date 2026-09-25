@@ -7,6 +7,7 @@ pub struct Model {
     pub automation_id: String,
     pub user_id: i64,
     pub model_alias: String,
+    pub action_policy: String,
     pub created_at_unix: i64,
 }
 

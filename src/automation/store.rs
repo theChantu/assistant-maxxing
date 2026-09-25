@@ -30,7 +30,7 @@ use super::{
     AutomationError, AutomationId, AutomationListFilter, AutomationMutationOutcome,
     AutomationStatus, CreateAutomationRequest, MAX_ACTIVE_AGENT_ROUTINES, MAX_ACTIVE_AUTOMATIONS,
     MAX_AGENT_ACTION_ATTEMPTS, MAX_AGENT_RUN_ATTEMPTS, MAX_LIST_LIMIT, MAX_PENDING_AGENT_ACTIONS,
-    RecurrenceKind, RecurrenceRule, ResumeResolution,
+    RecurrenceKind, RecurrenceRule, ResumeResolution, RoutineActionPolicy,
     recurrence::{
         LocalResolution, NextSchedule, ResolvedOccurrence, advance_due, first_after, resolve,
         schedule_after_date,
@@ -143,6 +143,7 @@ impl AutomationStore {
                 automation_id: Set(id_value.clone()),
                 user_id: Set(user_id.as_i64()),
                 model_alias: Set(model_alias.to_owned()),
+                action_policy: Set(RoutineActionPolicy::default().as_str().to_owned()),
                 created_at_unix: Set(now.timestamp()),
             })
             .exec_without_returning(&transaction)
@@ -233,6 +234,9 @@ impl AutomationStore {
                     Query::select()
                         .column(automation_entity::Column::Id)
                         .from(automation_entity::Entity)
+                        .and_where(
+                            Expr::col(automation_entity::Column::UserId).eq(user_id.as_i64()),
+                        )
                         .and_where(Expr::col(automation_entity::Column::Status).ne("cancelled"))
                         .to_owned(),
                 ),
@@ -249,6 +253,10 @@ impl AutomationStore {
             routines.push(AgentRoutine {
                 automation,
                 model_alias: row.model_alias,
+                action_policy: row
+                    .action_policy
+                    .parse()
+                    .map_err(|_| AutomationError::InvalidStoredValue("routine action policy"))?,
                 latest_run: fetch_latest_agent_run(&self.db, user_id, &row.automation_id).await?,
             });
         }
@@ -292,8 +300,65 @@ impl AutomationStore {
         Ok(AgentRoutine {
             automation,
             model_alias: row.model_alias,
+            action_policy: row
+                .action_policy
+                .parse()
+                .map_err(|_| AutomationError::InvalidStoredValue("routine action policy"))?,
             latest_run: fetch_latest_agent_run(&self.db, user_id, &row.automation_id).await?,
         })
+    }
+
+    pub(crate) async fn set_agent_routine_action_policy(
+        &self,
+        user_id: UserId,
+        id: AutomationId,
+        policy: RoutineActionPolicy,
+        now: DateTime<Utc>,
+    ) -> Result<AgentRoutine, AutomationError> {
+        let transaction = self.begin_immediate().await?;
+        require_active_user(&transaction, user_id).await?;
+        let updated = agent_routine::Entity::update_many()
+            .col_expr(
+                agent_routine::Column::ActionPolicy,
+                Expr::value(policy.as_str()),
+            )
+            .filter(agent_routine::Column::AutomationId.eq(id.to_string()))
+            .filter(agent_routine::Column::UserId.eq(user_id.as_i64()))
+            .filter(
+                agent_routine::Column::AutomationId.in_subquery(
+                    Query::select()
+                        .column(automation_entity::Column::Id)
+                        .from(automation_entity::Entity)
+                        .and_where(Expr::col(automation_entity::Column::Status).ne("cancelled"))
+                        .to_owned(),
+                ),
+            )
+            .exec(&transaction)
+            .await?;
+        if updated.rows_affected != 1 {
+            return Err(AutomationError::NotFound);
+        }
+        let revision = automation_entity::Entity::update_many()
+            .col_expr(
+                automation_entity::Column::Revision,
+                Expr::col(automation_entity::Column::Revision).add(1),
+            )
+            .col_expr(
+                automation_entity::Column::UpdatedAtUnix,
+                max_updated_at(now.timestamp()),
+            )
+            .filter(automation_entity::Column::Id.eq(id.to_string()))
+            .filter(automation_entity::Column::UserId.eq(user_id.as_i64()))
+            .filter(automation_entity::Column::Status.ne("cancelled"))
+            .exec(&transaction)
+            .await?;
+        if revision.rows_affected != 1 {
+            return Err(AutomationError::InvalidStoredValue(
+                "routine policy revision",
+            ));
+        }
+        transaction.commit().await?;
+        self.show_agent_routine(user_id, id).await
     }
 
     pub(crate) async fn pause(
@@ -551,6 +616,7 @@ impl AutomationStore {
                 automation_id: Set(automation.id.to_string()),
                 automation_occurrence_id: Set(occurrence_id),
                 model_alias: Set(routine.model_alias),
+                action_policy: Set(routine.action_policy),
                 goal_snapshot: Set(automation.content),
                 context_json: Set(context_json),
                 scheduled_for_unix: Set(advanced.occurrence.instant.timestamp()),
@@ -674,7 +740,7 @@ impl AutomationStore {
             r#"
             SELECT runs.id AS run_id, runs.user_id, runs.automation_id,
                 runs.automation_occurrence_id AS occurrence_id, runs.model_alias,
-                runs.goal_snapshot AS goal, runs.context_json, runs.scheduled_for_unix,
+                runs.action_policy, runs.goal_snapshot AS goal, runs.context_json, runs.scheduled_for_unix,
                 runs.timezone, automations.delivery_transport, automations.delivery_address,
                 runs.attempt_count
             FROM agent_runs AS runs
@@ -1066,7 +1132,7 @@ impl AutomationStore {
             SELECT proposals.id, proposals.user_id, proposals.tool_name,
                 proposals.tool_version, proposals.risk, proposals.arguments_json,
                 proposals.arguments_sha256, proposals.idempotency_key,
-                proposals.attempt_count, proposals.timezone,
+                proposals.attempt_count, proposals.timezone, runs.action_policy,
                 proposals.delivery_transport, proposals.delivery_address
             FROM agent_action_proposals AS proposals
             JOIN users ON users.id = proposals.user_id AND users.status = 'active'
@@ -1189,6 +1255,7 @@ struct AgentRunClaimRow {
     automation_id: String,
     occurrence_id: String,
     model_alias: String,
+    action_policy: String,
     goal: String,
     context_json: String,
     scheduled_for_unix: i64,
@@ -1206,6 +1273,10 @@ impl AgentRunClaimRow {
             automation_id: self.automation_id,
             occurrence_id: self.occurrence_id,
             model_alias: self.model_alias,
+            action_policy: self
+                .action_policy
+                .parse()
+                .map_err(|_| AutomationError::InvalidStoredValue("routine action policy"))?,
             goal: self.goal,
             context_json: self.context_json,
             scheduled_for: timestamp(self.scheduled_for_unix)?,
@@ -1232,6 +1303,7 @@ struct AgentActionClaimRow {
     tool_name: String,
     tool_version: i64,
     risk: String,
+    action_policy: String,
     arguments_json: String,
     arguments_sha256: String,
     idempotency_key: String,
@@ -1252,6 +1324,10 @@ impl AgentActionClaimRow {
                 .try_into()
                 .map_err(|_| AutomationError::InvalidStoredValue("agent action tool version"))?,
             risk: self.risk,
+            action_policy: self
+                .action_policy
+                .parse()
+                .map_err(|_| AutomationError::InvalidStoredValue("routine action policy"))?,
             arguments: serde_json::from_str(&self.arguments_json)
                 .map_err(|_| AutomationError::InvalidStoredValue("agent action arguments"))?,
             arguments_sha256: self.arguments_sha256,
@@ -1884,7 +1960,7 @@ mod tests {
     use super::{
         AgentActionCompletion, AgentActionDecisionRequest, AgentRunResult, AutomationError,
         AutomationListFilter, AutomationMutationOutcome, AutomationStatus, AutomationStore,
-        CreateAutomationRequest, RecurrenceRule, ResumeResolution,
+        CreateAutomationRequest, RecurrenceRule, ResumeResolution, RoutineActionPolicy,
     };
 
     #[tokio::test]
@@ -2409,6 +2485,7 @@ mod tests {
             .unwrap();
         assert_eq!(claim.user_id, owner);
         assert_eq!(claim.attempt, 1);
+        assert_eq!(claim.action_policy, RoutineActionPolicy::InternalWrite);
         assert!(
             store
                 .claim_next_agent_run(due, due - TimeDelta::minutes(10))
@@ -2460,6 +2537,63 @@ mod tests {
                 .unwrap(),
             4
         );
+    }
+
+    #[tokio::test]
+    async fn agent_routine_action_policy_is_owner_scoped_and_snapshotted_per_run() {
+        let (pool, owner) = test_database_at(now()).await;
+        let other = add_user(&pool, "other-policy", now()).await;
+        let store = AutomationStore::new(pool);
+        let mut request = daily_request("owner", 13, 0);
+        request.agent_model_alias = Some("companion".to_owned());
+        let routine = applied(
+            store
+                .create(owner, &request, "routine-policy-create", now())
+                .await
+                .unwrap(),
+        );
+
+        let updated = store
+            .set_agent_routine_action_policy(
+                owner,
+                routine.id,
+                RoutineActionPolicy::ExternalWrite,
+                now(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.action_policy, RoutineActionPolicy::ExternalWrite);
+        assert_eq!(updated.automation.revision, 2);
+        assert!(matches!(
+            store
+                .set_agent_routine_action_policy(
+                    other,
+                    routine.id,
+                    RoutineActionPolicy::Destructive,
+                    now(),
+                )
+                .await,
+            Err(AutomationError::NotFound)
+        ));
+
+        let due = now() + TimeDelta::hours(1);
+        assert!(store.queue_due(due).await.unwrap());
+        let current = store
+            .set_agent_routine_action_policy(
+                owner,
+                routine.id,
+                RoutineActionPolicy::Destructive,
+                due,
+            )
+            .await
+            .unwrap();
+        assert_eq!(current.action_policy, RoutineActionPolicy::Destructive);
+        let claim = store
+            .claim_next_agent_run(due, due - TimeDelta::minutes(10))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.action_policy, RoutineActionPolicy::ExternalWrite);
     }
 
     #[tokio::test]

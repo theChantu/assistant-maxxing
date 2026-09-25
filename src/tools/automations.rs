@@ -821,7 +821,7 @@ mod tests {
     use sqlx::{SqlitePool, sqlite::SqliteConnectOptions};
 
     use crate::{
-        automation::{service::AutomationService, store::AutomationStore},
+        automation::{RoutineActionPolicy, service::AutomationService, store::AutomationStore},
         delivery::DeliveryOperationLocks,
         identity::{IdentityStore, UserId},
         memory::store::MemoryStore,
@@ -837,12 +837,28 @@ mod tests {
     async fn autonomous_view_exposes_reads_and_prepares_writes_without_execution() {
         let (registry, user_id, _) = registry().await;
         let names = registry
-            .autonomous_definitions()
+            .autonomous_definitions(RoutineActionPolicy::InternalWrite)
             .into_iter()
             .map(|definition| definition.name)
             .collect::<Vec<_>>();
         assert!(names.contains(&"list_automations".to_owned()));
         assert!(names.contains(&"create_automation".to_owned()));
+        assert!(!names.contains(&"cancel_automation".to_owned()));
+
+        let read_only_names = registry
+            .autonomous_definitions(RoutineActionPolicy::ReadOnly)
+            .into_iter()
+            .map(|definition| definition.name)
+            .collect::<Vec<_>>();
+        assert!(read_only_names.contains(&"list_automations".to_owned()));
+        assert!(!read_only_names.contains(&"create_automation".to_owned()));
+        let destructive_names = registry
+            .autonomous_definitions(RoutineActionPolicy::Destructive)
+            .into_iter()
+            .map(|definition| definition.name)
+            .collect::<Vec<_>>();
+        assert!(destructive_names.contains(&"cancel_automation".to_owned()));
+        assert!(!destructive_names.contains(&"remember_memory".to_owned()));
 
         let prepared = registry
             .prepare_autonomous(
@@ -857,11 +873,33 @@ mod tests {
                     }),
                 },
                 request_context(user_id, timestamp()),
+                RoutineActionPolicy::InternalWrite,
             )
             .await
             .unwrap();
         assert_eq!(prepared.risk, ToolRisk::InternalWrite);
         assert!(prepared.approval_summary.is_some());
+
+        let blocked = registry
+            .prepare_autonomous(
+                ToolCall {
+                    id: "blocked-write".to_owned(),
+                    name: "create_automation".to_owned(),
+                    arguments: json!({
+                        "content": "Review the plan",
+                        "cadence": "daily",
+                        "local_time": "09:00:00",
+                        "timezone": "America/New_York"
+                    }),
+                },
+                request_context(user_id, timestamp()),
+                RoutineActionPolicy::ReadOnly,
+            )
+            .await;
+        assert!(matches!(
+            blocked,
+            Err(super::super::ToolError::ApprovalRequired)
+        ));
     }
 
     #[tokio::test]
