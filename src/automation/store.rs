@@ -592,6 +592,70 @@ impl AutomationStore {
         self.show_agent_routine(user_id, id).await
     }
 
+    pub(crate) async fn run_agent_routine_now(
+        &self,
+        user_id: UserId,
+        id: AutomationId,
+        now: DateTime<Utc>,
+    ) -> Result<AgentRoutine, AutomationError> {
+        let transaction = self.begin_immediate().await?;
+        require_active_user(&transaction, user_id).await?;
+        let id_value = id.to_string();
+        let automation = editable_agent_routine(&transaction, user_id, &id_value).await?;
+        let routine = agent_routine::Entity::find_by_id(&id_value)
+            .filter(agent_routine::Column::UserId.eq(user_id.as_i64()))
+            .one(&transaction)
+            .await?
+            .ok_or(AutomationError::NotFound)?;
+        let has_nonterminal_run = agent_run::Entity::find()
+            .filter(agent_run::Column::UserId.eq(user_id.as_i64()))
+            .filter(agent_run::Column::AutomationId.eq(&id_value))
+            .filter(agent_run::Column::Status.is_in(["pending", "running", "queued"]))
+            .one(&transaction)
+            .await?
+            .is_some();
+        let occurrence_exists = automation_occurrence::Entity::find()
+            .filter(automation_occurrence::Column::UserId.eq(user_id.as_i64()))
+            .filter(automation_occurrence::Column::AutomationId.eq(&id_value))
+            .filter(automation_occurrence::Column::ScheduledForUnix.eq(now.timestamp()))
+            .one(&transaction)
+            .await?
+            .is_some();
+        if has_nonterminal_run || occurrence_exists {
+            return Err(AutomationError::AgentRunUnavailable);
+        }
+
+        let occurrence_id = Uuid::new_v4().to_string();
+        let local_now = now.with_timezone(&automation.timezone);
+        automation_occurrence::Entity::insert(automation_occurrence::ActiveModel {
+            id: Set(occurrence_id.clone()),
+            user_id: Set(user_id.as_i64()),
+            automation_id: Set(id_value.clone()),
+            scheduled_for_unix: Set(now.timestamp()),
+            scheduled_local_date: Set(format_date(local_now.date_naive())),
+            utc_offset_seconds: Set(i64::from(local_now.offset().fix().local_minus_utc())),
+            coalesced_missed_count: Set(0),
+            status: Set("queued".to_owned()),
+            created_at_unix: Set(now.timestamp()),
+            delivered_at_unix: Set(None),
+            failed_at_unix: Set(None),
+            cancelled_at_unix: Set(None),
+        })
+        .exec_without_returning(&transaction)
+        .await?;
+        insert_agent_run(
+            &transaction,
+            &routine,
+            &automation,
+            &occurrence_id,
+            now,
+            now,
+        )
+        .await?;
+        transaction.commit().await?;
+        self.show_agent_routine(user_id, id).await
+    }
+
     pub(crate) async fn pause(
         &self,
         user_id: UserId,
@@ -840,33 +904,14 @@ impl AutomationStore {
             .one(&transaction)
             .await?;
         if let Some(routine) = routine {
-            let context_json = routine_context_json(&transaction, automation.user_id).await?;
-            agent_run::Entity::insert(agent_run::ActiveModel {
-                id: Set(Uuid::new_v4().to_string()),
-                user_id: Set(automation.user_id.as_i64()),
-                automation_id: Set(automation.id.to_string()),
-                automation_occurrence_id: Set(occurrence_id),
-                model_alias: Set(routine.model_alias),
-                action_policy: Set(routine.action_policy),
-                action_scope: Set(routine.action_scope),
-                goal_snapshot: Set(automation.content),
-                context_json: Set(context_json),
-                scheduled_for_unix: Set(advanced.occurrence.instant.timestamp()),
-                timezone: Set(automation.timezone.name().to_owned()),
-                status: Set("pending".to_owned()),
-                attempt_count: Set(0),
-                next_retry_at_unix: Set(Some(now.timestamp())),
-                claim_token: Set(None),
-                claimed_at_unix: Set(None),
-                requested_model_id: Set(None),
-                failure_kind: Set(None),
-                created_at_unix: Set(now.timestamp()),
-                queued_at_unix: Set(None),
-                terminal_at_unix: Set(None),
-                model_request_count: Set(0),
-                tool_call_count: Set(0),
-            })
-            .exec_without_returning(&transaction)
+            insert_agent_run(
+                &transaction,
+                &routine,
+                &automation,
+                &occurrence_id,
+                advanced.occurrence.instant,
+                now,
+            )
             .await?;
         } else {
             let text = format!(
@@ -2138,6 +2183,45 @@ struct RoutineTodoSnapshot {
     due_at_unix: Option<i64>,
 }
 
+async fn insert_agent_run<C: ConnectionTrait>(
+    connection: &C,
+    routine: &agent_routine::Model,
+    automation: &Automation,
+    occurrence_id: &str,
+    scheduled_for: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Result<(), AutomationError> {
+    let context_json = routine_context_json(connection, automation.user_id).await?;
+    agent_run::Entity::insert(agent_run::ActiveModel {
+        id: Set(Uuid::new_v4().to_string()),
+        user_id: Set(automation.user_id.as_i64()),
+        automation_id: Set(automation.id.to_string()),
+        automation_occurrence_id: Set(occurrence_id.to_owned()),
+        model_alias: Set(routine.model_alias.clone()),
+        action_policy: Set(routine.action_policy.clone()),
+        action_scope: Set(routine.action_scope.clone()),
+        goal_snapshot: Set(automation.content.clone()),
+        context_json: Set(context_json),
+        scheduled_for_unix: Set(scheduled_for.timestamp()),
+        timezone: Set(automation.timezone.name().to_owned()),
+        status: Set("pending".to_owned()),
+        attempt_count: Set(0),
+        next_retry_at_unix: Set(Some(now.timestamp())),
+        claim_token: Set(None),
+        claimed_at_unix: Set(None),
+        requested_model_id: Set(None),
+        failure_kind: Set(None),
+        created_at_unix: Set(now.timestamp()),
+        queued_at_unix: Set(None),
+        terminal_at_unix: Set(None),
+        model_request_count: Set(0),
+        tool_call_count: Set(0),
+    })
+    .exec_without_returning(connection)
+    .await?;
+    Ok(())
+}
+
 async fn routine_context_json<C: ConnectionTrait>(
     connection: &C,
     user_id: UserId,
@@ -3082,6 +3166,63 @@ mod tests {
                 .await,
             Err(AutomationError::NotFound)
         ));
+    }
+
+    #[tokio::test]
+    async fn manual_routine_runs_are_bounded_owner_scoped_and_schedule_neutral() {
+        let (pool, owner) = test_database_at(now()).await;
+        let other = add_user(&pool, "other-manual-run", now()).await;
+        let store = AutomationStore::new(pool);
+        let mut request = daily_request("owner", 13, 0);
+        request.content = "Review the current plan".to_owned();
+        request.agent_model_alias = Some("companion".to_owned());
+        request.agent_action_policy = Some(RoutineActionPolicy::ReadOnly);
+        request.agent_action_scope = Some("todos".parse().unwrap());
+        let routine = applied(
+            store
+                .create(owner, &request, "manual-run-routine", now())
+                .await
+                .unwrap(),
+        );
+        let paused = applied(
+            store
+                .pause(owner, routine.id, None, "pause-manual-run", now())
+                .await
+                .unwrap(),
+        );
+        let run_at = now() + TimeDelta::minutes(5);
+
+        assert!(matches!(
+            store.run_agent_routine_now(other, routine.id, run_at).await,
+            Err(AutomationError::NotFound)
+        ));
+        let queued = store
+            .run_agent_routine_now(owner, routine.id, run_at)
+            .await
+            .unwrap();
+        assert_eq!(queued.automation.status, AutomationStatus::Paused);
+        assert_eq!(queued.automation.revision, paused.revision);
+        assert!(queued.automation.next_run_at.is_none());
+        assert_eq!(queued.latest_run.as_ref().unwrap().status, "pending");
+        assert!(matches!(
+            store
+                .run_agent_routine_now(owner, routine.id, run_at + TimeDelta::seconds(1))
+                .await,
+            Err(AutomationError::AgentRunUnavailable)
+        ));
+
+        let claim = store
+            .claim_next_agent_run(run_at, run_at - TimeDelta::minutes(10))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.user_id, owner);
+        assert_eq!(claim.automation_id, routine.id.to_string());
+        assert_eq!(claim.model_alias, "companion");
+        assert_eq!(claim.action_policy, RoutineActionPolicy::ReadOnly);
+        assert_eq!(claim.action_scope.as_str(), "todos");
+        assert_eq!(claim.goal, "Review the current plan");
+        assert_eq!(claim.scheduled_for, run_at);
     }
 
     #[tokio::test]

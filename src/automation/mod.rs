@@ -623,6 +623,8 @@ pub(crate) enum AutomationError {
     AgentRoutineLimit,
     #[error("the pending autonomous action limit is {MAX_PENDING_AGENT_ACTIONS}")]
     AgentActionLimit,
+    #[error("the autonomous routine cannot accept another immediate run")]
+    AgentRunUnavailable,
     #[error("the autonomous action is unavailable or already decided")]
     AgentActionUnavailable,
     #[error("the automation cannot transition from its current state")]
@@ -658,6 +660,7 @@ impl fmt::Debug for AutomationError {
             Self::ActiveLimit => "ActiveLimit",
             Self::AgentRoutineLimit => "AgentRoutineLimit",
             Self::AgentActionLimit => "AgentActionLimit",
+            Self::AgentRunUnavailable => "AgentRunUnavailable",
             Self::AgentActionUnavailable => "AgentActionUnavailable",
             Self::InvalidTransition => "InvalidTransition",
             Self::DeliveryBusy => "DeliveryBusy",

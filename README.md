@@ -340,6 +340,8 @@ routine never has more than one nonterminal run.
   omitting it uses `internal_write`. Scope defaults to `all`.
 - `/routines [active|all]` lists routines.
 - `/routine_show <routine-id>` shows its schedule, model alias, action policy, tool scope, state, and revision.
+- `/routine_run <routine-id>` queues one immediate bounded run without changing the recurring schedule;
+  it is rejected while another run for that routine is nonterminal.
 - `/routine_goal <routine-id> <goal>` changes the goal for future runs.
 - `/routine_schedule <routine-id> daily <HH:MM>` or `/routine_schedule <routine-id> weekly
   <mon,wed> <HH:MM>` changes the future schedule.

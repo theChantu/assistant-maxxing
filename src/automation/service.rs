@@ -137,6 +137,16 @@ impl AutomationService {
             .await
     }
 
+    pub(crate) async fn run_agent_routine_now(
+        &self,
+        user_id: UserId,
+        id: AutomationId,
+        now: DateTime<Utc>,
+    ) -> Result<AgentRoutine, AutomationError> {
+        let _guard = self.delivery_operation_locks.guard(user_id).await;
+        self.store.run_agent_routine_now(user_id, id, now).await
+    }
+
     pub(crate) async fn list_agent_actions(
         &self,
         user_id: UserId,

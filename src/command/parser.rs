@@ -147,6 +147,9 @@ pub(crate) enum Command {
     ShowRoutine {
         id: Option<String>,
     },
+    RunRoutine {
+        id: Option<String>,
+    },
     SetRoutineGoal {
         arguments: String,
     },
@@ -252,6 +255,7 @@ impl fmt::Debug for Command {
             Self::CreateRoutine { .. } => "CreateRoutine",
             Self::ListRoutines { .. } => "ListRoutines",
             Self::ShowRoutine { .. } => "ShowRoutine",
+            Self::RunRoutine { .. } => "RunRoutine",
             Self::SetRoutineGoal { .. } => "SetRoutineGoal",
             Self::SetRoutineSchedule { .. } => "SetRoutineSchedule",
             Self::SetRoutineModel { .. } => "SetRoutineModel",
@@ -457,6 +461,7 @@ pub(crate) fn parse(input: &str) -> ParsedInput {
         },
         CommandKind::Routines => Command::ListRoutines { filter: first },
         CommandKind::RoutineShow => Command::ShowRoutine { id: first },
+        CommandKind::RoutineRun => Command::RunRoutine { id: first },
         CommandKind::RoutineGoal => Command::SetRoutineGoal {
             arguments: arguments.to_owned(),
         },
@@ -801,6 +806,12 @@ mod tests {
                 "/routine_goal id Review the next milestone",
                 Command::SetRoutineGoal {
                     arguments: "id Review the next milestone".into(),
+                },
+            ),
+            (
+                "/routine_run id",
+                Command::RunRoutine {
+                    id: Some("id".into()),
                 },
             ),
             (

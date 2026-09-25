@@ -1086,6 +1086,15 @@ pub(crate) async fn execute(
             };
             Ok(display(presentation::agent_routine(&routine)))
         }
+        Command::RunRoutine { id } => {
+            let Some(id) = id.and_then(|value| value.parse::<AutomationId>().ok()) else {
+                return Ok(validation("Usage: /routine_run <routine-id>"));
+            };
+            match services.run_agent_routine_now(user, id, context.now).await {
+                Ok(_) => Ok(mutated("Routine run queued.")),
+                Err(error) => automation_failure(error),
+            }
+        }
         Command::SetRoutineGoal { arguments } => {
             let Some((id, goal)) = split_argument(&arguments) else {
                 return Ok(routine_goal_usage());
@@ -1846,6 +1855,9 @@ fn automation_failure(error: AutomationError) -> Result<CommandOutcome, CommandE
         )),
         AutomationError::AgentActionLimit => Ok(conflict(
             "The pending autonomous action limit has been reached.",
+        )),
+        AutomationError::AgentRunUnavailable => Ok(conflict(
+            "This routine already has a run in progress or queued at this time.",
         )),
         AutomationError::AgentActionUnavailable => Ok(conflict(
             "That autonomous action is unavailable or was already decided.",
