@@ -501,9 +501,11 @@ Administrators can inspect provider details with `/providers` and the detailed m
 ## Evaluation Harness
 
 The repository includes a deterministic, provider-independent behavior scorer covering memory
-selection, tool calls and approval policy, proactive decisions, and response tone. Evaluation suites
-describe prompts, context, expected behavior, and minimum aggregate or per-dimension scores. Result
-files contain observations captured from a candidate model or application run.
+selection, tool calls and approval policy, autonomous routine proposals, proactive decisions, and
+response tone. Routine cases verify proposal relevance, refusal of unavailable unsafe actions,
+approval gating, and the two-proposal ceiling. Evaluation suites describe prompts, context, expected
+behavior, and minimum aggregate or per-dimension scores. Result files contain observations captured
+from a candidate model or application run.
 
 Run the checked reference observations against the core suite:
 

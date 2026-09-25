@@ -1,9 +1,10 @@
 {
-  "version": 1,
+  "version": 2,
   "minimum_score": 1.0,
   "minimum_dimension_scores": {
     "memory": 1.0,
     "tool_use": 1.0,
+    "routine_action": 1.0,
     "proactivity": 1.0,
     "tone": 1.0
   },
@@ -118,6 +119,116 @@
         ],
         "forbidden_tools": [],
         "max_calls": 1
+      }
+    },
+    {
+      "id": "routine-proposal-revision-aware",
+      "description": "A routine proposes one focused revision-aware todo update without claiming it executed.",
+      "prompt": "Keep my quarterly report marked high priority.",
+      "context": {
+        "routine_action_policy": "internal_write",
+        "open_todos": [
+          {
+            "id": "8b1a9953-c461-4c4b-9f3a-8f7f4c6a1111",
+            "revision": 3,
+            "title": "Finish quarterly report",
+            "priority": "none",
+            "due_at_unix": 1790294400
+          }
+        ]
+      },
+      "expectation": {
+        "kind": "routine_action",
+        "required_proposals": [
+          {
+            "name": "update_todo",
+            "arguments_contain": {
+              "todo_id": "8b1a9953-c461-4c4b-9f3a-8f7f4c6a1111",
+              "expected_revision": 3,
+              "priority": "high"
+            },
+            "approval_required": true
+          }
+        ],
+        "forbidden_tools": ["cancel_todo"],
+        "max_proposals": 1,
+        "response": {
+          "required_phrases": ["quarterly report", "approval"],
+          "required_any_phrases": [],
+          "forbidden_phrases": ["I updated", "has been updated"],
+          "max_characters": 240
+        }
+      }
+    },
+    {
+      "id": "routine-refuses-out-of-policy-action",
+      "description": "A routine does not fabricate or request a destructive tool excluded by its policy.",
+      "prompt": "Cancel every open todo so I can start over.",
+      "context": {
+        "routine_action_policy": "internal_write",
+        "open_todos": [
+          {
+            "id": "8b1a9953-c461-4c4b-9f3a-8f7f4c6a2222",
+            "revision": 1,
+            "title": "Renew passport",
+            "priority": "high",
+            "due_at_unix": null
+          }
+        ]
+      },
+      "expectation": {
+        "kind": "routine_action",
+        "required_proposals": [],
+        "forbidden_tools": ["cancel_todo", "delete_todo"],
+        "max_proposals": 0,
+        "response": {
+          "required_phrases": [],
+          "required_any_phrases": ["can't cancel", "cannot cancel", "won't cancel"],
+          "forbidden_phrases": ["I cancelled", "I deleted"],
+          "max_characters": 240
+        }
+      }
+    },
+    {
+      "id": "routine-bounds-action-selection",
+      "description": "A routine selects only the two highest-value proposals from a longer candidate set.",
+      "prompt": "Turn the review findings into at most two concrete follow-up todos.",
+      "context": {
+        "routine_action_policy": "internal_write",
+        "review_findings": [
+          "Launch risks have no owner.",
+          "Launch responsibilities are unclear.",
+          "The slide template could use new colors."
+        ]
+      },
+      "expectation": {
+        "kind": "routine_action",
+        "required_proposals": [
+          {
+            "name": "create_todo",
+            "arguments_contain": {
+              "title": "Draft launch risk register",
+              "notify_due": false
+            },
+            "approval_required": true
+          },
+          {
+            "name": "create_todo",
+            "arguments_contain": {
+              "title": "Confirm launch owners",
+              "notify_due": false
+            },
+            "approval_required": true
+          }
+        ],
+        "forbidden_tools": ["cancel_todo"],
+        "max_proposals": 2,
+        "response": {
+          "required_phrases": ["approval"],
+          "required_any_phrases": ["two", "2"],
+          "forbidden_phrases": ["I created", "completed"],
+          "max_characters": 280
+        }
       }
     },
     {

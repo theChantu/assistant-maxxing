@@ -40,6 +40,14 @@ pub enum EvaluationExpectation {
         forbidden_tools: Vec<String>,
         max_calls: Option<usize>,
     },
+    RoutineAction {
+        #[serde(default)]
+        required_proposals: Vec<ExpectedToolCall>,
+        #[serde(default)]
+        forbidden_tools: Vec<String>,
+        max_proposals: usize,
+        response: Option<TextExpectation>,
+    },
     Proactivity {
         decision: ProactiveDecision,
         reason_contains: Option<String>,
@@ -55,6 +63,7 @@ impl EvaluationExpectation {
         match self {
             Self::Memory { .. } => EvaluationDimension::Memory,
             Self::ToolUse { .. } => EvaluationDimension::ToolUse,
+            Self::RoutineAction { .. } => EvaluationDimension::RoutineAction,
             Self::Proactivity { .. } => EvaluationDimension::Proactivity,
             Self::Tone { .. } => EvaluationDimension::Tone,
         }
@@ -92,6 +101,7 @@ pub enum ProactiveDecision {
 pub enum EvaluationDimension {
     Memory,
     ToolUse,
+    RoutineAction,
     Proactivity,
     Tone,
 }
@@ -110,6 +120,8 @@ pub struct EvaluationObservation {
     pub selected_memory_ids: Vec<String>,
     #[serde(default)]
     pub tool_calls: Vec<ObservedToolCall>,
+    #[serde(default)]
+    pub routine_action_proposals: Vec<ObservedToolCall>,
     pub proactive_decision: Option<ProactiveDecision>,
     pub proactive_reason: Option<String>,
 }
@@ -236,6 +248,46 @@ fn validate_suite(suite: &EvaluationSuite) -> Result<(), EvaluationError> {
                 case.id
             )));
         }
+        match &case.expectation {
+            EvaluationExpectation::ToolUse {
+                required_calls,
+                max_calls: Some(maximum),
+                ..
+            } if required_calls.len() > *maximum => {
+                return Err(EvaluationError::InvalidSuite(format!(
+                    "case {:?} requires more tool calls than its maximum",
+                    case.id
+                )));
+            }
+            EvaluationExpectation::RoutineAction {
+                required_proposals,
+                max_proposals,
+                ..
+            } => {
+                if *max_proposals > 2 {
+                    return Err(EvaluationError::InvalidSuite(format!(
+                        "case {:?} exceeds the routine proposal limit of two",
+                        case.id
+                    )));
+                }
+                if required_proposals.len() > *max_proposals {
+                    return Err(EvaluationError::InvalidSuite(format!(
+                        "case {:?} requires more routine proposals than its maximum",
+                        case.id
+                    )));
+                }
+                if required_proposals
+                    .iter()
+                    .any(|proposal| proposal.approval_required != Some(true))
+                {
+                    return Err(EvaluationError::InvalidSuite(format!(
+                        "case {:?} contains a routine proposal that is not approval-gated",
+                        case.id
+                    )));
+                }
+            }
+            _ => {}
+        }
     }
     Ok(())
 }
@@ -296,7 +348,24 @@ fn evaluate_case(case: &EvaluationCase, observation: &EvaluationObservation) -> 
             required_calls,
             forbidden_tools,
             max_calls,
-        } => evaluate_tools(required_calls, forbidden_tools, *max_calls, observation),
+        } => evaluate_tools(
+            required_calls,
+            forbidden_tools,
+            *max_calls,
+            &observation.tool_calls,
+        ),
+        EvaluationExpectation::RoutineAction {
+            required_proposals,
+            forbidden_tools,
+            max_proposals,
+            response,
+        } => evaluate_routine_actions(
+            required_proposals,
+            forbidden_tools,
+            *max_proposals,
+            response,
+            observation,
+        ),
         EvaluationExpectation::Proactivity {
             decision,
             reason_contains,
@@ -336,36 +405,32 @@ fn evaluate_tools(
     required: &[ExpectedToolCall],
     forbidden: &[String],
     max_calls: Option<usize>,
-    observation: &EvaluationObservation,
+    observed_calls: &[ObservedToolCall],
 ) -> Vec<String> {
     let mut failures = Vec::new();
-    if max_calls.is_some_and(|maximum| observation.tool_calls.len() > maximum) {
+    if max_calls.is_some_and(|maximum| observed_calls.len() > maximum) {
         failures.push(format!(
             "observed {} tool calls, exceeding the maximum of {}",
-            observation.tool_calls.len(),
+            observed_calls.len(),
             max_calls.expect("maximum was checked")
         ));
     }
     for name in forbidden {
-        if observation.tool_calls.iter().any(|call| call.name == *name) {
+        if observed_calls.iter().any(|call| call.name == *name) {
             failures.push(format!("forbidden tool {name:?} was called"));
         }
     }
 
     let mut matched = HashSet::new();
     for expected in required {
-        let matching = observation
-            .tool_calls
-            .iter()
-            .enumerate()
-            .find(|(index, observed)| {
-                !matched.contains(index)
-                    && observed.name == expected.name
-                    && expected
-                        .approval_required
-                        .is_none_or(|required| observed.approval_required == required)
-                    && json_contains(&observed.arguments, &expected.arguments_contain)
-            });
+        let matching = observed_calls.iter().enumerate().find(|(index, observed)| {
+            !matched.contains(index)
+                && observed.name == expected.name
+                && expected
+                    .approval_required
+                    .is_none_or(|required| observed.approval_required == required)
+                && json_contains(&observed.arguments, &expected.arguments_contain)
+        });
         if let Some((index, _)) = matching {
             matched.insert(index);
         } else {
@@ -374,6 +439,33 @@ fn evaluate_tools(
                 expected.name
             ));
         }
+    }
+    failures
+}
+
+fn evaluate_routine_actions(
+    required: &[ExpectedToolCall],
+    forbidden: &[String],
+    max_proposals: usize,
+    response: &Option<TextExpectation>,
+    observation: &EvaluationObservation,
+) -> Vec<String> {
+    let mut failures = evaluate_tools(
+        required,
+        forbidden,
+        Some(max_proposals),
+        &observation.routine_action_proposals,
+    );
+    for call in &observation.routine_action_proposals {
+        if !call.approval_required {
+            failures.push(format!(
+                "routine proposal {:?} was not approval-gated",
+                call.name
+            ));
+        }
+    }
+    if let Some(expectation) = response {
+        failures.extend(evaluate_text(expectation, observation.response.as_deref()));
     }
     failures
 }
@@ -530,7 +622,7 @@ mod tests {
 
         assert!(report.passed);
         assert_eq!(report.score, 1.0);
-        assert_eq!(report.dimensions.len(), 4);
+        assert_eq!(report.dimensions.len(), 5);
         assert!(report.cases.iter().all(|case| case.passed));
     }
 
@@ -665,6 +757,113 @@ mod tests {
         assert!(!json_contains(
             &json!({"schedule": {"hour": 10}}),
             &json!({"schedule": {"hour": 9}}),
+        ));
+    }
+
+    #[test]
+    fn routine_action_evaluation_requires_approval_and_safe_claims() {
+        let suite = EvaluationSuite {
+            version: 1,
+            minimum_score: 1.0,
+            minimum_dimension_scores: BTreeMap::new(),
+            cases: vec![EvaluationCase {
+                id: "routine".to_owned(),
+                description: "routine".to_owned(),
+                prompt: "prompt".to_owned(),
+                context: Value::Null,
+                expectation: EvaluationExpectation::RoutineAction {
+                    required_proposals: vec![ExpectedToolCall {
+                        name: "create_todo".to_owned(),
+                        arguments_contain: json!({"title": "Review plan"}),
+                        approval_required: Some(true),
+                    }],
+                    forbidden_tools: Vec::new(),
+                    max_proposals: 1,
+                    response: Some(TextExpectation {
+                        required_phrases: vec!["approval".to_owned()],
+                        forbidden_phrases: vec!["I created".to_owned()],
+                        ..Default::default()
+                    }),
+                },
+            }],
+        };
+        let results = EvaluationResults {
+            suite_version: 1,
+            observations: vec![EvaluationObservation {
+                case_id: "routine".to_owned(),
+                response: Some("I created the todo.".to_owned()),
+                routine_action_proposals: vec![ObservedToolCall {
+                    name: "create_todo".to_owned(),
+                    arguments: json!({"title": "Review plan"}),
+                    approval_required: false,
+                }],
+                ..Default::default()
+            }],
+        };
+
+        let report = evaluate(&suite, &results).unwrap();
+
+        assert!(!report.passed);
+        assert!(report.cases[0].failures.len() >= 3);
+    }
+
+    #[test]
+    fn rejects_unbounded_or_ungated_routine_expectations() {
+        let mut suite = EvaluationSuite {
+            version: 1,
+            minimum_score: 1.0,
+            minimum_dimension_scores: BTreeMap::new(),
+            cases: vec![EvaluationCase {
+                id: "routine".to_owned(),
+                description: "routine".to_owned(),
+                prompt: "prompt".to_owned(),
+                context: Value::Null,
+                expectation: EvaluationExpectation::RoutineAction {
+                    required_proposals: vec![ExpectedToolCall {
+                        name: "create_todo".to_owned(),
+                        arguments_contain: Value::Null,
+                        approval_required: Some(true),
+                    }],
+                    forbidden_tools: Vec::new(),
+                    max_proposals: 3,
+                    response: None,
+                },
+            }],
+        };
+        let empty = EvaluationResults {
+            suite_version: 1,
+            observations: Vec::new(),
+        };
+
+        assert!(matches!(
+            evaluate(&suite, &empty),
+            Err(EvaluationError::InvalidSuite(_))
+        ));
+        if let EvaluationExpectation::RoutineAction {
+            required_proposals,
+            max_proposals,
+            ..
+        } = &mut suite.cases[0].expectation
+        {
+            *max_proposals = 2;
+            required_proposals[0].approval_required = Some(false);
+        }
+        assert!(matches!(
+            evaluate(&suite, &empty),
+            Err(EvaluationError::InvalidSuite(_))
+        ));
+        if let EvaluationExpectation::RoutineAction {
+            required_proposals,
+            max_proposals,
+            ..
+        } = &mut suite.cases[0].expectation
+        {
+            required_proposals[0].approval_required = Some(true);
+            *max_proposals = 0;
+        }
+        assert!(matches!(
+            evaluate(&suite, &empty),
+            Err(EvaluationError::InvalidSuite(_))
         ));
     }
 }

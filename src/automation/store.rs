@@ -1851,6 +1851,7 @@ fn active_agent_run_routine_ids() -> SelectStatement {
 #[derive(FromQueryResult, serde::Serialize)]
 struct RoutineTodoSnapshot {
     id: String,
+    revision: i64,
     title: String,
     priority: String,
     due_at_unix: Option<i64>,
@@ -1863,7 +1864,7 @@ async fn routine_context_json<C: ConnectionTrait>(
     let rows = RoutineTodoSnapshot::find_by_statement(Statement::from_sql_and_values(
         DbBackend::Sqlite,
         r#"
-        SELECT id, title, priority, due_at_unix
+        SELECT id, revision, title, priority, due_at_unix
         FROM todos
         WHERE user_id = ? AND status = 'open'
         ORDER BY due_at_unix IS NULL, due_at_unix, created_at_unix, id
@@ -1954,6 +1955,7 @@ mod tests {
         delivery::{DeliveryFailureKind, store::DeliveryStore},
         identity::{IdentityStore, UserId},
         storage::connect_with_options,
+        todo::{CreateTodoRequest, store::TodoStore},
         transport::{test_delivery_target, test_principal},
     };
 
@@ -2543,7 +2545,7 @@ mod tests {
     async fn agent_routine_action_policy_is_owner_scoped_and_snapshotted_per_run() {
         let (pool, owner) = test_database_at(now()).await;
         let other = add_user(&pool, "other-policy", now()).await;
-        let store = AutomationStore::new(pool);
+        let store = AutomationStore::new(pool.clone());
         let mut request = daily_request("owner", 13, 0);
         request.agent_model_alias = Some("companion".to_owned());
         let routine = applied(
@@ -2576,6 +2578,16 @@ mod tests {
             Err(AutomationError::NotFound)
         ));
 
+        TodoStore::new(pool)
+            .create(
+                owner,
+                &CreateTodoRequest::new("Finish quarterly report"),
+                "routine-policy-todo",
+                now(),
+            )
+            .await
+            .unwrap();
+
         let due = now() + TimeDelta::hours(1);
         assert!(store.queue_due(due).await.unwrap());
         let current = store
@@ -2594,6 +2606,8 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(claim.action_policy, RoutineActionPolicy::ExternalWrite);
+        let context: serde_json::Value = serde_json::from_str(&claim.context_json).unwrap();
+        assert_eq!(context[0]["revision"], 1);
     }
 
     #[tokio::test]

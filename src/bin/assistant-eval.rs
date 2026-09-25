@@ -87,6 +87,7 @@ fn write_summary(report: &EvaluationReport, output: &mut dyn Write) -> Result<()
     for dimension in [
         EvaluationDimension::Memory,
         EvaluationDimension::ToolUse,
+        EvaluationDimension::RoutineAction,
         EvaluationDimension::Proactivity,
         EvaluationDimension::Tone,
     ] {
