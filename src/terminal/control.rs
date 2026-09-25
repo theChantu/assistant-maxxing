@@ -141,7 +141,7 @@ impl LocalControlServer {
             .route("/execute", post(execute_input))
             .route("/inbox", get(inbox))
             .route("/routine-actions", get(routine_actions))
-            .route("/routine-runs", get(routine_runs))
+            .route("/routine-dashboard", get(routine_dashboard))
             .route("/inbox/{id}/read", post(mark_inbox_read))
             .route("/shutdown", post(request_shutdown))
             .route_layer(middleware::from_fn_with_state(
@@ -452,20 +452,51 @@ async fn routine_actions(State(state): State<ControlState>) -> Json<RoutineActio
     }
 }
 
-async fn routine_runs(State(state): State<ControlState>) -> Json<RoutineRunsControlResponse> {
+async fn routine_dashboard(
+    State(state): State<ControlState>,
+) -> Json<RoutineDashboardControlResponse> {
     let user = match state.services.resolve_principal(&state.principal).await {
         Ok(Some(user)) => user,
         Ok(None) | Err(_) => {
-            return Json(RoutineRunsControlResponse {
+            return Json(RoutineDashboardControlResponse {
                 error: Some("The local terminal identity is unavailable.".to_owned()),
-                items: Vec::new(),
+                routines: Vec::new(),
+                recent_runs: Vec::new(),
             });
         }
     };
-    match state.services.list_agent_runs(&user, None, 50).await {
-        Ok(runs) => Json(RoutineRunsControlResponse {
+    let routines = match state
+        .services
+        .agent_routine_dashboard(&user, Utc::now())
+        .await
+    {
+        Ok(routines) => routines,
+        Err(_) => {
+            return Json(RoutineDashboardControlResponse {
+                error: Some("Unable to load the routine dashboard.".to_owned()),
+                routines: Vec::new(),
+                recent_runs: Vec::new(),
+            });
+        }
+    };
+    match state.services.list_agent_runs(&user, None, 20).await {
+        Ok(runs) => Json(RoutineDashboardControlResponse {
             error: None,
-            items: runs
+            routines: routines
+                .into_iter()
+                .map(|routine| RoutineDashboardControlItem {
+                    routine_id: routine.routine_id,
+                    routine_status: routine.routine_status.as_str().to_owned(),
+                    health: routine.health.as_str().to_owned(),
+                    next_run_at: routine.next_run_at.map(|value| value.to_rfc3339()),
+                    latest_run_status: routine.latest_run_status,
+                    recent_run_count: routine.recent_run_count,
+                    recent_delivered_count: routine.recent_delivered_count,
+                    recent_failed_count: routine.recent_failed_count,
+                    pending_action_count: routine.pending_action_count,
+                })
+                .collect(),
+            recent_runs: runs
                 .into_iter()
                 .map(|run| RoutineRunControlItem {
                     id: run.id,
@@ -485,9 +516,10 @@ async fn routine_runs(State(state): State<ControlState>) -> Json<RoutineRunsCont
                 })
                 .collect(),
         }),
-        Err(_) => Json(RoutineRunsControlResponse {
-            error: Some("Unable to load routine runs.".to_owned()),
-            items: Vec::new(),
+        Err(_) => Json(RoutineDashboardControlResponse {
+            error: Some("Unable to load recent routine runs.".to_owned()),
+            routines: Vec::new(),
+            recent_runs: Vec::new(),
         }),
     }
 }
@@ -657,11 +689,11 @@ impl LocalControlClient {
         decode(response).await
     }
 
-    pub(crate) async fn routine_runs(
+    pub(crate) async fn routine_dashboard(
         &self,
-    ) -> Result<RoutineRunsControlResponse, LocalControlError> {
+    ) -> Result<RoutineDashboardControlResponse, LocalControlError> {
         let response = self
-            .authenticated(self.client.get(self.url("routine-runs")?))?
+            .authenticated(self.client.get(self.url("routine-dashboard")?))?
             .send()
             .await?;
         decode(response).await
@@ -833,9 +865,23 @@ pub(crate) struct RoutineActionControlItem {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
-pub(crate) struct RoutineRunsControlResponse {
+pub(crate) struct RoutineDashboardControlResponse {
     pub(crate) error: Option<String>,
-    pub(crate) items: Vec<RoutineRunControlItem>,
+    pub(crate) routines: Vec<RoutineDashboardControlItem>,
+    pub(crate) recent_runs: Vec<RoutineRunControlItem>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct RoutineDashboardControlItem {
+    pub(crate) routine_id: String,
+    pub(crate) routine_status: String,
+    pub(crate) health: String,
+    pub(crate) next_run_at: Option<String>,
+    pub(crate) latest_run_status: Option<String>,
+    pub(crate) recent_run_count: u32,
+    pub(crate) recent_delivered_count: u32,
+    pub(crate) recent_failed_count: u32,
+    pub(crate) pending_action_count: u32,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -883,7 +929,8 @@ mod tests {
     use axum::http::{HeaderMap, HeaderValue, header};
 
     use super::{
-        AttachmentLease, RoutineActionControlItem, RoutineRunControlItem, has_valid_credential,
+        AttachmentLease, RoutineActionControlItem, RoutineDashboardControlItem,
+        RoutineRunControlItem, has_valid_credential,
     };
 
     #[test]
@@ -981,6 +1028,28 @@ mod tests {
         assert!(value.get("goal").is_none());
         assert!(value.get("context").is_none());
         assert!(value.get("response").is_none());
+        assert!(value.get("arguments").is_none());
+        assert!(value.get("result").is_none());
+    }
+
+    #[test]
+    fn routine_dashboard_control_items_are_content_free() {
+        let item = RoutineDashboardControlItem {
+            routine_id: "routine-id".to_owned(),
+            routine_status: "active".to_owned(),
+            health: "healthy".to_owned(),
+            next_run_at: Some("2026-09-26T12:00:00Z".to_owned()),
+            latest_run_status: Some("delivered".to_owned()),
+            recent_run_count: 3,
+            recent_delivered_count: 3,
+            recent_failed_count: 0,
+            pending_action_count: 0,
+        };
+
+        let value = serde_json::to_value(item).unwrap();
+
+        assert!(value.get("goal").is_none());
+        assert!(value.get("model_output").is_none());
         assert!(value.get("arguments").is_none());
         assert!(value.get("result").is_none());
     }

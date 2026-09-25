@@ -55,6 +55,7 @@ pub(crate) enum CommandKind {
     RoutineRun,
     RoutineRuns,
     RoutineRunShow,
+    RoutineDashboard,
     RoutineGoal,
     RoutineSchedule,
     RoutineModel,
@@ -441,6 +442,12 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         "/routine_run_show <run-id>",
         CommandKind::RoutineRunShow,
         ArgumentCount::Exactly(1),
+    ),
+    spec(
+        "routine_dashboard",
+        "/routine_dashboard",
+        CommandKind::RoutineDashboard,
+        ArgumentCount::Exactly(0),
     ),
     spec(
         "routine_policy",

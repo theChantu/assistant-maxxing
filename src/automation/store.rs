@@ -26,13 +26,14 @@ use crate::{
 
 use super::{
     AgentActionClaim, AgentActionCompletion, AgentActionDecisionRequest, AgentActionSummary,
-    AgentRoutine, AgentRunActionActivity, AgentRunActivity, AgentRunActivityDetail, AgentRunClaim,
-    AgentRunResult, AgentRunSummary, AgentRunTrigger, AttentionReason, Automation, AutomationError,
-    AutomationId, AutomationListFilter, AutomationMutationOutcome, AutomationStatus,
-    CreateAutomationRequest, MAX_ACTIVE_AGENT_ROUTINES, MAX_ACTIVE_AUTOMATIONS,
-    MAX_AGENT_ACTION_ATTEMPTS, MAX_AGENT_RUN_ATTEMPTS, MAX_AGENT_RUN_LIST_LIMIT, MAX_LIST_LIMIT,
-    MAX_PENDING_AGENT_ACTIONS, RecurrenceKind, RecurrenceRule, ResumeResolution,
-    RoutineActionPolicy, RoutineActionScope,
+    AgentRoutine, AgentRoutineDashboardItem, AgentRunActionActivity, AgentRunActivity,
+    AgentRunActivityDetail, AgentRunClaim, AgentRunResult, AgentRunSummary, AgentRunTrigger,
+    AttentionReason, Automation, AutomationError, AutomationId, AutomationListFilter,
+    AutomationMutationOutcome, AutomationStatus, CreateAutomationRequest,
+    MAX_ACTIVE_AGENT_ROUTINES, MAX_ACTIVE_AUTOMATIONS, MAX_AGENT_ACTION_ATTEMPTS,
+    MAX_AGENT_RUN_ATTEMPTS, MAX_AGENT_RUN_LIST_LIMIT, MAX_LIST_LIMIT, MAX_PENDING_AGENT_ACTIONS,
+    RecurrenceKind, RecurrenceRule, ResumeResolution, RoutineActionPolicy, RoutineActionScope,
+    agent_routine_health,
     recurrence::{
         LocalResolution, NextSchedule, ResolvedOccurrence, advance_due, first_after, resolve,
         schedule_after_date,
@@ -389,6 +390,86 @@ impl AutomationStore {
         .map(AgentRunActionActivityRow::into_activity)
         .collect::<Result<Vec<_>, _>>()?;
         Ok(AgentRunActivityDetail { run, actions })
+    }
+
+    pub(crate) async fn agent_routine_dashboard(
+        &self,
+        user_id: UserId,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<AgentRoutineDashboardItem>, AutomationError> {
+        let routines = self
+            .list_agent_routines(user_id, AutomationListFilter::Active, MAX_LIST_LIMIT)
+            .await?;
+        let mut dashboard = Vec::with_capacity(routines.len());
+        for routine in routines {
+            let routine_id = routine.automation.id.to_string();
+            let recent_runs = agent_run::Entity::find()
+                .filter(agent_run::Column::UserId.eq(user_id.as_i64()))
+                .filter(agent_run::Column::AutomationId.eq(&routine_id))
+                .order_by_desc(agent_run::Column::CreatedAtUnix)
+                .order_by_desc(agent_run::Column::Id)
+                .limit(10)
+                .all(&self.db)
+                .await?;
+            let latest = recent_runs.first();
+            let latest_run_trigger = latest
+                .map(|run| run.trigger_kind.parse())
+                .transpose()
+                .map_err(|_| AutomationError::InvalidStoredValue("agent run trigger"))?;
+            let pending_action_count = agent_action_proposal::Entity::find()
+                .filter(agent_action_proposal::Column::UserId.eq(user_id.as_i64()))
+                .filter(agent_action_proposal::Column::Status.eq("pending_decision"))
+                .filter(agent_action_proposal::Column::ExpiresAtUnix.gt(now.timestamp()))
+                .filter(
+                    agent_action_proposal::Column::AgentRunId.in_subquery(
+                        Query::select()
+                            .column(agent_run::Column::Id)
+                            .from(agent_run::Entity)
+                            .and_where(Expr::col(agent_run::Column::UserId).eq(user_id.as_i64()))
+                            .and_where(Expr::col(agent_run::Column::AutomationId).eq(&routine_id))
+                            .to_owned(),
+                    ),
+                )
+                .count(&self.db)
+                .await?
+                .try_into()
+                .map_err(|_| AutomationError::InvalidStoredValue("routine pending action count"))?;
+            dashboard.push(AgentRoutineDashboardItem {
+                routine_id,
+                routine_status: routine.automation.status,
+                health: agent_routine_health(
+                    routine.automation.status,
+                    latest.map(|run| run.status.as_str()),
+                ),
+                next_run_at: routine.automation.next_run_at,
+                latest_run_id: latest.map(|run| run.id.clone()),
+                latest_run_status: latest.map(|run| run.status.clone()),
+                latest_run_trigger,
+                latest_run_at: latest
+                    .map(|run| timestamp(run.created_at_unix))
+                    .transpose()?,
+                recent_run_count: recent_runs
+                    .len()
+                    .try_into()
+                    .map_err(|_| AutomationError::InvalidStoredValue("routine recent run count"))?,
+                recent_delivered_count: recent_runs
+                    .iter()
+                    .filter(|run| run.status == "delivered")
+                    .count()
+                    .try_into()
+                    .map_err(|_| {
+                        AutomationError::InvalidStoredValue("routine delivered run count")
+                    })?,
+                recent_failed_count: recent_runs
+                    .iter()
+                    .filter(|run| run.status == "failed")
+                    .count()
+                    .try_into()
+                    .map_err(|_| AutomationError::InvalidStoredValue("routine failed run count"))?,
+                pending_action_count,
+            });
+        }
+        Ok(dashboard)
     }
 
     pub(crate) async fn set_agent_routine_action_policy(
@@ -3484,10 +3565,12 @@ mod tests {
         let store = AutomationStore::new(pool.clone());
         let mut request = daily_request("owner", 13, 0);
         request.agent_model_alias = Some("companion".to_owned());
-        store
-            .create(owner, &request, "routine-create", now())
-            .await
-            .unwrap();
+        let routine = applied(
+            store
+                .create(owner, &request, "routine-create", now())
+                .await
+                .unwrap(),
+        );
         let due = now() + TimeDelta::hours(1);
         store.queue_due(due).await.unwrap();
         let run = store
@@ -3547,6 +3630,33 @@ mod tests {
         assert_eq!(detail.actions[0].id, proposals[0].id);
         assert_eq!(detail.actions[0].tool_name, "create_todo");
         assert_eq!(detail.actions[0].status, "pending_decision");
+        let dashboard = store.agent_routine_dashboard(owner, due).await.unwrap();
+        assert_eq!(dashboard.len(), 1);
+        assert_eq!(dashboard[0].routine_id, routine.id.to_string());
+        assert_eq!(dashboard[0].health.as_str(), "active_run");
+        assert_eq!(
+            dashboard[0].latest_run_id.as_deref(),
+            Some(run.run_id.as_str())
+        );
+        assert_eq!(dashboard[0].recent_run_count, 1);
+        assert_eq!(dashboard[0].recent_delivered_count, 0);
+        assert_eq!(dashboard[0].recent_failed_count, 0);
+        assert_eq!(dashboard[0].pending_action_count, 2);
+        assert_eq!(
+            store
+                .agent_routine_dashboard(owner, due + TimeDelta::hours(25))
+                .await
+                .unwrap()[0]
+                .pending_action_count,
+            0
+        );
+        assert!(
+            store
+                .agent_routine_dashboard(other, due)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         let delivery_preview = DeliveryStore::new(pool.clone());
         let preview_claim = delivery_preview
             .claim_next(due, due - TimeDelta::minutes(10))

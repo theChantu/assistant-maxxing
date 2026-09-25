@@ -1119,6 +1119,13 @@ pub(crate) async fn execute(
             };
             Ok(display(presentation::agent_run(&run)))
         }
+        Command::ShowRoutineDashboard => {
+            let dashboard = match services.agent_routine_dashboard(user, context.now).await {
+                Ok(dashboard) => dashboard,
+                Err(error) => return automation_failure(error),
+            };
+            Ok(display(presentation::agent_routine_dashboard(&dashboard)))
+        }
         Command::SetRoutineGoal { arguments } => {
             let Some((id, goal)) = split_argument(&arguments) else {
                 return Ok(routine_goal_usage());

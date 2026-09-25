@@ -17,7 +17,7 @@ use thiserror::Error;
 
 use super::control::{
     InboxControlItem, LocalControlClient, LocalControlError, RoutineActionControlItem,
-    RoutineRunControlItem,
+    RoutineDashboardControlItem, RoutineRunControlItem,
 };
 
 const EVENT_POLL: Duration = Duration::from_millis(100);
@@ -29,7 +29,7 @@ const TABS: &[&str] = &[
     "Schedule",
     "Approvals",
     "Actions",
-    "Runs",
+    "Routines",
     "Inbox",
     "Memory",
     "Status",
@@ -283,7 +283,7 @@ async fn refresh_current(client: &LocalControlClient, state: &mut WorkspaceState
             refresh_actions(client, state).await;
             None
         }
-        Tab::Runs => Some(routine_runs_text(client).await),
+        Tab::Routines => Some(routine_dashboard_text(client).await),
         Tab::Inbox => Some(inbox_text(client).await),
         Tab::Memory => Some(command_text(client, "/memories all").await),
         Tab::Status => {
@@ -346,24 +346,55 @@ async fn inbox_text(client: &LocalControlClient) -> String {
     }
 }
 
-async fn routine_runs_text(client: &LocalControlClient) -> String {
-    match client.routine_runs().await {
+async fn routine_dashboard_text(client: &LocalControlClient) -> String {
+    match client.routine_dashboard().await {
         Ok(response) => {
             if let Some(error) = response.error {
                 return error;
             }
-            if response.items.is_empty() {
-                return "No routine runs.".to_owned();
+            let mut sections = Vec::new();
+            if response.routines.is_empty() {
+                sections.push("No active routines.".to_owned());
+            } else {
+                sections.push(
+                    response
+                        .routines
+                        .iter()
+                        .map(format_routine_dashboard_item)
+                        .collect::<Vec<_>>()
+                        .join("\n\n"),
+                );
             }
-            response
-                .items
-                .iter()
-                .map(format_routine_run)
-                .collect::<Vec<_>>()
-                .join("\n\n")
+            if !response.recent_runs.is_empty() {
+                sections.push(format!(
+                    "RECENT RUNS\n\n{}",
+                    response
+                        .recent_runs
+                        .iter()
+                        .map(format_routine_run)
+                        .collect::<Vec<_>>()
+                        .join("\n\n")
+                ));
+            }
+            sections.join("\n\n")
         }
         Err(error) => format!("Error: {error}"),
     }
+}
+
+fn format_routine_dashboard_item(item: &RoutineDashboardControlItem) -> String {
+    format!(
+        "{} | {} | {}\nNext: {} | Latest: {}\nRecent: {} delivered, {} failed, {} total | Pending actions: {}",
+        item.routine_id,
+        item.health,
+        item.routine_status,
+        item.next_run_at.as_deref().unwrap_or("none"),
+        item.latest_run_status.as_deref().unwrap_or("none"),
+        item.recent_delivered_count,
+        item.recent_failed_count,
+        item.recent_run_count,
+        item.pending_action_count
+    )
 }
 
 fn format_routine_run(run: &RoutineRunControlItem) -> String {
@@ -544,7 +575,7 @@ enum Tab {
     Schedule,
     Approvals,
     Actions,
-    Runs,
+    Routines,
     Inbox,
     Memory,
     Status,
@@ -565,8 +596,8 @@ impl Tab {
             Self::Todos => Self::Schedule,
             Self::Schedule => Self::Approvals,
             Self::Approvals => Self::Actions,
-            Self::Actions => Self::Runs,
-            Self::Runs => Self::Inbox,
+            Self::Actions => Self::Routines,
+            Self::Routines => Self::Inbox,
             Self::Inbox => Self::Memory,
             Self::Memory => Self::Status,
             Self::Status => Self::Chat,
@@ -580,15 +611,15 @@ impl Tab {
             Self::Schedule => Self::Todos,
             Self::Approvals => Self::Schedule,
             Self::Actions => Self::Approvals,
-            Self::Runs => Self::Actions,
-            Self::Inbox => Self::Runs,
+            Self::Routines => Self::Actions,
+            Self::Inbox => Self::Routines,
             Self::Memory => Self::Inbox,
             Self::Status => Self::Memory,
         }
     }
 
     const fn refreshes_live(self) -> bool {
-        matches!(self, Self::Actions | Self::Runs | Self::Inbox)
+        matches!(self, Self::Actions | Self::Routines | Self::Inbox)
     }
 }
 
@@ -733,8 +764,9 @@ impl TuiError {
 #[cfg(test)]
 mod tests {
     use super::{
-        RoutineActionControlItem, RoutineRunControlItem, Tab, WorkspaceState,
-        action_decision_command, format_actions, format_routine_run,
+        RoutineActionControlItem, RoutineDashboardControlItem, RoutineRunControlItem, Tab,
+        WorkspaceState, action_decision_command, format_actions, format_routine_dashboard_item,
+        format_routine_run,
     };
 
     #[test]
@@ -743,8 +775,8 @@ mod tests {
         assert_eq!(Tab::Status.next(), Tab::Chat);
         assert_eq!(Tab::Todos.previous(), Tab::Chat);
         assert_eq!(Tab::Approvals.next(), Tab::Actions);
-        assert_eq!(Tab::Actions.next(), Tab::Runs);
-        assert_eq!(Tab::Inbox.previous(), Tab::Runs);
+        assert_eq!(Tab::Actions.next(), Tab::Routines);
+        assert_eq!(Tab::Inbox.previous(), Tab::Routines);
     }
 
     #[test]
@@ -815,6 +847,26 @@ mod tests {
         assert!(!text.contains("goal"));
         assert!(!text.contains("arguments"));
         assert!(!text.contains("result"));
+    }
+
+    #[test]
+    fn routine_dashboard_formats_health_without_content() {
+        let text = format_routine_dashboard_item(&RoutineDashboardControlItem {
+            routine_id: "routine-id".to_owned(),
+            routine_status: "active".to_owned(),
+            health: "healthy".to_owned(),
+            next_run_at: Some("2026-09-26T12:00:00Z".to_owned()),
+            latest_run_status: Some("delivered".to_owned()),
+            recent_run_count: 4,
+            recent_delivered_count: 3,
+            recent_failed_count: 1,
+            pending_action_count: 2,
+        });
+
+        assert!(text.contains("routine-id | healthy | active"));
+        assert!(text.contains("3 delivered, 1 failed, 4 total"));
+        assert!(!text.contains("goal"));
+        assert!(!text.contains("output"));
     }
 
     fn action(id: &str, status: &str) -> RoutineActionControlItem {

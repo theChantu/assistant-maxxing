@@ -4,8 +4,8 @@ use chrono_tz::Tz;
 use crate::{
     api_token::ApiTokenMetadata,
     automation::{
-        AgentActionSummary, AgentRoutine, AgentRunActivity, AgentRunActivityDetail, Automation,
-        AutomationStatus, RecurrenceKind,
+        AgentActionSummary, AgentRoutine, AgentRoutineDashboardItem, AgentRoutineHealth,
+        AgentRunActivity, AgentRunActivityDetail, Automation, AutomationStatus, RecurrenceKind,
     },
     behavior::BehaviorSettings,
     conversation::{ApprovalAuditEvent, ApprovalSummary, ConversationStatus, ConversationSummary},
@@ -471,6 +471,60 @@ pub(crate) fn agent_run(detail: &AgentRunActivityDetail) -> String {
     output
 }
 
+pub(crate) fn agent_routine_dashboard(items: &[AgentRoutineDashboardItem]) -> String {
+    if items.is_empty() {
+        return "No active routines.".to_owned();
+    }
+    let healthy = items
+        .iter()
+        .filter(|item| {
+            matches!(
+                item.health,
+                AgentRoutineHealth::Ready | AgentRoutineHealth::Healthy
+            )
+        })
+        .count();
+    let active = items
+        .iter()
+        .filter(|item| item.health == AgentRoutineHealth::ActiveRun)
+        .count();
+    let attention = items.len().saturating_sub(healthy + active);
+    let pending_actions: u32 = items.iter().map(|item| item.pending_action_count).sum();
+    let mut output = format!(
+        "Routine dashboard\n{} healthy | {} running | {} attention | {} pending actions",
+        healthy, active, attention, pending_actions
+    );
+    for item in items {
+        output.push_str(&format!(
+            "\n\n{} | {} | {}\nNext: {}\nLatest: {} | recent: {} delivered, {} failed, {} total | pending actions: {}",
+            item.routine_id,
+            item.health.as_str(),
+            item.routine_status.as_str(),
+            item.next_run_at
+                .map(|value| value.to_rfc3339())
+                .unwrap_or_else(|| "none".to_owned()),
+            match (
+                item.latest_run_id.as_deref(),
+                item.latest_run_status.as_deref(),
+                item.latest_run_trigger,
+                item.latest_run_at,
+            ) {
+                (Some(id), Some(status), Some(trigger), Some(created_at)) => format!(
+                    "{id} | {} | {status} | {}",
+                    trigger.as_str(),
+                    created_at.to_rfc3339()
+                ),
+                _ => "none".to_owned(),
+            },
+            item.recent_delivered_count,
+            item.recent_failed_count,
+            item.recent_run_count,
+            item.pending_action_count
+        ));
+    }
+    output
+}
+
 pub(crate) fn agent_actions(actions: &[AgentActionSummary], timezone: Tz) -> String {
     if actions.is_empty() {
         return "No matching routine actions.".to_owned();
@@ -817,6 +871,9 @@ mod tests {
 
     use crate::{
         api_token::{ApiTokenId, ApiTokenMetadata},
+        automation::{
+            AgentRoutineDashboardItem, AgentRoutineHealth, AgentRunTrigger, AutomationStatus,
+        },
         conversation::{
             ApprovalAuditEvent, ApprovalSummary, ConversationStatus, ConversationSummary,
         },
@@ -837,8 +894,8 @@ mod tests {
     };
 
     use super::{
-        api_tokens, approval_audit, approvals, history, memories, memory, reminders,
-        selectable_models, todo, todos, truncate_chars,
+        agent_routine_dashboard, api_tokens, approval_audit, approvals, history, memories, memory,
+        reminders, selectable_models, todo, todos, truncate_chars,
     };
 
     #[test]
@@ -869,6 +926,35 @@ mod tests {
         assert!(output.contains("old token | revoked"));
         assert!(!output.contains("amx_v1"));
         assert_eq!(api_tokens(&[], now), "No API tokens.");
+    }
+
+    #[test]
+    fn formats_content_free_routine_health_dashboard() {
+        let now = Utc
+            .with_ymd_and_hms(2026, 9, 25, 12, 0, 0)
+            .single()
+            .unwrap();
+        let output = agent_routine_dashboard(&[AgentRoutineDashboardItem {
+            routine_id: "routine-id".to_owned(),
+            routine_status: AutomationStatus::Active,
+            health: AgentRoutineHealth::Healthy,
+            next_run_at: Some(now),
+            latest_run_id: Some("run-id".to_owned()),
+            latest_run_status: Some("delivered".to_owned()),
+            latest_run_trigger: Some(AgentRunTrigger::Scheduled),
+            latest_run_at: Some(now),
+            recent_run_count: 4,
+            recent_delivered_count: 3,
+            recent_failed_count: 1,
+            pending_action_count: 2,
+        }]);
+
+        assert!(output.contains("1 healthy | 0 running | 0 attention | 2 pending actions"));
+        assert!(output.contains("routine-id | healthy | active"));
+        assert!(output.contains("3 delivered, 1 failed, 4 total"));
+        assert!(!output.contains("goal"));
+        assert!(!output.contains("arguments"));
+        assert_eq!(agent_routine_dashboard(&[]), "No active routines.");
     }
 
     #[test]

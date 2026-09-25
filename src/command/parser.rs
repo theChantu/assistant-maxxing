@@ -156,6 +156,7 @@ pub(crate) enum Command {
     ShowRoutineRun {
         id: Option<String>,
     },
+    ShowRoutineDashboard,
     SetRoutineGoal {
         arguments: String,
     },
@@ -264,6 +265,7 @@ impl fmt::Debug for Command {
             Self::RunRoutine { .. } => "RunRoutine",
             Self::ListRoutineRuns { .. } => "ListRoutineRuns",
             Self::ShowRoutineRun { .. } => "ShowRoutineRun",
+            Self::ShowRoutineDashboard => "ShowRoutineDashboard",
             Self::SetRoutineGoal { .. } => "SetRoutineGoal",
             Self::SetRoutineSchedule { .. } => "SetRoutineSchedule",
             Self::SetRoutineModel { .. } => "SetRoutineModel",
@@ -326,6 +328,7 @@ impl Command {
             | Self::ShowRoutine { .. }
             | Self::ListRoutineRuns { .. }
             | Self::ShowRoutineRun { .. }
+            | Self::ShowRoutineDashboard
             | Self::ListRoutineActions { .. }
             | Self::ShowRoutineAction { .. }
             | Self::Timezone { value: None } => CommandClass::Read,
@@ -474,6 +477,7 @@ pub(crate) fn parse(input: &str) -> ParsedInput {
         CommandKind::RoutineRun => Command::RunRoutine { id: first },
         CommandKind::RoutineRuns => Command::ListRoutineRuns { id: first },
         CommandKind::RoutineRunShow => Command::ShowRoutineRun { id: first },
+        CommandKind::RoutineDashboard => Command::ShowRoutineDashboard,
         CommandKind::RoutineGoal => Command::SetRoutineGoal {
             arguments: arguments.to_owned(),
         },
@@ -838,6 +842,7 @@ mod tests {
                     id: Some("run-id".into()),
                 },
             ),
+            ("/routine_dashboard", Command::ShowRoutineDashboard),
             (
                 "/routine_schedule id weekly mon,fri 17:00",
                 Command::SetRoutineSchedule {

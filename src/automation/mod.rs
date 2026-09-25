@@ -474,6 +474,94 @@ pub(crate) struct AgentRunActivityDetail {
     pub(crate) actions: Vec<AgentRunActionActivity>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AgentRoutineHealth {
+    Ready,
+    Healthy,
+    ActiveRun,
+    Degraded,
+    Paused,
+    NeedsAttention,
+}
+
+impl AgentRoutineHealth {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::Healthy => "healthy",
+            Self::ActiveRun => "active_run",
+            Self::Degraded => "degraded",
+            Self::Paused => "paused",
+            Self::NeedsAttention => "needs_attention",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AgentRoutineDashboardItem {
+    pub(crate) routine_id: String,
+    pub(crate) routine_status: AutomationStatus,
+    pub(crate) health: AgentRoutineHealth,
+    pub(crate) next_run_at: Option<DateTime<Utc>>,
+    pub(crate) latest_run_id: Option<String>,
+    pub(crate) latest_run_status: Option<String>,
+    pub(crate) latest_run_trigger: Option<AgentRunTrigger>,
+    pub(crate) latest_run_at: Option<DateTime<Utc>>,
+    pub(crate) recent_run_count: u32,
+    pub(crate) recent_delivered_count: u32,
+    pub(crate) recent_failed_count: u32,
+    pub(crate) pending_action_count: u32,
+}
+
+pub(crate) fn agent_routine_health(
+    routine_status: AutomationStatus,
+    latest_run_status: Option<&str>,
+) -> AgentRoutineHealth {
+    match routine_status {
+        AutomationStatus::NeedsAttention => AgentRoutineHealth::NeedsAttention,
+        AutomationStatus::Paused | AutomationStatus::Cancelled => AgentRoutineHealth::Paused,
+        AutomationStatus::Active => match latest_run_status {
+            None | Some("cancelled") => AgentRoutineHealth::Ready,
+            Some("pending" | "running" | "queued") => AgentRoutineHealth::ActiveRun,
+            Some("delivered") => AgentRoutineHealth::Healthy,
+            Some(_) => AgentRoutineHealth::Degraded,
+        },
+    }
+}
+
+#[cfg(test)]
+mod routine_health_tests {
+    use super::{AgentRoutineHealth, AutomationStatus, agent_routine_health};
+
+    #[test]
+    fn health_prioritizes_routine_state_then_latest_run() {
+        assert_eq!(
+            agent_routine_health(AutomationStatus::NeedsAttention, Some("delivered")),
+            AgentRoutineHealth::NeedsAttention
+        );
+        assert_eq!(
+            agent_routine_health(AutomationStatus::Paused, Some("failed")),
+            AgentRoutineHealth::Paused
+        );
+        assert_eq!(
+            agent_routine_health(AutomationStatus::Active, None),
+            AgentRoutineHealth::Ready
+        );
+        assert_eq!(
+            agent_routine_health(AutomationStatus::Active, Some("running")),
+            AgentRoutineHealth::ActiveRun
+        );
+        assert_eq!(
+            agent_routine_health(AutomationStatus::Active, Some("delivered")),
+            AgentRoutineHealth::Healthy
+        );
+        assert_eq!(
+            agent_routine_health(AutomationStatus::Active, Some("failed")),
+            AgentRoutineHealth::Degraded
+        );
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct AgentRunClaim {
     pub(crate) run_id: String,

@@ -3,10 +3,10 @@ use chrono::{DateTime, Utc};
 use crate::{delivery::DeliveryOperationLocks, identity::UserId};
 
 use super::{
-    AgentActionDecisionRequest, AgentActionSummary, AgentRoutine, AgentRunActivity,
-    AgentRunActivityDetail, Automation, AutomationError, AutomationId, AutomationListFilter,
-    AutomationMutationOutcome, CreateAutomationRequest, ResumeResolution, RoutineActionPolicy,
-    RoutineActionScope, store::AutomationStore,
+    AgentActionDecisionRequest, AgentActionSummary, AgentRoutine, AgentRoutineDashboardItem,
+    AgentRunActivity, AgentRunActivityDetail, Automation, AutomationError, AutomationId,
+    AutomationListFilter, AutomationMutationOutcome, CreateAutomationRequest, ResumeResolution,
+    RoutineActionPolicy, RoutineActionScope, store::AutomationStore,
 };
 
 #[derive(Clone)]
@@ -90,6 +90,14 @@ impl AutomationService {
         id: &str,
     ) -> Result<AgentRunActivityDetail, AutomationError> {
         self.store.show_agent_run(user_id, id).await
+    }
+
+    pub(crate) async fn agent_routine_dashboard(
+        &self,
+        user_id: UserId,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<AgentRoutineDashboardItem>, AutomationError> {
+        self.store.agent_routine_dashboard(user_id, now).await
     }
 
     pub(crate) async fn set_agent_routine_action_policy(
