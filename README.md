@@ -358,6 +358,12 @@ notification to the destination captured with the proposal. The notification inc
 state, action ID, and `/routine_action_show` command; delivery uses the standard bounded outbox
 retries and never changes or replays the completed action.
 
+When a routine result is delivered through Telegram, each still-pending action is accompanied by
+Approve and Reject buttons. The callback is translated into the same owner-scoped command used by
+the terminal and HTTP interfaces; stale, expired, cross-owner, and duplicate button presses remain
+inert. At most two action rows are attached, matching the routine tool-call budget, and retries
+re-read pending state so already-decided actions do not receive fresh controls.
+
 ## Architecture
 
 Transport adapters authenticate principals and map input through the shared command parser and

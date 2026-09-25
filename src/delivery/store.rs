@@ -3,9 +3,9 @@ use chrono::{DateTime, Utc};
 use sea_orm::SqlxSqliteConnector;
 use sea_orm::{
     ActiveValue::Set,
-    ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, DbErr, EntityTrait, QueryFilter,
-    QueryOrder, SqliteTransactionMode, Statement, TransactionOptions, TransactionTrait,
-    TryInsertResult, Value,
+    ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, DbErr, EntityTrait,
+    FromQueryResult, QueryFilter, QueryOrder, SqliteTransactionMode, Statement, TransactionOptions,
+    TransactionTrait, TryInsertResult, Value,
     sea_query::{Alias, Expr, ExprTrait, OnConflict},
 };
 #[cfg(test)]
@@ -280,6 +280,32 @@ impl DeliveryStore {
             return Ok(None);
         };
 
+        let pending_action_ids = if candidate.source_kind == "automation_occurrence" {
+            PendingActionId::find_by_statement(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                r#"
+                SELECT proposals.id
+                FROM agent_action_proposals AS proposals
+                JOIN agent_runs AS runs ON runs.id = proposals.agent_run_id
+                    AND runs.user_id = proposals.user_id
+                WHERE runs.automation_occurrence_id = ? AND proposals.user_id = ?
+                    AND proposals.status = 'pending_decision'
+                ORDER BY proposals.ordinal, proposals.id
+                LIMIT 2
+                "#,
+                [
+                    candidate.automation_occurrence_id.clone().into(),
+                    candidate.user_id.into(),
+                ],
+            ))
+            .all(&transaction)
+            .await?
+            .into_iter()
+            .map(|row| Uuid::parse_str(&row.id))
+            .collect::<Result<Vec<_>, _>>()?
+        } else {
+            Vec::new()
+        };
         let attempt_number = delivery_attempt::Entity::find()
             .filter(delivery_attempt::Column::OutboxId.eq(&candidate.id))
             .order_by_desc(delivery_attempt::Column::AttemptNumber)
@@ -289,7 +315,8 @@ impl DeliveryStore {
         let attempt_number = u32::try_from(attempt_number)
             .map_err(|_| DeliveryStoreError::InvalidAttemptNumber(attempt_number))?;
         let claim_token = Uuid::new_v4();
-        let claim = DeliveryClaim::from_row(candidate, claim_token, attempt_number)?;
+        let claim =
+            DeliveryClaim::from_row(candidate, claim_token, attempt_number, pending_action_ids)?;
         let claimed = delivery_outbox::Entity::update_many()
             .col_expr(delivery_outbox::Column::Status, Expr::value("sending"))
             .col_expr(
@@ -614,6 +641,7 @@ pub(crate) struct DeliveryClaim {
     pub(crate) source: DeliverySource,
     pub(crate) claim_token: Uuid,
     pub(crate) attempt_number: u32,
+    pub(crate) pending_action_ids: Vec<Uuid>,
 }
 
 impl std::fmt::Debug for DeliveryClaim {
@@ -626,6 +654,7 @@ impl std::fmt::Debug for DeliveryClaim {
             .field("source", &self.source)
             .field("claim_token", &self.claim_token)
             .field("attempt_number", &self.attempt_number)
+            .field("pending_action_count", &self.pending_action_ids.len())
             .field("content", &"[REDACTED]")
             .finish()
     }
@@ -636,6 +665,7 @@ impl DeliveryClaim {
         row: delivery_outbox::Model,
         claim_token: Uuid,
         attempt_number: u32,
+        pending_action_ids: Vec<Uuid>,
     ) -> Result<Self, DeliveryStoreError> {
         let source =
             match row.source_kind.as_str() {
@@ -672,8 +702,14 @@ impl DeliveryClaim {
             source,
             claim_token,
             attempt_number,
+            pending_action_ids,
         })
     }
+}
+
+#[derive(FromQueryResult)]
+struct PendingActionId {
+    id: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

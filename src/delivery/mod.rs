@@ -40,6 +40,12 @@ pub(crate) struct DeliveryEnvelope<'a> {
     pub(crate) user_id: UserId,
     pub(crate) target: &'a crate::transport::DeliveryTarget,
     pub(crate) content: &'a str,
+    pub(crate) interaction: Option<DeliveryInteraction<'a>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeliveryInteraction<'a> {
+    RoutineActionDecision { action_ids: &'a [uuid::Uuid] },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -20,7 +20,10 @@ use crate::{
         parse,
     },
     conversation::{ApprovalDecision, InvocationOrigin},
-    delivery::{DeliveryAdapter, DeliveryEnvelope, DeliveryFailure, DeliveryFailureKind},
+    delivery::{
+        DeliveryAdapter, DeliveryEnvelope, DeliveryFailure, DeliveryFailureKind,
+        DeliveryInteraction,
+    },
     identity::{IdentityError, User},
     transport::{DeliveryTarget, ExternalId, OperationId, Principal, SourceEvent, Transport},
 };
@@ -413,15 +416,25 @@ fn parse_approval_callback(value: &str) -> Option<Command> {
     if uuid::Uuid::parse_str(approval_id).is_err() {
         return None;
     }
-    let decision = match action {
-        "approve" => ApprovalDecision::Approve,
-        "reject" => ApprovalDecision::Reject,
-        _ => return None,
-    };
-    Some(Command::DecideApproval {
-        approval_id: Some(approval_id.to_owned()),
-        decision,
-    })
+    match action {
+        "approve" => Some(Command::DecideApproval {
+            approval_id: Some(approval_id.to_owned()),
+            decision: ApprovalDecision::Approve,
+        }),
+        "reject" => Some(Command::DecideApproval {
+            approval_id: Some(approval_id.to_owned()),
+            decision: ApprovalDecision::Reject,
+        }),
+        "routine_approve" => Some(Command::DecideRoutineAction {
+            id: Some(approval_id.to_owned()),
+            approve: true,
+        }),
+        "routine_reject" => Some(Command::DecideRoutineAction {
+            id: Some(approval_id.to_owned()),
+            approve: false,
+        }),
+        _ => None,
+    }
 }
 
 fn parse_start_token(text: &str) -> Option<&str> {
@@ -541,11 +554,47 @@ impl DeliveryAdapter for Bot {
             .as_str()
             .parse::<i64>()
             .map_err(|_| DeliveryFailure::new(DeliveryFailureKind::AddressChanged))?;
-        self.send_message(ChatId(chat_id), delivery.content)
-            .await
-            .map(|_| ())
-            .map_err(telegram_delivery_failure)
+        let keyboard = delivery_keyboard(delivery.interaction);
+        let chunks = split_message(delivery.content, TELEGRAM_MESSAGE_LIMIT);
+        let chunk_count = chunks.len();
+        for (index, chunk) in chunks.into_iter().enumerate() {
+            let request = self.send_message(ChatId(chat_id), chunk);
+            let result = if index + 1 == chunk_count {
+                if let Some(keyboard) = keyboard.clone() {
+                    request.reply_markup(keyboard).await
+                } else {
+                    request.await
+                }
+            } else {
+                request.await
+            };
+            result.map_err(telegram_delivery_failure)?;
+        }
+        Ok(())
     }
+}
+
+fn delivery_keyboard(interaction: Option<DeliveryInteraction<'_>>) -> Option<InlineKeyboardMarkup> {
+    let DeliveryInteraction::RoutineActionDecision { action_ids } = interaction?;
+    let multiple = action_ids.len() > 1;
+    let rows = action_ids.iter().enumerate().map(|(index, action_id)| {
+        let suffix = if multiple {
+            format!(" {}", index + 1)
+        } else {
+            String::new()
+        };
+        [
+            InlineKeyboardButton::callback(
+                format!("Approve{suffix}"),
+                format!("routine_approve:{action_id}"),
+            ),
+            InlineKeyboardButton::callback(
+                format!("Reject{suffix}"),
+                format!("routine_reject:{action_id}"),
+            ),
+        ]
+    });
+    Some(InlineKeyboardMarkup::new(rows))
 }
 
 fn telegram_delivery_failure(error: RequestError) -> DeliveryFailure {
@@ -592,11 +641,11 @@ mod tests {
             parse,
         },
         conversation::ApprovalDecision,
-        delivery::DeliveryFailureKind,
+        delivery::{DeliveryFailureKind, DeliveryInteraction},
     };
 
     use super::{
-        command_targets_other_bot, parse_approval_callback, parse_start_token,
+        command_targets_other_bot, delivery_keyboard, parse_approval_callback, parse_start_token,
         render_telegram_display, split_message, strip_matching_command_target,
         telegram_delivery_failure,
     };
@@ -619,6 +668,44 @@ mod tests {
             })
         );
         assert_eq!(parse_approval_callback("approve:not-a-uuid"), None);
+        assert_eq!(
+            parse_approval_callback(&format!("routine_approve:{id}")),
+            Some(Command::DecideRoutineAction {
+                id: Some(id.into()),
+                approve: true,
+            })
+        );
+        assert_eq!(
+            parse_approval_callback(&format!("routine_reject:{id}")),
+            Some(Command::DecideRoutineAction {
+                id: Some(id.into()),
+                approve: false,
+            })
+        );
+    }
+
+    #[test]
+    fn routine_delivery_keyboard_uses_bounded_action_callbacks() {
+        let action_ids = [
+            uuid::Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap(),
+            uuid::Uuid::parse_str("550e8400-e29b-41d4-a716-446655440001").unwrap(),
+        ];
+        let keyboard = delivery_keyboard(Some(DeliveryInteraction::RoutineActionDecision {
+            action_ids: &action_ids,
+        }))
+        .unwrap();
+        let value = serde_json::to_value(keyboard).unwrap();
+        assert_eq!(value["inline_keyboard"].as_array().unwrap().len(), 2);
+        assert_eq!(value["inline_keyboard"][0][0]["text"], "Approve 1");
+        assert_eq!(
+            value["inline_keyboard"][0][0]["callback_data"],
+            "routine_approve:550e8400-e29b-41d4-a716-446655440000"
+        );
+        assert_eq!(value["inline_keyboard"][1][1]["text"], "Reject 2");
+        assert_eq!(
+            value["inline_keyboard"][1][1]["callback_data"],
+            "routine_reject:550e8400-e29b-41d4-a716-446655440001"
+        );
     }
 
     #[test]

@@ -5,7 +5,8 @@ use tokio::{sync::watch, time::sleep};
 use tracing::{info, warn};
 
 use super::{
-    DeliveryAdapter, DeliveryEnvelope, DeliveryOperationLocks, MAX_DELIVERY_ATTEMPTS,
+    DeliveryAdapter, DeliveryEnvelope, DeliveryInteraction, DeliveryOperationLocks,
+    MAX_DELIVERY_ATTEMPTS,
     store::{DeliveryStore, DeliveryStoreError},
 };
 
@@ -107,6 +108,11 @@ where
             user_id: claim.user_id,
             target: &claim.delivery_target,
             content: &claim.content,
+            interaction: (!claim.pending_action_ids.is_empty()).then_some(
+                DeliveryInteraction::RoutineActionDecision {
+                    action_ids: &claim.pending_action_ids,
+                },
+            ),
         };
         let send_result = if let Some(shutdown) = shutdown {
             tokio::select! {

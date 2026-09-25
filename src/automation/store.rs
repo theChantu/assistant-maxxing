@@ -2594,6 +2594,28 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        let delivery_preview = DeliveryStore::new(pool.clone());
+        let preview_claim = delivery_preview
+            .claim_next(due, due - TimeDelta::minutes(10))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut pending_action_ids = preview_claim
+            .pending_action_ids
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        pending_action_ids.sort();
+        let mut proposal_ids = proposals
+            .iter()
+            .map(|proposal| proposal.id.clone())
+            .collect::<Vec<_>>();
+        proposal_ids.sort();
+        assert_eq!(pending_action_ids, proposal_ids);
+        delivery_preview
+            .interrupt(&preview_claim, due)
+            .await
+            .unwrap();
         let identity_id: String = sqlx::query_scalar(
             "SELECT id FROM user_identities WHERE user_id = ? AND transport = 'test' LIMIT 1",
         )
@@ -2723,6 +2745,7 @@ mod tests {
             .await
             .unwrap()
         {
+            assert!(delivery_claim.pending_action_ids.is_empty());
             if let crate::delivery::store::DeliverySource::AgentAction(id) = delivery_claim.source {
                 delivered_actions.push(id.to_string());
             }

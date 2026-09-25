@@ -242,6 +242,7 @@ mod tests {
             user_id: claim.user_id,
             target: &claim.delivery_target,
             content: &claim.content,
+            interaction: None,
         };
 
         adapter.send(envelope).await.unwrap();

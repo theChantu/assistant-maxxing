@@ -344,8 +344,9 @@ one tool round of at most two calls, durable claim recovery, bounded transient r
 delivery. Reads execute automatically. Write and destructive calls become immutable owner-scoped
 action proposals with 24-hour decisions, durable execution claims, rate-limit-only retries, explicit
 unknown outcomes, content-free 90-day events, and status-only terminal notifications through the
-shared delivery outbox; financial and source-bound memory tools remain excluded. Each user may keep
-five non-cancelled routines, ten undecided actions, and only one
+shared delivery outbox. Telegram routine deliveries add bounded native approve/reject controls that
+map back to the shared command boundary; financial and source-bound memory tools remain excluded.
+Each user may keep five non-cancelled routines, ten undecided actions, and only one
 nonterminal run per routine. Pause, resume, cancel, DST handling, owner isolation, and portable
 definition restore reuse the established boundaries. No unattended write can execute.
 
