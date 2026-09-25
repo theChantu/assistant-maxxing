@@ -15,16 +15,19 @@ use ratatui::{
 };
 use thiserror::Error;
 
-use super::control::{InboxControlItem, LocalControlClient, LocalControlError};
+use super::control::{
+    InboxControlItem, LocalControlClient, LocalControlError, RoutineActionControlItem,
+};
 
 const EVENT_POLL: Duration = Duration::from_millis(100);
-const INBOX_REFRESH: Duration = Duration::from_secs(2);
+const LIVE_REFRESH: Duration = Duration::from_secs(2);
 const ATTACHMENT_HEARTBEAT: Duration = Duration::from_secs(2);
 const TABS: &[&str] = &[
     "Chat",
     "Todos",
     "Schedule",
     "Approvals",
+    "Actions",
     "Inbox",
     "Memory",
     "Status",
@@ -52,10 +55,10 @@ async fn run_attached(client: &LocalControlClient) -> Result<Exit, TuiError> {
     let mut terminal = TerminalGuard::enter()?;
     let mut state = WorkspaceState::default();
     refresh_current(client, &mut state).await;
-    let mut last_inbox_refresh = tokio::time::Instant::now();
+    let mut last_live_refresh = tokio::time::Instant::now();
     let mut last_heartbeat = tokio::time::Instant::now();
     loop {
-        finish_pending(&mut state).await?;
+        finish_pending(client, &mut state).await?;
         if last_heartbeat.elapsed() >= ATTACHMENT_HEARTBEAT {
             client.heartbeat().await?;
             last_heartbeat = tokio::time::Instant::now();
@@ -71,9 +74,9 @@ async fn run_attached(client: &LocalControlClient) -> Result<Exit, TuiError> {
         .await
         .map_err(TuiError::Join)??;
         let Some(Event::Key(key)) = event else {
-            if state.tab == Tab::Inbox && last_inbox_refresh.elapsed() >= INBOX_REFRESH {
+            if state.tab.refreshes_live() && last_live_refresh.elapsed() >= LIVE_REFRESH {
                 refresh_current(client, &mut state).await;
-                last_inbox_refresh = tokio::time::Instant::now();
+                last_live_refresh = tokio::time::Instant::now();
             }
             continue;
         };
@@ -83,8 +86,8 @@ async fn run_attached(client: &LocalControlClient) -> Result<Exit, TuiError> {
         if let Some(exit) = handle_key(client, &mut state, key).await? {
             return Ok(exit);
         }
-        if state.tab == Tab::Inbox {
-            last_inbox_refresh = tokio::time::Instant::now();
+        if state.tab.refreshes_live() {
+            last_live_refresh = tokio::time::Instant::now();
         }
     }
 }
@@ -124,6 +127,14 @@ async fn handle_key(
             refresh_current(client, state).await;
         }
         KeyCode::F(5) => refresh_current(client, state).await,
+        KeyCode::F(6) if state.tab == Tab::Actions => {
+            start_action_decision(client, state, true);
+        }
+        KeyCode::F(7) if state.tab == Tab::Actions => {
+            start_action_decision(client, state, false);
+        }
+        KeyCode::Up if state.tab == Tab::Actions => state.select_previous_action(),
+        KeyCode::Down if state.tab == Tab::Actions => state.select_next_action(),
         KeyCode::Up => state.scroll = state.scroll.saturating_sub(1),
         KeyCode::Down => state.scroll = state.scroll.saturating_add(1),
         KeyCode::PageUp => state.scroll = state.scroll.saturating_sub(10),
@@ -141,14 +152,7 @@ async fn handle_key(
                     .retry_operation_id
                     .take()
                     .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-                state.busy = true;
-                let command_client = client.clone();
-                state.pending = Some(tokio::spawn(async move {
-                    let response = command_client
-                        .execute_with_operation_id(input.clone(), operation_id.clone())
-                        .await;
-                    (input, operation_id, response)
-                }));
+                state.start_command(client, input, operation_id, Tab::Chat);
             }
         }
         KeyCode::Char(character)
@@ -164,7 +168,10 @@ async fn handle_key(
     Ok(None)
 }
 
-async fn finish_pending(state: &mut WorkspaceState) -> Result<(), TuiError> {
+async fn finish_pending(
+    client: &LocalControlClient,
+    state: &mut WorkspaceState,
+) -> Result<(), TuiError> {
     if !state
         .pending
         .as_ref()
@@ -172,21 +179,66 @@ async fn finish_pending(state: &mut WorkspaceState) -> Result<(), TuiError> {
     {
         return Ok(());
     }
-    let (input, operation_id, response) =
+    let (input, operation_id, destination, response) =
         state.pending.take().expect("pending task exists").await?;
     state.busy = false;
     let text = match response {
         Ok(response) => format_response(response),
         Err(error) => {
-            state.input.clone_from(&input);
-            state.retry_operation_id = Some(operation_id);
-            format!("Error: {error}\nPress Enter to retry this exact operation.")
+            if destination == Tab::Chat {
+                state.input.clone_from(&input);
+                state.retry_operation_id = Some(operation_id);
+                format!("Error: {error}\nPress Enter to retry this exact operation.")
+            } else {
+                format!("Error: {error}\nRefresh the action list before retrying.")
+            }
         }
     };
-    state.chat.insert(0, format!("> {input}\n\n{text}"));
-    state.tab = Tab::Chat;
+    if destination == Tab::Actions {
+        state.action_notice = Some(text);
+        refresh_actions(client, state).await;
+    } else {
+        state.chat.insert(0, format!("> {input}\n\n{text}"));
+        state.tab = Tab::Chat;
+    }
     state.scroll = 0;
     Ok(())
+}
+
+fn start_action_decision(client: &LocalControlClient, state: &mut WorkspaceState, approve: bool) {
+    if state.pending.is_some() {
+        return;
+    }
+    let Some(action) = state.selected_action() else {
+        state.action_notice = Some("No routine action is selected.".to_owned());
+        return;
+    };
+    let Some(command) = action_decision_command(action, approve) else {
+        state.action_notice = Some("Only actions awaiting a decision can be changed.".to_owned());
+        return;
+    };
+    let action_id = action.id.clone();
+    state.action_notice = Some(format!(
+        "{} action {}...",
+        if approve { "Approving" } else { "Rejecting" },
+        action_id
+    ));
+    state.start_command(
+        client,
+        command,
+        uuid::Uuid::new_v4().to_string(),
+        Tab::Actions,
+    );
+}
+
+fn action_decision_command(action: &RoutineActionControlItem, approve: bool) -> Option<String> {
+    (action.status == "pending_decision").then(|| {
+        format!(
+            "/routine_action_{} {}",
+            if approve { "approve" } else { "reject" },
+            action.id
+        )
+    })
 }
 
 fn format_response(response: super::control::ExecuteControlResponse) -> String {
@@ -225,6 +277,10 @@ async fn refresh_current(client: &LocalControlClient, state: &mut WorkspaceState
             ))
         }
         Tab::Approvals => Some(command_text(client, "/approvals").await),
+        Tab::Actions => {
+            refresh_actions(client, state).await;
+            None
+        }
         Tab::Inbox => Some(inbox_text(client).await),
         Tab::Memory => Some(command_text(client, "/memories all").await),
         Tab::Status => {
@@ -237,6 +293,26 @@ async fn refresh_current(client: &LocalControlClient, state: &mut WorkspaceState
         state.panels[state.tab.index()] = content;
     }
     state.busy = false;
+}
+
+async fn refresh_actions(client: &LocalControlClient, state: &mut WorkspaceState) {
+    match client.routine_actions().await {
+        Ok(response) => {
+            if let Some(error) = response.error {
+                state.actions.clear();
+                state.selected_action = 0;
+                state.action_error = Some(error);
+            } else {
+                state.action_error = None;
+                state.replace_actions(response.items);
+            }
+        }
+        Err(error) => {
+            state.actions.clear();
+            state.selected_action = 0;
+            state.action_error = Some(format!("Error: {error}"));
+        }
+    }
 }
 
 async fn command_text(client: &LocalControlClient, command: &str) -> String {
@@ -270,6 +346,42 @@ async fn inbox_text(client: &LocalControlClient) -> String {
 fn format_inbox_item(item: &InboxControlItem) -> String {
     let marker = if item.unread { "NEW" } else { "READ" };
     format!("[{marker}] {}\n{}", item.created_at, item.content)
+}
+
+fn format_actions(state: &WorkspaceState) -> String {
+    let mut sections = Vec::new();
+    if let Some(notice) = state.action_notice.as_deref() {
+        sections.push(notice.to_owned());
+    }
+    if let Some(error) = state.action_error.as_deref() {
+        sections.push(error.to_owned());
+    } else if state.actions.is_empty() {
+        sections.push("No active routine actions.".to_owned());
+    } else {
+        sections.extend(
+            state
+                .actions
+                .iter()
+                .enumerate()
+                .map(|(index, action)| format_action(action, index == state.selected_action)),
+        );
+    }
+    sections.join("\n\n")
+}
+
+fn format_action(action: &RoutineActionControlItem, selected: bool) -> String {
+    format!(
+        "{} {} | {} | {}\nTool: {} | Attempts: {} | Created: {} | Expires: {}\n{}",
+        if selected { ">" } else { " " },
+        action.id,
+        action.status,
+        action.risk,
+        action.tool_name,
+        action.attempt_count,
+        action.created_at,
+        action.expires_at,
+        action.summary
+    )
 }
 
 fn draw(frame: &mut ratatui::Frame<'_>, state: &WorkspaceState) {
@@ -319,12 +431,12 @@ fn draw(frame: &mut ratatui::Frame<'_>, state: &WorkspaceState) {
             .block(Block::default().borders(Borders::ALL).title(input_title)),
         chunks[2],
     );
-    frame.render_widget(
-        Paragraph::new(
-            "Tab: navigate  F5: refresh  Ctrl+R: read inbox  Esc: detach  Ctrl+C: shutdown",
-        ),
-        chunks[3],
-    );
+    let help = if state.tab == Tab::Actions {
+        "↑/↓: select  F6: approve  F7: reject  F5: refresh  Tab: navigate  Esc: detach  Ctrl+C: shutdown"
+    } else {
+        "Tab: navigate  F5: refresh  Ctrl+R: read inbox  Esc: detach  Ctrl+C: shutdown"
+    };
+    frame.render_widget(Paragraph::new(help), chunks[3]);
     if !state.busy {
         let input_width = chunks[2].width.saturating_sub(2);
         frame.set_cursor_position((
@@ -388,6 +500,7 @@ enum Tab {
     Todos,
     Schedule,
     Approvals,
+    Actions,
     Inbox,
     Memory,
     Status,
@@ -407,7 +520,8 @@ impl Tab {
             Self::Chat => Self::Todos,
             Self::Todos => Self::Schedule,
             Self::Schedule => Self::Approvals,
-            Self::Approvals => Self::Inbox,
+            Self::Approvals => Self::Actions,
+            Self::Actions => Self::Inbox,
             Self::Inbox => Self::Memory,
             Self::Memory => Self::Status,
             Self::Status => Self::Chat,
@@ -420,10 +534,15 @@ impl Tab {
             Self::Todos => Self::Chat,
             Self::Schedule => Self::Todos,
             Self::Approvals => Self::Schedule,
-            Self::Inbox => Self::Approvals,
+            Self::Actions => Self::Approvals,
+            Self::Inbox => Self::Actions,
             Self::Memory => Self::Inbox,
             Self::Status => Self::Memory,
         }
+    }
+
+    const fn refreshes_live(self) -> bool {
+        matches!(self, Self::Actions | Self::Inbox)
     }
 }
 
@@ -431,6 +550,10 @@ struct WorkspaceState {
     tab: Tab,
     input: String,
     chat: Vec<String>,
+    actions: Vec<RoutineActionControlItem>,
+    selected_action: usize,
+    action_notice: Option<String>,
+    action_error: Option<String>,
     panels: [String; TABS.len()],
     scroll: u16,
     busy: bool,
@@ -441,6 +564,7 @@ struct WorkspaceState {
 type PendingCommandResult = (
     String,
     String,
+    Tab,
     Result<super::control::ExecuteControlResponse, LocalControlError>,
 );
 
@@ -450,6 +574,10 @@ impl Default for WorkspaceState {
             tab: Tab::default(),
             input: String::new(),
             chat: Vec::new(),
+            actions: Vec::new(),
+            selected_action: 0,
+            action_notice: None,
+            action_error: None,
             panels: std::array::from_fn(|_| String::new()),
             scroll: 0,
             busy: false,
@@ -467,9 +595,60 @@ impl WorkspaceState {
             } else {
                 self.chat.join("\n\n")
             }
+        } else if self.tab == Tab::Actions {
+            format_actions(self)
         } else {
             self.panels[self.tab.index()].clone()
         }
+    }
+
+    fn start_command(
+        &mut self,
+        client: &LocalControlClient,
+        input: String,
+        operation_id: String,
+        destination: Tab,
+    ) {
+        self.busy = true;
+        let command_client = client.clone();
+        self.pending = Some(tokio::spawn(async move {
+            let response = command_client
+                .execute_with_operation_id(input.clone(), operation_id.clone())
+                .await;
+            (input, operation_id, destination, response)
+        }));
+    }
+
+    fn selected_action(&self) -> Option<&RoutineActionControlItem> {
+        self.actions.get(self.selected_action)
+    }
+
+    fn select_previous_action(&mut self) {
+        self.selected_action = self.selected_action.saturating_sub(1);
+        self.align_action_scroll();
+    }
+
+    fn select_next_action(&mut self) {
+        if self.selected_action + 1 < self.actions.len() {
+            self.selected_action += 1;
+        }
+        self.align_action_scroll();
+    }
+
+    fn replace_actions(&mut self, actions: Vec<RoutineActionControlItem>) {
+        let selected_id = self.selected_action().map(|action| action.id.clone());
+        self.actions = actions;
+        self.selected_action = selected_id
+            .and_then(|id| self.actions.iter().position(|action| action.id == id))
+            .unwrap_or_else(|| {
+                self.selected_action
+                    .min(self.actions.len().saturating_sub(1))
+            });
+        self.align_action_scroll();
+    }
+
+    fn align_action_scroll(&mut self) {
+        self.scroll = u16::try_from(self.selected_action.saturating_mul(4)).unwrap_or(u16::MAX);
     }
 
     fn cancel_pending(&mut self) {
@@ -507,13 +686,17 @@ impl TuiError {
 
 #[cfg(test)]
 mod tests {
-    use super::{Tab, WorkspaceState};
+    use super::{
+        RoutineActionControlItem, Tab, WorkspaceState, action_decision_command, format_actions,
+    };
 
     #[test]
     fn tabs_cycle_in_both_directions() {
         assert_eq!(Tab::Chat.previous(), Tab::Status);
         assert_eq!(Tab::Status.next(), Tab::Chat);
         assert_eq!(Tab::Todos.previous(), Tab::Chat);
+        assert_eq!(Tab::Approvals.next(), Tab::Actions);
+        assert_eq!(Tab::Inbox.previous(), Tab::Actions);
     }
 
     #[test]
@@ -523,5 +706,53 @@ mod tests {
                 .content()
                 .contains("Type a message")
         );
+    }
+
+    #[test]
+    fn action_review_preserves_selection_and_formats_safe_metadata() {
+        let mut state = WorkspaceState::default();
+        state.tab = Tab::Actions;
+        state.replace_actions(vec![
+            action("first", "pending_decision"),
+            action("second", "running"),
+        ]);
+        state.select_next_action();
+        state.replace_actions(vec![
+            action("second", "running"),
+            action("third", "retry_wait"),
+        ]);
+
+        assert_eq!(state.selected_action().unwrap().id, "second");
+        let text = format_actions(&state);
+        assert!(text.contains("> second | running | internal_write"));
+        assert!(text.contains("Review the quarterly plan"));
+        assert!(!text.contains("arguments"));
+    }
+
+    #[test]
+    fn action_shortcuts_emit_only_shared_pending_decision_commands() {
+        let pending = action("action-id", "pending_decision");
+        assert_eq!(
+            action_decision_command(&pending, true).as_deref(),
+            Some("/routine_action_approve action-id")
+        );
+        assert_eq!(
+            action_decision_command(&pending, false).as_deref(),
+            Some("/routine_action_reject action-id")
+        );
+        assert!(action_decision_command(&action("action-id", "running"), true).is_none());
+    }
+
+    fn action(id: &str, status: &str) -> RoutineActionControlItem {
+        RoutineActionControlItem {
+            id: id.to_owned(),
+            tool_name: "update_todo".to_owned(),
+            risk: "internal_write".to_owned(),
+            summary: "Review the quarterly plan".to_owned(),
+            status: status.to_owned(),
+            attempt_count: 0,
+            expires_at: "2026-09-25T12:00:00Z".to_owned(),
+            created_at: "2026-09-24T12:00:00Z".to_owned(),
+        }
     }
 }

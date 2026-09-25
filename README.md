@@ -40,11 +40,14 @@ cargo run -- --headless
 cargo run -- --attach
 ```
 
-The workspace provides Chat, Todos, Schedule, Approvals, Inbox, Memory, and Status tabs over the
-same application services as Telegram and HTTP. `Tab` and `Shift+Tab` change tabs, `F5` refreshes,
-`Ctrl+R` marks terminal inbox notifications as read, `Esc` detaches without stopping workers, and
-`Ctrl+C` requests a coordinated runtime shutdown. Returned artifacts are saved under sanitized
-filenames and never overwrite existing files.
+The workspace provides Chat, Todos, Schedule, Approvals, Actions, Inbox, Memory, and Status tabs over
+the same application services as Telegram and HTTP. The Actions tab shows safe metadata for active
+routine proposals without exposing raw tool arguments; use the arrow keys to select an action, `F6`
+to approve it, or `F7` to reject it. Decisions use the same owner-scoped command boundary as other
+transports and recheck state before changing anything. `Tab` and `Shift+Tab` change tabs, `F5`
+refreshes, `Ctrl+R` marks terminal inbox notifications as read, `Esc` detaches without stopping
+workers, and `Ctrl+C` requests a coordinated runtime shutdown. Returned artifacts are saved under
+sanitized filenames and never overwrite existing files.
 
 The runtime prints a random attach code at startup. A later default invocation detects the local
 runtime automatically, while `--attach` requires one; both prompt for that code before opening the

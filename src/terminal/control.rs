@@ -140,6 +140,7 @@ impl LocalControlServer {
         let active_session = Router::new()
             .route("/execute", post(execute_input))
             .route("/inbox", get(inbox))
+            .route("/routine-actions", get(routine_actions))
             .route("/inbox/{id}/read", post(mark_inbox_read))
             .route("/shutdown", post(request_shutdown))
             .route_layer(middleware::from_fn_with_state(
@@ -412,6 +413,44 @@ async fn inbox(State(state): State<ControlState>) -> Json<InboxControlResponse> 
     }
 }
 
+async fn routine_actions(State(state): State<ControlState>) -> Json<RoutineActionsControlResponse> {
+    let user = match state.services.resolve_principal(&state.principal).await {
+        Ok(Some(user)) => user,
+        Ok(None) | Err(_) => {
+            return Json(RoutineActionsControlResponse {
+                error: Some("The local terminal identity is unavailable.".to_owned()),
+                items: Vec::new(),
+            });
+        }
+    };
+    match state
+        .services
+        .list_agent_actions(&user, true, 100, Utc::now())
+        .await
+    {
+        Ok(actions) => Json(RoutineActionsControlResponse {
+            error: None,
+            items: actions
+                .into_iter()
+                .map(|action| RoutineActionControlItem {
+                    id: action.id,
+                    tool_name: action.tool_name,
+                    risk: action.risk,
+                    summary: action.summary,
+                    status: action.status,
+                    attempt_count: action.attempt_count,
+                    expires_at: action.expires_at.to_rfc3339(),
+                    created_at: action.created_at.to_rfc3339(),
+                })
+                .collect(),
+        }),
+        Err(_) => Json(RoutineActionsControlResponse {
+            error: Some("Unable to load routine actions.".to_owned()),
+            items: Vec::new(),
+        }),
+    }
+}
+
 async fn mark_inbox_read(State(state): State<ControlState>, Path(id): Path<String>) -> StatusCode {
     let Ok(id) = id.parse() else {
         return StatusCode::BAD_REQUEST;
@@ -567,6 +606,16 @@ impl LocalControlClient {
         decode(response).await
     }
 
+    pub(crate) async fn routine_actions(
+        &self,
+    ) -> Result<RoutineActionsControlResponse, LocalControlError> {
+        let response = self
+            .authenticated(self.client.get(self.url("routine-actions")?))?
+            .send()
+            .await?;
+        decode(response).await
+    }
+
     pub(crate) async fn mark_inbox_read(&self, id: &str) -> Result<(), LocalControlError> {
         let response = self
             .authenticated(self.client.post(self.url(&format!("inbox/{id}/read"))?))?
@@ -714,6 +763,24 @@ pub(crate) struct InboxControlItem {
     pub(crate) created_at: String,
 }
 
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct RoutineActionsControlResponse {
+    pub(crate) error: Option<String>,
+    pub(crate) items: Vec<RoutineActionControlItem>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct RoutineActionControlItem {
+    pub(crate) id: String,
+    pub(crate) tool_name: String,
+    pub(crate) risk: String,
+    pub(crate) summary: String,
+    pub(crate) status: String,
+    pub(crate) attempt_count: u32,
+    pub(crate) expires_at: String,
+    pub(crate) created_at: String,
+}
+
 #[derive(Debug, Error)]
 pub(crate) enum LocalControlError {
     #[error("local control listener must use a loopback address")]
@@ -740,7 +807,7 @@ mod tests {
 
     use axum::http::{HeaderMap, HeaderValue, header};
 
-    use super::{AttachmentLease, has_valid_credential};
+    use super::{AttachmentLease, RoutineActionControlItem, has_valid_credential};
 
     #[test]
     fn attach_lease_allows_one_ui_and_can_be_released() {
@@ -790,5 +857,26 @@ mod tests {
             HeaderValue::from_static("Bearer secret"),
         );
         assert!(has_valid_credential(&headers, "secret"));
+    }
+
+    #[test]
+    fn routine_action_control_items_exclude_raw_arguments() {
+        let item = RoutineActionControlItem {
+            id: "action-id".to_owned(),
+            tool_name: "update_todo".to_owned(),
+            risk: "internal_write".to_owned(),
+            summary: "Set priority to high".to_owned(),
+            status: "pending_decision".to_owned(),
+            attempt_count: 0,
+            expires_at: "2026-09-25T12:00:00Z".to_owned(),
+            created_at: "2026-09-24T12:00:00Z".to_owned(),
+        };
+
+        let value = serde_json::to_value(item).unwrap();
+
+        assert_eq!(value["summary"], "Set priority to high");
+        assert!(value.get("arguments").is_none());
+        assert!(value.get("arguments_json").is_none());
+        assert!(value.get("result").is_none());
     }
 }
