@@ -401,7 +401,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
     ),
     spec(
         "routine_create",
-        "/routine_create <daily HH:MM|weekly mon,wed HH:MM> <goal>",
+        "/routine_create <daily HH:MM|weekly mon,wed HH:MM> [actions=<policy>] <goal>",
         CommandKind::RoutineCreate,
         ArgumentCount::Any,
     ),

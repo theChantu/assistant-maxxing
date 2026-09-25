@@ -81,6 +81,11 @@ impl AutomationStore {
         {
             return Err(AutomationError::InvalidStoredValue("agent model alias"));
         }
+        if request.agent_model_alias.is_none() && request.agent_action_policy.is_some() {
+            return Err(AutomationError::InvalidStoredValue(
+                "automation action policy",
+            ));
+        }
         validate_rule(request.recurrence)?;
         let key_hash = hash(idempotency_key.as_bytes());
         let payload_hash = create_payload_hash(request);
@@ -139,11 +144,12 @@ impl AutomationStore {
         .exec_without_returning(&transaction)
         .await?;
         if let Some(model_alias) = request.agent_model_alias.as_deref() {
+            let action_policy = request.agent_action_policy.unwrap_or_default();
             agent_routine::Entity::insert(agent_routine::ActiveModel {
                 automation_id: Set(id_value.clone()),
                 user_id: Set(user_id.as_i64()),
                 model_alias: Set(model_alias.to_owned()),
-                action_policy: Set(RoutineActionPolicy::default().as_str().to_owned()),
+                action_policy: Set(action_policy.as_str().to_owned()),
                 created_at_unix: Set(now.timestamp()),
             })
             .exec_without_returning(&transaction)
@@ -1822,6 +1828,14 @@ fn create_payload_hash(request: &CreateAutomationRequest) -> String {
             .to_string()
             .as_bytes(),
     );
+    hasher.field(
+        request
+            .agent_model_alias
+            .as_ref()
+            .map(|_| request.agent_action_policy.unwrap_or_default().as_str())
+            .unwrap_or("none")
+            .as_bytes(),
+    );
     hasher.field(&[request.recurrence.weekdays_mask]);
     hasher.field(
         request
@@ -2100,6 +2114,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn routine_creation_persists_and_hashes_explicit_action_policy() {
+        let (pool, owner) = test_database_at(now()).await;
+        let store = AutomationStore::new(pool);
+        let mut request = daily_request("owner", 13, 0);
+        request.agent_model_alias = Some("companion".to_owned());
+        request.agent_action_policy = Some(RoutineActionPolicy::ReadOnly);
+
+        let created = applied(
+            store
+                .create(owner, &request, "routine-with-policy", now())
+                .await
+                .unwrap(),
+        );
+        let shown = store.show_agent_routine(owner, created.id).await.unwrap();
+        assert_eq!(shown.action_policy, RoutineActionPolicy::ReadOnly);
+        assert!(matches!(
+            store
+                .create(owner, &request, "routine-with-policy", now())
+                .await
+                .unwrap(),
+            AutomationMutationOutcome::Replayed(_)
+        ));
+
+        let mut changed = request.clone();
+        changed.agent_action_policy = Some(RoutineActionPolicy::Destructive);
+        assert_eq!(
+            store
+                .create(owner, &changed, "routine-with-policy", now())
+                .await
+                .unwrap(),
+            AutomationMutationOutcome::IdempotencyConflict
+        );
+
+        let mut invalid = daily_request("owner", 14, 0);
+        invalid.agent_action_policy = Some(RoutineActionPolicy::ReadOnly);
+        assert!(matches!(
+            store.create(owner, &invalid, "invalid-policy", now()).await,
+            Err(AutomationError::InvalidStoredValue(
+                "automation action policy"
+            ))
+        ));
+    }
+
+    #[tokio::test]
     async fn coalesces_downtime_into_one_deliverable_occurrence() {
         let (pool, owner) = test_database_at(now()).await;
         let store = AutomationStore::new(pool.clone());
@@ -2161,6 +2219,7 @@ mod tests {
             timezone: chrono_tz::America::New_York,
             recurrence: RecurrenceRule::daily(NaiveTime::from_hms_opt(1, 30, 0).unwrap()),
             agent_model_alias: None,
+            agent_action_policy: None,
         };
         let automation = applied(
             store
@@ -2922,6 +2981,7 @@ mod tests {
             timezone: chrono_tz::UTC,
             recurrence: RecurrenceRule::daily(NaiveTime::from_hms_opt(hour, minute, 0).unwrap()),
             agent_model_alias: None,
+            agent_action_policy: None,
         }
     }
 

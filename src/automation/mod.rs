@@ -283,6 +283,7 @@ pub(crate) struct CreateAutomationRequest {
     pub(crate) timezone: Tz,
     pub(crate) recurrence: RecurrenceRule,
     pub(crate) agent_model_alias: Option<String>,
+    pub(crate) agent_action_policy: Option<RoutineActionPolicy>,
 }
 
 impl fmt::Debug for CreateAutomationRequest {
@@ -294,6 +295,7 @@ impl fmt::Debug for CreateAutomationRequest {
             .field("timezone", &self.timezone)
             .field("recurrence", &self.recurrence)
             .field("agent_model_alias", &self.agent_model_alias)
+            .field("agent_action_policy", &self.agent_action_policy)
             .finish()
     }
 }

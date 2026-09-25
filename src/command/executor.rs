@@ -925,6 +925,7 @@ pub(crate) async fn execute(
                 timezone: user.timezone,
                 recurrence: recurrence_and_content.0,
                 agent_model_alias: None,
+                agent_action_policy: None,
             };
             let key = automation_idempotency_key(&context.origin.source, "create");
             let outcome = match services
@@ -1023,10 +1024,8 @@ pub(crate) async fn execute(
             Ok(automation_mutation_outcome(outcome, "Automation cancelled"))
         }
         Command::CreateRoutine { arguments } => {
-            let Some((recurrence, goal)) = parse_automation_create(&arguments) else {
-                return Ok(validation(
-                    "Usage: /routine_create <daily HH:MM|weekly mon,wed HH:MM> <goal>",
-                ));
+            let Some((recurrence, action_policy, goal)) = parse_routine_create(&arguments) else {
+                return Ok(routine_create_usage());
             };
             let model_alias = match services.selected_model_alias(user).await {
                 Ok(alias) => alias,
@@ -1038,6 +1037,7 @@ pub(crate) async fn execute(
                 timezone: user.timezone,
                 recurrence,
                 agent_model_alias: Some(model_alias),
+                agent_action_policy: Some(action_policy),
             };
             let key = automation_idempotency_key(&context.origin.source, "routine_create");
             let outcome = match services
@@ -1047,7 +1047,10 @@ pub(crate) async fn execute(
                 Ok(outcome) => outcome,
                 Err(error) => return automation_failure(error),
             };
-            Ok(automation_mutation_outcome(outcome, "Routine created"))
+            Ok(automation_mutation_outcome(
+                outcome,
+                &format!("Routine created (actions {})", action_policy.as_str()),
+            ))
         }
         Command::ListRoutines { filter } => {
             let filter = match filter.as_deref().unwrap_or("active") {
@@ -1837,6 +1840,22 @@ fn parse_automation_create(arguments: &str) -> Option<(RecurrenceRule, String)> 
     Some((recurrence, content))
 }
 
+fn parse_routine_create(arguments: &str) -> Option<(RecurrenceRule, RoutineActionPolicy, String)> {
+    let (recurrence, content) = parse_automation_create(arguments)?;
+    let first = content.split_whitespace().next()?;
+    let Some(policy_name) = first.strip_prefix("actions=") else {
+        return Some((recurrence, RoutineActionPolicy::default(), content));
+    };
+    let (_, goal) = split_argument(&content)?;
+    Some((recurrence, policy_name.parse().ok()?, goal.to_owned()))
+}
+
+fn routine_create_usage() -> CommandOutcome {
+    validation(
+        "Usage: /routine_create <daily HH:MM|weekly mon,wed HH:MM> [actions=<read_only|internal_write|external_write|destructive>] <goal>",
+    )
+}
+
 fn automation_create_usage() -> CommandOutcome {
     validation(
         "Usage: /automation_create daily <HH:MM> <text> or /automation_create weekly <mon,wed> <HH:MM> <text>",
@@ -2094,8 +2113,9 @@ mod tests {
 
     use super::{
         Command, CommandContext, CommandStatus, LimitedWriter, MAX_EXPORT_BYTES, catalog_failure,
-        conversation_error, execute, memory_failure, parse_automation_create, parse_todo_filter,
-        positive_u32, todo_failure, todo_idempotency_key, todo_mutation_outcome, valid_uuid,
+        conversation_error, execute, memory_failure, parse_automation_create, parse_routine_create,
+        parse_todo_filter, positive_u32, todo_failure, todo_idempotency_key, todo_mutation_outcome,
+        valid_uuid,
     };
 
     #[test]
@@ -2135,6 +2155,29 @@ mod tests {
         assert_eq!(weekly.weekdays_mask, 0b001_0101);
         assert_eq!(content, "End of week review");
         assert!(parse_automation_create("weekly funday 09:00 Test").is_none());
+    }
+
+    #[test]
+    fn parses_explicit_and_default_routine_action_policies() {
+        let (_, default_policy, default_goal) =
+            parse_routine_create("daily 09:30 Review the plan").unwrap();
+        assert_eq!(
+            default_policy,
+            crate::automation::RoutineActionPolicy::InternalWrite
+        );
+        assert_eq!(default_goal, "Review the plan");
+
+        let (weekly, explicit_policy, explicit_goal) =
+            parse_routine_create("weekly mon,fri 17:05 actions=read_only Review unfinished work")
+                .unwrap();
+        assert_eq!(weekly.weekdays_mask, 0b001_0001);
+        assert_eq!(
+            explicit_policy,
+            crate::automation::RoutineActionPolicy::ReadOnly
+        );
+        assert_eq!(explicit_goal, "Review unfinished work");
+        assert!(parse_routine_create("daily 09:30 actions=unbounded Review work").is_none());
+        assert!(parse_routine_create("daily 09:30 actions=read_only").is_none());
     }
 
     #[test]

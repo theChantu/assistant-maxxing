@@ -332,8 +332,10 @@ proposal and cannot execute until explicitly approved by the owner. Financial to
 memory writes remain excluded under every policy. At most five non-cancelled routines may exist per
 user, and a routine never has more than one nonterminal run.
 
-- `/routine_create daily <HH:MM> <goal>` creates a daily routine.
-- `/routine_create weekly <mon,wed> <HH:MM> <goal>` creates a selected-weekday routine.
+- `/routine_create daily <HH:MM> [actions=<policy>] <goal>` creates a daily routine.
+- `/routine_create weekly <mon,wed> <HH:MM> [actions=<policy>] <goal>` creates a selected-weekday
+  routine. The optional policy is `read_only`, `internal_write`, `external_write`, or `destructive`;
+  omitting it uses `internal_write`.
 - `/routines [active|all]` lists routines.
 - `/routine_show <routine-id>` shows its schedule, model alias, action policy, state, and revision.
 - `/routine_policy <routine-id> <read_only|internal_write|external_write|destructive>` changes which
