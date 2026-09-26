@@ -14,7 +14,8 @@ use crate::{
     observability::{UsageGroup, UsageReport},
     proactive::ProactiveSettings,
     reminder::{Reminder, ReminderStatus},
-    todo::{CompletedTodo, Todo, TodoDetails, TodoPriority, TodoStatus},
+    today::{TodayAttention, TodaySnapshot},
+    todo::{Todo, TodoDetails, TodoStatus},
 };
 
 use super::outcome::{PlainDisplay, PresentedApproval};
@@ -23,132 +24,84 @@ const TODAY_SECTION_LIMIT: usize = 5;
 const TODAY_ATTENTION_LIMIT: usize = 8;
 const TODAY_PREVIEW_CHARS: usize = 120;
 
-pub(crate) struct TodayBriefing<'a> {
-    pub(crate) todos: &'a [Todo],
-    pub(crate) completed: &'a [CompletedTodo],
-    pub(crate) reminders: &'a [Reminder],
-    pub(crate) approvals: &'a [ApprovalSummary],
-    pub(crate) routine_actions: &'a [AgentActionSummary],
-    pub(crate) routines: &'a [AgentRoutineDashboardItem],
-    pub(crate) timezone: Tz,
-    pub(crate) now: DateTime<Utc>,
-}
-
-pub(crate) fn today(briefing: TodayBriefing<'_>) -> String {
-    let local_now = briefing.now.with_timezone(&briefing.timezone);
-    let local_date = local_now.date_naive();
-    let mut attention = briefing
-        .approvals
+pub(crate) fn today(snapshot: &TodaySnapshot) -> String {
+    let attention = snapshot
+        .attention
         .iter()
-        .map(|approval| {
-            format!(
+        .map(|item| match item {
+            TodayAttention::Approval(approval) => format!(
                 "Approval {} | expires {} | {}",
                 approval.id,
                 DateTime::from_timestamp(approval.expires_at_unix, 0)
-                    .map(|value| value.with_timezone(&briefing.timezone).to_rfc3339())
+                    .map(|value| value.with_timezone(&snapshot.timezone).to_rfc3339())
                     .unwrap_or_else(|| "invalid".to_owned()),
-                today_preview(&approval.summary)
-            )
+                today_preview(&approval.summary),
+            ),
+            TodayAttention::RoutineAction(action) => format!(
+                "Routine action {} | {} | {} | {}",
+                action.id,
+                action.risk,
+                action.tool_name,
+                today_preview(&action.summary),
+            ),
+            TodayAttention::Routine(routine) => format!(
+                "Routine {} | {}",
+                routine.routine_id,
+                routine.health.as_str(),
+            ),
         })
         .collect::<Vec<_>>();
-    attention.extend(
-        briefing
-            .routine_actions
-            .iter()
-            .filter(|action| action.status == "pending_decision")
-            .map(|action| {
-                format!(
-                    "Routine action {} | {} | {} | {}",
-                    action.id,
-                    action.risk,
-                    action.tool_name,
-                    today_preview(&action.summary)
-                )
-            }),
-    );
-    attention.extend(
-        briefing
-            .routines
-            .iter()
-            .filter(|routine| {
-                matches!(
-                    routine.health,
-                    AgentRoutineHealth::Degraded | AgentRoutineHealth::NeedsAttention
-                )
-            })
-            .map(|routine| {
-                format!(
-                    "Routine {} | {}",
-                    routine.routine_id,
-                    routine.health.as_str()
-                )
-            }),
-    );
-
-    let overdue = briefing
-        .todos
+    let overdue = snapshot
+        .overdue
         .iter()
-        .filter(|todo| todo.due_at.is_some_and(|due| due < briefing.now))
-        .map(|todo| today_todo(todo, briefing.timezone))
+        .map(|todo| today_todo(todo, snapshot.timezone))
         .collect::<Vec<_>>();
-    let due_today = briefing
-        .todos
+    let due_today = snapshot
+        .due_today
         .iter()
-        .filter(|todo| {
-            todo.due_at.is_some_and(|due| {
-                due >= briefing.now
-                    && due.with_timezone(&briefing.timezone).date_naive() == local_date
-            })
-        })
-        .map(|todo| today_todo(todo, briefing.timezone))
+        .map(|todo| today_todo(todo, snapshot.timezone))
         .collect::<Vec<_>>();
-    let focus = briefing
-        .todos
+    let focus = snapshot
+        .focus
         .iter()
-        .filter(|todo| todo.priority == TodoPriority::High && todo.due_at.is_none())
-        .map(|todo| today_todo(todo, briefing.timezone))
+        .map(|todo| today_todo(todo, snapshot.timezone))
         .collect::<Vec<_>>();
-    let reminder_horizon = briefing.now + chrono::TimeDelta::hours(24);
-    let reminders = briefing
+    let reminders = snapshot
         .reminders
         .iter()
-        .filter(|reminder| reminder.due_at <= reminder_horizon)
         .map(|reminder| {
             format!(
                 "{} | {} | {}",
                 reminder.id,
                 reminder
                     .due_at
-                    .with_timezone(&briefing.timezone)
+                    .with_timezone(&snapshot.timezone)
                     .to_rfc3339(),
                 today_preview(&reminder.content)
             )
         })
         .collect::<Vec<_>>();
-    let completed = briefing
+    let completed = snapshot
         .completed
         .iter()
-        .filter(|completed| {
-            completed
-                .completed_at
-                .with_timezone(&briefing.timezone)
-                .date_naive()
-                == local_date
-        })
         .map(|completed| {
             format!(
                 "{} | {} | {}",
                 completed.todo.id,
                 completed
                     .completed_at
-                    .with_timezone(&briefing.timezone)
+                    .with_timezone(&snapshot.timezone)
                     .format("%H:%M"),
                 today_preview(&completed.todo.title)
             )
         })
         .collect::<Vec<_>>();
 
-    let mut output = format!("Today — {} ({})", local_date, briefing.timezone.name());
+    let mut output = format!(
+        "Today — {} ({})",
+        snapshot.local_date,
+        snapshot.timezone.name()
+    );
     push_today_section(
         &mut output,
         "NEEDS ATTENTION",
@@ -1078,6 +1031,7 @@ mod tests {
             catalog::{SelectableModel, SelectableModels},
         },
         reminder::{Reminder, ReminderStatus},
+        today::{TodaySnapshot, TodaySources},
         todo::{
             CompletedTodo, Todo, TodoDetails, TodoDueNotification, TodoId, TodoPriority,
             TodoStatus, TodoStatusChange,
@@ -1086,8 +1040,8 @@ mod tests {
     };
 
     use super::{
-        TodayBriefing, agent_routine_dashboard, api_tokens, approval_audit, approvals, history,
-        memories, memory, reminders, selectable_models, today, todo, todos, truncate_chars,
+        agent_routine_dashboard, api_tokens, approval_audit, approvals, history, memories, memory,
+        reminders, selectable_models, today, todo, todos, truncate_chars,
     };
 
     #[test]
@@ -1411,19 +1365,21 @@ mod tests {
             recent_failed_count: 1,
             pending_action_count: 0,
         }];
-        let output = today(TodayBriefing {
-            todos: &[base, overdue],
-            completed: &[CompletedTodo {
-                todo: completed_todo,
-                completed_at: now,
-            }],
-            reminders: &[reminder],
-            approvals: &approvals,
-            routine_actions: &[],
-            routines: &routines,
-            timezone: chrono_tz::America::New_York,
+        let output = today(&TodaySnapshot::build(
+            TodaySources {
+                todos: vec![base, overdue],
+                completed: vec![CompletedTodo {
+                    todo: completed_todo,
+                    completed_at: now,
+                }],
+                reminders: vec![reminder],
+                approvals: approvals.into(),
+                routine_actions: Vec::new(),
+                routines: routines.into(),
+            },
+            chrono_tz::America::New_York,
             now,
-        });
+        ));
 
         assert!(output.starts_with("Today — 2026-08-20 (America/New_York)"));
         assert!(output.contains("Approval approval-id"));

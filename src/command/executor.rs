@@ -26,6 +26,7 @@ use crate::{
     observability::ObservabilityError,
     proactive::ProactiveError,
     reminder::{CancelReminderOutcome, ReminderListFilter},
+    today::TodayError,
     todo::{
         CreateTodoRequest, NotificationUpdate, TodoDueFilter, TodoError, TodoId, TodoListFilter,
         TodoMutationOutcome, TodoPatch, TodoPriority, TodoStatusFilter,
@@ -50,7 +51,6 @@ const MAX_LOW_ENERGY_HOURS: u32 = 168;
 const TODO_LIST_LIMIT: u32 = 20;
 const AUTOMATION_LIST_LIMIT: u32 = 20;
 const ROUTINE_RUN_LIST_LIMIT: u32 = 20;
-const TODAY_SOURCE_LIMIT: u32 = 100;
 const MAX_EXPORT_BYTES: usize = 10 * 1024 * 1024;
 const ASSISTANT_FAILURE_MESSAGE: &str = "I couldn't reach the model just now. Please try again.";
 
@@ -496,54 +496,11 @@ pub(crate) async fn execute(
             Ok(display(presentation::reminders(&reminders, user.timezone)))
         }
         Command::Today => {
-            let todos = match services
-                .list_todos(
-                    user,
-                    TodoListFilter::default(),
-                    TODAY_SOURCE_LIMIT,
-                    context.now,
-                )
-                .await
-            {
-                Ok(todos) => todos,
-                Err(error) => return todo_failure(error),
+            let snapshot = match services.today(user, context.now).await {
+                Ok(snapshot) => snapshot,
+                Err(error) => return today_failure(error),
             };
-            let completed = match services
-                .recent_completed_todos(user, TODAY_SOURCE_LIMIT)
-                .await
-            {
-                Ok(todos) => todos,
-                Err(error) => return todo_failure(error),
-            };
-            let reminders = services
-                .list_reminders(user, ReminderListFilter::Active, TODAY_SOURCE_LIMIT)
-                .await
-                .map_err(CommandError::internal)?;
-            let approvals = services
-                .pending_approvals(user, context.now)
-                .await
-                .map_err(conversation_error)?;
-            let actions = match services
-                .list_agent_actions(user, true, TODAY_SOURCE_LIMIT, context.now)
-                .await
-            {
-                Ok(actions) => actions,
-                Err(error) => return automation_failure(error),
-            };
-            let routines = match services.agent_routine_dashboard(user, context.now).await {
-                Ok(routines) => routines,
-                Err(error) => return automation_failure(error),
-            };
-            Ok(display(presentation::today(presentation::TodayBriefing {
-                todos: &todos,
-                completed: &completed,
-                reminders: &reminders,
-                approvals: &approvals,
-                routine_actions: &actions,
-                routines: &routines,
-                timezone: user.timezone,
-                now: context.now,
-            })))
+            Ok(display(presentation::today(&snapshot)))
         }
         Command::CancelReminder { arguments } => {
             let fields = arguments.split_whitespace().collect::<Vec<_>>();
@@ -1956,6 +1913,15 @@ fn automation_failure(error: AutomationError) -> Result<CommandOutcome, CommandE
         | AutomationError::InvalidStoredValue(_)
         | AutomationError::InvalidTimestamp
         | AutomationError::InvalidId(_) => Err(CommandError::internal(error)),
+    }
+}
+
+fn today_failure(error: TodayError) -> Result<CommandOutcome, CommandError> {
+    match error {
+        TodayError::Todo(error) => todo_failure(error),
+        TodayError::Reminder(error) => Err(CommandError::internal(error)),
+        TodayError::Conversation(error) => Err(conversation_error(error)),
+        TodayError::Automation(error) => automation_failure(error),
     }
 }
 

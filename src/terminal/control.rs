@@ -15,7 +15,7 @@ use axum::{
     routing::{get, post},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -31,6 +31,7 @@ use crate::{
     },
     conversation::InvocationOrigin,
     identity::{ExecutionClaim, User},
+    today::TodayAttention,
     transport::{DeliveryTarget, ExternalId, OperationId, SourceEvent, Transport},
 };
 
@@ -140,6 +141,7 @@ impl LocalControlServer {
         let active_session = Router::new()
             .route("/execute", post(execute_input))
             .route("/inbox", get(inbox))
+            .route("/today", get(today))
             .route("/routine-actions", get(routine_actions))
             .route("/routine-dashboard", get(routine_dashboard))
             .route("/inbox/{id}/read", post(mark_inbox_read))
@@ -524,6 +526,140 @@ async fn routine_dashboard(
     }
 }
 
+async fn today(State(state): State<ControlState>) -> Json<TodayControlResponse> {
+    let user = match state.services.resolve_principal(&state.principal).await {
+        Ok(Some(user)) => user,
+        Ok(None) | Err(_) => {
+            return Json(TodayControlResponse {
+                error: Some("The local terminal identity is unavailable.".to_owned()),
+                local_date: String::new(),
+                timezone: String::new(),
+                items: Vec::new(),
+            });
+        }
+    };
+    let snapshot = match state.services.today(&user, Utc::now()).await {
+        Ok(snapshot) => snapshot,
+        Err(_) => {
+            return Json(TodayControlResponse {
+                error: Some("Unable to load today's briefing.".to_owned()),
+                local_date: String::new(),
+                timezone: user.timezone.name().to_owned(),
+                items: Vec::new(),
+            });
+        }
+    };
+    let mut items = snapshot
+        .attention
+        .into_iter()
+        .map(|item| match item {
+            TodayAttention::Approval(approval) => TodayControlItem {
+                kind: "approval".to_owned(),
+                section: "NEEDS ATTENTION".to_owned(),
+                id: approval.id,
+                status: approval.status,
+                summary: approval.summary,
+                when: DateTime::from_timestamp(approval.expires_at_unix, 0)
+                    .map(|value| value.with_timezone(&snapshot.timezone).to_rfc3339()),
+            },
+            TodayAttention::RoutineAction(action) => TodayControlItem {
+                kind: "routine_action".to_owned(),
+                section: "NEEDS ATTENTION".to_owned(),
+                id: action.id,
+                status: action.status,
+                summary: action.summary,
+                when: Some(
+                    action
+                        .expires_at
+                        .with_timezone(&snapshot.timezone)
+                        .to_rfc3339(),
+                ),
+            },
+            TodayAttention::Routine(routine) => TodayControlItem {
+                kind: "routine".to_owned(),
+                section: "NEEDS ATTENTION".to_owned(),
+                id: routine.routine_id,
+                status: routine.health.as_str().to_owned(),
+                summary: "Routine health needs attention.".to_owned(),
+                when: routine
+                    .next_run_at
+                    .map(|value| value.with_timezone(&snapshot.timezone).to_rfc3339()),
+            },
+        })
+        .collect::<Vec<_>>();
+    items.extend(
+        snapshot
+            .overdue
+            .into_iter()
+            .map(|todo| today_todo_control_item(todo, "OVERDUE", snapshot.timezone)),
+    );
+    items.extend(
+        snapshot
+            .due_today
+            .into_iter()
+            .map(|todo| today_todo_control_item(todo, "DUE TODAY", snapshot.timezone)),
+    );
+    items.extend(
+        snapshot
+            .focus
+            .into_iter()
+            .map(|todo| today_todo_control_item(todo, "HIGH-PRIORITY FOCUS", snapshot.timezone)),
+    );
+    items.extend(snapshot.reminders.into_iter().map(|reminder| {
+        TodayControlItem {
+            kind: "reminder".to_owned(),
+            section: "REMINDERS — DUE OR NEXT 24 HOURS".to_owned(),
+            id: reminder.id.to_string(),
+            status: reminder.status.as_str().to_owned(),
+            summary: reminder.content,
+            when: Some(
+                reminder
+                    .due_at
+                    .with_timezone(&snapshot.timezone)
+                    .to_rfc3339(),
+            ),
+        }
+    }));
+    items.extend(snapshot.completed.into_iter().map(|completed| {
+        TodayControlItem {
+            kind: "completed_todo".to_owned(),
+            section: "COMPLETED TODAY".to_owned(),
+            id: completed.todo.id.to_string(),
+            status: "completed".to_owned(),
+            summary: completed.todo.title,
+            when: Some(
+                completed
+                    .completed_at
+                    .with_timezone(&snapshot.timezone)
+                    .to_rfc3339(),
+            ),
+        }
+    }));
+    Json(TodayControlResponse {
+        error: None,
+        local_date: snapshot.local_date.to_string(),
+        timezone: snapshot.timezone.name().to_owned(),
+        items,
+    })
+}
+
+fn today_todo_control_item(
+    todo: crate::todo::Todo,
+    section: &str,
+    timezone: chrono_tz::Tz,
+) -> TodayControlItem {
+    TodayControlItem {
+        kind: "todo".to_owned(),
+        section: section.to_owned(),
+        id: todo.id.to_string(),
+        status: todo.priority.as_str().to_owned(),
+        summary: todo.title,
+        when: todo
+            .due_at
+            .map(|value| value.with_timezone(&timezone).to_rfc3339()),
+    }
+}
+
 async fn mark_inbox_read(State(state): State<ControlState>, Path(id): Path<String>) -> StatusCode {
     let Ok(id) = id.parse() else {
         return StatusCode::BAD_REQUEST;
@@ -694,6 +830,14 @@ impl LocalControlClient {
     ) -> Result<RoutineDashboardControlResponse, LocalControlError> {
         let response = self
             .authenticated(self.client.get(self.url("routine-dashboard")?))?
+            .send()
+            .await?;
+        decode(response).await
+    }
+
+    pub(crate) async fn today(&self) -> Result<TodayControlResponse, LocalControlError> {
+        let response = self
+            .authenticated(self.client.get(self.url("today")?))?
             .send()
             .await?;
         decode(response).await
@@ -872,6 +1016,24 @@ pub(crate) struct RoutineDashboardControlResponse {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct TodayControlResponse {
+    pub(crate) error: Option<String>,
+    pub(crate) local_date: String,
+    pub(crate) timezone: String,
+    pub(crate) items: Vec<TodayControlItem>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct TodayControlItem {
+    pub(crate) kind: String,
+    pub(crate) section: String,
+    pub(crate) id: String,
+    pub(crate) status: String,
+    pub(crate) summary: String,
+    pub(crate) when: Option<String>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct RoutineDashboardControlItem {
     pub(crate) routine_id: String,
     pub(crate) routine_status: String,
@@ -930,7 +1092,7 @@ mod tests {
 
     use super::{
         AttachmentLease, RoutineActionControlItem, RoutineDashboardControlItem,
-        RoutineRunControlItem, has_valid_credential,
+        RoutineRunControlItem, TodayControlItem, has_valid_credential,
     };
 
     #[test]
@@ -1050,6 +1212,25 @@ mod tests {
 
         assert!(value.get("goal").is_none());
         assert!(value.get("model_output").is_none());
+        assert!(value.get("arguments").is_none());
+        assert!(value.get("result").is_none());
+    }
+
+    #[test]
+    fn today_control_items_expose_only_renderable_item_content() {
+        let item = TodayControlItem {
+            kind: "todo".to_owned(),
+            section: "DUE TODAY".to_owned(),
+            id: "todo-id".to_owned(),
+            status: "high".to_owned(),
+            summary: "Finish report".to_owned(),
+            when: Some("2026-09-26T12:00:00Z".to_owned()),
+        };
+
+        let value = serde_json::to_value(item).unwrap();
+
+        assert_eq!(value["summary"], "Finish report");
+        assert!(value.get("notes").is_none());
         assert!(value.get("arguments").is_none());
         assert!(value.get("result").is_none());
     }

@@ -25,6 +25,7 @@ mod reminder;
 mod storage;
 mod telegram;
 mod terminal;
+mod today;
 mod todo;
 mod tools;
 mod transport;

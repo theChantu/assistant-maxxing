@@ -17,7 +17,7 @@ use thiserror::Error;
 
 use super::control::{
     InboxControlItem, LocalControlClient, LocalControlError, RoutineActionControlItem,
-    RoutineDashboardControlItem, RoutineRunControlItem,
+    RoutineDashboardControlItem, RoutineRunControlItem, TodayControlItem,
 };
 
 const EVENT_POLL: Duration = Duration::from_millis(100);
@@ -150,10 +150,18 @@ async fn handle_key(
         KeyCode::F(8) if state.tab == Tab::Routines => {
             start_routine_operation(client, state, RoutineOperation::Resume);
         }
+        KeyCode::F(6) if state.tab == Tab::Today => {
+            start_today_operation(client, state, TodayOperation::Primary);
+        }
+        KeyCode::F(7) if state.tab == Tab::Today => {
+            start_today_operation(client, state, TodayOperation::Secondary);
+        }
         KeyCode::Up if state.tab == Tab::Actions => state.select_previous_action(),
         KeyCode::Down if state.tab == Tab::Actions => state.select_next_action(),
         KeyCode::Up if state.tab == Tab::Routines => state.select_previous_routine(),
         KeyCode::Down if state.tab == Tab::Routines => state.select_next_routine(),
+        KeyCode::Up if state.tab == Tab::Today => state.select_previous_today(),
+        KeyCode::Down if state.tab == Tab::Today => state.select_next_today(),
         KeyCode::Up => state.scroll = state.scroll.saturating_sub(1),
         KeyCode::Down => state.scroll = state.scroll.saturating_add(1),
         KeyCode::PageUp => state.scroll = state.scroll.saturating_sub(10),
@@ -165,6 +173,8 @@ async fn handle_key(
         KeyCode::Enter => {
             if state.input.trim().is_empty() && state.tab == Tab::Routines {
                 start_routine_operation(client, state, RoutineOperation::History);
+            } else if state.input.trim().is_empty() && state.tab == Tab::Today {
+                start_today_operation(client, state, TodayOperation::Open);
             } else if state.input.trim().is_empty() {
                 refresh_current(client, state).await;
             } else if state.pending.is_none() {
@@ -221,6 +231,9 @@ async fn finish_pending(
     } else if destination == Tab::Routines {
         state.routine_notice = Some(text);
         refresh_routines(client, state).await;
+    } else if destination == Tab::Today {
+        state.today_notice = Some(text);
+        refresh_today(client, state).await;
     } else {
         state.chat.insert(0, format!("> {input}\n\n{text}"));
         state.tab = Tab::Chat;
@@ -334,6 +347,70 @@ fn routine_operation_command(
     }
 }
 
+#[derive(Clone, Copy)]
+enum TodayOperation {
+    Open,
+    Primary,
+    Secondary,
+}
+
+fn start_today_operation(
+    client: &LocalControlClient,
+    state: &mut WorkspaceState,
+    operation: TodayOperation,
+) {
+    if state.pending.is_some() {
+        return;
+    }
+    let Some(item) = state.selected_today() else {
+        state.today_notice = Some("No Today item is selected.".to_owned());
+        return;
+    };
+    let command = match today_operation_command(item, operation) {
+        Ok(command) => command,
+        Err(message) => {
+            state.today_notice = Some(message.to_owned());
+            return;
+        }
+    };
+    state.today_notice = Some(format!("Working on {} {}...", item.kind, item.id));
+    state.start_command(
+        client,
+        command,
+        uuid::Uuid::new_v4().to_string(),
+        Tab::Today,
+    );
+}
+
+fn today_operation_command(
+    item: &TodayControlItem,
+    operation: TodayOperation,
+) -> Result<String, &'static str> {
+    match (item.kind.as_str(), operation) {
+        ("todo" | "completed_todo", TodayOperation::Open) => Ok(format!("/todo_show {}", item.id)),
+        ("routine_action", TodayOperation::Open) => Ok(format!("/routine_action_show {}", item.id)),
+        ("routine", TodayOperation::Open) => Ok(format!("/routine_show {}", item.id)),
+        ("todo", TodayOperation::Primary) => Ok(format!("/todo_complete {}", item.id)),
+        ("approval", TodayOperation::Primary) => Ok(format!("/approve {}", item.id)),
+        ("approval", TodayOperation::Secondary) => Ok(format!("/reject {}", item.id)),
+        ("routine_action", TodayOperation::Primary) => {
+            Ok(format!("/routine_action_approve {}", item.id))
+        }
+        ("routine_action", TodayOperation::Secondary) => {
+            Ok(format!("/routine_action_reject {}", item.id))
+        }
+        ("approval", TodayOperation::Open) => {
+            Err("The approval summary is already shown. Use F6 to approve or F7 to reject it.")
+        }
+        ("reminder", TodayOperation::Open) => {
+            Err("Reminder details are already shown in the Today view.")
+        }
+        (_, TodayOperation::Open) => Err("The selected item has no detail view."),
+        (_, TodayOperation::Primary) => Err("The selected item has no primary action."),
+        (_, TodayOperation::Secondary) => Err("The selected item cannot be rejected."),
+    }
+}
+
 fn format_response(response: super::control::ExecuteControlResponse) -> String {
     let mut text = response.text;
     for approval in response.approvals {
@@ -361,7 +438,10 @@ async fn refresh_current(client: &LocalControlClient, state: &mut WorkspaceState
     state.busy = true;
     let content = match state.tab {
         Tab::Chat => None,
-        Tab::Today => Some(command_text(client, "/today").await),
+        Tab::Today => {
+            refresh_today(client, state).await;
+            None
+        }
         Tab::Todos => Some(command_text(client, "/todos all any any").await),
         Tab::Schedule => {
             let reminders = command_text(client, "/reminders all").await;
@@ -439,6 +519,85 @@ async fn inbox_text(client: &LocalControlClient) -> String {
         }
         Err(error) => format!("Error: {error}"),
     }
+}
+
+async fn refresh_today(client: &LocalControlClient, state: &mut WorkspaceState) {
+    match client.today().await {
+        Ok(response) => {
+            if let Some(error) = response.error {
+                state.today_items.clear();
+                state.selected_today = 0;
+                state.today_error = Some(error);
+            } else {
+                state.today_error = None;
+                state.today_date = response.local_date;
+                state.today_timezone = response.timezone;
+                state.replace_today_items(response.items);
+            }
+        }
+        Err(error) => {
+            state.today_items.clear();
+            state.selected_today = 0;
+            state.today_error = Some(format!("Error: {error}"));
+        }
+    }
+}
+
+fn format_today(state: &WorkspaceState) -> String {
+    if let Some(error) = state.today_error.as_deref() {
+        return error.to_owned();
+    }
+    let mut output = format!("Today — {} ({})", state.today_date, state.today_timezone);
+    if state.today_items.is_empty() {
+        output.push_str("\n\nNothing needs attention or is scheduled for today.");
+    } else {
+        let mut section = None;
+        for (index, item) in state.today_items.iter().enumerate() {
+            if section != Some(item.section.as_str()) {
+                output.push_str("\n\n");
+                output.push_str(&item.section);
+                section = Some(item.section.as_str());
+            }
+            output.push('\n');
+            output.push_str(&format_today_item(item, index == state.selected_today));
+        }
+    }
+    if let Some(notice) = state.today_notice.as_deref() {
+        output.push_str("\n\n");
+        output.push_str(notice);
+    }
+    output
+}
+
+fn format_today_item(item: &TodayControlItem, selected: bool) -> String {
+    let summary = item
+        .summary
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                '?'
+            } else {
+                character
+            }
+        })
+        .collect::<String>();
+    let mut chars = summary.chars();
+    let mut summary = chars.by_ref().take(120).collect::<String>();
+    if chars.next().is_some() {
+        summary.push_str("...");
+    }
+    format!(
+        "{} [{}] {} | {} | {}\n  {}",
+        if selected { ">" } else { " " },
+        item.kind,
+        item.id,
+        item.status,
+        item.when.as_deref().unwrap_or("no time"),
+        summary
+    )
 }
 
 async fn refresh_routines(client: &LocalControlClient, state: &mut WorkspaceState) {
@@ -618,6 +777,8 @@ fn draw(frame: &mut ratatui::Frame<'_>, state: &WorkspaceState) {
     );
     let help = if state.tab == Tab::Actions {
         "↑/↓: select  F6: approve  F7: reject  F5: refresh  Tab: navigate  Esc: detach  Ctrl+C: shutdown"
+    } else if state.tab == Tab::Today {
+        today_help(state)
     } else if state.tab == Tab::Routines {
         "↑/↓: select  Enter: history  F6: run  F7: pause  F8: resume  F5: refresh  Tab: navigate"
     } else {
@@ -634,6 +795,19 @@ fn draw(frame: &mut ratatui::Frame<'_>, state: &WorkspaceState) {
                     .min(input_width.saturating_sub(1)),
             chunks[2].y + 1,
         ));
+    }
+}
+
+fn today_help(state: &WorkspaceState) -> &'static str {
+    match state.selected_today().map(|item| item.kind.as_str()) {
+        Some("todo") => "↑/↓: select  Enter: details  F6: complete  F5: refresh  Tab: navigate",
+        Some("approval" | "routine_action") => {
+            "↑/↓: select  F6: approve  F7: reject  F5: refresh  Tab: navigate"
+        }
+        Some("routine" | "completed_todo") => {
+            "↑/↓: select  Enter: details  F5: refresh  Tab: navigate"
+        }
+        _ => "↑/↓: select  F5: refresh  Tab: navigate  Esc: detach  Ctrl+C: shutdown",
     }
 }
 
@@ -747,6 +921,12 @@ struct WorkspaceState {
     tab: Tab,
     input: String,
     chat: Vec<String>,
+    today_items: Vec<TodayControlItem>,
+    selected_today: usize,
+    today_date: String,
+    today_timezone: String,
+    today_notice: Option<String>,
+    today_error: Option<String>,
     actions: Vec<RoutineActionControlItem>,
     selected_action: usize,
     action_notice: Option<String>,
@@ -776,6 +956,12 @@ impl Default for WorkspaceState {
             tab: Tab::default(),
             input: String::new(),
             chat: Vec::new(),
+            today_items: Vec::new(),
+            selected_today: 0,
+            today_date: String::new(),
+            today_timezone: String::new(),
+            today_notice: None,
+            today_error: None,
             actions: Vec::new(),
             selected_action: 0,
             action_notice: None,
@@ -804,6 +990,8 @@ impl WorkspaceState {
             }
         } else if self.tab == Tab::Actions {
             format_actions(self)
+        } else if self.tab == Tab::Today {
+            format_today(self)
         } else if self.tab == Tab::Routines {
             format_routines(self)
         } else {
@@ -830,6 +1018,52 @@ impl WorkspaceState {
 
     fn selected_action(&self) -> Option<&RoutineActionControlItem> {
         self.actions.get(self.selected_action)
+    }
+
+    fn selected_today(&self) -> Option<&TodayControlItem> {
+        self.today_items.get(self.selected_today)
+    }
+
+    fn select_previous_today(&mut self) {
+        let previous = self.selected_today;
+        self.selected_today = self.selected_today.saturating_sub(1);
+        if self.selected_today != previous {
+            self.today_notice = None;
+        }
+        self.align_today_scroll();
+    }
+
+    fn select_next_today(&mut self) {
+        let previous = self.selected_today;
+        if self.selected_today + 1 < self.today_items.len() {
+            self.selected_today += 1;
+        }
+        if self.selected_today != previous {
+            self.today_notice = None;
+        }
+        self.align_today_scroll();
+    }
+
+    fn replace_today_items(&mut self, items: Vec<TodayControlItem>) {
+        let selected = self
+            .selected_today()
+            .map(|item| (item.kind.clone(), item.id.clone()));
+        self.today_items = items;
+        self.selected_today = selected
+            .and_then(|selected| {
+                self.today_items
+                    .iter()
+                    .position(|item| item.kind == selected.0 && item.id == selected.1)
+            })
+            .unwrap_or_else(|| {
+                self.selected_today
+                    .min(self.today_items.len().saturating_sub(1))
+            });
+        self.align_today_scroll();
+    }
+
+    fn align_today_scroll(&mut self) {
+        self.scroll = u16::try_from(self.selected_today.saturating_mul(2)).unwrap_or(u16::MAX);
     }
 
     fn select_previous_action(&mut self) {
@@ -943,9 +1177,9 @@ impl TuiError {
 mod tests {
     use super::{
         RoutineActionControlItem, RoutineDashboardControlItem, RoutineOperation,
-        RoutineRunControlItem, Tab, WorkspaceState, action_decision_command, format_actions,
-        format_routine_dashboard_item, format_routine_run, format_routines,
-        routine_operation_command,
+        RoutineRunControlItem, Tab, TodayControlItem, TodayOperation, WorkspaceState,
+        action_decision_command, format_actions, format_routine_dashboard_item, format_routine_run,
+        format_routines, format_today, routine_operation_command, today_operation_command,
     };
 
     #[test]
@@ -966,6 +1200,63 @@ mod tests {
                 .content()
                 .contains("Type a message")
         );
+    }
+
+    #[test]
+    fn today_selection_survives_refresh_and_bounds_single_line_content() {
+        let mut state = WorkspaceState::default();
+        state.tab = Tab::Today;
+        state.today_date = "2026-09-26".to_owned();
+        state.today_timezone = "UTC".to_owned();
+        state.replace_today_items(vec![
+            today_item("todo", "first"),
+            today_item("approval", "second"),
+        ]);
+        state.select_next_today();
+        state.replace_today_items(vec![
+            today_item("approval", "second"),
+            today_item("todo", "third"),
+        ]);
+
+        assert_eq!(state.selected_today().unwrap().id, "second");
+        let text = format_today(&state);
+        assert!(text.contains("> [approval] second"));
+        assert!(!text.contains("unsafe\nline"));
+        assert!(!text.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn today_shortcuts_emit_only_existing_shared_commands() {
+        let todo = today_item("todo", "todo-id");
+        let approval = today_item("approval", "approval-id");
+        let action = today_item("routine_action", "action-id");
+        let routine = today_item("routine", "routine-id");
+
+        assert_eq!(
+            today_operation_command(&todo, TodayOperation::Open).unwrap(),
+            "/todo_show todo-id"
+        );
+        assert_eq!(
+            today_operation_command(&todo, TodayOperation::Primary).unwrap(),
+            "/todo_complete todo-id"
+        );
+        assert_eq!(
+            today_operation_command(&approval, TodayOperation::Primary).unwrap(),
+            "/approve approval-id"
+        );
+        assert_eq!(
+            today_operation_command(&approval, TodayOperation::Secondary).unwrap(),
+            "/reject approval-id"
+        );
+        assert_eq!(
+            today_operation_command(&action, TodayOperation::Primary).unwrap(),
+            "/routine_action_approve action-id"
+        );
+        assert_eq!(
+            today_operation_command(&routine, TodayOperation::Open).unwrap(),
+            "/routine_show routine-id"
+        );
+        assert!(today_operation_command(&routine, TodayOperation::Primary).is_err());
     }
 
     #[test]
@@ -1095,6 +1386,17 @@ mod tests {
             recent_delivered_count: 3,
             recent_failed_count: 1,
             pending_action_count: 2,
+        }
+    }
+
+    fn today_item(kind: &str, id: &str) -> TodayControlItem {
+        TodayControlItem {
+            kind: kind.to_owned(),
+            section: "NEEDS ATTENTION".to_owned(),
+            id: id.to_owned(),
+            status: "pending".to_owned(),
+            summary: format!("\u{1b}{} unsafe\nline", "x".repeat(140)),
+            when: None,
         }
     }
 

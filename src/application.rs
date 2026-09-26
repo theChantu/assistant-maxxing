@@ -35,6 +35,7 @@ use crate::{
         store::{ReminderStore, StoreError as ReminderStoreError},
     },
     terminal::{TerminalInboxError, TerminalInboxItem, TerminalInboxStore},
+    today::{TODAY_SOURCE_LIMIT, TodayError, TodaySnapshot, TodaySources},
     todo::{
         CompletedTodo, CreateTodoRequest, Todo, TodoDetails, TodoError, TodoId, TodoListFilter,
         TodoMutationOutcome, TodoPatch, service::TodoService,
@@ -1058,6 +1059,39 @@ impl ApplicationServices {
         limit: u32,
     ) -> Result<Vec<CompletedTodo>, TodoError> {
         self.todos.recent_completed(user.id, limit).await
+    }
+
+    pub(crate) async fn today(
+        &self,
+        user: &User,
+        now: DateTime<Utc>,
+    ) -> Result<TodaySnapshot, TodayError> {
+        let todos = self
+            .list_todos(user, TodoListFilter::default(), TODAY_SOURCE_LIMIT, now)
+            .await?;
+        let completed = self
+            .recent_completed_todos(user, TODAY_SOURCE_LIMIT)
+            .await?;
+        let reminders = self
+            .list_reminders(user, ReminderListFilter::Active, TODAY_SOURCE_LIMIT)
+            .await?;
+        let approvals = self.pending_approvals(user, now).await?;
+        let routine_actions = self
+            .list_agent_actions(user, true, TODAY_SOURCE_LIMIT, now)
+            .await?;
+        let routines = self.agent_routine_dashboard(user, now).await?;
+        Ok(TodaySnapshot::build(
+            TodaySources {
+                todos,
+                completed,
+                reminders,
+                approvals,
+                routine_actions,
+                routines,
+            },
+            user.timezone,
+            now,
+        ))
     }
 
     pub(crate) async fn update_todo(
