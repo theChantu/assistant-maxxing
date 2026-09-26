@@ -18,9 +18,10 @@ use crate::{
     entity::{
         agent_action_proposal, agent_routine, agent_run, automation as automation_entity,
         automation_mutation_receipt, automation_occurrence, delivery_outbox,
-        query::active_user_ids, user, user_identity,
+        query::active_user_ids, today_delivery, user, user_identity,
     },
     identity::UserId,
+    today::TodayDeliveryOccurrence,
     transport::{DeliveryTarget, ExternalId, Transport},
 };
 
@@ -195,6 +196,7 @@ impl AutomationStore {
         let mut query = automation_entity::Entity::find()
             .filter(automation_entity::Column::UserId.eq(user_id.as_i64()))
             .filter(automation_entity::Column::Id.not_in_subquery(agent_routine_ids()))
+            .filter(automation_entity::Column::Id.not_in_subquery(today_delivery_ids()))
             .order_by_asc(automation_entity::Column::NextRunAtUnix.is_null())
             .order_by_asc(automation_entity::Column::NextRunAtUnix)
             .order_by_desc(automation_entity::Column::UpdatedAtUnix)
@@ -221,9 +223,180 @@ impl AutomationStore {
         {
             return Err(AutomationError::NotFound);
         }
+        if today_delivery::Entity::find_by_id(user_id.as_i64())
+            .filter(today_delivery::Column::AutomationId.eq(id.to_string()))
+            .one(&self.db)
+            .await?
+            .is_some()
+        {
+            return Err(AutomationError::NotFound);
+        }
         fetch_automation(&self.db, user_id, &id.to_string())
             .await?
             .ok_or(AutomationError::NotFound)
+    }
+
+    pub(crate) async fn today_delivery(
+        &self,
+        user_id: UserId,
+    ) -> Result<Option<Automation>, AutomationError> {
+        require_active_user(&self.db, user_id).await?;
+        let Some(setting) = today_delivery::Entity::find_by_id(user_id.as_i64())
+            .one(&self.db)
+            .await?
+        else {
+            return Ok(None);
+        };
+        fetch_automation(&self.db, user_id, &setting.automation_id).await
+    }
+
+    pub(crate) async fn set_today_delivery(
+        &self,
+        user_id: UserId,
+        delivery_target: &DeliveryTarget,
+        timezone: Tz,
+        recurrence: RecurrenceRule,
+        now: DateTime<Utc>,
+    ) -> Result<Automation, AutomationError> {
+        validate_rule(recurrence)?;
+        let transaction = self.begin_immediate().await?;
+        require_active_user(&transaction, user_id).await?;
+        require_owned_target(&transaction, user_id, delivery_target).await?;
+        let first = first_after(recurrence, timezone, now)?;
+        let existing_setting = today_delivery::Entity::find_by_id(user_id.as_i64())
+            .one(&transaction)
+            .await?;
+        let id = if let Some(setting) = existing_setting {
+            let existing = fetch_automation(&transaction, user_id, &setting.automation_id)
+                .await?
+                .ok_or(AutomationError::InvalidStoredValue(
+                    "today delivery automation",
+                ))?;
+            if existing.status == AutomationStatus::Cancelled {
+                let active = automation_entity::Entity::find()
+                    .filter(automation_entity::Column::UserId.eq(user_id.as_i64()))
+                    .filter(automation_entity::Column::Status.ne("cancelled"))
+                    .count(&transaction)
+                    .await?;
+                if active >= MAX_ACTIVE_AUTOMATIONS as u64 {
+                    return Err(AutomationError::ActiveLimit);
+                }
+            }
+            cancel_queued_occurrence(&transaction, user_id, &setting.automation_id, now).await?;
+            let updated = automation_entity::Entity::update_many()
+                .col_expr(
+                    automation_entity::Column::DeliveryTransport,
+                    Expr::value(delivery_target.transport.as_str()),
+                )
+                .col_expr(
+                    automation_entity::Column::DeliveryAddress,
+                    Expr::value(delivery_target.address.as_str()),
+                )
+                .col_expr(
+                    automation_entity::Column::Timezone,
+                    Expr::value(timezone.name()),
+                )
+                .col_expr(
+                    automation_entity::Column::RecurrenceKind,
+                    Expr::value(recurrence.kind.as_str()),
+                )
+                .col_expr(
+                    automation_entity::Column::LocalTime,
+                    Expr::value(recurrence.local_time.format("%H:%M:%S").to_string()),
+                )
+                .col_expr(
+                    automation_entity::Column::WeekdaysMask,
+                    Expr::value(i64::from(recurrence.weekdays_mask)),
+                )
+                .col_expr(automation_entity::Column::Status, Expr::value("active"))
+                .col_expr(
+                    automation_entity::Column::NextLocalDate,
+                    Expr::value(Some(format_date(first.local_date))),
+                )
+                .col_expr(
+                    automation_entity::Column::NextRunAtUnix,
+                    Expr::value(Some(first.instant.timestamp())),
+                )
+                .col_expr(
+                    automation_entity::Column::AttentionLocalDate,
+                    Expr::value(None::<String>),
+                )
+                .col_expr(
+                    automation_entity::Column::AttentionReason,
+                    Expr::value(None::<String>),
+                )
+                .col_expr(
+                    automation_entity::Column::PausedAtUnix,
+                    Expr::value(None::<i64>),
+                )
+                .col_expr(
+                    automation_entity::Column::CancelledAtUnix,
+                    Expr::value(None::<i64>),
+                )
+                .col_expr(
+                    automation_entity::Column::Revision,
+                    Expr::col(automation_entity::Column::Revision).add(1),
+                )
+                .col_expr(
+                    automation_entity::Column::UpdatedAtUnix,
+                    max_updated_at(now.timestamp()),
+                )
+                .filter(automation_entity::Column::Id.eq(&setting.automation_id))
+                .filter(automation_entity::Column::UserId.eq(user_id.as_i64()))
+                .filter(automation_entity::Column::Revision.eq(revision_i64(existing.revision)?))
+                .exec(&transaction)
+                .await?;
+            if updated.rows_affected != 1 {
+                return Err(AutomationError::InvalidTransition);
+            }
+            setting.automation_id
+        } else {
+            let active = automation_entity::Entity::find()
+                .filter(automation_entity::Column::UserId.eq(user_id.as_i64()))
+                .filter(automation_entity::Column::Status.ne("cancelled"))
+                .count(&transaction)
+                .await?;
+            if active >= MAX_ACTIVE_AUTOMATIONS as u64 {
+                return Err(AutomationError::ActiveLimit);
+            }
+            let id = AutomationId::new().to_string();
+            automation_entity::Entity::insert(automation_entity::ActiveModel {
+                id: Set(id.clone()),
+                user_id: Set(user_id.as_i64()),
+                revision: Set(1),
+                content: Set("Deterministic Today briefing".to_owned()),
+                delivery_transport: Set(delivery_target.transport.as_str().to_owned()),
+                delivery_address: Set(delivery_target.address.as_str().to_owned()),
+                timezone: Set(timezone.name().to_owned()),
+                recurrence_kind: Set(recurrence.kind.as_str().to_owned()),
+                local_time: Set(recurrence.local_time.format("%H:%M:%S").to_string()),
+                weekdays_mask: Set(i64::from(recurrence.weekdays_mask)),
+                status: Set("active".to_owned()),
+                next_local_date: Set(Some(format_date(first.local_date))),
+                next_run_at_unix: Set(Some(first.instant.timestamp())),
+                attention_local_date: Set(None),
+                attention_reason: Set(None),
+                created_at_unix: Set(now.timestamp()),
+                updated_at_unix: Set(now.timestamp()),
+                paused_at_unix: Set(None),
+                cancelled_at_unix: Set(None),
+            })
+            .exec_without_returning(&transaction)
+            .await?;
+            today_delivery::Entity::insert(today_delivery::ActiveModel {
+                user_id: Set(user_id.as_i64()),
+                automation_id: Set(id.clone()),
+                created_at_unix: Set(now.timestamp()),
+            })
+            .exec_without_returning(&transaction)
+            .await?;
+            id
+        };
+        let automation = fetch_automation(&transaction, user_id, &id).await?.ok_or(
+            AutomationError::InvalidStoredValue("today delivery automation"),
+        )?;
+        transaction.commit().await?;
+        Ok(automation)
     }
 
     pub(crate) async fn list_agent_routines(
@@ -1061,6 +1234,14 @@ impl AutomationStore {
                 now,
             )
             .await?;
+        } else if today_delivery::Entity::find_by_id(automation.user_id.as_i64())
+            .filter(today_delivery::Column::AutomationId.eq(automation.id.to_string()))
+            .one(&transaction)
+            .await?
+            .is_some()
+        {
+            // The deterministic briefing is rendered from current owner state after this
+            // transaction commits. The queued occurrence is the durable restart boundary.
         } else {
             let text = format!(
                 "Recurring notification\nScheduled: {} {} ({})\n\n{}",
@@ -1096,6 +1277,141 @@ impl AutomationStore {
         }
         transaction.commit().await?;
         Ok(true)
+    }
+
+    pub(crate) async fn pending_today_delivery(
+        &self,
+    ) -> Result<Option<TodayDeliveryOccurrence>, AutomationError> {
+        let row = TodayDeliveryOccurrenceRow::find_by_statement(Statement::from_string(
+            DbBackend::Sqlite,
+            r#"
+            SELECT occurrences.id AS occurrence_id, occurrences.user_id,
+                automations.delivery_transport, automations.delivery_address
+            FROM automation_occurrences AS occurrences
+            JOIN today_deliveries
+                ON today_deliveries.automation_id = occurrences.automation_id
+                AND today_deliveries.user_id = occurrences.user_id
+            JOIN automations
+                ON automations.id = occurrences.automation_id
+                AND automations.user_id = occurrences.user_id
+            JOIN users ON users.id = occurrences.user_id AND users.status = 'active'
+            WHERE occurrences.status = 'queued'
+                AND NOT EXISTS (
+                    SELECT 1 FROM delivery_outbox
+                    WHERE delivery_outbox.automation_occurrence_id = occurrences.id
+                        AND delivery_outbox.user_id = occurrences.user_id
+                )
+            ORDER BY occurrences.scheduled_for_unix, occurrences.created_at_unix, occurrences.id
+            LIMIT 1
+            "#,
+        ))
+        .one(&self.db)
+        .await?;
+        row.map(TodayDeliveryOccurrence::try_from).transpose()
+    }
+
+    pub(crate) async fn queue_today_delivery(
+        &self,
+        occurrence: &TodayDeliveryOccurrence,
+        content: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, AutomationError> {
+        if content.trim().is_empty() || content.len() > 4096 {
+            return Err(AutomationError::InvalidStoredValue(
+                "today delivery content",
+            ));
+        }
+        let transaction = self.begin_immediate().await?;
+        require_active_user(&transaction, occurrence.user_id).await?;
+        let row = TodayDeliveryOccurrenceRow::find_by_statement(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            r#"
+            SELECT occurrences.id AS occurrence_id, occurrences.user_id,
+                automations.delivery_transport, automations.delivery_address
+            FROM automation_occurrences AS occurrences
+            JOIN today_deliveries
+                ON today_deliveries.automation_id = occurrences.automation_id
+                AND today_deliveries.user_id = occurrences.user_id
+            JOIN automations
+                ON automations.id = occurrences.automation_id
+                AND automations.user_id = occurrences.user_id
+            WHERE occurrences.id = ? AND occurrences.user_id = ?
+                AND occurrences.status = 'queued'
+            "#,
+            [
+                occurrence.occurrence_id.clone().into(),
+                occurrence.user_id.as_i64().into(),
+            ],
+        ))
+        .one(&transaction)
+        .await?;
+        let Some(row) = row else {
+            transaction.commit().await?;
+            return Ok(false);
+        };
+        let current = TodayDeliveryOccurrence::try_from(row)?;
+        if current.delivery_target != occurrence.delivery_target {
+            return Err(AutomationError::InvalidTransition);
+        }
+        let exists = delivery_outbox::Entity::find()
+            .filter(delivery_outbox::Column::UserId.eq(occurrence.user_id.as_i64()))
+            .filter(delivery_outbox::Column::AutomationOccurrenceId.eq(&occurrence.occurrence_id))
+            .one(&transaction)
+            .await?
+            .is_some();
+        if exists {
+            transaction.commit().await?;
+            return Ok(false);
+        }
+        delivery_outbox::Entity::insert(delivery_outbox::ActiveModel {
+            id: Set(Uuid::new_v4().to_string()),
+            user_id: Set(occurrence.user_id.as_i64()),
+            delivery_transport: Set(occurrence.delivery_target.transport.as_str().to_owned()),
+            delivery_address: Set(occurrence.delivery_target.address.as_str().to_owned()),
+            payload_kind: Set("text".to_owned()),
+            text_content: Set(content.to_owned()),
+            source_kind: Set("automation_occurrence".to_owned()),
+            reminder_id: Set(None),
+            automation_occurrence_id: Set(Some(occurrence.occurrence_id.clone())),
+            proactive_run_id: Set(None),
+            agent_action_proposal_id: Set(None),
+            purpose: Set("notification".to_owned()),
+            status: Set("pending".to_owned()),
+            available_at_unix: Set(now.timestamp()),
+            claim_token: Set(None),
+            claimed_at_unix: Set(None),
+            created_at_unix: Set(now.timestamp()),
+            sent_at_unix: Set(None),
+            terminal_at_unix: Set(None),
+            failure_kind: Set(None),
+        })
+        .exec_without_returning(&transaction)
+        .await?;
+        transaction.commit().await?;
+        Ok(true)
+    }
+
+    pub(crate) async fn cancel_today_delivery_occurrence(
+        &self,
+        occurrence: &TodayDeliveryOccurrence,
+        now: DateTime<Utc>,
+    ) -> Result<(), AutomationError> {
+        automation_occurrence::Entity::update_many()
+            .col_expr(
+                automation_occurrence::Column::Status,
+                Expr::value("cancelled"),
+            )
+            .col_expr(
+                automation_occurrence::Column::CancelledAtUnix,
+                Expr::value(now.timestamp()),
+            )
+            .filter(automation_occurrence::Column::Id.eq(&occurrence.occurrence_id))
+            .filter(automation_occurrence::Column::UserId.eq(occurrence.user_id.as_i64()))
+            .filter(automation_occurrence::Column::Status.eq("queued"))
+            .filter(automation_occurrence::Column::AutomationId.in_subquery(today_delivery_ids()))
+            .exec(&self.db)
+            .await?;
+        Ok(())
     }
 
     pub(crate) async fn claim_next_agent_run(
@@ -2103,6 +2419,29 @@ impl TryFrom<automation_entity::Model> for Automation {
     }
 }
 
+#[derive(FromQueryResult)]
+struct TodayDeliveryOccurrenceRow {
+    occurrence_id: String,
+    user_id: i64,
+    delivery_transport: String,
+    delivery_address: String,
+}
+
+impl TryFrom<TodayDeliveryOccurrenceRow> for TodayDeliveryOccurrence {
+    type Error = AutomationError;
+
+    fn try_from(row: TodayDeliveryOccurrenceRow) -> Result<Self, Self::Error> {
+        Ok(Self {
+            occurrence_id: row.occurrence_id,
+            user_id: UserId::from_i64(row.user_id),
+            delivery_target: DeliveryTarget::new(
+                Transport::new(row.delivery_transport)?,
+                ExternalId::new(row.delivery_address)?,
+            ),
+        })
+    }
+}
+
 struct NewReceipt<'a> {
     key_hash: &'a str,
     payload_hash: &'a str,
@@ -2390,6 +2729,13 @@ fn agent_routine_ids() -> SelectStatement {
         .to_owned()
 }
 
+fn today_delivery_ids() -> SelectStatement {
+    Query::select()
+        .column(today_delivery::Column::AutomationId)
+        .from(today_delivery::Entity)
+        .to_owned()
+}
+
 fn active_agent_run_routine_ids() -> SelectStatement {
     Query::select()
         .column(agent_run::Column::AutomationId)
@@ -2556,6 +2902,79 @@ mod tests {
         AutomationStore, CreateAutomationRequest, MAX_AGENT_RUN_LIST_LIMIT, RecurrenceKind,
         RecurrenceRule, ResumeResolution, RoutineActionPolicy,
     };
+
+    #[tokio::test]
+    async fn today_delivery_is_singleton_hidden_and_materialized_once() {
+        let (pool, owner) = test_database_at(now()).await;
+        let other = add_user(&pool, "other", now()).await;
+        let store = AutomationStore::new(pool.clone());
+        let recurrence = RecurrenceRule::daily(NaiveTime::from_hms_opt(13, 0, 0).unwrap());
+
+        let created = store
+            .set_today_delivery(
+                owner,
+                &test_delivery_target("owner"),
+                chrono_tz::UTC,
+                recurrence,
+                now(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.status, AutomationStatus::Active);
+        assert_eq!(
+            store.today_delivery(owner).await.unwrap(),
+            Some(created.clone())
+        );
+        assert!(store.today_delivery(other).await.unwrap().is_none());
+        assert!(
+            store
+                .list(owner, AutomationListFilter::All, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(matches!(
+            store.show(owner, created.id).await,
+            Err(AutomationError::NotFound)
+        ));
+
+        let due = now() + TimeDelta::hours(1);
+        assert!(store.queue_due(due).await.unwrap());
+        let occurrence = store
+            .pending_today_delivery()
+            .await
+            .unwrap()
+            .expect("today occurrence should await materialization");
+        assert_eq!(occurrence.user_id, owner);
+        assert!(
+            store
+                .queue_today_delivery(&occurrence, "Today — bounded briefing", due)
+                .await
+                .unwrap()
+        );
+        assert!(store.pending_today_delivery().await.unwrap().is_none());
+        assert!(
+            !store
+                .queue_today_delivery(&occurrence, "duplicate", due)
+                .await
+                .unwrap()
+        );
+
+        let outbox: (String, String) = sqlx::query_as(
+            "SELECT source_kind, text_content FROM delivery_outbox WHERE user_id = ?",
+        )
+        .bind(owner.as_i64())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            outbox,
+            (
+                "automation_occurrence".to_owned(),
+                "Today — bounded briefing".to_owned()
+            )
+        );
+    }
 
     #[tokio::test]
     async fn list_orders_next_runs_before_paused_and_filters_cancelled() {

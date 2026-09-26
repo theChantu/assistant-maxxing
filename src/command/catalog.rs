@@ -72,6 +72,7 @@ pub(crate) enum CommandKind {
     Proactive,
     Companion,
     Today,
+    TodayDelivery,
     Usage,
     Status,
 }
@@ -545,6 +546,12 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         "/today",
         CommandKind::Today,
         ArgumentCount::Exactly(0),
+    ),
+    spec(
+        "today_delivery",
+        "/today_delivery [show|set daily <time>|set weekly <days> <time>|pause|resume [earlier|later|skip]|off confirm]",
+        CommandKind::TodayDelivery,
+        ArgumentCount::AtMost(4),
     ),
     spec(
         "usage",

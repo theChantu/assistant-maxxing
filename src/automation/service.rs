@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 
-use crate::{delivery::DeliveryOperationLocks, identity::UserId};
+use crate::{delivery::DeliveryOperationLocks, identity::UserId, transport::DeliveryTarget};
 
 use super::{
     AgentActionDecisionRequest, AgentActionSummary, AgentRoutine, AgentRoutineDashboardItem,
@@ -54,6 +54,27 @@ impl AutomationService {
         id: AutomationId,
     ) -> Result<Automation, AutomationError> {
         self.store.show(user_id, id).await
+    }
+
+    pub(crate) async fn today_delivery(
+        &self,
+        user_id: UserId,
+    ) -> Result<Option<Automation>, AutomationError> {
+        self.store.today_delivery(user_id).await
+    }
+
+    pub(crate) async fn set_today_delivery(
+        &self,
+        user_id: UserId,
+        delivery_target: &DeliveryTarget,
+        timezone: chrono_tz::Tz,
+        recurrence: super::RecurrenceRule,
+        now: DateTime<Utc>,
+    ) -> Result<Automation, AutomationError> {
+        let _guard = self.delivery_operation_locks.guard(user_id).await;
+        self.store
+            .set_today_delivery(user_id, delivery_target, timezone, recurrence, now)
+            .await
     }
 
     pub(crate) async fn list_agent_routines(

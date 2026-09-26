@@ -7,8 +7,10 @@ use crate::{
         AgentActionSummary, AgentRoutineDashboardItem, AgentRoutineHealth, AutomationError,
     },
     conversation::{ApprovalSummary, ConversationError},
+    identity::UserId,
     reminder::{Reminder, store::StoreError as ReminderStoreError},
     todo::{CompletedTodo, Todo, TodoError, TodoPriority},
+    transport::DeliveryTarget,
 };
 
 pub(crate) const TODAY_SOURCE_LIMIT: u32 = 100;
@@ -37,6 +39,24 @@ pub(crate) struct TodaySources {
     pub(crate) approvals: Vec<ApprovalSummary>,
     pub(crate) routine_actions: Vec<AgentActionSummary>,
     pub(crate) routines: Vec<AgentRoutineDashboardItem>,
+}
+
+#[derive(Clone)]
+pub(crate) struct TodayDeliveryOccurrence {
+    pub(crate) occurrence_id: String,
+    pub(crate) user_id: UserId,
+    pub(crate) delivery_target: DeliveryTarget,
+}
+
+impl std::fmt::Debug for TodayDeliveryOccurrence {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TodayDeliveryOccurrence")
+            .field("occurrence_id", &self.occurrence_id)
+            .field("user_id", &self.user_id)
+            .field("delivery_target", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl TodaySnapshot {

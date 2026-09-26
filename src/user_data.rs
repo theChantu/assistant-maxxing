@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::identity::UserId;
 
-pub(crate) const ARCHIVE_SCHEMA: &str = "assistant-maxxing.user-data.v1";
+pub(crate) const ARCHIVE_SCHEMA: &str = "assistant-maxxing.user-data.v2";
 pub(crate) const MAX_ARCHIVE_BYTES: usize = 10 * 1024 * 1024;
 const MAX_RECORDS_PER_SECTION: usize = 10_000;
 
@@ -188,12 +188,19 @@ impl UserDataStore {
                 recurrence_kind, local_time, weekdays_mask, status, next_local_date,
                 next_run_at_unix, attention_local_date, attention_reason,
                 automations.created_at_unix, updated_at_unix, paused_at_unix, cancelled_at_unix,
+                CASE
+                    WHEN today_deliveries.automation_id IS NOT NULL THEN 'today'
+                    WHEN agent_routines.automation_id IS NOT NULL THEN 'routine'
+                    ELSE 'notification'
+                END AS kind,
                 agent_routines.model_alias AS agent_model_alias,
                 agent_routines.action_policy AS agent_action_policy,
                 agent_routines.action_scope AS agent_action_scope
             FROM automations
             LEFT JOIN agent_routines ON agent_routines.automation_id = automations.id
                 AND agent_routines.user_id = automations.user_id
+            LEFT JOIN today_deliveries ON today_deliveries.automation_id = automations.id
+                AND today_deliveries.user_id = automations.user_id
             WHERE automations.user_id = ?
             ORDER BY automations.created_at_unix, automations.id LIMIT ?
             "#,
@@ -550,11 +557,18 @@ impl UserDataArchive {
             }
         }
         let mut automation_ids = std::collections::HashSet::new();
+        let mut today_delivery_count = 0;
         for automation in &self.automations {
             automation.validate()?;
+            if automation.kind == "today" {
+                today_delivery_count += 1;
+            }
             if !automation_ids.insert(automation.archive_id.as_str()) {
                 return Err(UserDataError::InvalidArchive("duplicate automation"));
             }
+        }
+        if today_delivery_count > 1 {
+            return Err(UserDataError::InvalidArchive("today delivery count"));
         }
         Ok(())
     }
@@ -1031,6 +1045,7 @@ pub(crate) struct ArchivedTodoTransition {
 #[serde(deny_unknown_fields)]
 pub(crate) struct ArchivedAutomation {
     pub(crate) archive_id: String,
+    pub(crate) kind: String,
     pub(crate) revision: u32,
     pub(crate) content: String,
     pub(crate) delivery_transport: String,
@@ -1066,6 +1081,12 @@ impl fmt::Debug for ArchivedAutomation {
 
 impl ArchivedAutomation {
     fn validate(&self) -> Result<(), UserDataError> {
+        if !matches!(self.kind.as_str(), "notification" | "routine" | "today")
+            || (self.kind == "routine") != self.agent_model_alias.is_some()
+            || (self.kind == "today" && self.agent_model_alias.is_some())
+        {
+            return Err(UserDataError::InvalidArchive("automation kind"));
+        }
         if self
             .agent_model_alias
             .as_deref()
@@ -1362,6 +1383,7 @@ struct NotificationRow {
 #[derive(FromQueryResult)]
 struct AutomationRow {
     archive_id: String,
+    kind: String,
     revision: i64,
     content: String,
     delivery_transport: String,
@@ -1386,6 +1408,7 @@ impl From<AutomationRow> for ArchivedAutomation {
     fn from(row: AutomationRow) -> Self {
         Self {
             archive_id: row.archive_id,
+            kind: row.kind,
             revision: u32::try_from(row.revision).unwrap_or_default(),
             content: row.content,
             delivery_transport: row.delivery_transport,
@@ -1920,6 +1943,18 @@ async fn restore_automations<C: ConnectionTrait>(
                     ],
                 ))
                 .await?;
+        } else if automation.kind == "today" {
+            connection
+                .execute_raw(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    "INSERT INTO today_deliveries (user_id, automation_id, created_at_unix) VALUES (?, ?, ?)",
+                    [
+                        user_id.into(),
+                        automation_id.into(),
+                        automation.created_at_unix.into(),
+                    ],
+                ))
+                .await?;
         }
     }
     Ok(())
@@ -2033,6 +2068,7 @@ mod tests {
         assert_eq!(exported.reminders[0].content, "private reminder");
         assert_eq!(exported.todos[0].title, "private todo");
         assert_eq!(exported.automations[0].content, "private automation");
+        assert_eq!(exported.automations[0].kind, "routine");
         assert_eq!(
             exported.automations[0].agent_model_alias.as_deref(),
             Some("companion")
@@ -2045,6 +2081,27 @@ mod tests {
             exported.automations[0].agent_action_scope.as_deref(),
             Some("todos,reminders")
         );
+    }
+
+    #[tokio::test]
+    async fn today_delivery_round_trips_as_portable_user_state() {
+        let (_directory, store, user) = test_store().await;
+        let now = timestamp();
+        let mut archive = populated_archive(&store, user.id, now).await;
+        let automation = &mut archive.automations[0];
+        automation.kind = "today".to_owned();
+        automation.agent_model_alias = None;
+        automation.agent_action_policy = None;
+        automation.agent_action_scope = None;
+
+        store
+            .restore(user.id, &archive, "today-restore", now)
+            .await
+            .expect("today delivery should restore");
+        let exported = store.export(user.id, now).await.unwrap();
+
+        assert_eq!(exported.automations.len(), 1);
+        assert_eq!(exported.automations[0].kind, "today");
     }
 
     #[tokio::test]
@@ -2325,6 +2382,7 @@ mod tests {
         });
         archive.automations.push(ArchivedAutomation {
             archive_id: Uuid::new_v4().to_string(),
+            kind: "routine".to_owned(),
             revision: 1,
             content: "private automation".to_owned(),
             delivery_transport: "telegram".to_owned(),

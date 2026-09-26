@@ -32,6 +32,7 @@ pub(crate) mod proactive_setting;
 pub(crate) mod query;
 pub(crate) mod reminder;
 pub(crate) mod terminal_inbox;
+pub(crate) mod today_delivery;
 pub(crate) mod todo;
 pub(crate) mod todo_due_notification;
 pub(crate) mod todo_mutation_receipt;

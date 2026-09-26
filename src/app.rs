@@ -18,7 +18,9 @@ use crate::{
         AutomationError,
         service::AutomationService,
         store::AutomationStore,
-        worker::{AgentRoutineWorker, AgentRoutineWorkerError, AutomationWorker},
+        worker::{
+            AgentRoutineWorker, AgentRoutineWorkerError, AutomationWorker, AutomationWorkerError,
+        },
     },
     config::Config,
     conversation::{
@@ -212,7 +214,11 @@ impl App {
             )
         });
         let reminder_worker = ReminderWorker::new(delivery_store.clone());
-        let automation_worker = AutomationWorker::new(automation_store.clone());
+        let automation_worker = AutomationWorker::new(
+            automation_store.clone(),
+            services.clone(),
+            delivery_operation_locks.clone(),
+        );
         let agent_routine_worker =
             AgentRoutineWorker::new(automation_store, model_gateway, routine_tools);
         let delivery_router = DeliveryRouter::new(
@@ -736,6 +742,9 @@ enum AppErrorKind {
     Automation(#[from] AutomationError),
 
     #[error(transparent)]
+    AutomationWorker(#[from] AutomationWorkerError),
+
+    #[error(transparent)]
     AgentRoutineWorker(#[from] AgentRoutineWorkerError),
 
     #[error(transparent)]
@@ -778,6 +787,12 @@ impl From<DeliveryStoreError> for AppError {
 impl From<AutomationError> for AppError {
     fn from(error: AutomationError) -> Self {
         Self(AppErrorKind::Automation(error))
+    }
+}
+
+impl From<AutomationWorkerError> for AppError {
+    fn from(error: AutomationWorkerError) -> Self {
+        Self(AppErrorKind::AutomationWorker(error))
     }
 }
 

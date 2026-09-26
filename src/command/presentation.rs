@@ -23,6 +23,7 @@ use super::outcome::{PlainDisplay, PresentedApproval};
 const TODAY_SECTION_LIMIT: usize = 5;
 const TODAY_ATTENTION_LIMIT: usize = 8;
 const TODAY_PREVIEW_CHARS: usize = 120;
+const DELIVERY_CONTENT_BYTES: usize = 4_096;
 
 pub(crate) fn today(snapshot: &TodaySnapshot) -> String {
     let attention = snapshot
@@ -129,6 +130,45 @@ pub(crate) fn today(snapshot: &TodaySnapshot) -> String {
         TODAY_SECTION_LIMIT,
     );
     output
+}
+
+pub(crate) fn today_delivery(snapshot: &TodaySnapshot) -> String {
+    truncate_utf8_bytes(today(snapshot), DELIVERY_CONTENT_BYTES)
+}
+
+pub(crate) fn today_delivery_settings(delivery: Option<&Automation>) -> String {
+    let Some(delivery) = delivery else {
+        return "Scheduled Today delivery: off".to_owned();
+    };
+    let attention = if delivery.status == AutomationStatus::NeedsAttention {
+        format!(
+            "\nAttention: {} on {}. Resume with earlier, later, or skip.",
+            delivery
+                .attention_reason
+                .map(|reason| reason.as_str())
+                .unwrap_or("unknown"),
+            delivery
+                .attention_local_date
+                .map(|date| date.to_string())
+                .unwrap_or_else(|| "unknown date".to_owned()),
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "Scheduled Today delivery: {}\nSchedule: {}\nNext delivery: {}{}",
+        if delivery.status == AutomationStatus::Cancelled {
+            "off"
+        } else {
+            delivery.status.as_str()
+        },
+        recurrence(delivery),
+        delivery
+            .next_run_at
+            .map(|value| value.to_rfc3339())
+            .unwrap_or_else(|| "none".to_owned()),
+        attention,
+    )
 }
 
 fn today_todo(todo: &Todo, timezone: Tz) -> String {

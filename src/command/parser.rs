@@ -201,6 +201,9 @@ pub(crate) enum Command {
         arguments: String,
     },
     Today,
+    TodayDelivery {
+        arguments: String,
+    },
     Usage {
         window: Option<String>,
         all_users: bool,
@@ -282,6 +285,7 @@ impl fmt::Debug for Command {
             Self::Proactive { .. } => "Proactive",
             Self::Companion { .. } => "Companion",
             Self::Today => "Today",
+            Self::TodayDelivery { .. } => "TodayDelivery",
             Self::Usage { .. } => "Usage",
             Self::SubmitText { .. } => "SubmitText",
         })
@@ -335,6 +339,11 @@ impl Command {
             | Self::ShowRoutineAction { .. }
             | Self::Timezone { value: None } => CommandClass::Read,
             Self::Today | Self::Usage { .. } => CommandClass::Read,
+            Self::TodayDelivery { arguments }
+                if arguments.is_empty() || arguments.as_str() == "show" =>
+            {
+                CommandClass::Read
+            }
             Self::Proactive { arguments }
                 if arguments.is_empty() || arguments.as_str() == "show" =>
             {
@@ -520,6 +529,9 @@ pub(crate) fn parse(input: &str) -> ParsedInput {
             arguments: arguments.to_owned(),
         },
         CommandKind::Today => Command::Today,
+        CommandKind::TodayDelivery => Command::TodayDelivery {
+            arguments: arguments.to_owned(),
+        },
         CommandKind::Usage => Command::Usage {
             window: first,
             all_users: false,
@@ -603,6 +615,20 @@ mod tests {
         assert_eq!(
             Command::Companion {
                 arguments: "profile warm".into()
+            }
+            .class(),
+            CommandClass::Mutation
+        );
+        assert_eq!(
+            Command::TodayDelivery {
+                arguments: "show".into()
+            }
+            .class(),
+            CommandClass::Read
+        );
+        assert_eq!(
+            Command::TodayDelivery {
+                arguments: "set daily 08:00".into()
             }
             .class(),
             CommandClass::Mutation
@@ -903,6 +929,12 @@ mod tests {
                 },
             ),
             ("/today", Command::Today),
+            (
+                "/today_delivery set weekly mon,fri 08:30",
+                Command::TodayDelivery {
+                    arguments: "set weekly mon,fri 08:30".into(),
+                },
+            ),
             (
                 "/usage 30d",
                 Command::Usage {

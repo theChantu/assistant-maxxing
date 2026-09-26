@@ -9,8 +9,8 @@ use crate::{
     application::ApplicationServices,
     automation::{
         AutomationError, AutomationId, AutomationListFilter, AutomationMutationOutcome,
-        CreateAutomationRequest, RecurrenceRule, ResumeResolution, RoutineActionPolicy,
-        RoutineActionScope,
+        AutomationStatus, CreateAutomationRequest, RecurrenceRule, ResumeResolution,
+        RoutineActionPolicy, RoutineActionScope,
     },
     behavior::{BehaviorError, CompanionProfile},
     conversation::{ApprovalProvenance, ConversationError, InvocationOrigin, TurnOutcome},
@@ -501,6 +501,156 @@ pub(crate) async fn execute(
                 Err(error) => return today_failure(error),
             };
             Ok(display(presentation::today(&snapshot)))
+        }
+        Command::TodayDelivery { arguments } => {
+            let fields = arguments.split_whitespace().collect::<Vec<_>>();
+            match fields.as_slice() {
+                [] | ["show"] => {
+                    let delivery = match services.today_delivery(user).await {
+                        Ok(delivery) => delivery,
+                        Err(error) => return automation_failure(error),
+                    };
+                    Ok(display(presentation::today_delivery_settings(
+                        delivery.as_ref(),
+                    )))
+                }
+                ["set", "daily", time] => {
+                    let Some(recurrence) = parse_recurrence_rule(time, None) else {
+                        return Ok(today_delivery_usage());
+                    };
+                    let delivery = match services
+                        .set_today_delivery(
+                            user,
+                            &context.origin.delivery_target,
+                            recurrence,
+                            context.now,
+                        )
+                        .await
+                    {
+                        Ok(delivery) => delivery,
+                        Err(error) => return automation_failure(error),
+                    };
+                    Ok(mutated(format!(
+                        "Scheduled Today delivery updated. Next delivery: {}.",
+                        delivery
+                            .next_run_at
+                            .map(|value| value.to_rfc3339())
+                            .unwrap_or_else(|| "needs attention".to_owned())
+                    )))
+                }
+                ["set", "weekly", weekdays, time] => {
+                    let Some(recurrence) = parse_recurrence_rule(time, Some(weekdays)) else {
+                        return Ok(today_delivery_usage());
+                    };
+                    let delivery = match services
+                        .set_today_delivery(
+                            user,
+                            &context.origin.delivery_target,
+                            recurrence,
+                            context.now,
+                        )
+                        .await
+                    {
+                        Ok(delivery) => delivery,
+                        Err(error) => return automation_failure(error),
+                    };
+                    Ok(mutated(format!(
+                        "Scheduled Today delivery updated. Next delivery: {}.",
+                        delivery
+                            .next_run_at
+                            .map(|value| value.to_rfc3339())
+                            .unwrap_or_else(|| "needs attention".to_owned())
+                    )))
+                }
+                ["pause"] => {
+                    let Some(delivery) = (match services.today_delivery(user).await {
+                        Ok(delivery) => delivery,
+                        Err(error) => return automation_failure(error),
+                    }) else {
+                        return Ok(not_found("Scheduled Today delivery is off."));
+                    };
+                    let key = automation_idempotency_key(&context.origin.source, "today-pause");
+                    let outcome = match services
+                        .pause_automation(
+                            user,
+                            delivery.id,
+                            Some(delivery.revision),
+                            &key,
+                            context.now,
+                        )
+                        .await
+                    {
+                        Ok(outcome) => outcome,
+                        Err(error) => return automation_failure(error),
+                    };
+                    Ok(automation_mutation_outcome(
+                        outcome,
+                        "Scheduled Today delivery paused",
+                    ))
+                }
+                ["resume"] | ["resume", "earlier" | "later" | "skip"] => {
+                    let resolution = fields.get(1).map(|value| {
+                        value
+                            .parse::<ResumeResolution>()
+                            .expect("matched resolution")
+                    });
+                    let Some(delivery) = (match services.today_delivery(user).await {
+                        Ok(delivery) => delivery,
+                        Err(error) => return automation_failure(error),
+                    }) else {
+                        return Ok(not_found("Scheduled Today delivery is off."));
+                    };
+                    let key = automation_idempotency_key(&context.origin.source, "today-resume");
+                    let outcome = match services
+                        .resume_automation(
+                            user,
+                            delivery.id,
+                            Some(delivery.revision),
+                            resolution,
+                            &key,
+                            context.now,
+                        )
+                        .await
+                    {
+                        Ok(outcome) => outcome,
+                        Err(error) => return automation_failure(error),
+                    };
+                    Ok(automation_mutation_outcome(
+                        outcome,
+                        "Scheduled Today delivery resumed",
+                    ))
+                }
+                ["off", "confirm"] => {
+                    let Some(delivery) = (match services.today_delivery(user).await {
+                        Ok(delivery) => delivery,
+                        Err(error) => return automation_failure(error),
+                    }) else {
+                        return Ok(mutated("Scheduled Today delivery is already off."));
+                    };
+                    if delivery.status == AutomationStatus::Cancelled {
+                        return Ok(mutated("Scheduled Today delivery is already off."));
+                    }
+                    let key = automation_idempotency_key(&context.origin.source, "today-off");
+                    let outcome = match services
+                        .cancel_automation(
+                            user,
+                            delivery.id,
+                            Some(delivery.revision),
+                            &key,
+                            context.now,
+                        )
+                        .await
+                    {
+                        Ok(outcome) => outcome,
+                        Err(error) => return automation_failure(error),
+                    };
+                    Ok(automation_mutation_outcome(
+                        outcome,
+                        "Scheduled Today delivery turned off",
+                    ))
+                }
+                _ => Ok(today_delivery_usage()),
+            }
         }
         Command::CancelReminder { arguments } => {
             let fields = arguments.split_whitespace().collect::<Vec<_>>();
@@ -1657,6 +1807,12 @@ pub(crate) async fn execute(
 fn companion_usage() -> CommandOutcome {
     validation(
         "Usage: /companion [show|profile <balanced|warm|direct>|low_energy <1-168|off>|reset]",
+    )
+}
+
+fn today_delivery_usage() -> CommandOutcome {
+    validation(
+        "Usage: /today_delivery [show|set daily <HH:MM>|set weekly <mon,tue,...> <HH:MM>|pause|resume [earlier|later|skip]|off confirm]",
     )
 }
 
@@ -3035,6 +3191,77 @@ mod tests {
         .unwrap();
         assert_eq!(invalid.status, CommandStatus::Validation);
         assert_eq!(invalid.display.messages, ["Usage: /usage [24h|7d|30d]"]);
+    }
+
+    #[tokio::test]
+    async fn configures_scheduled_today_delivery_through_shared_commands() {
+        let (_directory, services, user, _, _) = test_services(true).await;
+
+        let initial = execute(
+            &services,
+            Command::TodayDelivery {
+                arguments: "show".into(),
+            },
+            context(&user, "today-delivery-show"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(initial.display.render(), "Scheduled Today delivery: off");
+
+        let configured = execute(
+            &services,
+            Command::TodayDelivery {
+                arguments: "set weekly mon,fri 08:30".into(),
+            },
+            context(&user, "today-delivery-set"),
+        )
+        .await
+        .unwrap();
+        assert!(configured.mutation_performed);
+
+        let shown = execute(
+            &services,
+            Command::TodayDelivery {
+                arguments: "show".into(),
+            },
+            context(&user, "today-delivery-show-configured"),
+        )
+        .await
+        .unwrap();
+        assert!(shown.display.render().contains("Mon,Fri at 08:30 UTC"));
+
+        for (operation, arguments) in [
+            ("today-delivery-pause", "pause"),
+            ("today-delivery-resume", "resume"),
+            ("today-delivery-off", "off confirm"),
+        ] {
+            let outcome = execute(
+                &services,
+                Command::TodayDelivery {
+                    arguments: arguments.into(),
+                },
+                context(&user, operation),
+            )
+            .await
+            .unwrap();
+            assert!(outcome.mutation_performed, "{arguments}");
+        }
+
+        let disabled = execute(
+            &services,
+            Command::TodayDelivery {
+                arguments: String::new(),
+            },
+            context(&user, "today-delivery-show-off"),
+        )
+        .await
+        .unwrap();
+        assert!(
+            disabled
+                .display
+                .render()
+                .starts_with("Scheduled Today delivery: off")
+        );
     }
 
     #[tokio::test]

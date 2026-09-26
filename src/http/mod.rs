@@ -1942,7 +1942,7 @@ mod tests {
             .await
             .unwrap();
         let mut archive: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(archive["schema"], "assistant-maxxing.user-data.v1");
+        assert_eq!(archive["schema"], "assistant-maxxing.user-data.v2");
 
         let restore = |value: &Value| {
             Request::put("/api/v1/user-data")

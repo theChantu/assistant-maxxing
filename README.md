@@ -236,7 +236,21 @@ its invocation metadata.
 `/today` builds a bounded, deterministic briefing directly from current owner-scoped data. It shows
 pending approvals and routine actions, unhealthy routines, overdue and due-today todos,
 high-priority undated work, active reminders already due or due within 24 hours, and todos completed during the current
-local calendar day. It makes no model request and does not persist the rendered briefing.
+local calendar day. It makes no model request. Interactive briefings are not persisted.
+
+Scheduled delivery is optional and off by default:
+
+- `/today_delivery` or `/today_delivery show` shows its current state without exposing the delivery address.
+- `/today_delivery set daily <HH:MM>` schedules a daily briefing in the current user timezone.
+- `/today_delivery set weekly <mon,tue,...> <HH:MM>` schedules selected weekdays.
+- `/today_delivery pause` and `/today_delivery resume [earlier|later|skip]` control delivery. Explicit
+  resolution remains required when a daylight-saving transition needs attention.
+- `/today_delivery off confirm` disables it and cancels any queued occurrence.
+
+The schedule is constrained to daily or weekly recurrence, coalesces missed occurrences, and reuses
+the bounded delivery outbox and retry policy. Each due occurrence renders current owner-scoped data
+without a model; only that bounded delivery payload is persisted as operational outbox state. The
+schedule remains separate from ordinary recurring notifications and autonomous routines.
 
 ## Todos
 

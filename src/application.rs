@@ -976,6 +976,25 @@ impl ApplicationServices {
         self.automations.show(user.id, id).await
     }
 
+    pub(crate) async fn today_delivery(
+        &self,
+        user: &User,
+    ) -> Result<Option<Automation>, AutomationError> {
+        self.automations.today_delivery(user.id).await
+    }
+
+    pub(crate) async fn set_today_delivery(
+        &self,
+        user: &User,
+        delivery_target: &DeliveryTarget,
+        recurrence: RecurrenceRule,
+        now: DateTime<Utc>,
+    ) -> Result<Automation, AutomationError> {
+        self.automations
+            .set_today_delivery(user.id, delivery_target, user.timezone, recurrence, now)
+            .await
+    }
+
     pub(crate) async fn pause_automation(
         &self,
         user: &User,
