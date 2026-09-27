@@ -44,9 +44,10 @@ The workspace provides Chat, Today, Todos, Schedule, Approvals, Actions, Routine
 Status tabs over the same application services as Telegram and HTTP. The Today tab refreshes a
 deterministic local-day briefing every 30 seconds without calling a model or storing generated text.
 Its selection survives refreshes: `Enter` opens available details, `F6` completes the selected todo
-or approves a selected approval or routine proposal, and `F7` rejects a selected approval or
-routine proposal. Each shortcut emits the existing shared command and therefore rechecks current
-owner-scoped state before changing anything.
+or approves a selected approval or routine proposal, and cancels a selected reminder. `F7` rejects
+a selected approval or routine proposal. The tab also shows scheduled-delivery status; `F8` pauses
+or resumes it when no explicit DST resolution is required. Each shortcut emits the existing shared
+command and therefore rechecks current owner-scoped state before changing anything.
 The Actions tab shows safe metadata
 for active routine proposals without exposing raw tool arguments; use the arrow keys to select an
 action, `F6` to approve it, or `F7` to reject it. The live Routines dashboard highlights healthy,

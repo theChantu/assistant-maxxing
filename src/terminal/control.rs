@@ -27,7 +27,7 @@ use crate::{
     command::{
         CommandClass, CommandContext, ParsedInput, execute,
         outcome::{CommandOutcome, CommandStatus},
-        parse,
+        parse, presentation,
     },
     conversation::InvocationOrigin,
     identity::{ExecutionClaim, User},
@@ -534,10 +534,33 @@ async fn today(State(state): State<ControlState>) -> Json<TodayControlResponse> 
                 error: Some("The local terminal identity is unavailable.".to_owned()),
                 local_date: String::new(),
                 timezone: String::new(),
+                delivery_status: "off".to_owned(),
+                delivery_summary: String::new(),
                 items: Vec::new(),
             });
         }
     };
+    let delivery = match state.services.today_delivery(&user).await {
+        Ok(delivery) => delivery,
+        Err(_) => {
+            return Json(TodayControlResponse {
+                error: Some("Unable to load scheduled Today delivery.".to_owned()),
+                local_date: String::new(),
+                timezone: user.timezone.name().to_owned(),
+                delivery_status: "off".to_owned(),
+                delivery_summary: String::new(),
+                items: Vec::new(),
+            });
+        }
+    };
+    let delivery_status = delivery.as_ref().map_or("off", |delivery| {
+        if delivery.status == crate::automation::AutomationStatus::Cancelled {
+            "off"
+        } else {
+            delivery.status.as_str()
+        }
+    });
+    let delivery_summary = presentation::today_delivery_settings(delivery.as_ref());
     let snapshot = match state.services.today(&user, Utc::now()).await {
         Ok(snapshot) => snapshot,
         Err(_) => {
@@ -545,6 +568,8 @@ async fn today(State(state): State<ControlState>) -> Json<TodayControlResponse> 
                 error: Some("Unable to load today's briefing.".to_owned()),
                 local_date: String::new(),
                 timezone: user.timezone.name().to_owned(),
+                delivery_status: delivery_status.to_owned(),
+                delivery_summary,
                 items: Vec::new(),
             });
         }
@@ -639,6 +664,8 @@ async fn today(State(state): State<ControlState>) -> Json<TodayControlResponse> 
         error: None,
         local_date: snapshot.local_date.to_string(),
         timezone: snapshot.timezone.name().to_owned(),
+        delivery_status: delivery_status.to_owned(),
+        delivery_summary,
         items,
     })
 }
@@ -1020,6 +1047,8 @@ pub(crate) struct TodayControlResponse {
     pub(crate) error: Option<String>,
     pub(crate) local_date: String,
     pub(crate) timezone: String,
+    pub(crate) delivery_status: String,
+    pub(crate) delivery_summary: String,
     pub(crate) items: Vec<TodayControlItem>,
 }
 
@@ -1089,10 +1118,34 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use axum::http::{HeaderMap, HeaderValue, header};
+    use chrono::{TimeDelta, Utc};
+    use sqlx::sqlite::SqliteConnectOptions;
+
+    use crate::{
+        api_token::ApiTokenStore,
+        application::{
+            ApplicationMemory, ApplicationProductivity, ApplicationServices,
+            ApplicationUserServices,
+        },
+        assistant::Assistant,
+        config::InitialModelSettings,
+        conversation::{service::ConversationService, store::ConversationStore},
+        delivery::DeliveryOperationLocks,
+        identity::{IdentityStore, User},
+        memory::store::MemoryStore,
+        model::{
+            ModelCapabilities, ProviderKind, catalog::ModelCatalogStore, gateway::ModelGateway,
+        },
+        reminder::{NewReminder, store::ReminderStore},
+        storage::connect_with_options,
+        todo::{service::TodoService, store::TodoStore},
+        tools::ToolRegistry,
+        transport::{DeliveryTarget, ExternalId, Principal, Transport},
+    };
 
     use super::{
-        AttachmentLease, RoutineActionControlItem, RoutineDashboardControlItem,
-        RoutineRunControlItem, TodayControlItem, has_valid_credential,
+        AttachmentLease, LocalControlServer, RoutineActionControlItem, RoutineDashboardControlItem,
+        RoutineRunControlItem, TodayControlItem, TodayControlResponse, has_valid_credential,
     };
 
     #[test]
@@ -1233,5 +1286,195 @@ mod tests {
         assert!(value.get("notes").is_none());
         assert!(value.get("arguments").is_none());
         assert!(value.get("result").is_none());
+    }
+
+    #[test]
+    fn today_control_delivery_health_excludes_destination_and_content() {
+        let response = TodayControlResponse {
+            error: None,
+            local_date: "2026-09-27".to_owned(),
+            timezone: "UTC".to_owned(),
+            delivery_status: "active".to_owned(),
+            delivery_summary: "Scheduled Today delivery: active\nSchedule: daily at 08:00 UTC\nNext delivery: 2026-09-28T08:00:00+00:00".to_owned(),
+            items: Vec::new(),
+        };
+
+        let value = serde_json::to_value(response).unwrap();
+
+        assert_eq!(value["delivery_status"], "active");
+        assert!(
+            value["delivery_summary"]
+                .as_str()
+                .unwrap()
+                .contains("daily at 08:00 UTC")
+        );
+        assert!(value.get("delivery_address").is_none());
+        assert!(value.get("delivery_transport").is_none());
+        assert!(value.get("text_content").is_none());
+    }
+
+    #[tokio::test]
+    async fn local_today_endpoint_exposes_health_and_rechecks_reminder_cancellation() {
+        let (_directory, services, user, reminders) = test_services().await;
+        let (shutdown_request_tx, _shutdown_request_rx) = tokio::sync::mpsc::channel(1);
+        let (server, client) = LocalControlServer::bind(
+            services,
+            user.clone(),
+            "127.0.0.1:0".parse().unwrap(),
+            shutdown_request_tx,
+        )
+        .await
+        .unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        let server_task = tokio::spawn(server.run(async move {
+            let _ = stop_rx.await;
+        }));
+        client.attach().await.unwrap();
+
+        let initial = client.today().await.unwrap();
+        assert_eq!(initial.delivery_status, "off");
+        assert_eq!(initial.delivery_summary, "Scheduled Today delivery: off");
+
+        let configured = client
+            .execute_with_operation_id(
+                "/today_delivery set daily 08:00",
+                "configure-today-delivery".to_owned(),
+            )
+            .await
+            .unwrap();
+        assert!(configured.ok);
+        let scheduled = client.today().await.unwrap();
+        assert_eq!(scheduled.delivery_status, "active");
+        assert!(scheduled.delivery_summary.contains("daily at 08:00 UTC"));
+
+        let now = Utc::now();
+        let reminder = NewReminder::new(
+            user.id,
+            DeliveryTarget::new(
+                user.principal.transport.clone(),
+                user.principal.external_id.clone(),
+            ),
+            "Call the dentist",
+            now + TimeDelta::hours(1),
+            now,
+            "today-control-reminder",
+        )
+        .unwrap();
+        reminders.insert(&reminder).await.unwrap();
+
+        let with_reminder = client.today().await.unwrap();
+        assert!(with_reminder.items.iter().any(|item| {
+            item.kind == "reminder"
+                && item.id == reminder.id.to_string()
+                && item.summary == "Call the dentist"
+        }));
+        let cancelled = client
+            .execute_with_operation_id(
+                format!("/reminder_cancel {} confirm", reminder.id),
+                "cancel-today-reminder".to_owned(),
+            )
+            .await
+            .unwrap();
+        assert!(cancelled.ok);
+        assert!(
+            client
+                .today()
+                .await
+                .unwrap()
+                .items
+                .iter()
+                .all(|item| item.id != reminder.id.to_string())
+        );
+
+        client.detach().await.unwrap();
+        stop_tx.send(()).unwrap();
+        server_task.await.unwrap().unwrap();
+    }
+
+    async fn test_services() -> (tempfile::TempDir, ApplicationServices, User, ReminderStore) {
+        let directory = tempfile::tempdir().unwrap();
+        let pool = connect_with_options(
+            SqliteConnectOptions::new()
+                .filename(directory.path().join("assistant.db"))
+                .create_if_missing(true)
+                .foreign_keys(true),
+        )
+        .await
+        .unwrap();
+        let identities = IdentityStore::new(pool.clone());
+        let principal = Principal::new(
+            Transport::terminal(),
+            ExternalId::new("terminal-owner").unwrap(),
+        );
+        let user = identities
+            .bootstrap_admin(&principal, chrono_tz::UTC, Utc::now())
+            .await
+            .unwrap();
+        let catalog = ModelCatalogStore::new(pool.clone());
+        catalog
+            .initialize(
+                Some(&InitialModelSettings {
+                    provider_kind: ProviderKind::OpenAiCompatible,
+                    base_url: reqwest::Url::parse("http://localhost:11434/v1").unwrap(),
+                    api_key_env: None,
+                    model: "test-model".to_owned(),
+                    context_window: 4096,
+                    max_output_tokens: 512,
+                    capabilities: ModelCapabilities {
+                        structured_output: true,
+                        ..ModelCapabilities::default()
+                    },
+                }),
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+        let reminders = ReminderStore::new(pool.clone());
+        let memories = MemoryStore::new(pool.clone());
+        let todos = TodoService::new(TodoStore::new(pool.clone()));
+        let delivery_operation_locks = DeliveryOperationLocks::default();
+        let automations = crate::automation::service::AutomationService::new(
+            crate::automation::store::AutomationStore::new(pool.clone()),
+            delivery_operation_locks.clone(),
+        );
+        let behaviors = crate::behavior::BehaviorStore::new(pool.clone());
+        let observability = crate::observability::ObservabilityStore::new(pool.clone());
+        let conversations = ConversationService::new(
+            ConversationStore::new(pool.clone()),
+            memories.clone(),
+            behaviors.clone(),
+            Assistant::new(ModelGateway::new(catalog.clone())),
+            ToolRegistry::with_application_tools(
+                reminders.clone(),
+                memories.clone(),
+                todos.clone(),
+                automations.clone(),
+            )
+            .unwrap(),
+            None,
+            false,
+        );
+        let services = ApplicationServices::new(
+            ApiTokenStore::new(pool.clone()),
+            conversations,
+            ApplicationUserServices::new(
+                identities,
+                behaviors,
+                observability,
+                crate::user_data::UserDataStore::new(pool.clone()),
+            ),
+            catalog,
+            ApplicationMemory::new(memories, None),
+            ApplicationProductivity::new(
+                reminders.clone(),
+                delivery_operation_locks,
+                todos,
+                automations,
+                crate::proactive::store::ProactiveStore::new(pool.clone()),
+                None,
+                crate::terminal::TerminalInboxStore::new(pool),
+            ),
+        );
+        (directory, services, user, reminders)
     }
 }

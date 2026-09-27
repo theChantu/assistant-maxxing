@@ -156,6 +156,9 @@ async fn handle_key(
         KeyCode::F(7) if state.tab == Tab::Today => {
             start_today_operation(client, state, TodayOperation::Secondary);
         }
+        KeyCode::F(8) if state.tab == Tab::Today => {
+            start_today_delivery_toggle(client, state);
+        }
         KeyCode::Up if state.tab == Tab::Actions => state.select_previous_action(),
         KeyCode::Down if state.tab == Tab::Actions => state.select_next_action(),
         KeyCode::Up if state.tab == Tab::Routines => state.select_previous_routine(),
@@ -391,6 +394,9 @@ fn today_operation_command(
         ("routine_action", TodayOperation::Open) => Ok(format!("/routine_action_show {}", item.id)),
         ("routine", TodayOperation::Open) => Ok(format!("/routine_show {}", item.id)),
         ("todo", TodayOperation::Primary) => Ok(format!("/todo_complete {}", item.id)),
+        ("reminder", TodayOperation::Primary) => {
+            Ok(format!("/reminder_cancel {} confirm", item.id))
+        }
         ("approval", TodayOperation::Primary) => Ok(format!("/approve {}", item.id)),
         ("approval", TodayOperation::Secondary) => Ok(format!("/reject {}", item.id)),
         ("routine_action", TodayOperation::Primary) => {
@@ -408,6 +414,46 @@ fn today_operation_command(
         (_, TodayOperation::Open) => Err("The selected item has no detail view."),
         (_, TodayOperation::Primary) => Err("The selected item has no primary action."),
         (_, TodayOperation::Secondary) => Err("The selected item cannot be rejected."),
+    }
+}
+
+fn start_today_delivery_toggle(client: &LocalControlClient, state: &mut WorkspaceState) {
+    if state.pending.is_some() {
+        return;
+    }
+    let command = match today_delivery_toggle_command(&state.today_delivery_status) {
+        Ok(command) => command,
+        Err(message) => {
+            state.today_notice = Some(message.to_owned());
+            return;
+        }
+    };
+    state.today_notice = Some(format!(
+        "{} scheduled Today delivery...",
+        if state.today_delivery_status == "active" {
+            "Pausing"
+        } else {
+            "Resuming"
+        }
+    ));
+    state.start_command(
+        client,
+        command.to_owned(),
+        uuid::Uuid::new_v4().to_string(),
+        Tab::Today,
+    );
+}
+
+fn today_delivery_toggle_command(status: &str) -> Result<&'static str, &'static str> {
+    match status {
+        "active" => Ok("/today_delivery pause"),
+        "paused" => Ok("/today_delivery resume"),
+        "needs_attention" => Err(
+            "Scheduled delivery needs an explicit DST choice. Use /today_delivery resume earlier, later, or skip.",
+        ),
+        _ => Err(
+            "Scheduled delivery is off. Use /today_delivery set daily <HH:MM> or set weekly <days> <HH:MM>.",
+        ),
     }
 }
 
@@ -527,17 +573,23 @@ async fn refresh_today(client: &LocalControlClient, state: &mut WorkspaceState) 
             if let Some(error) = response.error {
                 state.today_items.clear();
                 state.selected_today = 0;
+                state.today_delivery_status = "off".to_owned();
+                state.today_delivery_summary.clear();
                 state.today_error = Some(error);
             } else {
                 state.today_error = None;
                 state.today_date = response.local_date;
                 state.today_timezone = response.timezone;
+                state.today_delivery_status = response.delivery_status;
+                state.today_delivery_summary = response.delivery_summary;
                 state.replace_today_items(response.items);
             }
         }
         Err(error) => {
             state.today_items.clear();
             state.selected_today = 0;
+            state.today_delivery_status = "off".to_owned();
+            state.today_delivery_summary.clear();
             state.today_error = Some(format!("Error: {error}"));
         }
     }
@@ -548,6 +600,10 @@ fn format_today(state: &WorkspaceState) -> String {
         return error.to_owned();
     }
     let mut output = format!("Today — {} ({})", state.today_date, state.today_timezone);
+    if !state.today_delivery_summary.is_empty() {
+        output.push_str("\n\n");
+        output.push_str(&state.today_delivery_summary);
+    }
     if state.today_items.is_empty() {
         output.push_str("\n\nNothing needs attention or is scheduled for today.");
     } else {
@@ -800,14 +856,19 @@ fn draw(frame: &mut ratatui::Frame<'_>, state: &WorkspaceState) {
 
 fn today_help(state: &WorkspaceState) -> &'static str {
     match state.selected_today().map(|item| item.kind.as_str()) {
-        Some("todo") => "↑/↓: select  Enter: details  F6: complete  F5: refresh  Tab: navigate",
+        Some("todo") => {
+            "↑/↓: select  Enter: details  F6: complete  F8: pause/resume delivery  F5: refresh"
+        }
+        Some("reminder") => {
+            "↑/↓: select  F6: cancel reminder  F8: pause/resume delivery  F5: refresh"
+        }
         Some("approval" | "routine_action") => {
-            "↑/↓: select  F6: approve  F7: reject  F5: refresh  Tab: navigate"
+            "↑/↓: select  F6: approve  F7: reject  F8: pause/resume delivery  F5: refresh"
         }
         Some("routine" | "completed_todo") => {
-            "↑/↓: select  Enter: details  F5: refresh  Tab: navigate"
+            "↑/↓: select  Enter: details  F8: pause/resume delivery  F5: refresh"
         }
-        _ => "↑/↓: select  F5: refresh  Tab: navigate  Esc: detach  Ctrl+C: shutdown",
+        _ => "↑/↓: select  F8: pause/resume delivery  F5: refresh  Tab: navigate",
     }
 }
 
@@ -925,6 +986,8 @@ struct WorkspaceState {
     selected_today: usize,
     today_date: String,
     today_timezone: String,
+    today_delivery_status: String,
+    today_delivery_summary: String,
     today_notice: Option<String>,
     today_error: Option<String>,
     actions: Vec<RoutineActionControlItem>,
@@ -960,6 +1023,8 @@ impl Default for WorkspaceState {
             selected_today: 0,
             today_date: String::new(),
             today_timezone: String::new(),
+            today_delivery_status: "off".to_owned(),
+            today_delivery_summary: String::new(),
             today_notice: None,
             today_error: None,
             actions: Vec::new(),
@@ -1179,7 +1244,8 @@ mod tests {
         RoutineActionControlItem, RoutineDashboardControlItem, RoutineOperation,
         RoutineRunControlItem, Tab, TodayControlItem, TodayOperation, WorkspaceState,
         action_decision_command, format_actions, format_routine_dashboard_item, format_routine_run,
-        format_routines, format_today, routine_operation_command, today_operation_command,
+        format_routines, format_today, routine_operation_command, today_delivery_toggle_command,
+        today_operation_command,
     };
 
     #[test]
@@ -1208,6 +1274,9 @@ mod tests {
         state.tab = Tab::Today;
         state.today_date = "2026-09-26".to_owned();
         state.today_timezone = "UTC".to_owned();
+        state.today_delivery_status = "active".to_owned();
+        state.today_delivery_summary =
+            "Scheduled Today delivery: active\nSchedule: daily at 08:00 UTC".to_owned();
         state.replace_today_items(vec![
             today_item("todo", "first"),
             today_item("approval", "second"),
@@ -1221,6 +1290,7 @@ mod tests {
         assert_eq!(state.selected_today().unwrap().id, "second");
         let text = format_today(&state);
         assert!(text.contains("> [approval] second"));
+        assert!(text.contains("Scheduled Today delivery: active"));
         assert!(!text.contains("unsafe\nline"));
         assert!(!text.contains('\u{1b}'));
     }
@@ -1231,6 +1301,7 @@ mod tests {
         let approval = today_item("approval", "approval-id");
         let action = today_item("routine_action", "action-id");
         let routine = today_item("routine", "routine-id");
+        let reminder = today_item("reminder", "reminder-id");
 
         assert_eq!(
             today_operation_command(&todo, TodayOperation::Open).unwrap(),
@@ -1256,7 +1327,21 @@ mod tests {
             today_operation_command(&routine, TodayOperation::Open).unwrap(),
             "/routine_show routine-id"
         );
+        assert_eq!(
+            today_operation_command(&reminder, TodayOperation::Primary).unwrap(),
+            "/reminder_cancel reminder-id confirm"
+        );
         assert!(today_operation_command(&routine, TodayOperation::Primary).is_err());
+        assert_eq!(
+            today_delivery_toggle_command("active").unwrap(),
+            "/today_delivery pause"
+        );
+        assert_eq!(
+            today_delivery_toggle_command("paused").unwrap(),
+            "/today_delivery resume"
+        );
+        assert!(today_delivery_toggle_command("needs_attention").is_err());
+        assert!(today_delivery_toggle_command("off").is_err());
     }
 
     #[test]
