@@ -2024,6 +2024,7 @@ mod tests {
 
     use crate::{
         identity::IdentityStore,
+        reminder::{ReminderListFilter, store::ReminderStore},
         storage::connect_with_options,
         transport::{ExternalId, Principal, Transport},
     };
@@ -2202,6 +2203,40 @@ mod tests {
             .restore(member.id, &archive, "member-restore", now)
             .await
             .unwrap();
+        let reminders = ReminderStore::from_connection(store.db.clone());
+        let reminder = reminders
+            .list(member.id, ReminderListFilter::Active, 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        reminders
+            .snooze(
+                member.id,
+                reminder.id,
+                now + TimeDelta::hours(2),
+                "private-snooze-operation-key",
+                now,
+            )
+            .await
+            .unwrap();
+        let receipt_count: i64 = store
+            .db
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "SELECT COUNT(*) AS count FROM reminder_snooze_receipts WHERE user_id = ?",
+                [member.id.as_i64().into()],
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "count")
+            .unwrap();
+        assert_eq!(receipt_count, 1);
+        let portable = serde_json::to_string(&store.export(member.id, now).await.unwrap()).unwrap();
+        assert!(!portable.contains("private-snooze-operation-key"));
+        assert!(!portable.contains("reminder_snooze_receipts"));
 
         identities.delete_account(member.id).await.unwrap();
 

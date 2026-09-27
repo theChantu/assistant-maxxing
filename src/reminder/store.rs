@@ -1110,6 +1110,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn snooze_receipt_schema_rejects_invalid_hashes_keys_and_ownership() {
+        let (_directory, _options, pool, owner_id) = test_database().await;
+        let other_id = add_user(&pool).await;
+        let store = ReminderStore::new(pool.clone());
+        let original = new_reminder(owner_id);
+        let replacement = new_reminder(owner_id);
+        store.insert(&original).await.unwrap();
+        store.insert(&replacement).await.unwrap();
+        let sql = r#"
+            INSERT INTO reminder_snooze_receipts (
+                user_id, idempotency_key, payload_hash, reminder_id,
+                replacement_reminder_id, snoozed_until_unix, created_at_unix
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        "#;
+        let values = |user_id: UserId, key: &str, hash: &str| {
+            (
+                user_id.as_i64(),
+                key.to_owned(),
+                hash.to_owned(),
+                original.id.to_string(),
+                replacement.id.to_string(),
+                replacement.due_at.timestamp(),
+                replacement.created_at.timestamp(),
+            )
+        };
+
+        let invalid_hash = values(owner_id, "invalid-hash", "not-a-hash");
+        assert!(
+            sqlx::query(sql)
+                .bind(invalid_hash.0)
+                .bind(invalid_hash.1)
+                .bind(invalid_hash.2)
+                .bind(invalid_hash.3)
+                .bind(invalid_hash.4)
+                .bind(invalid_hash.5)
+                .bind(invalid_hash.6)
+                .execute(&pool)
+                .await
+                .is_err()
+        );
+
+        let reused_key = values(owner_id, &original.idempotency_key, &"a".repeat(64));
+        assert!(
+            sqlx::query(sql)
+                .bind(reused_key.0)
+                .bind(reused_key.1)
+                .bind(reused_key.2)
+                .bind(reused_key.3)
+                .bind(reused_key.4)
+                .bind(reused_key.5)
+                .bind(reused_key.6)
+                .execute(&pool)
+                .await
+                .is_err()
+        );
+
+        let cross_owner = values(other_id, "cross-owner", &"b".repeat(64));
+        assert!(
+            sqlx::query(sql)
+                .bind(cross_owner.0)
+                .bind(cross_owner.1)
+                .bind(cross_owner.2)
+                .bind(cross_owner.3)
+                .bind(cross_owner.4)
+                .bind(cross_owner.5)
+                .bind(cross_owner.6)
+                .execute(&pool)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
     async fn cancellation_is_user_scoped_and_hides_missing_ownership() {
         let (_directory, _options, pool, owner_id) = test_database().await;
         let other_id = add_user(&pool).await;
