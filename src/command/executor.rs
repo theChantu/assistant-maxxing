@@ -25,7 +25,7 @@ use crate::{
     },
     observability::ObservabilityError,
     proactive::ProactiveError,
-    reminder::{CancelReminderOutcome, ReminderListFilter},
+    reminder::{CancelReminderOutcome, ReminderListFilter, SnoozeReminderOutcome},
     today::TodayError,
     todo::{
         CreateTodoRequest, NotificationUpdate, TodoDueFilter, TodoError, TodoId, TodoListFilter,
@@ -660,11 +660,10 @@ pub(crate) async fn execute(
             let Ok(id) = Uuid::parse_str(id) else {
                 return Ok(validation("Usage: /reminder_cancel <reminder-id> confirm"));
             };
-            let idempotency_key = format!(
-                "{}:{}:{}:cancel:{id}",
-                context.origin.source.transport,
-                context.origin.source.scope,
-                context.origin.source.operation_id.as_str()
+            let idempotency_key = productivity_idempotency_key(
+                "reminder",
+                &context.origin.source,
+                &format!("cancel:{id}"),
             );
             let outcome = match services
                 .cancel_reminder(user, id, &idempotency_key, context.now)
@@ -685,6 +684,53 @@ pub(crate) async fn execute(
                 }
             };
             Ok(outcome)
+        }
+        Command::SnoozeReminder { arguments } => {
+            let fields = arguments.split_whitespace().collect::<Vec<_>>();
+            let [id, duration] = fields.as_slice() else {
+                return Ok(reminder_snooze_usage());
+            };
+            let Ok(id) = Uuid::parse_str(id) else {
+                return Ok(reminder_snooze_usage());
+            };
+            let Some(duration) = parse_snooze_duration(duration) else {
+                return Ok(reminder_snooze_usage());
+            };
+            let snoozed_until = context.now + duration;
+            let idempotency_key = productivity_idempotency_key(
+                "reminder",
+                &context.origin.source,
+                &format!("snooze:{id}:{}", snoozed_until.timestamp()),
+            );
+            let outcome = services
+                .snooze_reminder(user, id, snoozed_until, &idempotency_key, context.now)
+                .await
+                .map_err(CommandError::internal)?;
+            Ok(match outcome {
+                SnoozeReminderOutcome::Snoozed(reminder)
+                | SnoozeReminderOutcome::Replayed(reminder) => mutated(format!(
+                    "Reminder snoozed until {}. New reminder: {}",
+                    reminder.due_at.with_timezone(&user.timezone).to_rfc3339(),
+                    reminder.id
+                )),
+                SnoozeReminderOutcome::Processing => {
+                    conflict("That reminder is already being delivered and cannot be snoozed.")
+                }
+                SnoozeReminderOutcome::Delivered => {
+                    conflict("That reminder was already delivered.")
+                }
+                SnoozeReminderOutcome::Failed => conflict("That reminder delivery already failed."),
+                SnoozeReminderOutcome::Cancelled => {
+                    conflict("That reminder was already cancelled.")
+                }
+                SnoozeReminderOutcome::LinkedTodo => validation(
+                    "Todo notifications cannot be snoozed independently. Update the todo due time instead.",
+                ),
+                SnoozeReminderOutcome::NotFound => not_found("Reminder not found."),
+                SnoozeReminderOutcome::IdempotencyConflict => {
+                    conflict("That reminder snooze conflicts with an earlier request.")
+                }
+            })
         }
         Command::Remember { content } => {
             if content.is_empty() {
@@ -1969,6 +2015,10 @@ fn proactive_usage() -> CommandOutcome {
     )
 }
 
+fn reminder_snooze_usage() -> CommandOutcome {
+    validation("Usage: /reminder_snooze <reminder-id> <Nh|Nd> (maximum 30 days)")
+}
+
 fn parse_quiet_hours(start: &str, end: &str) -> Option<(NaiveTime, NaiveTime)> {
     let parse = |value| NaiveTime::parse_from_str(value, "%H:%M").ok();
     let start = parse(start)?;
@@ -2487,8 +2537,8 @@ mod tests {
     use super::{
         Command, CommandContext, CommandStatus, LimitedWriter, MAX_EXPORT_BYTES, catalog_failure,
         conversation_error, execute, memory_failure, parse_automation_create, parse_routine_create,
-        parse_routine_schedule, parse_todo_filter, positive_u32, todo_failure,
-        todo_idempotency_key, todo_mutation_outcome, valid_uuid,
+        parse_routine_schedule, parse_todo_filter, positive_u32, productivity_idempotency_key,
+        todo_failure, todo_idempotency_key, todo_mutation_outcome, valid_uuid,
     };
 
     #[test]
@@ -2570,7 +2620,7 @@ mod tests {
     }
 
     #[test]
-    fn todo_keys_are_short_stable_and_action_scoped() {
+    fn productivity_keys_are_short_stable_and_action_scoped() {
         let source = SourceEvent::new(
             Transport::new("t".repeat(64)).unwrap(),
             ExternalId::new("s".repeat(512)).unwrap(),
@@ -2578,12 +2628,20 @@ mod tests {
             b"private payload",
         );
         let create = todo_idempotency_key(&source, "create");
+        let reminder = productivity_idempotency_key(
+            "reminder",
+            &source,
+            "snooze:550e8400-e29b-41d4-a716-446655440000:1780000000",
+        );
 
         assert_eq!(create, todo_idempotency_key(&source, "create"));
         assert_ne!(create, todo_idempotency_key(&source, "update"));
         assert!(create.len() < 64);
         assert!(!create.contains(&"s".repeat(32)));
         assert!(!create.contains("private payload"));
+        assert!(reminder.len() < 64);
+        assert_ne!(create, reminder);
+        assert!(!reminder.contains(&"s".repeat(32)));
     }
 
     #[test]

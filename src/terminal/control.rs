@@ -1314,7 +1314,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn local_today_endpoint_exposes_health_and_rechecks_reminder_cancellation() {
+    async fn local_today_endpoint_exposes_health_and_rechecks_reminder_mutations() {
         let (_directory, services, user, reminders) = test_services().await;
         let (shutdown_request_tx, _shutdown_request_rx) = tokio::sync::mpsc::channel(1);
         let (server, client) = LocalControlServer::bind(
@@ -1385,6 +1385,41 @@ mod tests {
                 .iter()
                 .all(|item| item.id != reminder.id.to_string())
         );
+
+        let snooze_source = NewReminder::new(
+            user.id,
+            DeliveryTarget::new(
+                user.principal.transport.clone(),
+                user.principal.external_id.clone(),
+            ),
+            "Check the oven",
+            now + TimeDelta::minutes(10),
+            now,
+            "today-control-snooze-source",
+        )
+        .unwrap();
+        reminders.insert(&snooze_source).await.unwrap();
+        let snoozed = client
+            .execute_with_operation_id(
+                format!("/reminder_snooze {} 2h", snooze_source.id),
+                "snooze-today-reminder".to_owned(),
+            )
+            .await
+            .unwrap();
+        assert!(snoozed.ok);
+        assert!(snoozed.text.starts_with("Reminder snoozed until "));
+        let after_snooze = client.today().await.unwrap();
+        assert!(
+            after_snooze
+                .items
+                .iter()
+                .all(|item| item.id != snooze_source.id.to_string())
+        );
+        assert!(after_snooze.items.iter().any(|item| {
+            item.kind == "reminder"
+                && item.summary == "Check the oven"
+                && item.id != snooze_source.id.to_string()
+        }));
 
         client.detach().await.unwrap();
         stop_tx.send(()).unwrap();

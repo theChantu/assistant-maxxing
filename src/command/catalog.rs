@@ -27,6 +27,7 @@ pub(crate) enum CommandKind {
     Reject,
     Reminders,
     ReminderCancel,
+    ReminderSnooze,
     Remember,
     Memories,
     MemoryShow,
@@ -455,6 +456,12 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         "routine_policy",
         "/routine_policy <routine-id> <read_only|internal_write|external_write|destructive>",
         CommandKind::RoutinePolicy,
+        ArgumentCount::Exactly(2),
+    ),
+    spec(
+        "reminder_snooze",
+        "/reminder_snooze <reminder-id> <Nh|Nd>",
+        CommandKind::ReminderSnooze,
         ArgumentCount::Exactly(2),
     ),
     spec(

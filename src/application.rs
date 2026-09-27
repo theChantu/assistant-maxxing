@@ -31,7 +31,7 @@ use crate::{
     observability::{ObservabilityError, ObservabilityStore, UsageReport, UsageWindow},
     proactive::{ProactiveError, ProactiveSettings, store::ProactiveStore},
     reminder::{
-        CancelReminderOutcome, Reminder, ReminderListFilter,
+        CancelReminderOutcome, Reminder, ReminderListFilter, SnoozeReminderOutcome,
         store::{ReminderStore, StoreError as ReminderStoreError},
     },
     terminal::{TerminalInboxError, TerminalInboxItem, TerminalInboxStore},
@@ -758,8 +758,23 @@ impl ApplicationServices {
         idempotency_key: &str,
         now: DateTime<Utc>,
     ) -> Result<CancelReminderOutcome, ReminderStoreError> {
+        let _guard = self.delivery_operation_locks.guard(user.id).await;
         self.reminders
             .cancel(user.id, id, idempotency_key, now)
+            .await
+    }
+
+    pub(crate) async fn snooze_reminder(
+        &self,
+        user: &User,
+        id: Uuid,
+        snoozed_until: DateTime<Utc>,
+        idempotency_key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<SnoozeReminderOutcome, ReminderStoreError> {
+        let _guard = self.delivery_operation_locks.guard(user.id).await;
+        self.reminders
+            .snooze(user.id, id, snoozed_until, idempotency_key, now)
             .await
     }
 

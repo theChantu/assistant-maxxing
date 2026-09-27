@@ -7,20 +7,25 @@ use sea_orm::{
     QueryOrder, QuerySelect, SqliteTransactionMode, TransactionOptions, TransactionTrait,
     sea_query::{Expr, ExprTrait, Query},
 };
+use sha2::{Digest, Sha256};
 #[cfg(test)]
 use sqlx::SqlitePool;
 use thiserror::Error;
 use uuid::Uuid;
 
 use crate::{
-    entity::{delivery_outbox, query::active_user_ids, reminder as reminder_entity, user},
+    entity::{
+        delivery_outbox, query::active_user_ids, reminder as reminder_entity,
+        reminder_snooze_receipt, todo_due_notification, user,
+    },
     identity::UserId,
     transport::{DeliveryTarget, ExternalId, Transport},
 };
 
 use super::{
     CancelReminderOutcome, CreateReminderOutcome, NewReminder, Reminder, ReminderListFilter,
-    ReminderStatus, ReminderStatusError, ReminderValidationError, validate_idempotency_key,
+    ReminderStatus, ReminderStatusError, ReminderValidationError, SnoozeReminderOutcome,
+    validate_idempotency_key,
 };
 
 pub(crate) const MAX_LIST_LIMIT: u32 = 100;
@@ -75,6 +80,12 @@ impl ReminderStore {
                 CreateReminderOutcome::IdempotencyConflict
             };
             return Ok(outcome);
+        }
+        if snooze_receipt_lookup(connection, user_id, &reminder.idempotency_key)
+            .await?
+            .is_some()
+        {
+            return Ok(CreateReminderOutcome::IdempotencyConflict);
         }
 
         let id = reminder.id.to_string();
@@ -210,6 +221,12 @@ impl ReminderStore {
             };
             return Ok(outcome);
         }
+        if snooze_receipt_lookup(connection, user_id_value, idempotency_key)
+            .await?
+            .is_some()
+        {
+            return Ok(CancelReminderOutcome::IdempotencyConflict);
+        }
 
         delivery_outbox::Entity::update_many()
             .col_expr(delivery_outbox::Column::Status, Expr::value("cancelled"))
@@ -291,6 +308,181 @@ impl ReminderStore {
 
         Ok(outcome)
     }
+
+    pub(crate) async fn snooze(
+        &self,
+        user_id: UserId,
+        id: Uuid,
+        snoozed_until: DateTime<Utc>,
+        idempotency_key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<SnoozeReminderOutcome, StoreError> {
+        validate_idempotency_key(idempotency_key).map_err(StoreError::InvalidIdempotencyKey)?;
+        let snooze_seconds = snoozed_until.timestamp().saturating_sub(now.timestamp());
+        if snooze_seconds <= 0 || snooze_seconds > chrono::TimeDelta::days(30).num_seconds() {
+            return Err(StoreError::InvalidSnoozeTime);
+        }
+        let transaction = self
+            .db
+            .begin_with_options(TransactionOptions {
+                sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+                ..Default::default()
+            })
+            .await?;
+        let user_id_value = user_id.as_i64();
+        let active = user::Entity::find_by_id(user_id_value)
+            .filter(user::Column::Status.eq("active"))
+            .one(&transaction)
+            .await?;
+        if active.is_none() {
+            return Err(StoreError::Forbidden);
+        }
+        if key_lookup(&transaction, user_id_value, idempotency_key)
+            .await?
+            .is_some()
+        {
+            return Ok(SnoozeReminderOutcome::IdempotencyConflict);
+        }
+        let payload_hash = snooze_payload_hash(id, snoozed_until);
+        if let Some(receipt) =
+            snooze_receipt_lookup(&transaction, user_id_value, idempotency_key).await?
+        {
+            let outcome = if receipt.reminder_id == id.to_string()
+                && receipt.payload_hash == payload_hash
+                && receipt.snoozed_until_unix == snoozed_until.timestamp()
+            {
+                fetch_reminder(
+                    &transaction,
+                    user_id_value,
+                    &receipt.replacement_reminder_id,
+                )
+                .await?
+                .map(SnoozeReminderOutcome::Replayed)
+                .ok_or(StoreError::InsertedReminderMissing(id))?
+            } else {
+                SnoozeReminderOutcome::IdempotencyConflict
+            };
+            transaction.commit().await?;
+            return Ok(outcome);
+        }
+        let id_value = id.to_string();
+        let Some(existing) = fetch_reminder(&transaction, user_id_value, &id_value).await? else {
+            transaction.commit().await?;
+            return Ok(SnoozeReminderOutcome::NotFound);
+        };
+        let terminal = match existing.status {
+            ReminderStatus::Delivered => Some(SnoozeReminderOutcome::Delivered),
+            ReminderStatus::Failed => Some(SnoozeReminderOutcome::Failed),
+            ReminderStatus::Cancelled => Some(SnoozeReminderOutcome::Cancelled),
+            ReminderStatus::Pending | ReminderStatus::Queued => None,
+        };
+        if let Some(outcome) = terminal {
+            transaction.commit().await?;
+            return Ok(outcome);
+        }
+        let linked_todo = todo_due_notification::Entity::find()
+            .filter(todo_due_notification::Column::UserId.eq(user_id_value))
+            .filter(todo_due_notification::Column::ReminderId.eq(&id_value))
+            .one(&transaction)
+            .await?
+            .is_some();
+        if linked_todo {
+            transaction.commit().await?;
+            return Ok(SnoozeReminderOutcome::LinkedTodo);
+        }
+        if existing.status == ReminderStatus::Queued {
+            let sending = delivery_outbox::Entity::find()
+                .filter(delivery_outbox::Column::UserId.eq(user_id_value))
+                .filter(delivery_outbox::Column::SourceKind.eq("reminder"))
+                .filter(delivery_outbox::Column::ReminderId.eq(&id_value))
+                .filter(delivery_outbox::Column::Status.eq("sending"))
+                .one(&transaction)
+                .await?
+                .is_some();
+            if sending {
+                transaction.commit().await?;
+                return Ok(SnoozeReminderOutcome::Processing);
+            }
+            delivery_outbox::Entity::update_many()
+                .col_expr(delivery_outbox::Column::Status, Expr::value("cancelled"))
+                .col_expr(
+                    delivery_outbox::Column::ClaimToken,
+                    Expr::value(None::<String>),
+                )
+                .col_expr(
+                    delivery_outbox::Column::ClaimedAtUnix,
+                    Expr::value(None::<i64>),
+                )
+                .col_expr(
+                    delivery_outbox::Column::TerminalAtUnix,
+                    Expr::value(now.timestamp()),
+                )
+                .col_expr(
+                    delivery_outbox::Column::FailureKind,
+                    Expr::value(None::<String>),
+                )
+                .filter(delivery_outbox::Column::UserId.eq(user_id_value))
+                .filter(delivery_outbox::Column::SourceKind.eq("reminder"))
+                .filter(delivery_outbox::Column::ReminderId.eq(&id_value))
+                .filter(delivery_outbox::Column::Status.eq("pending"))
+                .exec(&transaction)
+                .await?;
+        }
+
+        let replacement_id = Uuid::new_v4();
+        let internal_token = Uuid::new_v4();
+        reminder_entity::Entity::insert(reminder_entity::ActiveModel {
+            id: Set(replacement_id.to_string()),
+            user_id: Set(user_id_value),
+            delivery_transport: Set(existing.delivery_target.transport.as_str().to_owned()),
+            delivery_address: Set(existing.delivery_target.address.as_str().to_owned()),
+            content: Set(existing.content),
+            creation_idempotency_key: Set(format!("snooze-create:{internal_token}")),
+            cancellation_idempotency_key: Set(None),
+            due_at_unix: Set(snoozed_until.timestamp()),
+            status: Set("pending".to_owned()),
+            created_at_unix: Set(now.timestamp()),
+            delivered_at_unix: Set(None),
+            failed_at_unix: Set(None),
+            cancelled_at_unix: Set(None),
+        })
+        .exec_without_returning(&transaction)
+        .await?;
+        let cancelled = reminder_entity::Entity::update_many()
+            .col_expr(reminder_entity::Column::Status, Expr::value("cancelled"))
+            .col_expr(
+                reminder_entity::Column::CancellationIdempotencyKey,
+                Expr::value(format!("snooze-cancel:{internal_token}")),
+            )
+            .col_expr(
+                reminder_entity::Column::CancelledAtUnix,
+                Expr::value(now.timestamp()),
+            )
+            .filter(reminder_entity::Column::Id.eq(&id_value))
+            .filter(reminder_entity::Column::UserId.eq(user_id_value))
+            .filter(reminder_entity::Column::Status.eq(existing.status.as_str()))
+            .exec(&transaction)
+            .await?;
+        if cancelled.rows_affected != 1 {
+            return Err(StoreError::TransitionConflict);
+        }
+        reminder_snooze_receipt::Entity::insert(reminder_snooze_receipt::ActiveModel {
+            user_id: Set(user_id_value),
+            idempotency_key: Set(idempotency_key.to_owned()),
+            payload_hash: Set(payload_hash),
+            reminder_id: Set(id_value),
+            replacement_reminder_id: Set(replacement_id.to_string()),
+            snoozed_until_unix: Set(snoozed_until.timestamp()),
+            created_at_unix: Set(now.timestamp()),
+        })
+        .exec_without_returning(&transaction)
+        .await?;
+        let replacement = fetch_reminder(&transaction, user_id_value, &replacement_id.to_string())
+            .await?
+            .ok_or(StoreError::InsertedReminderMissing(replacement_id))?;
+        transaction.commit().await?;
+        Ok(SnoozeReminderOutcome::Snoozed(replacement))
+    }
 }
 
 impl TryFrom<reminder_entity::Model> for Reminder {
@@ -345,6 +537,23 @@ async fn key_lookup<C: ConnectionTrait>(
         .await
 }
 
+async fn snooze_receipt_lookup<C: ConnectionTrait>(
+    connection: &C,
+    user_id: i64,
+    key: &str,
+) -> Result<Option<reminder_snooze_receipt::Model>, sea_orm::DbErr> {
+    reminder_snooze_receipt::Entity::find_by_id((user_id, key.to_owned()))
+        .one(connection)
+        .await
+}
+
+fn snooze_payload_hash(id: Uuid, snoozed_until: DateTime<Utc>) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(id.as_bytes());
+    hasher.update(snoozed_until.timestamp().to_be_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
 fn same_creation(existing: &Reminder, requested: &NewReminder) -> bool {
     existing.user_id == requested.user_id
         && existing.delivery_target == requested.delivery_target
@@ -376,6 +585,12 @@ pub(crate) enum StoreError {
 
     #[error(transparent)]
     InvalidDeliveryTarget(#[from] crate::transport::TransportValueError),
+
+    #[error("reminder snooze time is invalid")]
+    InvalidSnoozeTime,
+
+    #[error("reminder state changed during snooze")]
+    TransitionConflict,
 
     #[error(transparent)]
     InvalidStatus(#[from] ReminderStatusError),
@@ -413,8 +628,10 @@ mod tests {
         identity::{IdentityStore, UserId},
         reminder::{
             CancelReminderOutcome, CreateReminderOutcome, ReminderListFilter, ReminderStatus,
+            SnoozeReminderOutcome,
         },
         storage::connect_with_options,
+        todo::{CreateTodoRequest, store::TodoStore},
         transport::{test_delivery_target, test_principal},
     };
 
@@ -697,6 +914,202 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn snoozes_by_atomic_replacement_and_reserves_the_operation_key() {
+        let (_directory, _options, pool, user_id) = test_database().await;
+        let store = ReminderStore::new(pool);
+        let reminder = new_reminder(user_id);
+        store.insert(&reminder).await.unwrap();
+        let now = reminder.created_at + Duration::minutes(5);
+        let snoozed_until = now + Duration::hours(1);
+
+        assert!(matches!(
+            store
+                .snooze(user_id, reminder.id, now, "snooze-now", now)
+                .await,
+            Err(StoreError::InvalidSnoozeTime)
+        ));
+        assert!(matches!(
+            store
+                .snooze(
+                    user_id,
+                    reminder.id,
+                    now + Duration::days(31),
+                    "snooze-too-long",
+                    now,
+                )
+                .await,
+            Err(StoreError::InvalidSnoozeTime)
+        ));
+
+        let first = store
+            .snooze(user_id, reminder.id, snoozed_until, "snooze-1", now)
+            .await
+            .unwrap();
+        let SnoozeReminderOutcome::Snoozed(replacement) = first else {
+            panic!("first snooze should create a replacement");
+        };
+        let replay = store
+            .snooze(user_id, reminder.id, snoozed_until, "snooze-1", now)
+            .await
+            .unwrap();
+        assert_eq!(replay, SnoozeReminderOutcome::Replayed(replacement.clone()));
+        assert_eq!(replacement.due_at, snoozed_until);
+        assert_eq!(replacement.content, reminder.content);
+        assert_ne!(replacement.id, reminder.id);
+        assert_eq!(
+            store
+                .find(user_id, reminder.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            ReminderStatus::Cancelled
+        );
+        assert_eq!(
+            store
+                .snooze(
+                    user_id,
+                    reminder.id,
+                    snoozed_until + Duration::hours(1),
+                    "snooze-1",
+                    now,
+                )
+                .await
+                .unwrap(),
+            SnoozeReminderOutcome::IdempotencyConflict
+        );
+        assert_eq!(
+            store
+                .create_idempotent(&new_reminder_with_key(user_id, "snooze-1"))
+                .await
+                .unwrap(),
+            CreateReminderOutcome::IdempotencyConflict
+        );
+        assert_eq!(
+            store
+                .cancel(user_id, replacement.id, "snooze-1", now)
+                .await
+                .unwrap(),
+            CancelReminderOutcome::IdempotencyConflict
+        );
+    }
+
+    #[tokio::test]
+    async fn snoozes_retry_waiting_delivery_but_refuses_an_active_send() {
+        let (_directory, _options, pool, user_id) = test_database().await;
+        let store = ReminderStore::new(pool.clone());
+        let delivery_store = DeliveryStore::new(pool.clone());
+        let retrying = new_reminder(user_id);
+        store.insert(&retrying).await.unwrap();
+        delivery_store
+            .queue_due_reminder(retrying.due_at)
+            .await
+            .unwrap();
+        let retry_claim = delivery_store
+            .claim_next(retrying.due_at, retrying.created_at)
+            .await
+            .unwrap()
+            .unwrap();
+        delivery_store
+            .mark_failed(
+                &retry_claim,
+                retrying.due_at,
+                DeliveryFailureKind::Network,
+                Some(retrying.due_at + Duration::minutes(1)),
+            )
+            .await
+            .unwrap();
+        let snoozed = store
+            .snooze(
+                user_id,
+                retrying.id,
+                retrying.due_at + Duration::hours(1),
+                "snooze-retry",
+                retrying.due_at,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(snoozed, SnoozeReminderOutcome::Snoozed(_)));
+        assert_eq!(
+            sqlx::query_scalar::<_, String>(
+                "SELECT status FROM delivery_outbox WHERE reminder_id = ?"
+            )
+            .bind(retrying.id.to_string())
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+            "cancelled"
+        );
+
+        let active = new_reminder(user_id);
+        store.insert(&active).await.unwrap();
+        delivery_store
+            .queue_due_reminder(active.due_at)
+            .await
+            .unwrap();
+        delivery_store
+            .claim_next(active.due_at, active.created_at)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            store
+                .snooze(
+                    user_id,
+                    active.id,
+                    active.due_at + Duration::hours(1),
+                    "snooze-active",
+                    active.due_at,
+                )
+                .await
+                .unwrap(),
+            SnoozeReminderOutcome::Processing
+        );
+        assert_eq!(
+            store
+                .find(user_id, active.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            ReminderStatus::Queued
+        );
+    }
+
+    #[tokio::test]
+    async fn refuses_to_snooze_a_todo_notification_independently() {
+        let (_directory, _options, pool, user_id) = test_database().await;
+        let now = Utc.with_ymd_and_hms(2026, 8, 5, 12, 0, 0).single().unwrap();
+        let mut request = CreateTodoRequest::new("Linked reminder");
+        request.due_at = Some(now + Duration::hours(1));
+        request.notification_target = Some(test_delivery_target("123456789"));
+        TodoStore::new(pool.clone())
+            .create(user_id, &request, "linked-todo", now)
+            .await
+            .unwrap();
+        let reminder_id: String =
+            sqlx::query_scalar("SELECT reminder_id FROM todo_due_notifications WHERE user_id = ?")
+                .bind(user_id.as_i64())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+
+        assert_eq!(
+            ReminderStore::new(pool)
+                .snooze(
+                    user_id,
+                    Uuid::parse_str(&reminder_id).unwrap(),
+                    now + Duration::hours(2),
+                    "snooze-linked",
+                    now,
+                )
+                .await
+                .unwrap(),
+            SnoozeReminderOutcome::LinkedTodo
+        );
+    }
+
+    #[tokio::test]
     async fn cancellation_is_user_scoped_and_hides_missing_ownership() {
         let (_directory, _options, pool, owner_id) = test_database().await;
         let other_id = add_user(&pool).await;
@@ -720,9 +1133,20 @@ mod tests {
             )
             .await
             .expect("lookup should be safe");
+        let unowned_snooze = store
+            .snooze(
+                other_id,
+                reminder.id,
+                reminder.created_at + Duration::hours(2),
+                "snooze-unowned",
+                reminder.created_at,
+            )
+            .await
+            .expect("snooze lookup should be safe");
 
         assert_eq!(unowned, CancelReminderOutcome::NotFound);
         assert_eq!(missing, CancelReminderOutcome::NotFound);
+        assert_eq!(unowned_snooze, SnoozeReminderOutcome::NotFound);
         assert_eq!(
             store
                 .find(owner_id, reminder.id)

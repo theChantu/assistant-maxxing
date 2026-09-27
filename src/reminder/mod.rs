@@ -104,6 +104,19 @@ pub(crate) enum CancelReminderOutcome {
     IdempotencyConflict,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SnoozeReminderOutcome {
+    Snoozed(Reminder),
+    Replayed(Reminder),
+    Processing,
+    Delivered,
+    Failed,
+    Cancelled,
+    LinkedTodo,
+    NotFound,
+    IdempotencyConflict,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReminderStatus {
     Pending,

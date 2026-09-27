@@ -45,7 +45,7 @@ Status tabs over the same application services as Telegram and HTTP. The Today t
 deterministic local-day briefing every 30 seconds without calling a model or storing generated text.
 Its selection survives refreshes: `Enter` opens available details, `F6` completes the selected todo
 or approves a selected approval or routine proposal, and cancels a selected reminder. `F7` rejects
-a selected approval or routine proposal. The tab also shows scheduled-delivery status; `F8` pauses
+a selected approval or routine proposal, or snoozes a selected reminder for one hour. The tab also shows scheduled-delivery status; `F8` pauses
 or resumes it when no explicit DST resolution is required. Each shortcut emits the existing shared
 command and therefore rechecks current owner-scoped state before changing anything.
 The Actions tab shows safe metadata
@@ -317,6 +317,9 @@ immediately.
 - `/reminders` lists active reminders.
 - `/reminders all` includes bounded delivered and cancelled history.
 - `/reminder_cancel <reminder-id> confirm` directly cancels a pending or retry-waiting reminder.
+- `/reminder_snooze <reminder-id> <Nh|Nd>` atomically replaces a pending or retry-waiting reminder
+  with one due relative to now, up to 30 days later. In-flight delivery is never replayed, and todo
+  notifications must instead be changed through their todo due time.
 - `/timezone` displays the current timezone.
 - `/timezone <IANA-name>` updates the timezone used for future reminders.
 

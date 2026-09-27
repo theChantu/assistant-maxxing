@@ -72,6 +72,9 @@ pub(crate) enum Command {
     CancelReminder {
         arguments: String,
     },
+    SnoozeReminder {
+        arguments: String,
+    },
     Remember {
         content: String,
     },
@@ -241,6 +244,7 @@ impl fmt::Debug for Command {
             Self::DecideApproval { .. } => "DecideApproval",
             Self::ListReminders { .. } => "ListReminders",
             Self::CancelReminder { .. } => "CancelReminder",
+            Self::SnoozeReminder { .. } => "SnoozeReminder",
             Self::Remember { .. } => "Remember",
             Self::ListMemories { .. } => "ListMemories",
             Self::ShowMemory { .. } => "ShowMemory",
@@ -432,6 +436,9 @@ pub(crate) fn parse(input: &str) -> ParsedInput {
         },
         CommandKind::Reminders => Command::ListReminders { filter: first },
         CommandKind::ReminderCancel => Command::CancelReminder {
+            arguments: arguments.to_owned(),
+        },
+        CommandKind::ReminderSnooze => Command::SnoozeReminder {
             arguments: arguments.to_owned(),
         },
         CommandKind::Remember => Command::Remember {
@@ -743,6 +750,12 @@ mod tests {
                 "/reminder_cancel id confirm",
                 Command::CancelReminder {
                     arguments: "id confirm".into(),
+                },
+            ),
+            (
+                "/reminder_snooze id 1h",
+                Command::SnoozeReminder {
+                    arguments: "id 1h".into(),
                 },
             ),
             (

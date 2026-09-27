@@ -397,6 +397,7 @@ fn today_operation_command(
         ("reminder", TodayOperation::Primary) => {
             Ok(format!("/reminder_cancel {} confirm", item.id))
         }
+        ("reminder", TodayOperation::Secondary) => Ok(format!("/reminder_snooze {} 1h", item.id)),
         ("approval", TodayOperation::Primary) => Ok(format!("/approve {}", item.id)),
         ("approval", TodayOperation::Secondary) => Ok(format!("/reject {}", item.id)),
         ("routine_action", TodayOperation::Primary) => {
@@ -860,7 +861,7 @@ fn today_help(state: &WorkspaceState) -> &'static str {
             "↑/↓: select  Enter: details  F6: complete  F8: pause/resume delivery  F5: refresh"
         }
         Some("reminder") => {
-            "↑/↓: select  F6: cancel reminder  F8: pause/resume delivery  F5: refresh"
+            "↑/↓: select  F6: cancel  F7: snooze 1h  F8: pause/resume delivery  F5: refresh"
         }
         Some("approval" | "routine_action") => {
             "↑/↓: select  F6: approve  F7: reject  F8: pause/resume delivery  F5: refresh"
@@ -1330,6 +1331,10 @@ mod tests {
         assert_eq!(
             today_operation_command(&reminder, TodayOperation::Primary).unwrap(),
             "/reminder_cancel reminder-id confirm"
+        );
+        assert_eq!(
+            today_operation_command(&reminder, TodayOperation::Secondary).unwrap(),
+            "/reminder_snooze reminder-id 1h"
         );
         assert!(today_operation_command(&routine, TodayOperation::Primary).is_err());
         assert_eq!(
