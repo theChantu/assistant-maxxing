@@ -855,7 +855,7 @@ mod tests {
     #[tokio::test]
     async fn calls_user_data_and_account_lifecycle_endpoints() {
         let server = MockServer::start().await;
-        let archive = json!({"schema": "assistant-maxxing.user-data.v2"});
+        let archive = json!({"schema": "assistant-maxxing.user-data.v3"});
         Mock::given(method("GET"))
             .and(path("/api/v1/user-data"))
             .and(header("authorization", "Bearer test-token"))
@@ -873,7 +873,8 @@ mod tests {
                 "memories": 2,
                 "reminders": 3,
                 "todos": 4,
-                "automations": 5
+                "automations": 5,
+                "projects": 6
             })))
             .mount(&server)
             .await;
@@ -1168,7 +1169,7 @@ mod tests {
     fn user_data_archive_writes_atomically_and_refuses_overwrite() {
         let directory = tempdir().unwrap();
         let path = directory.path().join("archive.json");
-        let archive = br#"{"schema":"assistant-maxxing.user-data.v2"}"#;
+        let archive = br#"{"schema":"assistant-maxxing.user-data.v3"}"#;
 
         write_user_data_archive(archive, &path, false).unwrap();
         assert_eq!(read_user_data_archive(&path).unwrap(), archive);

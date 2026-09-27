@@ -29,6 +29,7 @@ pub(crate) mod model_profile;
 pub(crate) mod model_provider;
 pub(crate) mod proactive_run;
 pub(crate) mod proactive_setting;
+pub(crate) mod project;
 pub(crate) mod query;
 pub(crate) mod reminder;
 pub(crate) mod reminder_snooze_receipt;

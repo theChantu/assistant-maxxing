@@ -25,6 +25,9 @@ use crate::{
     },
     observability::ObservabilityError,
     proactive::ProactiveError,
+    project::{
+        ProjectError, ProjectId, ProjectListFilter, ProjectMutationOutcome, ProjectResourceKind,
+    },
     reminder::{CancelReminderOutcome, ReminderListFilter, SnoozeReminderOutcome},
     today::TodayError,
     todo::{
@@ -49,6 +52,7 @@ const MEMORY_LIST_LIMIT: u32 = 20;
 const MAX_MEMORY_EXPIRATION_DAYS: u32 = 3_650;
 const MAX_LOW_ENERGY_HOURS: u32 = 168;
 const TODO_LIST_LIMIT: u32 = 20;
+const PROJECT_LIST_LIMIT: u32 = 20;
 const AUTOMATION_LIST_LIMIT: u32 = 20;
 const ROUTINE_RUN_LIST_LIMIT: u32 = 20;
 const MAX_EXPORT_BYTES: usize = 10 * 1024 * 1024;
@@ -1121,6 +1125,97 @@ pub(crate) async fn execute(
             };
             Ok(todo_mutation_outcome(outcome, "Todo cancelled"))
         }
+        Command::CreateProject { name } => {
+            if name.is_empty() {
+                return Ok(validation("Usage: /project_create <name>"));
+            }
+            let key = project_idempotency_key(&context.origin.source, "create");
+            let outcome = match services
+                .create_project(user, &name, &key, context.now)
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(error) => return project_failure(error),
+            };
+            Ok(project_mutation_outcome(outcome, "Project created"))
+        }
+        Command::ListProjects { filter } => {
+            let filter = match filter.as_deref().unwrap_or("active") {
+                "active" => ProjectListFilter::Active,
+                "archived" => ProjectListFilter::Archived,
+                "all" => ProjectListFilter::All,
+                _ => return Ok(validation("Usage: /projects [active|archived|all]")),
+            };
+            let projects = match services
+                .list_projects(user, filter, PROJECT_LIST_LIMIT)
+                .await
+            {
+                Ok(projects) => projects,
+                Err(error) => return project_failure(error),
+            };
+            Ok(display(presentation::projects(&projects)))
+        }
+        Command::ShowProject { id } => {
+            let Some(id) = id.and_then(|value| value.parse::<ProjectId>().ok()) else {
+                return Ok(validation("Usage: /project_show <project-id>"));
+            };
+            let details = match services.show_project(user, id).await {
+                Ok(details) => details,
+                Err(error) => return project_failure(error),
+            };
+            Ok(display(presentation::project(&details)))
+        }
+        Command::RenameProject { arguments } => {
+            let Some((id, remainder)) = split_argument(&arguments) else {
+                return Ok(project_rename_usage());
+            };
+            let Some((revision, name)) = split_argument(remainder) else {
+                return Ok(project_rename_usage());
+            };
+            let (Ok(id), Ok(revision)) = (id.parse::<ProjectId>(), revision.parse::<u64>()) else {
+                return Ok(project_rename_usage());
+            };
+            let key = project_idempotency_key(&context.origin.source, "rename");
+            let outcome = match services
+                .rename_project(user, id, revision, name, &key, context.now)
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(error) => return project_failure(error),
+            };
+            Ok(project_mutation_outcome(outcome, "Project renamed"))
+        }
+        Command::ArchiveProject { arguments } => {
+            let fields = arguments.split_whitespace().collect::<Vec<_>>();
+            let [id, revision, "confirm"] = fields.as_slice() else {
+                return Ok(project_archive_usage());
+            };
+            let (Ok(id), Ok(revision)) = (id.parse::<ProjectId>(), revision.parse::<u64>()) else {
+                return Ok(project_archive_usage());
+            };
+            let key = project_idempotency_key(&context.origin.source, "archive");
+            let outcome = match services
+                .archive_project(user, id, revision, &key, context.now)
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(error) => return project_failure(error),
+            };
+            Ok(project_mutation_outcome(outcome, "Project archived"))
+        }
+        Command::AttachProjectResource { arguments } => {
+            project_resource_mutation(services, user, &context, &arguments, true).await
+        }
+        Command::DetachProjectResource { arguments } => {
+            project_resource_mutation(services, user, &context, &arguments, false).await
+        }
+        Command::ShowProjectDashboard => {
+            let dashboard = match services.project_dashboard(user, context.now).await {
+                Ok(dashboard) => dashboard,
+                Err(error) => return project_failure(error),
+            };
+            Ok(display(presentation::project_dashboard(&dashboard)))
+        }
         Command::CreateAutomation { arguments } => {
             let Some(recurrence_and_content) = parse_automation_create(&arguments) else {
                 return Ok(automation_create_usage());
@@ -2078,6 +2173,121 @@ fn todo_mutation_outcome(outcome: TodoMutationOutcome, message: &str) -> Command
     }
 }
 
+fn project_failure(error: ProjectError) -> Result<CommandOutcome, CommandError> {
+    match error {
+        ProjectError::InvalidName
+        | ProjectError::InvalidIdempotencyKey
+        | ProjectError::InvalidListLimit
+        | ProjectError::InvalidResourceKind => {
+            Ok(validation("Project input is invalid or exceeds its limit."))
+        }
+        ProjectError::NotFound | ProjectError::ResourceNotFound => {
+            Ok(not_found("Project or project resource not found."))
+        }
+        ProjectError::Forbidden => Ok(forbidden("This project operation is not permitted.")),
+        ProjectError::ActiveLimit => Ok(conflict("The active project limit has been reached.")),
+        ProjectError::Archived
+        | ProjectError::StaleRevision { .. }
+        | ProjectError::ResourceAlreadyAttached
+        | ProjectError::ResourceNotAttached => Ok(conflict(
+            "The project operation conflicts with its current state.",
+        )),
+        ProjectError::Database(_)
+        | ProjectError::InvalidStoredValue(_)
+        | ProjectError::InvalidTimestamp
+        | ProjectError::InvalidId(_) => Err(CommandError::internal(error)),
+    }
+}
+
+fn project_mutation_outcome(outcome: ProjectMutationOutcome, message: &str) -> CommandOutcome {
+    match outcome {
+        ProjectMutationOutcome::Applied(project) => mutated(format!(
+            "{message}: {} (revision {})",
+            project.id, project.revision
+        )),
+        ProjectMutationOutcome::Replayed(receipt) => mutated(format!(
+            "Project request was previously handled: {} (revision {})",
+            receipt.project_id, receipt.resulting_revision
+        )),
+        ProjectMutationOutcome::IdempotencyConflict => {
+            conflict("This project request conflicts with an earlier request.")
+        }
+    }
+}
+
+async fn project_resource_mutation(
+    services: &ApplicationServices,
+    user: &User,
+    context: &CommandContext<'_>,
+    arguments: &str,
+    attach: bool,
+) -> Result<CommandOutcome, CommandError> {
+    let fields = arguments.split_whitespace().collect::<Vec<_>>();
+    let [project_id, revision, kind, resource_id] = fields.as_slice() else {
+        return Ok(project_resource_usage(attach));
+    };
+    let (Ok(project_id), Ok(revision), Ok(kind)) = (
+        project_id.parse::<ProjectId>(),
+        revision.parse::<u64>(),
+        kind.parse::<ProjectResourceKind>(),
+    ) else {
+        return Ok(project_resource_usage(attach));
+    };
+    let action = if attach { "attach" } else { "detach" };
+    let key = project_idempotency_key(&context.origin.source, action);
+    let outcome = if attach {
+        services
+            .attach_project_resource(
+                user,
+                project_id,
+                revision,
+                kind,
+                resource_id,
+                &key,
+                context.now,
+            )
+            .await
+    } else {
+        services
+            .detach_project_resource(
+                user,
+                project_id,
+                revision,
+                kind,
+                resource_id,
+                &key,
+                context.now,
+            )
+            .await
+    };
+    match outcome {
+        Ok(outcome) => Ok(project_mutation_outcome(
+            outcome,
+            if attach {
+                "Project resource attached"
+            } else {
+                "Project resource detached"
+            },
+        )),
+        Err(error) => project_failure(error),
+    }
+}
+
+fn project_rename_usage() -> CommandOutcome {
+    validation("Usage: /project_rename <project-id> <revision> <name>")
+}
+
+fn project_archive_usage() -> CommandOutcome {
+    validation("Usage: /project_archive <project-id> <revision> confirm")
+}
+
+fn project_resource_usage(attach: bool) -> CommandOutcome {
+    validation(format!(
+        "Usage: /project_{} <project-id> <revision> <todo|reminder|memory|routine> <resource-id>",
+        if attach { "attach" } else { "detach" }
+    ))
+}
+
 fn automation_failure(error: AutomationError) -> Result<CommandOutcome, CommandError> {
     match error {
         AutomationError::InvalidContent
@@ -2128,6 +2338,7 @@ fn today_failure(error: TodayError) -> Result<CommandOutcome, CommandError> {
         TodayError::Reminder(error) => Err(CommandError::internal(error)),
         TodayError::Conversation(error) => Err(conversation_error(error)),
         TodayError::Automation(error) => automation_failure(error),
+        TodayError::Project(error) => project_failure(error),
     }
 }
 
@@ -2338,6 +2549,10 @@ fn todo_idempotency_key(source: &SourceEvent, action: &str) -> String {
     productivity_idempotency_key("todo", source, action)
 }
 
+fn project_idempotency_key(source: &SourceEvent, action: &str) -> String {
+    productivity_idempotency_key("project", source, action)
+}
+
 fn automation_idempotency_key(source: &SourceEvent, action: &str) -> String {
     productivity_idempotency_key("automation", source, action)
 }
@@ -2522,6 +2737,7 @@ mod tests {
             catalog::{CatalogError, ModelCatalogStore},
             gateway::ModelGateway,
         },
+        project::ProjectListFilter,
         reminder::store::ReminderStore,
         storage::connect_with_options,
         todo::{
@@ -3555,6 +3771,105 @@ mod tests {
         assert!(replayed.mutation_performed);
     }
 
+    #[tokio::test]
+    async fn executes_revisioned_project_lifecycle_and_dashboard() {
+        let (_directory, services, user, _, _) = test_services(true).await;
+        let created = execute(
+            &services,
+            Command::CreateProject {
+                name: "Release launch".into(),
+            },
+            context(&user, "project-create"),
+        )
+        .await
+        .unwrap();
+        assert!(created.mutation_performed);
+        let project = services
+            .list_projects(&user, ProjectListFilter::Active, 10)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+
+        let todo = execute(
+            &services,
+            Command::CreateTodo {
+                title: "Ship release".into(),
+            },
+            context(&user, "project-todo"),
+        )
+        .await
+        .unwrap();
+        let todo_id = todo
+            .display
+            .render()
+            .strip_prefix("Todo created: ")
+            .unwrap()
+            .to_owned();
+        let attached = execute(
+            &services,
+            Command::AttachProjectResource {
+                arguments: format!("{} 1 todo {todo_id}", project.id),
+            },
+            context(&user, "project-attach"),
+        )
+        .await
+        .unwrap();
+        assert!(attached.mutation_performed);
+
+        let shown = execute(
+            &services,
+            Command::ShowProject {
+                id: Some(project.id.to_string()),
+            },
+            context(&user, "project-show"),
+        )
+        .await
+        .unwrap()
+        .display
+        .render();
+        assert!(shown.contains("Revision: 2"));
+        assert!(shown.contains(&todo_id));
+
+        let dashboard = execute(
+            &services,
+            Command::ShowProjectDashboard,
+            context(&user, "project-dashboard"),
+        )
+        .await
+        .unwrap()
+        .display
+        .render();
+        assert!(dashboard.contains("open 1"));
+        assert!(dashboard.contains("Release launch"));
+
+        let today = execute(&services, Command::Today, context(&user, "project-today"))
+            .await
+            .unwrap()
+            .display
+            .render();
+        assert!(today.contains("ACTIVE PROJECTS"));
+        assert!(today.contains("Release launch"));
+
+        let archived = execute(
+            &services,
+            Command::ArchiveProject {
+                arguments: format!("{} 2 confirm", project.id),
+            },
+            context(&user, "project-archive"),
+        )
+        .await
+        .unwrap();
+        assert!(archived.mutation_performed);
+        assert!(
+            services
+                .project_dashboard(&user, timestamp())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     async fn test_services(
         inference_available: bool,
     ) -> (
@@ -3643,6 +3958,7 @@ mod tests {
                 crate::proactive::store::ProactiveStore::new(pool.clone()),
                 Some("default".to_owned()),
                 crate::terminal::TerminalInboxStore::new(pool.clone()),
+                crate::project::store::ProjectStore::new(pool.clone()),
             ),
         );
         (directory, services, user, memories, conversation_store)

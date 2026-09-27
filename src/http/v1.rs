@@ -34,6 +34,7 @@ pub struct UserDataRestoreResponse {
     pub reminders: usize,
     pub todos: usize,
     pub automations: usize,
+    pub projects: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

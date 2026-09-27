@@ -103,6 +103,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0021_add_reminder_snooze",
         include_str!("../migrations/0021_add_reminder_snooze.sql"),
     ),
+    (
+        "0022_create_projects",
+        include_str!("../migrations/0022_create_projects.sql"),
+    ),
 ];
 
 pub(crate) async fn connect(

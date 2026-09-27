@@ -30,6 +30,10 @@ use crate::{
     },
     observability::{ObservabilityError, ObservabilityStore, UsageReport, UsageWindow},
     proactive::{ProactiveError, ProactiveSettings, store::ProactiveStore},
+    project::{
+        Project, ProjectDetails, ProjectError, ProjectHealth, ProjectId, ProjectListFilter,
+        ProjectMutationOutcome, ProjectResourceKind, store::ProjectStore,
+    },
     reminder::{
         CancelReminderOutcome, Reminder, ReminderListFilter, SnoozeReminderOutcome,
         store::{ReminderStore, StoreError as ReminderStoreError},
@@ -61,6 +65,7 @@ pub(crate) struct ApplicationServices {
     proactive: ProactiveStore,
     proactive_model_alias: Option<String>,
     terminal_inbox: TerminalInboxStore,
+    projects: ProjectStore,
     user_data: UserDataStore,
 }
 
@@ -84,9 +89,11 @@ pub(crate) struct ApplicationProductivity {
     proactive: ProactiveStore,
     proactive_model_alias: Option<String>,
     terminal_inbox: TerminalInboxStore,
+    projects: ProjectStore,
 }
 
 impl ApplicationProductivity {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) const fn new(
         reminders: ReminderStore,
         delivery_operation_locks: DeliveryOperationLocks,
@@ -95,6 +102,7 @@ impl ApplicationProductivity {
         proactive: ProactiveStore,
         proactive_model_alias: Option<String>,
         terminal_inbox: TerminalInboxStore,
+        projects: ProjectStore,
     ) -> Self {
         Self {
             reminders,
@@ -104,6 +112,7 @@ impl ApplicationProductivity {
             proactive,
             proactive_model_alias,
             terminal_inbox,
+            projects,
         }
     }
 }
@@ -155,6 +164,7 @@ impl ApplicationServices {
             proactive: productivity.proactive,
             proactive_model_alias: productivity.proactive_model_alias,
             terminal_inbox: productivity.terminal_inbox,
+            projects: productivity.projects,
             user_data: users.user_data,
         }
     }
@@ -1095,6 +1105,118 @@ impl ApplicationServices {
         self.todos.recent_completed(user.id, limit).await
     }
 
+    pub(crate) async fn create_project(
+        &self,
+        user: &User,
+        name: &str,
+        idempotency_key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<ProjectMutationOutcome, ProjectError> {
+        self.projects
+            .create(user.id, name, idempotency_key, now)
+            .await
+    }
+
+    pub(crate) async fn list_projects(
+        &self,
+        user: &User,
+        filter: ProjectListFilter,
+        limit: u32,
+    ) -> Result<Vec<Project>, ProjectError> {
+        self.projects.list(user.id, filter, limit).await
+    }
+
+    pub(crate) async fn show_project(
+        &self,
+        user: &User,
+        id: ProjectId,
+    ) -> Result<ProjectDetails, ProjectError> {
+        self.projects.show(user.id, id).await
+    }
+
+    pub(crate) async fn rename_project(
+        &self,
+        user: &User,
+        id: ProjectId,
+        expected_revision: u64,
+        name: &str,
+        idempotency_key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<ProjectMutationOutcome, ProjectError> {
+        self.projects
+            .rename(user.id, id, expected_revision, name, idempotency_key, now)
+            .await
+    }
+
+    pub(crate) async fn archive_project(
+        &self,
+        user: &User,
+        id: ProjectId,
+        expected_revision: u64,
+        idempotency_key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<ProjectMutationOutcome, ProjectError> {
+        self.projects
+            .archive(user.id, id, expected_revision, idempotency_key, now)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn attach_project_resource(
+        &self,
+        user: &User,
+        id: ProjectId,
+        expected_revision: u64,
+        kind: ProjectResourceKind,
+        resource_id: &str,
+        idempotency_key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<ProjectMutationOutcome, ProjectError> {
+        self.projects
+            .attach(
+                user.id,
+                id,
+                expected_revision,
+                kind,
+                resource_id,
+                idempotency_key,
+                now,
+            )
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn detach_project_resource(
+        &self,
+        user: &User,
+        id: ProjectId,
+        expected_revision: u64,
+        kind: ProjectResourceKind,
+        resource_id: &str,
+        idempotency_key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<ProjectMutationOutcome, ProjectError> {
+        self.projects
+            .detach(
+                user.id,
+                id,
+                expected_revision,
+                kind,
+                resource_id,
+                idempotency_key,
+                now,
+            )
+            .await
+    }
+
+    pub(crate) async fn project_dashboard(
+        &self,
+        user: &User,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<ProjectHealth>, ProjectError> {
+        self.projects.dashboard(user.id, now).await
+    }
+
     pub(crate) async fn today(
         &self,
         user: &User,
@@ -1114,6 +1236,7 @@ impl ApplicationServices {
             .list_agent_actions(user, true, TODAY_SOURCE_LIMIT, now)
             .await?;
         let routines = self.agent_routine_dashboard(user, now).await?;
+        let projects = self.project_dashboard(user, now).await?;
         Ok(TodaySnapshot::build(
             TodaySources {
                 todos,
@@ -1122,6 +1245,7 @@ impl ApplicationServices {
                 approvals,
                 routine_actions,
                 routines,
+                projects,
             },
             user.timezone,
             now,

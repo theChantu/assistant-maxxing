@@ -40,7 +40,7 @@ cargo run -- --headless
 cargo run -- --attach
 ```
 
-The workspace provides Chat, Today, Todos, Schedule, Approvals, Actions, Routines, Inbox, Memory, and
+The workspace provides Chat, Today, Todos, Projects, Schedule, Approvals, Actions, Routines, Inbox, Memory, and
 Status tabs over the same application services as Telegram and HTTP. The Today tab refreshes a
 deterministic local-day briefing every 30 seconds without calling a model or storing generated text.
 Its selection survives refreshes: `Enter` opens available details, `F6` completes the selected todo
@@ -279,6 +279,27 @@ domains. Completing or cancelling a todo atomically cancels its pending notifica
 does not re-enable it. Natural-language mutations are bound to the reviewed todo revision, so an
 approval fails safely if another command changes the todo first. A reminder queue worker creates
 durable outbox entries, and the shared delivery worker sends them.
+
+## Projects
+
+Projects organize existing todos, reminders, memories, and autonomous routines around an outcome.
+They do not add execution authority: project dashboards are deterministic reads, and attaching a
+resource never changes that resource. A resource can belong to at most one project. Active projects
+are limited to 25 per user; archived projects and their membership are immutable.
+
+- `/project_create <name>` creates an active project.
+- `/projects [active|archived|all]` lists projects and current revisions.
+- `/project_show <project-id>` shows membership by owner-scoped resource ID.
+- `/project_rename <project-id> <revision> <name>` renames the expected revision.
+- `/project_attach <project-id> <revision> <todo|reminder|memory|routine> <resource-id>` attaches an
+  owned resource.
+- `/project_detach <project-id> <revision> <todo|reminder|memory|routine> <resource-id>` detaches it.
+- `/project_dashboard` derives open, completed, overdue, reminder, memory, and routine-health counts.
+- `/project_archive <project-id> <revision> confirm` permanently archives the project.
+
+Every mutation is atomic, idempotent, owner-isolated, and revision checked. Active project health is
+also included in `/today` and scheduled Today delivery. Projects and membership are included in
+portable export/restore; mutation receipts remain operational-only.
 
 ## Proactive Check-Ins
 
@@ -520,7 +541,7 @@ local-input, authentication, conflict, and availability failures.
 
 `data-export` downloads a schema-versioned portable archive capped at 10 MiB. It includes user
 settings, conversations and rolling summaries, memories and provenance, reminders, todos and status
-history, and recurring automations. It intentionally excludes identities, API credentials,
+history, recurring automations, and projects with their resource membership. It intentionally excludes identities, API credentials,
 idempotency receipts, worker claims, delivery attempts, and observability telemetry.
 
 `data-restore` validates the complete archive before atomically replacing the authenticated user's

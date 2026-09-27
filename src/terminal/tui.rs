@@ -28,6 +28,7 @@ const TABS: &[&str] = &[
     "Chat",
     "Today",
     "Todos",
+    "Projects",
     "Schedule",
     "Approvals",
     "Actions",
@@ -393,6 +394,7 @@ fn today_operation_command(
         ("todo" | "completed_todo", TodayOperation::Open) => Ok(format!("/todo_show {}", item.id)),
         ("routine_action", TodayOperation::Open) => Ok(format!("/routine_action_show {}", item.id)),
         ("routine", TodayOperation::Open) => Ok(format!("/routine_show {}", item.id)),
+        ("project", TodayOperation::Open) => Ok(format!("/project_show {}", item.id)),
         ("todo", TodayOperation::Primary) => Ok(format!("/todo_complete {}", item.id)),
         ("reminder", TodayOperation::Primary) => {
             Ok(format!("/reminder_cancel {} confirm", item.id))
@@ -494,6 +496,7 @@ async fn refresh_current(client: &LocalControlClient, state: &mut WorkspaceState
             None
         }
         Tab::Todos => Some(command_text(client, "/todos all any any").await),
+        Tab::Projects => Some(command_text(client, "/project_dashboard").await),
         Tab::Schedule => {
             let reminders = command_text(client, "/reminders all").await;
             let automations = command_text(client, "/automations all").await;
@@ -870,7 +873,7 @@ fn today_help(state: &WorkspaceState) -> &'static str {
         Some("approval" | "routine_action") => {
             "↑/↓: select  F6: approve  F7: reject  F8: pause/resume delivery  F5: refresh"
         }
-        Some("routine" | "completed_todo") => {
+        Some("routine" | "project" | "completed_todo") => {
             "↑/↓: select  Enter: details  F8: pause/resume delivery  F5: refresh"
         }
         _ => "↑/↓: select  F8: pause/resume delivery  F5: refresh  Tab: navigate",
@@ -926,6 +929,7 @@ enum Tab {
     Chat,
     Today,
     Todos,
+    Projects,
     Schedule,
     Approvals,
     Actions,
@@ -948,7 +952,8 @@ impl Tab {
         match self {
             Self::Chat => Self::Today,
             Self::Today => Self::Todos,
-            Self::Todos => Self::Schedule,
+            Self::Todos => Self::Projects,
+            Self::Projects => Self::Schedule,
             Self::Schedule => Self::Approvals,
             Self::Approvals => Self::Actions,
             Self::Actions => Self::Routines,
@@ -964,7 +969,8 @@ impl Tab {
             Self::Chat => Self::Status,
             Self::Today => Self::Chat,
             Self::Todos => Self::Today,
-            Self::Schedule => Self::Todos,
+            Self::Projects => Self::Todos,
+            Self::Schedule => Self::Projects,
             Self::Approvals => Self::Schedule,
             Self::Actions => Self::Approvals,
             Self::Routines => Self::Actions,
@@ -1319,6 +1325,7 @@ mod tests {
         let approval = today_item("approval", "approval-id");
         let action = today_item("routine_action", "action-id");
         let routine = today_item("routine", "routine-id");
+        let project = today_item("project", "project-id");
         let reminder = today_item("reminder", "reminder-id");
 
         assert_eq!(
@@ -1344,6 +1351,10 @@ mod tests {
         assert_eq!(
             today_operation_command(&routine, TodayOperation::Open).unwrap(),
             "/routine_show routine-id"
+        );
+        assert_eq!(
+            today_operation_command(&project, TodayOperation::Open).unwrap(),
+            "/project_show project-id"
         );
         assert_eq!(
             today_operation_command(&reminder, TodayOperation::Primary).unwrap(),

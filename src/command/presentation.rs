@@ -13,6 +13,7 @@ use crate::{
     model::{ModelProfile, ModelProvider, catalog::SelectableModels},
     observability::{UsageGroup, UsageReport},
     proactive::ProactiveSettings,
+    project::{Project, ProjectDetails, ProjectHealth},
     reminder::{Reminder, ReminderStatus},
     today::{TodayAttention, TodaySnapshot},
     todo::{Todo, TodoDetails, TodoStatus},
@@ -97,6 +98,21 @@ pub(crate) fn today(snapshot: &TodaySnapshot) -> String {
             )
         })
         .collect::<Vec<_>>();
+    let projects = snapshot
+        .projects
+        .iter()
+        .map(|item| {
+            format!(
+                "{} | open {} | overdue {} | reminders {} | routine attention {} | {}",
+                item.project.id,
+                item.open_todos,
+                item.overdue_todos,
+                item.active_reminders,
+                item.attention_routines,
+                today_preview(&item.project.name),
+            )
+        })
+        .collect::<Vec<_>>();
 
     let mut output = format!(
         "Today — {} ({})",
@@ -111,6 +127,12 @@ pub(crate) fn today(snapshot: &TodaySnapshot) -> String {
     );
     push_today_section(&mut output, "OVERDUE", &overdue, TODAY_SECTION_LIMIT);
     push_today_section(&mut output, "DUE TODAY", &due_today, TODAY_SECTION_LIMIT);
+    push_today_section(
+        &mut output,
+        "ACTIVE PROJECTS",
+        &projects,
+        TODAY_SECTION_LIMIT,
+    );
     push_today_section(
         &mut output,
         "HIGH-PRIORITY FOCUS",
@@ -294,6 +316,7 @@ const MEMORY_PREVIEW_CHARS: usize = 96;
 const MAX_MEMORY_LIST_BYTES: usize = 8 * 1024;
 const TODO_PREVIEW_CHARS: usize = 96;
 const MAX_TODO_LIST_BYTES: usize = 8 * 1024;
+const MAX_PROJECT_OUTPUT_BYTES: usize = 8 * 1024;
 const MAX_TODO_DETAILS_BYTES: usize = 12 * 1024;
 const AUTOMATION_PREVIEW_CHARS: usize = 96;
 
@@ -909,6 +932,88 @@ pub(crate) fn todo(details: &TodoDetails, timezone: Tz, now: DateTime<Utc>) -> S
     truncate_utf8_bytes(output, MAX_TODO_DETAILS_BYTES)
 }
 
+pub(crate) fn projects(projects: &[Project]) -> String {
+    if projects.is_empty() {
+        return "No matching projects.".to_owned();
+    }
+    let mut output = String::from("Projects:");
+    for project in projects {
+        let line = format!(
+            "\n{} | revision {} | {} | {}",
+            project.id,
+            project.revision,
+            project.status.as_str(),
+            safe_content(&project.name)
+        );
+        if output.len().saturating_add(line.len()) > MAX_PROJECT_OUTPUT_BYTES {
+            return append_bounded_suffix(
+                output,
+                MAX_PROJECT_OUTPUT_BYTES,
+                "\nAdditional projects omitted.",
+            );
+        }
+        output.push_str(&line);
+    }
+    output
+}
+
+pub(crate) fn project(details: &ProjectDetails) -> String {
+    let project = &details.project;
+    let mut output = format!(
+        "Project {}\nRevision: {}\nStatus: {}\nCreated: {}\nUpdated: {}\nName:\n{}",
+        project.id,
+        project.revision,
+        project.status.as_str(),
+        project.created_at.to_rfc3339(),
+        project.updated_at.to_rfc3339(),
+        safe_content(&project.name),
+    );
+    for (label, values) in [
+        ("Todos", &details.resources.todo_ids),
+        ("Reminders", &details.resources.reminder_ids),
+        ("Memories", &details.resources.memory_ids),
+        ("Routines", &details.resources.routine_ids),
+    ] {
+        output.push_str(&format!("\n{label} ({}):", values.len()));
+        for value in values {
+            output.push_str("\n- ");
+            output.push_str(value);
+        }
+    }
+    truncate_utf8_bytes(output, MAX_PROJECT_OUTPUT_BYTES)
+}
+
+pub(crate) fn project_dashboard(items: &[ProjectHealth]) -> String {
+    if items.is_empty() {
+        return "No active projects.".to_owned();
+    }
+    let mut output = String::from("Project dashboard:");
+    for item in items {
+        let line = format!(
+            "\n{} | rev {} | open {} | completed {} | overdue {} | reminders {} | memories {} | routines {} | routine attention {} | {}",
+            item.project.id,
+            item.project.revision,
+            item.open_todos,
+            item.completed_todos,
+            item.overdue_todos,
+            item.active_reminders,
+            item.memories,
+            item.routines,
+            item.attention_routines,
+            safe_content(&item.project.name),
+        );
+        if output.len().saturating_add(line.len()) > MAX_PROJECT_OUTPUT_BYTES {
+            return append_bounded_suffix(
+                output,
+                MAX_PROJECT_OUTPUT_BYTES,
+                "\nAdditional projects omitted.",
+            );
+        }
+        output.push_str(&line);
+    }
+    output
+}
+
 fn todo_due(todo: &Todo, timezone: Tz, now: DateTime<Utc>) -> String {
     match todo.due_at {
         Some(due_at) => {
@@ -1416,6 +1521,7 @@ mod tests {
                 approvals: approvals.into(),
                 routine_actions: Vec::new(),
                 routines: routines.into(),
+                projects: Vec::new(),
             },
             chrono_tz::America::New_York,
             now,

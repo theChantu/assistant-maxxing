@@ -235,6 +235,7 @@ async fn restore_user_data(
             reminders: summary.reminders,
             todos: summary.todos,
             automations: summary.automations,
+            projects: summary.projects,
         })
         .into_response(),
         Err(error) => ApiError::from_user_data(error)
@@ -1942,7 +1943,7 @@ mod tests {
             .await
             .unwrap();
         let mut archive: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(archive["schema"], "assistant-maxxing.user-data.v2");
+        assert_eq!(archive["schema"], "assistant-maxxing.user-data.v3");
 
         let restore = |value: &Value| {
             Request::put("/api/v1/user-data")
@@ -2177,6 +2178,7 @@ mod tests {
                 crate::proactive::store::ProactiveStore::new(pool.clone()),
                 Some("default".to_owned()),
                 crate::terminal::TerminalInboxStore::new(pool.clone()),
+                crate::project::store::ProjectStore::new(pool.clone()),
             ),
         );
 

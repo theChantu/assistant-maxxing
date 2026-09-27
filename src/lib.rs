@@ -17,6 +17,7 @@ mod memory;
 mod model;
 mod observability;
 mod proactive;
+mod project;
 #[allow(
     dead_code,
     reason = "reminder creation is staged for the natural-language scheduling milestone"

@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::identity::UserId;
 
-pub(crate) const ARCHIVE_SCHEMA: &str = "assistant-maxxing.user-data.v2";
+pub(crate) const ARCHIVE_SCHEMA: &str = "assistant-maxxing.user-data.v3";
 pub(crate) const MAX_ARCHIVE_BYTES: usize = 10 * 1024 * 1024;
 const MAX_RECORDS_PER_SECTION: usize = 10_000;
 
@@ -209,6 +209,59 @@ impl UserDataStore {
         .all(&transaction)
         .await?;
         ensure_bounded(&automations)?;
+        let project_rows = ProjectRow::find_by_statement(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "SELECT id AS archive_id, revision, name, status, created_at_unix, updated_at_unix, archived_at_unix FROM projects WHERE user_id = ? ORDER BY created_at_unix, id LIMIT ?",
+            [user_id.into(), limit_value()],
+        ))
+        .all(&transaction)
+        .await?;
+        ensure_bounded(&project_rows)?;
+        let mut projects = Vec::with_capacity(project_rows.len());
+        for project in project_rows {
+            projects.push(ArchivedProject {
+                todo_ids: project_resource_ids(
+                    &transaction,
+                    "project_todos",
+                    "todo_id",
+                    user_id,
+                    &project.archive_id,
+                )
+                .await?,
+                reminder_ids: project_resource_ids(
+                    &transaction,
+                    "project_reminders",
+                    "reminder_id",
+                    user_id,
+                    &project.archive_id,
+                )
+                .await?,
+                memory_ids: project_resource_ids(
+                    &transaction,
+                    "project_memories",
+                    "memory_id",
+                    user_id,
+                    &project.archive_id,
+                )
+                .await?,
+                routine_ids: project_resource_ids(
+                    &transaction,
+                    "project_routines",
+                    "automation_id",
+                    user_id,
+                    &project.archive_id,
+                )
+                .await?,
+                archive_id: project.archive_id,
+                revision: u64::try_from(project.revision)
+                    .map_err(|_| UserDataError::InvalidArchive("project revision"))?,
+                name: project.name,
+                status: project.status,
+                created_at_unix: project.created_at_unix,
+                updated_at_unix: project.updated_at_unix,
+                archived_at_unix: project.archived_at_unix,
+            });
+        }
         transaction.commit().await?;
 
         let archive = UserDataArchive {
@@ -223,6 +276,7 @@ impl UserDataStore {
                 .into_iter()
                 .map(ArchivedAutomation::from)
                 .collect(),
+            projects,
         };
         let encoded = serde_json::to_vec(&archive)
             .map_err(|_| UserDataError::InvalidArchive("serialization"))?;
@@ -265,7 +319,7 @@ impl UserDataStore {
             DbBackend::Sqlite,
             r#"
                 SELECT archive_sha256, conversation_count, memory_count, reminder_count,
-                    todo_count, automation_count
+                    todo_count, automation_count, project_count
                 FROM user_data_restore_receipts
                 WHERE user_id = ? AND idempotency_key_sha256 = ?
                 "#,
@@ -348,7 +402,7 @@ impl UserDataStore {
             timezone,
         )
         .await?;
-        restore_memories(
+        let memory_map = restore_memories(
             &transaction,
             user_id_value,
             &archive.memories,
@@ -364,12 +418,23 @@ impl UserDataStore {
             &archive_instance,
         )
         .await?;
-        restore_todos(&transaction, user_id_value, &archive.todos, &reminder_map).await?;
-        restore_automations(
+        let todo_map =
+            restore_todos(&transaction, user_id_value, &archive.todos, &reminder_map).await?;
+        let automation_map = restore_automations(
             &transaction,
             user_id_value,
             &archive.automations,
             &delivery_targets,
+        )
+        .await?;
+        restore_projects(
+            &transaction,
+            user_id_value,
+            &archive.projects,
+            &todo_map,
+            &reminder_map,
+            &memory_map,
+            &automation_map,
         )
         .await?;
         restore_proactive(
@@ -386,6 +451,7 @@ impl UserDataStore {
             reminders: archive.reminders.len(),
             todos: archive.todos.len(),
             automations: archive.automations.len(),
+            projects: archive.projects.len(),
         };
         transaction
             .execute_raw(Statement::from_sql_and_values(
@@ -393,8 +459,9 @@ impl UserDataStore {
                 r#"
             INSERT INTO user_data_restore_receipts (
                 user_id, idempotency_key_sha256, archive_sha256, conversation_count,
-                memory_count, reminder_count, todo_count, automation_count, restored_at_unix
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                memory_count, reminder_count, todo_count, automation_count, project_count,
+                restored_at_unix
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
                 [
                     user_id_value.into(),
@@ -405,6 +472,7 @@ impl UserDataStore {
                     count_value(summary.reminders)?,
                     count_value(summary.todos)?,
                     count_value(summary.automations)?,
+                    count_value(summary.projects)?,
                     now.timestamp().into(),
                 ],
             ))
@@ -425,6 +493,7 @@ pub(crate) struct UserDataArchive {
     pub(crate) reminders: Vec<ArchivedReminder>,
     pub(crate) todos: Vec<ArchivedTodo>,
     pub(crate) automations: Vec<ArchivedAutomation>,
+    pub(crate) projects: Vec<ArchivedProject>,
 }
 
 impl fmt::Debug for UserDataArchive {
@@ -438,6 +507,7 @@ impl fmt::Debug for UserDataArchive {
             .field("reminder_count", &self.reminders.len())
             .field("todo_count", &self.todos.len())
             .field("automation_count", &self.automations.len())
+            .field("project_count", &self.projects.len())
             .finish()
     }
 }
@@ -453,6 +523,7 @@ impl UserDataArchive {
             self.reminders.len(),
             self.todos.len(),
             self.automations.len(),
+            self.projects.len(),
         ] {
             if count > MAX_RECORDS_PER_SECTION {
                 return Err(UserDataError::ArchiveTooLarge);
@@ -570,6 +641,37 @@ impl UserDataArchive {
         if today_delivery_count > 1 {
             return Err(UserDataError::InvalidArchive("today delivery count"));
         }
+        let routine_ids = self
+            .automations
+            .iter()
+            .filter(|automation| automation.kind == "routine")
+            .map(|automation| automation.archive_id.as_str())
+            .collect::<std::collections::HashSet<_>>();
+        let mut project_ids = std::collections::HashSet::new();
+        let mut attached_todos = std::collections::HashSet::new();
+        let mut attached_reminders = std::collections::HashSet::new();
+        let mut attached_memories = std::collections::HashSet::new();
+        let mut attached_routines = std::collections::HashSet::new();
+        for project in &self.projects {
+            project.validate()?;
+            if !project_ids.insert(project.archive_id.as_str())
+                || !project
+                    .todo_ids
+                    .iter()
+                    .all(|id| todo_ids.contains(id.as_str()) && attached_todos.insert(id.as_str()))
+                || !project.reminder_ids.iter().all(|id| {
+                    reminder_ids.contains(id.as_str()) && attached_reminders.insert(id.as_str())
+                })
+                || !project.memory_ids.iter().all(|id| {
+                    memory_ids.contains(id.as_str()) && attached_memories.insert(id.as_str())
+                })
+                || !project.routine_ids.iter().all(|id| {
+                    routine_ids.contains(id.as_str()) && attached_routines.insert(id.as_str())
+                })
+            {
+                return Err(UserDataError::InvalidArchive("project relationship"));
+            }
+        }
         Ok(())
     }
 }
@@ -581,6 +683,7 @@ pub(crate) struct RestoreSummary {
     pub(crate) reminders: usize,
     pub(crate) todos: usize,
     pub(crate) automations: usize,
+    pub(crate) projects: usize,
 }
 
 #[derive(Debug, Error)]
@@ -1189,6 +1292,68 @@ impl ArchivedAutomation {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ArchivedProject {
+    pub(crate) archive_id: String,
+    pub(crate) revision: u64,
+    pub(crate) name: String,
+    pub(crate) status: String,
+    pub(crate) created_at_unix: i64,
+    pub(crate) updated_at_unix: i64,
+    pub(crate) archived_at_unix: Option<i64>,
+    pub(crate) todo_ids: Vec<String>,
+    pub(crate) reminder_ids: Vec<String>,
+    pub(crate) memory_ids: Vec<String>,
+    pub(crate) routine_ids: Vec<String>,
+}
+
+impl fmt::Debug for ArchivedProject {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ArchivedProject")
+            .field("archive_id", &self.archive_id)
+            .field("revision", &self.revision)
+            .field("name", &"[REDACTED]")
+            .field("status", &self.status)
+            .field("todo_count", &self.todo_ids.len())
+            .field("reminder_count", &self.reminder_ids.len())
+            .field("memory_count", &self.memory_ids.len())
+            .field("routine_count", &self.routine_ids.len())
+            .finish()
+    }
+}
+
+impl ArchivedProject {
+    fn validate(&self) -> Result<(), UserDataError> {
+        let state_matches = match self.status.as_str() {
+            "active" => self.archived_at_unix.is_none(),
+            "archived" => self
+                .archived_at_unix
+                .is_some_and(|value| value >= self.created_at_unix),
+            _ => false,
+        };
+        if Uuid::parse_str(&self.archive_id).is_err()
+            || self.revision == 0
+            || !valid_text(&self.name, 120)
+            || self.updated_at_unix < self.created_at_unix
+            || !state_matches
+            || [
+                self.todo_ids.len(),
+                self.reminder_ids.len(),
+                self.memory_ids.len(),
+                self.routine_ids.len(),
+            ]
+            .into_iter()
+            .any(|count| count > MAX_RECORDS_PER_SECTION)
+        {
+            Err(UserDataError::InvalidArchive("project"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
 #[derive(FromQueryResult)]
 struct SettingsRow {
     timezone: String,
@@ -1404,6 +1569,22 @@ struct AutomationRow {
     agent_action_policy: Option<String>,
     agent_action_scope: Option<String>,
 }
+
+#[derive(FromQueryResult)]
+struct ProjectRow {
+    archive_id: String,
+    revision: i64,
+    name: String,
+    status: String,
+    created_at_unix: i64,
+    updated_at_unix: i64,
+    archived_at_unix: Option<i64>,
+}
+
+#[derive(FromQueryResult)]
+struct StringValueRow {
+    value: String,
+}
 impl From<AutomationRow> for ArchivedAutomation {
     fn from(row: AutomationRow) -> Self {
         Self {
@@ -1450,6 +1631,7 @@ struct RestoreReceiptRow {
     reminder_count: i64,
     todo_count: i64,
     automation_count: i64,
+    project_count: i64,
 }
 
 impl TryFrom<RestoreReceiptRow> for RestoreSummary {
@@ -1467,8 +1649,30 @@ impl TryFrom<RestoreReceiptRow> for RestoreSummary {
                 .map_err(|_| UserDataError::InvalidArchive("restore receipt"))?,
             automations: usize::try_from(row.automation_count)
                 .map_err(|_| UserDataError::InvalidArchive("restore receipt"))?,
+            projects: usize::try_from(row.project_count)
+                .map_err(|_| UserDataError::InvalidArchive("restore receipt"))?,
         })
     }
+}
+
+async fn project_resource_ids<C: ConnectionTrait>(
+    connection: &C,
+    table: &str,
+    column: &str,
+    user_id: i64,
+    project_id: &str,
+) -> Result<Vec<String>, UserDataError> {
+    let rows = StringValueRow::find_by_statement(Statement::from_sql_and_values(
+        DbBackend::Sqlite,
+        format!(
+            "SELECT {column} AS value FROM {table} WHERE user_id = ? AND project_id = ? ORDER BY attached_at_unix, {column}"
+        ),
+        [user_id.into(), project_id.into()],
+    ))
+    .all(connection)
+    .await?;
+    ensure_bounded(&rows)?;
+    Ok(rows.into_iter().map(|row| row.value).collect())
 }
 
 async fn require_active_user<C: ConnectionTrait>(
@@ -1494,6 +1698,7 @@ async fn clear_portable_state<C: ConnectionTrait>(
     user_id: i64,
 ) -> Result<(), UserDataError> {
     for table in [
+        "projects",
         "automations",
         "todos",
         "reminders",
@@ -1671,7 +1876,7 @@ async fn restore_memories<C: ConnectionTrait>(
     memories: &[ArchivedMemory],
     conversation_map: &HashMap<String, String>,
     message_map: &HashMap<String, String>,
-) -> Result<(), UserDataError> {
+) -> Result<HashMap<String, String>, UserDataError> {
     let memory_map = memories
         .iter()
         .map(|memory| (memory.archive_id.clone(), Uuid::new_v4().to_string()))
@@ -1749,7 +1954,7 @@ async fn restore_memories<C: ConnectionTrait>(
             ))
             .await?;
     }
-    Ok(())
+    Ok(memory_map)
 }
 
 async fn restore_reminders<C: ConnectionTrait>(
@@ -1809,7 +2014,7 @@ async fn restore_todos<C: ConnectionTrait>(
     user_id: i64,
     todos: &[ArchivedTodo],
     reminder_map: &HashMap<String, String>,
-) -> Result<(), UserDataError> {
+) -> Result<HashMap<String, String>, UserDataError> {
     let todo_map = todos
         .iter()
         .map(|todo| (todo.archive_id.clone(), Uuid::new_v4().to_string()))
@@ -1872,7 +2077,7 @@ async fn restore_todos<C: ConnectionTrait>(
             [todo_id.clone().into(), user_id.into(), reminder_id.clone().into()],
         )).await?;
     }
-    Ok(())
+    Ok(todo_map)
 }
 
 async fn restore_automations<C: ConnectionTrait>(
@@ -1880,12 +2085,14 @@ async fn restore_automations<C: ConnectionTrait>(
     user_id: i64,
     automations: &[ArchivedAutomation],
     delivery_targets: &HashMap<String, String>,
-) -> Result<(), UserDataError> {
+) -> Result<HashMap<String, String>, UserDataError> {
+    let mut automation_map = HashMap::new();
     for automation in automations {
         let address = delivery_targets.get(&automation.delivery_transport).ok_or(
             UserDataError::InvalidArchive("automation delivery transport"),
         )?;
         let automation_id = Uuid::new_v4().to_string();
+        automation_map.insert(automation.archive_id.clone(), automation_id.clone());
         connection
             .execute_raw(Statement::from_sql_and_values(
                 DbBackend::Sqlite,
@@ -1955,6 +2162,79 @@ async fn restore_automations<C: ConnectionTrait>(
                     ],
                 ))
                 .await?;
+        }
+    }
+    Ok(automation_map)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn restore_projects<C: ConnectionTrait>(
+    connection: &C,
+    user_id: i64,
+    projects: &[ArchivedProject],
+    todo_map: &HashMap<String, String>,
+    reminder_map: &HashMap<String, String>,
+    memory_map: &HashMap<String, String>,
+    automation_map: &HashMap<String, String>,
+) -> Result<(), UserDataError> {
+    for project in projects {
+        let project_id = Uuid::new_v4().to_string();
+        connection
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "INSERT INTO projects (id, user_id, revision, name, status, created_at_unix, updated_at_unix, archived_at_unix) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    project_id.clone().into(),
+                    user_id.into(),
+                    i64::try_from(project.revision)
+                        .map_err(|_| UserDataError::InvalidArchive("project revision"))?
+                        .into(),
+                    project.name.clone().into(),
+                    project.status.clone().into(),
+                    project.created_at_unix.into(),
+                    project.updated_at_unix.into(),
+                    project.archived_at_unix.into(),
+                ],
+            ))
+            .await?;
+        for (table, column, archive_ids, map) in [
+            ("project_todos", "todo_id", &project.todo_ids, todo_map),
+            (
+                "project_reminders",
+                "reminder_id",
+                &project.reminder_ids,
+                reminder_map,
+            ),
+            (
+                "project_memories",
+                "memory_id",
+                &project.memory_ids,
+                memory_map,
+            ),
+            (
+                "project_routines",
+                "automation_id",
+                &project.routine_ids,
+                automation_map,
+            ),
+        ] {
+            for archive_id in archive_ids {
+                let resource_id = map
+                    .get(archive_id)
+                    .ok_or(UserDataError::InvalidArchive("project resource"))?;
+                connection
+                    .execute_raw(Statement::from_sql_and_values(
+                        DbBackend::Sqlite,
+                        format!("INSERT INTO {table} (project_id, user_id, {column}, attached_at_unix) VALUES (?, ?, ?, ?)"),
+                        [
+                            project_id.clone().into(),
+                            user_id.into(),
+                            resource_id.clone().into(),
+                            project.updated_at_unix.into(),
+                        ],
+                    ))
+                    .await?;
+            }
         }
     }
     Ok(())
@@ -2031,8 +2311,8 @@ mod tests {
 
     use super::{
         ARCHIVE_SCHEMA, ArchivedAutomation, ArchivedConversation, ArchivedMemory, ArchivedMessage,
-        ArchivedReminder, ArchivedSummary, ArchivedTodo, ArchivedTodoTransition, UserDataError,
-        UserDataStore,
+        ArchivedProject, ArchivedReminder, ArchivedSummary, ArchivedTodo, ArchivedTodoTransition,
+        UserDataError, UserDataStore,
     };
 
     #[tokio::test]
@@ -2055,6 +2335,7 @@ mod tests {
         assert_eq!(summary.reminders, 1);
         assert_eq!(summary.todos, 1);
         assert_eq!(summary.automations, 1);
+        assert_eq!(summary.projects, 1);
         assert_eq!(exported.conversations.len(), 1);
         assert_eq!(exported.conversations[0].messages.len(), 2);
         assert_eq!(
@@ -2070,6 +2351,12 @@ mod tests {
         assert_eq!(exported.todos[0].title, "private todo");
         assert_eq!(exported.automations[0].content, "private automation");
         assert_eq!(exported.automations[0].kind, "routine");
+        assert_eq!(exported.projects.len(), 1);
+        assert_eq!(exported.projects[0].name, "private project");
+        assert_eq!(exported.projects[0].todo_ids.len(), 1);
+        assert_eq!(exported.projects[0].reminder_ids.len(), 1);
+        assert_eq!(exported.projects[0].memory_ids.len(), 1);
+        assert_eq!(exported.projects[0].routine_ids.len(), 1);
         assert_eq!(
             exported.automations[0].agent_model_alias.as_deref(),
             Some("companion")
@@ -2094,6 +2381,7 @@ mod tests {
         automation.agent_model_alias = None;
         automation.agent_action_policy = None;
         automation.agent_action_scope = None;
+        archive.projects[0].routine_ids.clear();
 
         store
             .restore(user.id, &archive, "today-restore", now)
@@ -2371,8 +2659,9 @@ mod tests {
                 },
             ],
         });
+        let memory_id = Uuid::new_v4().to_string();
         archive.memories.push(ArchivedMemory {
-            archive_id: Uuid::new_v4().to_string(),
+            archive_id: memory_id.clone(),
             current_origin: "explicit".to_owned(),
             created_origin: "explicit".to_owned(),
             category: "other".to_owned(),
@@ -2388,8 +2677,9 @@ mod tests {
             source_conversation_id: None,
             source_message_id: None,
         });
+        let reminder_id = Uuid::new_v4().to_string();
         archive.reminders.push(ArchivedReminder {
-            archive_id: Uuid::new_v4().to_string(),
+            archive_id: reminder_id.clone(),
             delivery_transport: "telegram".to_owned(),
             content: "private reminder".to_owned(),
             due_at_unix: (now + TimeDelta::hours(1)).timestamp(),
@@ -2399,8 +2689,9 @@ mod tests {
             failed_at_unix: None,
             cancelled_at_unix: None,
         });
+        let todo_id = Uuid::new_v4().to_string();
         archive.todos.push(ArchivedTodo {
-            archive_id: Uuid::new_v4().to_string(),
+            archive_id: todo_id.clone(),
             title: "private todo".to_owned(),
             notes: Some("private notes".to_owned()),
             status: "open".to_owned(),
@@ -2415,8 +2706,9 @@ mod tests {
             }],
             notification_reminder_id: None,
         });
+        let routine_id = Uuid::new_v4().to_string();
         archive.automations.push(ArchivedAutomation {
-            archive_id: Uuid::new_v4().to_string(),
+            archive_id: routine_id.clone(),
             kind: "routine".to_owned(),
             revision: 1,
             content: "private automation".to_owned(),
@@ -2437,6 +2729,19 @@ mod tests {
             agent_model_alias: Some("companion".to_owned()),
             agent_action_policy: Some("external_write".to_owned()),
             agent_action_scope: Some("todos,reminders".to_owned()),
+        });
+        archive.projects.push(ArchivedProject {
+            archive_id: Uuid::new_v4().to_string(),
+            revision: 5,
+            name: "private project".to_owned(),
+            status: "active".to_owned(),
+            created_at_unix: now.timestamp(),
+            updated_at_unix: now.timestamp(),
+            archived_at_unix: None,
+            todo_ids: vec![todo_id],
+            reminder_ids: vec![reminder_id],
+            memory_ids: vec![memory_id],
+            routine_ids: vec![routine_id],
         });
         archive
     }

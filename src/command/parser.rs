@@ -123,6 +123,28 @@ pub(crate) enum Command {
     CancelTodo {
         arguments: String,
     },
+    CreateProject {
+        name: String,
+    },
+    ListProjects {
+        filter: Option<String>,
+    },
+    ShowProject {
+        id: Option<String>,
+    },
+    RenameProject {
+        arguments: String,
+    },
+    ArchiveProject {
+        arguments: String,
+    },
+    AttachProjectResource {
+        arguments: String,
+    },
+    DetachProjectResource {
+        arguments: String,
+    },
+    ShowProjectDashboard,
     CreateAutomation {
         arguments: String,
     },
@@ -261,6 +283,14 @@ impl fmt::Debug for Command {
             Self::CompleteTodo { .. } => "CompleteTodo",
             Self::ReopenTodo { .. } => "ReopenTodo",
             Self::CancelTodo { .. } => "CancelTodo",
+            Self::CreateProject { .. } => "CreateProject",
+            Self::ListProjects { .. } => "ListProjects",
+            Self::ShowProject { .. } => "ShowProject",
+            Self::RenameProject { .. } => "RenameProject",
+            Self::ArchiveProject { .. } => "ArchiveProject",
+            Self::AttachProjectResource { .. } => "AttachProjectResource",
+            Self::DetachProjectResource { .. } => "DetachProjectResource",
+            Self::ShowProjectDashboard => "ShowProjectDashboard",
             Self::CreateAutomation { .. } => "CreateAutomation",
             Self::ListAutomations { .. } => "ListAutomations",
             Self::ShowAutomation { .. } => "ShowAutomation",
@@ -332,6 +362,9 @@ impl Command {
             | Self::MemoryInference { value: None }
             | Self::ListTodos { .. }
             | Self::ShowTodo { .. }
+            | Self::ListProjects { .. }
+            | Self::ShowProject { .. }
+            | Self::ShowProjectDashboard
             | Self::ListAutomations { .. }
             | Self::ShowAutomation { .. }
             | Self::ListRoutines { .. }
@@ -475,6 +508,24 @@ pub(crate) fn parse(input: &str) -> ParsedInput {
         CommandKind::TodoCancel => Command::CancelTodo {
             arguments: arguments.to_owned(),
         },
+        CommandKind::ProjectCreate => Command::CreateProject {
+            name: arguments.to_owned(),
+        },
+        CommandKind::Projects => Command::ListProjects { filter: first },
+        CommandKind::ProjectShow => Command::ShowProject { id: first },
+        CommandKind::ProjectRename => Command::RenameProject {
+            arguments: arguments.to_owned(),
+        },
+        CommandKind::ProjectArchive => Command::ArchiveProject {
+            arguments: arguments.to_owned(),
+        },
+        CommandKind::ProjectAttach => Command::AttachProjectResource {
+            arguments: arguments.to_owned(),
+        },
+        CommandKind::ProjectDetach => Command::DetachProjectResource {
+            arguments: arguments.to_owned(),
+        },
+        CommandKind::ProjectDashboard => Command::ShowProjectDashboard,
         CommandKind::AutomationCreate => Command::CreateAutomation {
             arguments: arguments.to_owned(),
         },
@@ -854,6 +905,49 @@ mod tests {
                     arguments: "id confirm".into(),
                 },
             ),
+            (
+                "/project_create Release launch",
+                Command::CreateProject {
+                    name: "Release launch".into(),
+                },
+            ),
+            (
+                "/projects archived",
+                Command::ListProjects {
+                    filter: Some("archived".into()),
+                },
+            ),
+            (
+                "/project_show id",
+                Command::ShowProject {
+                    id: Some("id".into()),
+                },
+            ),
+            (
+                "/project_rename id 2 New name",
+                Command::RenameProject {
+                    arguments: "id 2 New name".into(),
+                },
+            ),
+            (
+                "/project_archive id 3 confirm",
+                Command::ArchiveProject {
+                    arguments: "id 3 confirm".into(),
+                },
+            ),
+            (
+                "/project_attach id 1 todo resource",
+                Command::AttachProjectResource {
+                    arguments: "id 1 todo resource".into(),
+                },
+            ),
+            (
+                "/project_detach id 2 todo resource",
+                Command::DetachProjectResource {
+                    arguments: "id 2 todo resource".into(),
+                },
+            ),
+            ("/project_dashboard", Command::ShowProjectDashboard),
             (
                 "/routine_policy id external_write",
                 Command::SetRoutinePolicy {

@@ -661,6 +661,23 @@ async fn today(State(state): State<ControlState>) -> Json<TodayControlResponse> 
             ),
         }
     }));
+    items.extend(
+        snapshot
+            .projects
+            .into_iter()
+            .map(|project| TodayControlItem {
+                kind: "project".to_owned(),
+                section: "ACTIVE PROJECTS".to_owned(),
+                id: project.project.id.to_string(),
+                status: if project.overdue_todos > 0 || project.attention_routines > 0 {
+                    "needs_attention".to_owned()
+                } else {
+                    "active".to_owned()
+                },
+                summary: project.project.name,
+                when: None,
+            }),
+    );
     Json(TodayControlResponse {
         error: None,
         local_date: snapshot.local_date.to_string(),
@@ -1588,7 +1605,8 @@ mod tests {
                 automations,
                 crate::proactive::store::ProactiveStore::new(pool.clone()),
                 None,
-                crate::terminal::TerminalInboxStore::new(pool),
+                crate::terminal::TerminalInboxStore::new(pool.clone()),
+                crate::project::store::ProjectStore::new(pool),
             ),
         );
         (directory, services, user, reminders)
