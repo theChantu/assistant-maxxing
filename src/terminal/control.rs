@@ -1,4 +1,5 @@
 use std::{
+    fmt,
     future::Future,
     net::SocketAddr,
     sync::{Arc, Mutex},
@@ -949,18 +950,33 @@ struct ExecuteControlRequest {
     operation_id: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct ExecuteControlResponse {
     pub(crate) ok: bool,
+    pub(crate) status: String,
     pub(crate) text: String,
     pub(crate) approvals: Vec<ControlApproval>,
     pub(crate) artifact: Option<ControlArtifact>,
+}
+
+impl fmt::Debug for ExecuteControlResponse {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ExecuteControlResponse")
+            .field("ok", &self.ok)
+            .field("status", &self.status)
+            .field("text", &"[REDACTED]")
+            .field("approval_count", &self.approvals.len())
+            .field("has_artifact", &self.artifact.is_some())
+            .finish()
+    }
 }
 
 impl ExecuteControlResponse {
     fn error(message: impl Into<String>) -> Self {
         Self {
             ok: false,
+            status: "error".to_owned(),
             text: message.into(),
             approvals: Vec::new(),
             artifact: None,
@@ -968,8 +984,10 @@ impl ExecuteControlResponse {
     }
 
     fn from_outcome(outcome: CommandOutcome) -> Self {
+        let status = outcome.status;
         Self {
-            ok: true,
+            ok: status == CommandStatus::Success,
+            status: status.as_str().to_owned(),
             text: outcome.display.render(),
             approvals: outcome
                 .approvals
@@ -989,18 +1007,40 @@ impl ExecuteControlResponse {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct ControlApproval {
     pub(crate) id: String,
     pub(crate) text: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+impl fmt::Debug for ControlApproval {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ControlApproval")
+            .field("id", &self.id)
+            .field("text", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct ControlArtifact {
     pub(crate) file_name: String,
     pub(crate) media_type: String,
     pub(crate) size_bytes: usize,
     pub(crate) data_base64: String,
+}
+
+impl fmt::Debug for ControlArtifact {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ControlArtifact")
+            .field("file_name", &self.file_name)
+            .field("media_type", &self.media_type)
+            .field("size_bytes", &self.size_bytes)
+            .field("data_base64", &"[REDACTED]")
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1144,7 +1184,8 @@ mod tests {
     };
 
     use super::{
-        AttachmentLease, LocalControlServer, RoutineActionControlItem, RoutineDashboardControlItem,
+        AttachmentLease, ControlApproval, ControlArtifact, ExecuteControlResponse,
+        LocalControlServer, RoutineActionControlItem, RoutineDashboardControlItem,
         RoutineRunControlItem, TodayControlItem, TodayControlResponse, has_valid_credential,
     };
 
@@ -1313,6 +1354,35 @@ mod tests {
         assert!(value.get("text_content").is_none());
     }
 
+    #[test]
+    fn execute_response_debug_redacts_rendered_content_and_artifacts() {
+        let sentinel = "private-response-content";
+        let response = ExecuteControlResponse {
+            ok: true,
+            status: "success".to_owned(),
+            text: sentinel.to_owned(),
+            approvals: vec![ControlApproval {
+                id: "approval-id".to_owned(),
+                text: sentinel.to_owned(),
+            }],
+            artifact: Some(ControlArtifact {
+                file_name: "export.json".to_owned(),
+                media_type: "application/json".to_owned(),
+                size_bytes: sentinel.len(),
+                data_base64: sentinel.to_owned(),
+            }),
+        };
+
+        let debug = format!(
+            "{response:?} {:?} {:?}",
+            response.approvals[0], response.artifact
+        );
+
+        assert!(!debug.contains(sentinel));
+        assert!(debug.contains("approval-id"));
+        assert!(debug.contains("[REDACTED]"));
+    }
+
     #[tokio::test]
     async fn local_today_endpoint_exposes_health_and_rechecks_reminder_mutations() {
         let (_directory, services, user, reminders) = test_services().await;
@@ -1335,14 +1405,25 @@ mod tests {
         assert_eq!(initial.delivery_status, "off");
         assert_eq!(initial.delivery_summary, "Scheduled Today delivery: off");
 
+        let invalid = client
+            .execute_with_operation_id(
+                "/reminder_snooze not-a-reminder 1h",
+                "retryable-operation".to_owned(),
+            )
+            .await
+            .unwrap();
+        assert!(!invalid.ok);
+        assert_eq!(invalid.status, "validation");
+
         let configured = client
             .execute_with_operation_id(
                 "/today_delivery set daily 08:00",
-                "configure-today-delivery".to_owned(),
+                "retryable-operation".to_owned(),
             )
             .await
             .unwrap();
         assert!(configured.ok);
+        assert_eq!(configured.status, "success");
         let scheduled = client.today().await.unwrap();
         assert_eq!(scheduled.delivery_status, "active");
         assert!(scheduled.delivery_summary.contains("daily at 08:00 UTC"));

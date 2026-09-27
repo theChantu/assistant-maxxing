@@ -459,7 +459,11 @@ fn today_delivery_toggle_command(status: &str) -> Result<&'static str, &'static 
 }
 
 fn format_response(response: super::control::ExecuteControlResponse) -> String {
-    let mut text = response.text;
+    let mut text = if response.ok {
+        response.text
+    } else {
+        format!("Error ({}): {}", response.status, response.text)
+    };
     for approval in response.approvals {
         text.push_str(&format!(
             "\n\nApproval {}\n{}\n/approve {} | /reject {}",
@@ -1244,9 +1248,9 @@ mod tests {
     use super::{
         RoutineActionControlItem, RoutineDashboardControlItem, RoutineOperation,
         RoutineRunControlItem, Tab, TodayControlItem, TodayOperation, WorkspaceState,
-        action_decision_command, format_actions, format_routine_dashboard_item, format_routine_run,
-        format_routines, format_today, routine_operation_command, today_delivery_toggle_command,
-        today_operation_command,
+        action_decision_command, format_actions, format_response, format_routine_dashboard_item,
+        format_routine_run, format_routines, format_today, routine_operation_command,
+        today_delivery_toggle_command, today_operation_command,
     };
 
     #[test]
@@ -1267,6 +1271,19 @@ mod tests {
                 .content()
                 .contains("Type a message")
         );
+    }
+
+    #[test]
+    fn semantic_command_failures_are_visibly_errors() {
+        let text = format_response(super::super::control::ExecuteControlResponse {
+            ok: false,
+            status: "conflict".to_owned(),
+            text: "The selected item changed.".to_owned(),
+            approvals: Vec::new(),
+            artifact: None,
+        });
+
+        assert_eq!(text, "Error (conflict): The selected item changed.");
     }
 
     #[test]

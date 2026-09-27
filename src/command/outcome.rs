@@ -115,6 +115,17 @@ pub(crate) enum CommandStatus {
 }
 
 impl CommandStatus {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::Validation => "validation",
+            Self::Forbidden => "forbidden",
+            Self::NotFound => "not_found",
+            Self::Conflict => "conflict",
+            Self::InputTooLarge => "input_too_large",
+        }
+    }
+
     pub(crate) const fn permits_mutation_retry(self) -> bool {
         matches!(
             self,
@@ -328,8 +339,8 @@ mod tests {
     use crate::api_token::ApiTokenSecret;
 
     use super::{
-        CommandError, CommandErrorClass, CommandErrorCode, OnboardingLink, PlainDisplay,
-        PresentedApiToken,
+        CommandError, CommandErrorClass, CommandErrorCode, CommandStatus, OnboardingLink,
+        PlainDisplay, PresentedApiToken,
     };
 
     #[test]
@@ -437,6 +448,29 @@ mod tests {
                 "conflict",
                 "unavailable",
                 "internal"
+            ]
+        );
+    }
+
+    #[test]
+    fn all_command_statuses_are_stable_snake_case_values() {
+        assert_eq!(
+            [
+                CommandStatus::Success,
+                CommandStatus::Validation,
+                CommandStatus::Forbidden,
+                CommandStatus::NotFound,
+                CommandStatus::Conflict,
+                CommandStatus::InputTooLarge,
+            ]
+            .map(CommandStatus::as_str),
+            [
+                "success",
+                "validation",
+                "forbidden",
+                "not_found",
+                "conflict",
+                "input_too_large",
             ]
         );
     }

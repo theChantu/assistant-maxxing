@@ -65,6 +65,8 @@ The runtime prints a random attach code at startup. A later default invocation d
 runtime automatically, while `--attach` requires one; both prompt for that code before opening the
 workspace. Only one TUI may be attached at a time. The authenticated control endpoint listens on
 `LOCAL_UI_BIND_ADDRESS`, defaults to `127.0.0.1:3939`, and rejects non-loopback addresses.
+Command responses carry a stable semantic status; validation, ownership, stale-state, and conflict
+outcomes are never reported as successful operations.
 
 Background notifications addressed to `terminal` are written idempotently to a durable inbox, so
 they survive periods with no attached TUI and application restarts.
