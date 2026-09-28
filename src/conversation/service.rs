@@ -3219,6 +3219,7 @@ mod tests {
             memories.clone(),
             todos.clone(),
             crate::tools::test_automation_service(&pool),
+            crate::project::store::ProjectStore::new(pool.clone()),
         )
         .unwrap();
         let assistant = Assistant::new(ModelGateway::new(catalog));

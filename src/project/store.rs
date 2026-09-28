@@ -13,9 +13,10 @@ use sqlx::SqlitePool;
 use crate::{entity::project as project_entity, identity::UserId};
 
 use super::{
-    MAX_ACTIVE_PROJECTS, MAX_LIST_LIMIT, Project, ProjectDetails, ProjectError, ProjectHealth,
-    ProjectId, ProjectListFilter, ProjectMutationOutcome, ProjectMutationReceipt,
-    ProjectResourceKind, ProjectResources, ProjectStatus, validate_idempotency_key, validate_name,
+    MAX_ACTIVE_PROJECTS, MAX_LIST_LIMIT, MAX_PROJECT_RESOURCES_PER_KIND, Project, ProjectDetails,
+    ProjectError, ProjectHealth, ProjectId, ProjectListFilter, ProjectMutationOutcome,
+    ProjectMutationReceipt, ProjectResourceKind, ProjectResources, ProjectStatus,
+    validate_idempotency_key, validate_name,
 };
 
 #[derive(Clone, Debug)]
@@ -363,6 +364,23 @@ impl ProjectStore {
             if existing.is_some() {
                 return Err(ProjectError::ResourceAlreadyAttached);
             }
+            let count = ScalarI64::find_by_statement(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                format!(
+                    "SELECT COUNT(*) AS value FROM {table} WHERE project_id = ? AND user_id = ?"
+                ),
+                [project_id.to_string().into(), user_id.as_i64().into()],
+            ))
+            .one(&transaction)
+            .await?
+            .ok_or(ProjectError::InvalidStoredValue("project resource count"))?
+            .value;
+            if u64::try_from(count)
+                .map_err(|_| ProjectError::InvalidStoredValue("project resource count"))?
+                >= MAX_PROJECT_RESOURCES_PER_KIND
+            {
+                return Err(ProjectError::ResourceLimit);
+            }
             let result = transaction
                 .execute_raw(Statement::from_sql_and_values(
                     DbBackend::Sqlite,
@@ -379,6 +397,9 @@ impl ProjectStore {
                 Ok(_) => {}
                 Err(error) if is_foreign_key_error(&error) => {
                     return Err(ProjectError::ResourceNotFound);
+                }
+                Err(error) if is_resource_limit_error(&error) => {
+                    return Err(ProjectError::ResourceLimit);
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -714,6 +735,10 @@ fn is_foreign_key_error(error: &sea_orm::DbErr) -> bool {
     error.to_string().contains("FOREIGN KEY constraint failed")
 }
 
+fn is_resource_limit_error(error: &sea_orm::DbErr) -> bool {
+    error.to_string().contains("project resource limit reached")
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::{TimeDelta, TimeZone};
@@ -909,6 +934,60 @@ mod tests {
             store.show(owner, private.id).await,
             Err(ProjectError::NotFound)
         ));
+    }
+
+    #[tokio::test]
+    async fn membership_limit_is_enforced_by_store_and_schema() {
+        let (_directory, pool, owner) = test_database().await;
+        let store = ProjectStore::new(pool.clone());
+        let project = applied(
+            store
+                .create(owner, "Bounded", "bounded", now())
+                .await
+                .unwrap(),
+        );
+        let mut todo_ids = Vec::new();
+        for index in 0..=MAX_PROJECT_RESOURCES_PER_KIND {
+            todo_ids.push(add_todo(&pool, owner, now() + TimeDelta::hours(index as i64)).await);
+        }
+        for todo_id in todo_ids
+            .iter()
+            .take(MAX_PROJECT_RESOURCES_PER_KIND as usize)
+        {
+            sqlx::query("INSERT INTO project_todos (project_id, user_id, todo_id, attached_at_unix) VALUES (?, ?, ?, ?)")
+                .bind(project.id.to_string())
+                .bind(owner.as_i64())
+                .bind(todo_id)
+                .bind(now().timestamp())
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+
+        assert!(matches!(
+            store
+                .attach(
+                    owner,
+                    project.id,
+                    1,
+                    ProjectResourceKind::Todo,
+                    todo_ids.last().unwrap(),
+                    "over-limit",
+                    now(),
+                )
+                .await,
+            Err(ProjectError::ResourceLimit)
+        ));
+        assert!(
+            sqlx::query("INSERT INTO project_todos (project_id, user_id, todo_id, attached_at_unix) VALUES (?, ?, ?, ?)")
+                .bind(project.id.to_string())
+                .bind(owner.as_i64())
+                .bind(todo_ids.last().unwrap())
+                .bind(now().timestamp())
+                .execute(&pool)
+                .await
+                .is_err()
+        );
     }
 
     fn applied(outcome: ProjectMutationOutcome) -> Project {

@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::identity::UserId;
+use crate::{identity::UserId, project::MAX_PROJECT_RESOURCES_PER_KIND};
 
 pub(crate) const ARCHIVE_SCHEMA: &str = "assistant-maxxing.user-data.v3";
 pub(crate) const MAX_ARCHIVE_BYTES: usize = 10 * 1024 * 1024;
@@ -1345,7 +1345,7 @@ impl ArchivedProject {
                 self.routine_ids.len(),
             ]
             .into_iter()
-            .any(|count| count > MAX_RECORDS_PER_SECTION)
+            .any(|count| count > MAX_PROJECT_RESOURCES_PER_KIND as usize)
         {
             Err(UserDataError::InvalidArchive("project"))
         } else {

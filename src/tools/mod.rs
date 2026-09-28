@@ -11,6 +11,7 @@ use crate::{
     identity::UserId,
     memory::{MemorySource, store::MemoryStore},
     model::types::{ToolCall, ToolDefinition},
+    project::store::ProjectStore,
     reminder::store::ReminderStore,
     todo::service::TodoService,
     transport::DeliveryTarget,
@@ -19,6 +20,7 @@ use crate::{
 
 mod automations;
 mod memory;
+mod projects;
 mod reminders;
 mod todos;
 mod web;
@@ -156,12 +158,14 @@ impl ToolRegistry {
         memory_store: MemoryStore,
         todo_service: TodoService,
         automation_service: AutomationService,
+        project_store: ProjectStore,
     ) -> Result<Self, ToolError> {
         Self::new(application_tools(
             reminder_store,
             memory_store,
             todo_service,
             automation_service,
+            project_store,
         ))
     }
 
@@ -170,6 +174,7 @@ impl ToolRegistry {
         memory_store: MemoryStore,
         todo_service: TodoService,
         automation_service: AutomationService,
+        project_store: ProjectStore,
         web_service: WebService,
     ) -> Result<Self, ToolError> {
         let mut tools = application_tools(
@@ -177,6 +182,7 @@ impl ToolRegistry {
             memory_store,
             todo_service,
             automation_service,
+            project_store,
         );
         tools.push(Arc::new(web::WebSearchTool::new(web_service.clone())));
         tools.push(Arc::new(web::WebFetchTool::new(web_service)));
@@ -309,7 +315,10 @@ fn autonomous_tool_allowed(
     policy: RoutineActionPolicy,
     scope: RoutineActionScope,
 ) -> bool {
-    if tool.name() == "remember_memory" {
+    if matches!(
+        tool.name(),
+        "remember_memory" | "list_projects" | "get_project" | "project_dashboard"
+    ) {
         return false;
     }
     if tool.risk() == ToolRisk::ReadOnly {
@@ -344,6 +353,7 @@ fn application_tools(
     memory_store: MemoryStore,
     todo_service: TodoService,
     automation_service: AutomationService,
+    project_store: ProjectStore,
 ) -> Vec<Arc<dyn Tool>> {
     let tools: Vec<Arc<dyn Tool>> = vec![
         Arc::new(CurrentTimeTool),
@@ -376,6 +386,9 @@ fn application_tools(
         Arc::new(automations::MutateAutomationTool::cancel(
             automation_service,
         )),
+        Arc::new(projects::ListProjectsTool::new(project_store.clone())),
+        Arc::new(projects::GetProjectTool::new(project_store.clone())),
+        Arc::new(projects::ProjectDashboardTool::new(project_store)),
     ];
     tools
 }

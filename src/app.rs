@@ -167,6 +167,7 @@ impl App {
                 memory_store.clone(),
                 todo_service.clone(),
                 automation_service.clone(),
+                project_store.clone(),
                 WebService::from_connection(db.clone(), web_settings),
             )?
         } else {
@@ -175,6 +176,7 @@ impl App {
                 memory_store.clone(),
                 todo_service.clone(),
                 automation_service.clone(),
+                project_store.clone(),
             )?
         };
         let routine_tools = tools.clone();

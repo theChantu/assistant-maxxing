@@ -10,6 +10,7 @@ pub(crate) mod store;
 
 pub(crate) const MAX_PROJECT_NAME_BYTES: usize = 120;
 pub(crate) const MAX_ACTIVE_PROJECTS: u64 = 25;
+pub(crate) const MAX_PROJECT_RESOURCES_PER_KIND: u64 = 100;
 pub(crate) const MAX_LIST_LIMIT: u32 = 100;
 pub(crate) const MAX_IDEMPOTENCY_KEY_BYTES: usize = 512;
 
@@ -237,6 +238,8 @@ pub(crate) enum ProjectError {
     ResourceNotFound,
     #[error("project resource already belongs to a project")]
     ResourceAlreadyAttached,
+    #[error("a project can attach at most {MAX_PROJECT_RESOURCES_PER_KIND} resources of each kind")]
+    ResourceLimit,
     #[error("project resource is not attached to this project")]
     ResourceNotAttached,
     #[error("stored project field is invalid: {0}")]
@@ -262,6 +265,7 @@ impl fmt::Debug for ProjectError {
             Self::InvalidResourceKind => "InvalidResourceKind",
             Self::ResourceNotFound => "ResourceNotFound",
             Self::ResourceAlreadyAttached => "ResourceAlreadyAttached",
+            Self::ResourceLimit => "ResourceLimit",
             Self::ResourceNotAttached => "ResourceNotAttached",
             Self::InvalidStoredValue(_) => "InvalidStoredValue",
             Self::InvalidTimestamp => "InvalidTimestamp",

@@ -742,6 +742,7 @@ mod agent_routine_tests {
             MemoryStore::new(pool.clone()),
             TodoService::new(TodoStore::new(pool.clone())),
             automation_service,
+            crate::project::store::ProjectStore::new(pool.clone()),
         )
         .unwrap();
         let worker = AgentRoutineWorker::new(automation_store, ModelGateway::new(catalog), tools);

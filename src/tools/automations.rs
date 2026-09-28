@@ -1230,6 +1230,7 @@ mod tests {
             MemoryStore::new(pool.clone()),
             TodoService::new(TodoStore::new(pool.clone())),
             automation_service,
+            crate::project::store::ProjectStore::new(pool.clone()),
         )
         .unwrap();
         (registry, user.id, pool)

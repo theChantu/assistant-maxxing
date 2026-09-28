@@ -1,0 +1,522 @@
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::{
+    model::types::ToolDefinition,
+    project::{
+        Project, ProjectDetails, ProjectError, ProjectHealth, ProjectId, ProjectListFilter,
+        store::ProjectStore,
+    },
+};
+
+use super::{Tool, ToolContext, ToolError, ToolFuture, ToolRisk};
+
+const DEFAULT_LIST_LIMIT: u32 = 10;
+const MAX_TOOL_LIST_LIMIT: u32 = 20;
+const MAX_RESOURCE_IDS_PER_KIND: usize = 100;
+
+#[derive(Clone)]
+pub(super) struct ListProjectsTool {
+    store: ProjectStore,
+}
+
+impl ListProjectsTool {
+    pub(super) const fn new(store: ProjectStore) -> Self {
+        Self { store }
+    }
+}
+
+impl Tool for ListProjectsTool {
+    fn name(&self) -> &'static str {
+        "list_projects"
+    }
+
+    fn version(&self) -> u32 {
+        1
+    }
+
+    fn risk(&self) -> ToolRisk {
+        ToolRisk::ReadOnly
+    }
+
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: self.name().to_owned(),
+            description: "List projects owned by the current user. Active projects are returned by default. This tool cannot change projects or their resources.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "status": {
+                        "type": "string",
+                        "enum": ["active", "archived", "all"],
+                        "description": "Defaults to active."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_TOOL_LIST_LIMIT,
+                        "description": "Defaults to 10."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    fn validate(&self, arguments: &Value) -> Result<(), ToolError> {
+        parse_list(arguments).map(|_| ())
+    }
+
+    fn approval_summary(&self, _arguments: &Value) -> Result<String, ToolError> {
+        Err(ToolError::InvalidCall)
+    }
+
+    fn execute<'a>(&'a self, context: ToolContext, arguments: &'a Value) -> ToolFuture<'a> {
+        Box::pin(async move {
+            let arguments = parse_list(arguments)?;
+            let projects = self
+                .store
+                .list(context.user_id, arguments.status.into(), arguments.limit)
+                .await
+                .map_err(map_project_error)?;
+            Ok(json!({
+                "projects": projects.iter().map(project_value).collect::<Vec<_>>()
+            }))
+        })
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct GetProjectTool {
+    store: ProjectStore,
+}
+
+impl GetProjectTool {
+    pub(super) const fn new(store: ProjectStore) -> Self {
+        Self { store }
+    }
+}
+
+impl Tool for GetProjectTool {
+    fn name(&self) -> &'static str {
+        "get_project"
+    }
+
+    fn version(&self) -> u32 {
+        1
+    }
+
+    fn risk(&self) -> ToolRisk {
+        ToolRisk::ReadOnly
+    }
+
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: self.name().to_owned(),
+            description: "Get one project owned by the current user and its attached resource IDs. This tool cannot read resources owned by another user or mutate membership.".to_owned(),
+            parameters: project_id_schema(),
+        }
+    }
+
+    fn validate(&self, arguments: &Value) -> Result<(), ToolError> {
+        parse_project_id(arguments).map(|_| ())
+    }
+
+    fn approval_summary(&self, _arguments: &Value) -> Result<String, ToolError> {
+        Err(ToolError::InvalidCall)
+    }
+
+    fn execute<'a>(&'a self, context: ToolContext, arguments: &'a Value) -> ToolFuture<'a> {
+        Box::pin(async move {
+            let project_id = parse_project_id(arguments)?;
+            match self.store.show(context.user_id, project_id).await {
+                Ok(details) => Ok(details_value(&details)),
+                Err(ProjectError::NotFound) => Ok(error_result("project_not_found")),
+                Err(error) => Err(map_project_error(error)),
+            }
+        })
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct ProjectDashboardTool {
+    store: ProjectStore,
+}
+
+impl ProjectDashboardTool {
+    pub(super) const fn new(store: ProjectStore) -> Self {
+        Self { store }
+    }
+}
+
+impl Tool for ProjectDashboardTool {
+    fn name(&self) -> &'static str {
+        "project_dashboard"
+    }
+
+    fn version(&self) -> u32 {
+        1
+    }
+
+    fn risk(&self) -> ToolRisk {
+        ToolRisk::ReadOnly
+    }
+
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: self.name().to_owned(),
+            description: "Read deterministic health counts for the current user's active projects, including open, completed, and overdue todos, active reminders, memories, routines, and routines needing attention. This tool does not call a model or mutate state.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    fn validate(&self, arguments: &Value) -> Result<(), ToolError> {
+        parse_empty(arguments)
+    }
+
+    fn approval_summary(&self, _arguments: &Value) -> Result<String, ToolError> {
+        Err(ToolError::InvalidCall)
+    }
+
+    fn execute<'a>(&'a self, context: ToolContext, arguments: &'a Value) -> ToolFuture<'a> {
+        Box::pin(async move {
+            parse_empty(arguments)?;
+            let projects = self
+                .store
+                .dashboard(context.user_id, context.now)
+                .await
+                .map_err(map_project_error)?;
+            Ok(json!({
+                "projects": projects.iter().map(health_value).collect::<Vec<_>>()
+            }))
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListArguments {
+    #[serde(default)]
+    status: ListStatus,
+    #[serde(default = "default_list_limit")]
+    limit: u32,
+}
+
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ListStatus {
+    #[default]
+    Active,
+    Archived,
+    All,
+}
+
+impl From<ListStatus> for ProjectListFilter {
+    fn from(value: ListStatus) -> Self {
+        match value {
+            ListStatus::Active => Self::Active,
+            ListStatus::Archived => Self::Archived,
+            ListStatus::All => Self::All,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectIdArguments {
+    project_id: String,
+}
+
+fn parse_list(value: &Value) -> Result<ListArguments, ToolError> {
+    let arguments: ListArguments =
+        serde_json::from_value(value.clone()).map_err(|_| ToolError::InvalidArguments)?;
+    if !(1..=MAX_TOOL_LIST_LIMIT).contains(&arguments.limit) {
+        return Err(ToolError::InvalidArguments);
+    }
+    Ok(arguments)
+}
+
+fn parse_project_id(value: &Value) -> Result<ProjectId, ToolError> {
+    let arguments: ProjectIdArguments =
+        serde_json::from_value(value.clone()).map_err(|_| ToolError::InvalidArguments)?;
+    arguments
+        .project_id
+        .parse()
+        .map_err(|_| ToolError::InvalidArguments)
+}
+
+fn parse_empty(value: &Value) -> Result<(), ToolError> {
+    let Some(object) = value.as_object() else {
+        return Err(ToolError::InvalidArguments);
+    };
+    if object.is_empty() {
+        Ok(())
+    } else {
+        Err(ToolError::InvalidArguments)
+    }
+}
+
+const fn default_list_limit() -> u32 {
+    DEFAULT_LIST_LIMIT
+}
+
+fn project_id_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "project_id": {
+                "type": "string",
+                "format": "uuid",
+                "maxLength": 36,
+                "description": "Project UUID returned by list_projects or project_dashboard."
+            }
+        },
+        "required": ["project_id"],
+        "additionalProperties": false
+    })
+}
+
+fn project_value(project: &Project) -> Value {
+    json!({
+        "id": project.id.to_string(),
+        "revision": project.revision,
+        "name": project.name,
+        "status": project.status.as_str(),
+        "created_at": project.created_at.to_rfc3339(),
+        "updated_at": project.updated_at.to_rfc3339(),
+        "archived_at": project.archived_at.map(|value| value.to_rfc3339())
+    })
+}
+
+fn details_value(details: &ProjectDetails) -> Value {
+    let truncated = [
+        details.resources.todo_ids.len(),
+        details.resources.reminder_ids.len(),
+        details.resources.memory_ids.len(),
+        details.resources.routine_ids.len(),
+    ]
+    .into_iter()
+    .any(|count| count > MAX_RESOURCE_IDS_PER_KIND);
+    json!({
+        "project": project_value(&details.project),
+        "resources": {
+            "todo_ids": bounded_ids(&details.resources.todo_ids),
+            "reminder_ids": bounded_ids(&details.resources.reminder_ids),
+            "memory_ids": bounded_ids(&details.resources.memory_ids),
+            "routine_ids": bounded_ids(&details.resources.routine_ids),
+            "truncated": truncated
+        }
+    })
+}
+
+fn health_value(health: &ProjectHealth) -> Value {
+    json!({
+        "project": project_value(&health.project),
+        "open_todos": health.open_todos,
+        "completed_todos": health.completed_todos,
+        "overdue_todos": health.overdue_todos,
+        "active_reminders": health.active_reminders,
+        "memories": health.memories,
+        "routines": health.routines,
+        "attention_routines": health.attention_routines
+    })
+}
+
+fn bounded_ids(values: &[String]) -> Vec<&str> {
+    values
+        .iter()
+        .take(MAX_RESOURCE_IDS_PER_KIND)
+        .map(String::as_str)
+        .collect()
+}
+
+fn map_project_error(error: ProjectError) -> ToolError {
+    match error {
+        ProjectError::InvalidListLimit
+        | ProjectError::InvalidName
+        | ProjectError::InvalidIdempotencyKey
+        | ProjectError::InvalidResourceKind
+        | ProjectError::InvalidId(_) => ToolError::InvalidArguments,
+        ProjectError::Forbidden => ToolError::Execution,
+        ProjectError::NotFound | ProjectError::ResourceNotFound => ToolError::Execution,
+        ProjectError::ActiveLimit
+        | ProjectError::Archived
+        | ProjectError::StaleRevision { .. }
+        | ProjectError::ResourceAlreadyAttached
+        | ProjectError::ResourceLimit
+        | ProjectError::ResourceNotAttached
+        | ProjectError::Database(_)
+        | ProjectError::InvalidStoredValue(_)
+        | ProjectError::InvalidTimestamp => ToolError::Execution,
+    }
+}
+
+fn error_result(code: &str) -> Value {
+    json!({"error": code})
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use chrono::{TimeZone, Utc};
+    use serde_json::{Value, json};
+    use sqlx::sqlite::SqliteConnectOptions;
+
+    use crate::{
+        automation::{RoutineActionPolicy, RoutineActionScope},
+        identity::{IdentityStore, UserId},
+        project::{ProjectMutationOutcome, store::ProjectStore},
+        storage::connect_with_options,
+        tools::{Tool, ToolContext, ToolRegistry, ToolRisk},
+        transport::{test_delivery_target, test_principal},
+    };
+
+    use super::{
+        GetProjectTool, ListProjectsTool, ProjectDashboardTool, parse_empty, parse_list,
+        parse_project_id,
+    };
+
+    #[tokio::test]
+    async fn read_tools_are_strict_owner_scoped_and_return_bounded_shapes() {
+        let (_directory, pool, owner) = database().await;
+        let other = add_user(&pool, "other").await;
+        let store = ProjectStore::new(pool);
+        let owner_project = applied(
+            store
+                .create(owner, "Owner project", "owner-project", now())
+                .await
+                .unwrap(),
+        );
+        applied(
+            store
+                .create(other, "Other private project", "other-project", now())
+                .await
+                .unwrap(),
+        );
+        let list = ListProjectsTool::new(store.clone());
+        let get = GetProjectTool::new(store.clone());
+        let dashboard = ProjectDashboardTool::new(store);
+
+        for tool in [
+            &list as &dyn Tool,
+            &get as &dyn Tool,
+            &dashboard as &dyn Tool,
+        ] {
+            assert_eq!(tool.risk(), ToolRisk::ReadOnly);
+            assert_eq!(tool.definition().parameters["additionalProperties"], false);
+            assert!(tool.approval_summary(&json!({})).is_err());
+        }
+
+        let listed = list.execute(context(owner), &json!({})).await.unwrap();
+        assert_eq!(listed["projects"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["projects"][0]["name"], "Owner project");
+        assert!(!listed.to_string().contains("Other private project"));
+
+        let details = get
+            .execute(
+                context(owner),
+                &json!({"project_id": owner_project.id.to_string()}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(details["project"]["revision"], 1);
+        assert_eq!(details["resources"]["truncated"], false);
+
+        let missing = get
+            .execute(
+                context(owner),
+                &json!({"project_id": uuid::Uuid::new_v4().to_string()}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing, json!({"error": "project_not_found"}));
+
+        let health = dashboard.execute(context(owner), &json!({})).await.unwrap();
+        assert_eq!(health["projects"].as_array().unwrap().len(), 1);
+        assert_eq!(health["projects"][0]["open_todos"], 0);
+    }
+
+    #[test]
+    fn project_tool_arguments_reject_unknown_null_and_unbounded_values() {
+        assert!(parse_list(&json!({})).is_ok());
+        assert!(parse_list(&json!({"status": "all", "limit": 20})).is_ok());
+        assert!(parse_list(&json!({"status": null})).is_err());
+        assert!(parse_list(&json!({"limit": 21})).is_err());
+        assert!(parse_list(&json!({"extra": true})).is_err());
+        assert!(parse_project_id(&json!({"project_id": "invalid"})).is_err());
+        assert!(parse_project_id(&json!({"project_id": 7})).is_err());
+        assert!(parse_empty(&json!({})).is_ok());
+        assert!(parse_empty(&json!({"extra": true})).is_err());
+        assert!(parse_empty(&Value::Null).is_err());
+    }
+
+    #[tokio::test]
+    async fn project_reads_are_not_added_to_autonomous_routine_scope() {
+        let (_directory, pool, _owner) = database().await;
+        let store = ProjectStore::new(pool);
+        let registry = ToolRegistry::new(vec![
+            Arc::new(ListProjectsTool::new(store.clone())),
+            Arc::new(GetProjectTool::new(store.clone())),
+            Arc::new(ProjectDashboardTool::new(store)),
+        ])
+        .unwrap();
+
+        assert!(
+            registry
+                .autonomous_definitions(RoutineActionPolicy::ReadOnly, RoutineActionScope::ALL)
+                .is_empty()
+        );
+    }
+
+    fn context(user_id: UserId) -> ToolContext {
+        ToolContext {
+            user_id,
+            delivery_target: test_delivery_target("owner"),
+            timezone: chrono_tz::UTC,
+            now: now(),
+            idempotency_key: "unused-read-key".to_owned(),
+            source: None,
+            user_web_urls: Arc::new(Vec::new()),
+        }
+    }
+
+    fn applied(outcome: ProjectMutationOutcome) -> crate::project::Project {
+        match outcome {
+            ProjectMutationOutcome::Applied(project) => project,
+            _ => panic!("project creation should apply"),
+        }
+    }
+
+    async fn database() -> (tempfile::TempDir, sqlx::SqlitePool, UserId) {
+        let directory = tempfile::tempdir().unwrap();
+        let pool = connect_with_options(
+            SqliteConnectOptions::new()
+                .filename(directory.path().join("assistant.db"))
+                .create_if_missing(true)
+                .foreign_keys(true),
+        )
+        .await
+        .unwrap();
+        let owner = add_user(&pool, "owner").await;
+        (directory, pool, owner)
+    }
+
+    async fn add_user(pool: &sqlx::SqlitePool, external_id: &str) -> UserId {
+        IdentityStore::new(pool.clone())
+            .bootstrap_admin(&test_principal(external_id), chrono_tz::UTC, now())
+            .await
+            .unwrap()
+            .id
+    }
+
+    fn now() -> chrono::DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 9, 28, 12, 0, 0)
+            .single()
+            .unwrap()
+    }
+}

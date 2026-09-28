@@ -1723,6 +1723,7 @@ mod tests {
             MemoryStore::new(pool.clone()),
             TodoService::new(TodoStore::new(pool.clone())),
             crate::tools::test_automation_service(&pool),
+            crate::project::store::ProjectStore::new(pool.clone()),
         )
         .unwrap();
         Fixture {

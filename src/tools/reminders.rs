@@ -725,6 +725,7 @@ mod tests {
                     pool.clone(),
                 )),
                 crate::tools::test_automation_service(&pool),
+                crate::project::store::ProjectStore::new(pool.clone()),
             )
             .unwrap(),
             user.id,

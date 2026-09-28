@@ -284,8 +284,9 @@ durable outbox entries, and the shared delivery worker sends them.
 
 Projects organize existing todos, reminders, memories, and autonomous routines around an outcome.
 They do not add execution authority: project dashboards are deterministic reads, and attaching a
-resource never changes that resource. A resource can belong to at most one project. Active projects
-are limited to 25 per user; archived projects and their membership are immutable.
+resource never changes that resource. A resource can belong to at most one project, with at most 100
+resources of each kind per project. Active projects are limited to 25 per user; archived projects
+and their membership are immutable.
 
 - `/project_create <name>` creates an active project.
 - `/projects [active|archived|all]` lists projects and current revisions.
@@ -300,6 +301,10 @@ are limited to 25 per user; archived projects and their membership are immutable
 Every mutation is atomic, idempotent, owner-isolated, and revision checked. Active project health is
 also included in `/today` and scheduled Today delivery. Projects and membership are included in
 portable export/restore; mutation receipts remain operational-only.
+
+The conversational assistant can use read-only `list_projects`, `get_project`, and
+`project_dashboard` tools. These tools are not available to autonomous routines. Creating,
+renaming, attaching, detaching, and archiving remain explicit slash-command operations.
 
 ## Proactive Check-Ins
 

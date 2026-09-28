@@ -2189,6 +2189,7 @@ fn project_failure(error: ProjectError) -> Result<CommandOutcome, CommandError> 
         ProjectError::Archived
         | ProjectError::StaleRevision { .. }
         | ProjectError::ResourceAlreadyAttached
+        | ProjectError::ResourceLimit
         | ProjectError::ResourceNotAttached => Ok(conflict(
             "The project operation conflicts with its current state.",
         )),
@@ -3931,6 +3932,7 @@ mod tests {
                 memories.clone(),
                 todos.clone(),
                 automations.clone(),
+                crate::project::store::ProjectStore::new(pool.clone()),
             )
             .unwrap(),
             None,

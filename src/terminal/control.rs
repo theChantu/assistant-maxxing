@@ -1582,6 +1582,7 @@ mod tests {
                 memories.clone(),
                 todos.clone(),
                 automations.clone(),
+                crate::project::store::ProjectStore::new(pool.clone()),
             )
             .unwrap(),
             None,
