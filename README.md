@@ -643,6 +643,18 @@ arguments without coupling itself to every optional field emitted by a model.
 
 ## Development
 
+An intentionally non-canonical Bevy movement and combat sandbox lives in the isolated `game`
+workspace crate. It uses plain shapes so mechanics can be evaluated before art, lore, or content is
+committed:
+
+```powershell
+cargo run -p assistant-game
+```
+
+Use WASD to move, the mouse to aim and fire, and Space to dash. Arrow keys tune movement speed and
+dash distance at runtime; Page Up and Page Down tune projectile speed. The current values remain
+visible in the sandbox.
+
 Reset the local SQLite database and apply all migrations:
 
 ```powershell
