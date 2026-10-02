@@ -1,4 +1,6 @@
-use chrono::{DateTime, Utc};
+use std::cmp::Reverse;
+
+use chrono::{DateTime, TimeDelta, Utc};
 #[cfg(test)]
 use sea_orm::SqlxSqliteConnector;
 use sea_orm::{
@@ -10,12 +12,17 @@ use sha2::{Digest, Sha256};
 #[cfg(test)]
 use sqlx::SqlitePool;
 
-use crate::{entity::project as project_entity, identity::UserId};
+use crate::{
+    entity::project as project_entity,
+    identity::UserId,
+    todo::{TodoId, TodoPriority},
+};
 
 use super::{
-    MAX_ACTIVE_PROJECTS, MAX_LIST_LIMIT, MAX_PROJECT_RESOURCES_PER_KIND, Project, ProjectDetails,
-    ProjectError, ProjectHealth, ProjectId, ProjectListFilter, ProjectMutationOutcome,
-    ProjectMutationReceipt, ProjectResourceKind, ProjectResources, ProjectStatus,
+    MAX_ACTIVE_PROJECTS, MAX_LIST_LIMIT, MAX_PROJECT_RESOURCES_PER_KIND, PROJECT_STALLED_DAYS,
+    Project, ProjectDetails, ProjectError, ProjectHealth, ProjectId, ProjectListFilter,
+    ProjectMutationOutcome, ProjectMutationReceipt, ProjectNextAction, ProjectResourceKind,
+    ProjectResources, ProjectReviewItem, ProjectReviewStatus, ProjectStatus,
     validate_idempotency_key, validate_name,
 };
 
@@ -504,6 +511,86 @@ impl ProjectStore {
         }
         Ok(output)
     }
+
+    pub(crate) async fn review(
+        &self,
+        user_id: UserId,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<ProjectReviewItem>, ProjectError> {
+        let dashboard = self.dashboard(user_id, now).await?;
+        let mut items = Vec::with_capacity(dashboard.len());
+        for health in dashboard {
+            let row = ReviewRow::find_by_statement(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                r#"WITH next_todo AS (
+                    SELECT t.id AS todo_id, t.title AS todo_title, t.priority AS todo_priority,
+                        t.due_at_unix AS todo_due_at_unix
+                    FROM project_todos pt
+                    JOIN todos t ON t.id = pt.todo_id AND t.user_id = pt.user_id
+                    WHERE pt.project_id = ? AND pt.user_id = ? AND t.status = 'open'
+                    ORDER BY CASE t.priority
+                        WHEN 'high' THEN 0 WHEN 'medium' THEN 1
+                        WHEN 'low' THEN 2 ELSE 3 END,
+                        t.due_at_unix IS NULL, t.due_at_unix, t.updated_at_unix DESC, t.id
+                    LIMIT 1
+                )
+                SELECT MAX(
+                    p.updated_at_unix,
+                    COALESCE((SELECT MAX(t.updated_at_unix) FROM project_todos pt JOIN todos t ON t.id = pt.todo_id AND t.user_id = pt.user_id WHERE pt.project_id = p.id AND pt.user_id = p.user_id), 0),
+                    COALESCE((SELECT MAX(MAX(r.created_at_unix, COALESCE(r.delivered_at_unix, 0), COALESCE(r.failed_at_unix, 0), COALESCE(r.cancelled_at_unix, 0))) FROM project_reminders pr JOIN reminders r ON r.id = pr.reminder_id AND r.user_id = pr.user_id WHERE pr.project_id = p.id AND pr.user_id = p.user_id), 0),
+                    COALESCE((SELECT MAX(m.updated_at_unix) FROM project_memories pm JOIN memories m ON m.id = pm.memory_id AND m.user_id = pm.user_id WHERE pm.project_id = p.id AND pm.user_id = p.user_id), 0),
+                    COALESCE((SELECT MAX(a.updated_at_unix) FROM project_routines pr JOIN automations a ON a.id = pr.automation_id AND a.user_id = pr.user_id WHERE pr.project_id = p.id AND pr.user_id = p.user_id), 0),
+                    COALESCE((SELECT MAX(MAX(runs.created_at_unix, COALESCE(runs.queued_at_unix, 0), COALESCE(runs.terminal_at_unix, 0))) FROM project_routines pr JOIN agent_runs runs ON runs.automation_id = pr.automation_id AND runs.user_id = pr.user_id WHERE pr.project_id = p.id AND pr.user_id = p.user_id), 0)
+                ) AS latest_activity_unix,
+                next_todo.todo_id, next_todo.todo_title, next_todo.todo_priority,
+                next_todo.todo_due_at_unix
+                FROM projects p LEFT JOIN next_todo ON 1 = 1
+                WHERE p.id = ? AND p.user_id = ?"#,
+                [
+                    health.project.id.to_string().into(),
+                    user_id.as_i64().into(),
+                    health.project.id.to_string().into(),
+                    user_id.as_i64().into(),
+                ],
+            ))
+            .one(&self.db)
+            .await?
+            .ok_or(ProjectError::InvalidStoredValue("project review"))?;
+            let latest_activity_at = timestamp(row.latest_activity_unix)?;
+            let next_action = match (
+                row.todo_id,
+                row.todo_title,
+                row.todo_priority,
+                row.todo_due_at_unix,
+            ) {
+                (Some(id), Some(title), Some(priority), due_at) => Some(ProjectNextAction {
+                    todo_id: id.parse::<TodoId>()?,
+                    title,
+                    priority: TodoPriority::try_from(priority.as_str())
+                        .map_err(|_| ProjectError::InvalidStoredValue("todo priority"))?,
+                    due_at: due_at.map(timestamp).transpose()?,
+                }),
+                (None, None, None, None) => None,
+                _ => return Err(ProjectError::InvalidStoredValue("project next action")),
+            };
+            let status = review_status(&health, latest_activity_at, now);
+            items.push(ProjectReviewItem {
+                health,
+                status,
+                latest_activity_at,
+                next_action,
+            });
+        }
+        items.sort_by_key(|item| {
+            (
+                item.status.rank(),
+                Reverse(item.health.overdue_todos),
+                item.latest_activity_at,
+                item.health.project.id.to_string(),
+            )
+        });
+        Ok(items)
+    }
 }
 
 fn health_values(
@@ -559,6 +646,31 @@ struct HealthRow {
     memories: i64,
     routines: i64,
     attention_routines: i64,
+}
+
+#[derive(FromQueryResult)]
+struct ReviewRow {
+    latest_activity_unix: i64,
+    todo_id: Option<String>,
+    todo_title: Option<String>,
+    todo_priority: Option<String>,
+    todo_due_at_unix: Option<i64>,
+}
+
+fn review_status(
+    health: &ProjectHealth,
+    latest_activity_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> ProjectReviewStatus {
+    if health.overdue_todos > 0 || health.attention_routines > 0 {
+        ProjectReviewStatus::NeedsAttention
+    } else if health.open_todos == 0 {
+        ProjectReviewStatus::NoNextAction
+    } else if latest_activity_at < now - TimeDelta::days(PROJECT_STALLED_DAYS) {
+        ProjectReviewStatus::Stalled
+    } else {
+        ProjectReviewStatus::OnTrack
+    }
 }
 
 fn validate_mutable(
@@ -990,6 +1102,100 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn review_prioritizes_attention_missing_actions_and_stalled_projects() {
+        let (_directory, pool, owner) = test_database().await;
+        let store = ProjectStore::new(pool.clone());
+        let old = now() - TimeDelta::days(PROJECT_STALLED_DAYS + 1);
+        let attention = applied(
+            store
+                .create(owner, "Attention", "attention", now())
+                .await
+                .unwrap(),
+        );
+        let no_action = applied(
+            store
+                .create(owner, "No action", "no-action", now())
+                .await
+                .unwrap(),
+        );
+        let stalled = applied(
+            store
+                .create(owner, "Stalled", "stalled", old)
+                .await
+                .unwrap(),
+        );
+        let on_track = applied(
+            store
+                .create(owner, "On track", "on-track", now())
+                .await
+                .unwrap(),
+        );
+        let overdue = add_todo_with_activity(
+            &pool,
+            owner,
+            Some(now() - TimeDelta::hours(1)),
+            TodoPriority::High,
+            now(),
+            "Overdue",
+        )
+        .await;
+        store
+            .attach(
+                owner,
+                attention.id,
+                1,
+                ProjectResourceKind::Todo,
+                &overdue,
+                "attach-overdue",
+                now(),
+            )
+            .await
+            .unwrap();
+        let stale_todo = add_todo_with_activity(
+            &pool,
+            owner,
+            None,
+            TodoPriority::Medium,
+            old,
+            "Old next action",
+        )
+        .await;
+        attach_todo_direct(&pool, owner, stalled.id, &stale_todo, old).await;
+        let low = add_todo_with_activity(
+            &pool,
+            owner,
+            Some(now() + TimeDelta::days(1)),
+            TodoPriority::Low,
+            now(),
+            "Low action",
+        )
+        .await;
+        let high =
+            add_todo_with_activity(&pool, owner, None, TodoPriority::High, now(), "High action")
+                .await;
+        attach_todo_direct(&pool, owner, on_track.id, &low, now()).await;
+        attach_todo_direct(&pool, owner, on_track.id, &high, now()).await;
+
+        let review = store.review(owner, now()).await.unwrap();
+
+        assert_eq!(
+            review.iter().map(|item| item.status).collect::<Vec<_>>(),
+            vec![
+                ProjectReviewStatus::NeedsAttention,
+                ProjectReviewStatus::NoNextAction,
+                ProjectReviewStatus::Stalled,
+                ProjectReviewStatus::OnTrack,
+            ]
+        );
+        assert_eq!(review[0].health.project.id, attention.id);
+        assert_eq!(review[1].health.project.id, no_action.id);
+        assert_eq!(review[2].health.project.id, stalled.id);
+        assert_eq!(review[3].health.project.id, on_track.id);
+        assert_eq!(review[3].next_action.as_ref().unwrap().title, "High action");
+        assert!(review[1].next_action.is_none());
+    }
+
     fn applied(outcome: ProjectMutationOutcome) -> Project {
         match outcome {
             ProjectMutationOutcome::Applied(project) => project,
@@ -1025,17 +1231,55 @@ mod tests {
     }
 
     async fn add_todo(pool: &SqlitePool, user_id: UserId, due_at: DateTime<Utc>) -> String {
+        add_todo_with_activity(
+            pool,
+            user_id,
+            Some(due_at),
+            TodoPriority::None,
+            now(),
+            "Task",
+        )
+        .await
+    }
+
+    async fn add_todo_with_activity(
+        pool: &SqlitePool,
+        user_id: UserId,
+        due_at: Option<DateTime<Utc>>,
+        priority: TodoPriority,
+        activity_at: DateTime<Utc>,
+        title: &str,
+    ) -> String {
         let id = Uuid::new_v4().to_string();
-        sqlx::query("INSERT INTO todos (id, user_id, title, status, revision, priority, due_at_unix, created_at_unix, updated_at_unix) VALUES (?, ?, 'Task', 'open', 1, 'none', ?, ?, ?)")
+        sqlx::query("INSERT INTO todos (id, user_id, title, status, revision, priority, due_at_unix, created_at_unix, updated_at_unix) VALUES (?, ?, ?, 'open', 1, ?, ?, ?, ?)")
             .bind(&id)
             .bind(user_id.as_i64())
-            .bind(due_at.timestamp())
-            .bind(now().timestamp())
-            .bind(now().timestamp())
+            .bind(title)
+            .bind(priority.as_str())
+            .bind(due_at.map(|value| value.timestamp()))
+            .bind(activity_at.timestamp())
+            .bind(activity_at.timestamp())
             .execute(pool)
             .await
             .unwrap();
         id
+    }
+
+    async fn attach_todo_direct(
+        pool: &SqlitePool,
+        user_id: UserId,
+        project_id: ProjectId,
+        todo_id: &str,
+        attached_at: DateTime<Utc>,
+    ) {
+        sqlx::query("INSERT INTO project_todos (project_id, user_id, todo_id, attached_at_unix) VALUES (?, ?, ?, ?)")
+            .bind(project_id.to_string())
+            .bind(user_id.as_i64())
+            .bind(todo_id)
+            .bind(attached_at.timestamp())
+            .execute(pool)
+            .await
+            .unwrap();
     }
 
     fn now() -> DateTime<Utc> {

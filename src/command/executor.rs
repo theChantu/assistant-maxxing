@@ -1216,6 +1216,16 @@ pub(crate) async fn execute(
             };
             Ok(display(presentation::project_dashboard(&dashboard)))
         }
+        Command::ShowProjectReview => {
+            let review = match services.project_review(user, context.now).await {
+                Ok(review) => review,
+                Err(error) => return project_failure(error),
+            };
+            Ok(display(presentation::project_review(
+                &review,
+                user.timezone,
+            )))
+        }
         Command::CreateAutomation { arguments } => {
             let Some(recurrence_and_content) = parse_automation_create(&arguments) else {
                 return Ok(automation_create_usage());
@@ -3849,8 +3859,22 @@ mod tests {
             .unwrap()
             .display
             .render();
-        assert!(today.contains("ACTIVE PROJECTS"));
+        assert!(today.contains("PROJECT REVIEW"));
         assert!(today.contains("Release launch"));
+
+        let review = execute(
+            &services,
+            Command::ShowProjectReview,
+            context(&user, "project-review"),
+        )
+        .await
+        .unwrap()
+        .display
+        .render();
+        assert!(review.contains("Project review:"));
+        assert!(review.contains("on_track"));
+        assert!(review.contains("Next action:"));
+        assert!(review.contains("Ship release"));
 
         let archived = execute(
             &services,

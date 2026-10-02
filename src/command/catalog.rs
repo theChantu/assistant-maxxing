@@ -52,6 +52,7 @@ pub(crate) enum CommandKind {
     ProjectAttach,
     ProjectDetach,
     ProjectDashboard,
+    ProjectReview,
     AutomationCreate,
     Automations,
     AutomationShow,
@@ -428,6 +429,12 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         "project_dashboard",
         "/project_dashboard",
         CommandKind::ProjectDashboard,
+        ArgumentCount::Exactly(0),
+    ),
+    spec(
+        "project_review",
+        "/project_review",
+        CommandKind::ProjectReview,
         ArgumentCount::Exactly(0),
     ),
     spec(

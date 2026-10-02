@@ -13,7 +13,7 @@ use crate::{
     model::{ModelProfile, ModelProvider, catalog::SelectableModels},
     observability::{UsageGroup, UsageReport},
     proactive::ProactiveSettings,
-    project::{Project, ProjectDetails, ProjectHealth},
+    project::{Project, ProjectDetails, ProjectHealth, ProjectReviewItem},
     reminder::{Reminder, ReminderStatus},
     today::{TodayAttention, TodaySnapshot},
     todo::{Todo, TodoDetails, TodoStatus},
@@ -102,14 +102,18 @@ pub(crate) fn today(snapshot: &TodaySnapshot) -> String {
         .projects
         .iter()
         .map(|item| {
+            let next_action = item.next_action.as_ref().map_or_else(
+                || "no next action".to_owned(),
+                |todo| format!("next {} | {}", todo.todo_id, today_preview(&todo.title)),
+            );
             format!(
-                "{} | open {} | overdue {} | reminders {} | routine attention {} | {}",
-                item.project.id,
-                item.open_todos,
-                item.overdue_todos,
-                item.active_reminders,
-                item.attention_routines,
-                today_preview(&item.project.name),
+                "{} | {} | overdue {} | routine attention {} | {} | {}",
+                item.health.project.id,
+                item.status.as_str(),
+                item.health.overdue_todos,
+                item.health.attention_routines,
+                next_action,
+                today_preview(&item.health.project.name),
             )
         })
         .collect::<Vec<_>>();
@@ -129,7 +133,7 @@ pub(crate) fn today(snapshot: &TodaySnapshot) -> String {
     push_today_section(&mut output, "DUE TODAY", &due_today, TODAY_SECTION_LIMIT);
     push_today_section(
         &mut output,
-        "ACTIVE PROJECTS",
+        "PROJECT REVIEW",
         &projects,
         TODAY_SECTION_LIMIT,
     );
@@ -1001,6 +1005,50 @@ pub(crate) fn project_dashboard(items: &[ProjectHealth]) -> String {
             item.routines,
             item.attention_routines,
             safe_content(&item.project.name),
+        );
+        if output.len().saturating_add(line.len()) > MAX_PROJECT_OUTPUT_BYTES {
+            return append_bounded_suffix(
+                output,
+                MAX_PROJECT_OUTPUT_BYTES,
+                "\nAdditional projects omitted.",
+            );
+        }
+        output.push_str(&line);
+    }
+    output
+}
+
+pub(crate) fn project_review(items: &[ProjectReviewItem], timezone: Tz) -> String {
+    if items.is_empty() {
+        return "No active projects to review.".to_owned();
+    }
+    let mut output = String::from("Project review:");
+    for item in items {
+        let next_action = item.next_action.as_ref().map_or_else(
+            || "none".to_owned(),
+            |todo| {
+                format!(
+                    "{} | {} | {} | {}",
+                    todo.todo_id,
+                    todo.priority.as_str(),
+                    todo.due_at
+                        .map(|value| value.with_timezone(&timezone).to_rfc3339())
+                        .unwrap_or_else(|| "no due time".to_owned()),
+                    today_preview(&todo.title),
+                )
+            },
+        );
+        let line = format!(
+            "\n{} | {} | overdue {} | routine attention {} | latest activity {} | {}\n  Next action: {}",
+            item.health.project.id,
+            item.status.as_str(),
+            item.health.overdue_todos,
+            item.health.attention_routines,
+            item.latest_activity_at
+                .with_timezone(&timezone)
+                .to_rfc3339(),
+            today_preview(&item.health.project.name),
+            next_action,
         );
         if output.len().saturating_add(line.len()) > MAX_PROJECT_OUTPUT_BYTES {
             return append_bounded_suffix(

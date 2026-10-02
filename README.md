@@ -296,14 +296,19 @@ and their membership are immutable.
   owned resource.
 - `/project_detach <project-id> <revision> <todo|reminder|memory|routine> <resource-id>` detaches it.
 - `/project_dashboard` derives open, completed, overdue, reminder, memory, and routine-health counts.
+- `/project_review` orders active projects by attention, missing next actions, stalled activity, and
+  on-track status, and selects the highest-priority open todo as the next action. A project is
+  considered stalled after 14 days without project or attached-resource activity.
 - `/project_archive <project-id> <revision> confirm` permanently archives the project.
 
 Every mutation is atomic, idempotent, owner-isolated, and revision checked. Active project health is
-also included in `/today` and scheduled Today delivery. Projects and membership are included in
+also included as a review section in `/today` and scheduled Today delivery. Configuring scheduled
+Today delivery weekly provides an opt-in weekly project review through the existing bounded outbox.
+Projects and membership are included in
 portable export/restore; mutation receipts remain operational-only.
 
-The conversational assistant can use read-only `list_projects`, `get_project`, and
-`project_dashboard` tools. These tools are not available to autonomous routines. Creating,
+The conversational assistant can use read-only `list_projects`, `get_project`,
+`project_dashboard`, and `project_review` tools. These tools are not available to autonomous routines. Creating,
 renaming, attaching, detaching, and archiving remain explicit slash-command operations.
 
 ## Proactive Check-Ins

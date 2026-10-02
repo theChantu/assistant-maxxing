@@ -4,13 +4,17 @@ use chrono::{DateTime, Utc};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::identity::UserId;
+use crate::{
+    identity::UserId,
+    todo::{TodoId, TodoPriority},
+};
 
 pub(crate) mod store;
 
 pub(crate) const MAX_PROJECT_NAME_BYTES: usize = 120;
 pub(crate) const MAX_ACTIVE_PROJECTS: u64 = 25;
 pub(crate) const MAX_PROJECT_RESOURCES_PER_KIND: u64 = 100;
+pub(crate) const PROJECT_STALLED_DAYS: i64 = 14;
 pub(crate) const MAX_LIST_LIMIT: u32 = 100;
 pub(crate) const MAX_IDEMPOTENCY_KEY_BYTES: usize = 512;
 
@@ -180,6 +184,62 @@ pub(crate) struct ProjectHealth {
     pub(crate) memories: u64,
     pub(crate) routines: u64,
     pub(crate) attention_routines: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProjectReviewStatus {
+    NeedsAttention,
+    NoNextAction,
+    Stalled,
+    OnTrack,
+}
+
+impl ProjectReviewStatus {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::NeedsAttention => "needs_attention",
+            Self::NoNextAction => "no_next_action",
+            Self::Stalled => "stalled",
+            Self::OnTrack => "on_track",
+        }
+    }
+
+    pub(super) const fn rank(self) -> u8 {
+        match self {
+            Self::NeedsAttention => 0,
+            Self::NoNextAction => 1,
+            Self::Stalled => 2,
+            Self::OnTrack => 3,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct ProjectNextAction {
+    pub(crate) todo_id: TodoId,
+    pub(crate) title: String,
+    pub(crate) priority: TodoPriority,
+    pub(crate) due_at: Option<DateTime<Utc>>,
+}
+
+impl fmt::Debug for ProjectNextAction {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ProjectNextAction")
+            .field("todo_id", &self.todo_id)
+            .field("title", &"[REDACTED]")
+            .field("priority", &self.priority)
+            .field("due_at", &self.due_at)
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProjectReviewItem {
+    pub(crate) health: ProjectHealth,
+    pub(crate) status: ProjectReviewStatus,
+    pub(crate) latest_activity_at: DateTime<Utc>,
+    pub(crate) next_action: Option<ProjectNextAction>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

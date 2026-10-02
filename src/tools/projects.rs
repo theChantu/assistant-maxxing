@@ -5,7 +5,7 @@ use crate::{
     model::types::ToolDefinition,
     project::{
         Project, ProjectDetails, ProjectError, ProjectHealth, ProjectId, ProjectListFilter,
-        store::ProjectStore,
+        ProjectReviewItem, store::ProjectStore,
     },
 };
 
@@ -197,6 +197,69 @@ impl Tool for ProjectDashboardTool {
     }
 }
 
+#[derive(Clone)]
+pub(super) struct ProjectReviewTool {
+    store: ProjectStore,
+}
+
+impl ProjectReviewTool {
+    pub(super) const fn new(store: ProjectStore) -> Self {
+        Self { store }
+    }
+}
+
+impl Tool for ProjectReviewTool {
+    fn name(&self) -> &'static str {
+        "project_review"
+    }
+
+    fn version(&self) -> u32 {
+        1
+    }
+
+    fn risk(&self) -> ToolRisk {
+        ToolRisk::ReadOnly
+    }
+
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: self.name().to_owned(),
+            description: "Review the current user's active projects deterministically. Projects are ordered by attention, missing next action, stalled activity, then on-track status. Returns one selected next todo where available. This tool does not mutate state.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    fn validate(&self, arguments: &Value) -> Result<(), ToolError> {
+        parse_empty(arguments)
+    }
+
+    fn approval_summary(&self, _arguments: &Value) -> Result<String, ToolError> {
+        Err(ToolError::InvalidCall)
+    }
+
+    fn execute<'a>(&'a self, context: ToolContext, arguments: &'a Value) -> ToolFuture<'a> {
+        Box::pin(async move {
+            parse_empty(arguments)?;
+            let projects = self
+                .store
+                .review(context.user_id, context.now)
+                .await
+                .map_err(map_project_error)?;
+            Ok(json!({
+                "timezone": context.timezone.name(),
+                "projects": projects
+                    .iter()
+                    .map(|item| review_value(item, context.timezone))
+                    .collect::<Vec<_>>()
+            }))
+        })
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ListArguments {
@@ -326,6 +389,27 @@ fn health_value(health: &ProjectHealth) -> Value {
     })
 }
 
+fn review_value(item: &ProjectReviewItem, timezone: chrono_tz::Tz) -> Value {
+    json!({
+        "project": project_value(&item.health.project),
+        "review_status": item.status.as_str(),
+        "latest_activity_at": item.latest_activity_at.with_timezone(&timezone).to_rfc3339(),
+        "open_todos": item.health.open_todos,
+        "completed_todos": item.health.completed_todos,
+        "overdue_todos": item.health.overdue_todos,
+        "active_reminders": item.health.active_reminders,
+        "memories": item.health.memories,
+        "routines": item.health.routines,
+        "attention_routines": item.health.attention_routines,
+        "next_action": item.next_action.as_ref().map(|todo| json!({
+            "todo_id": todo.todo_id.to_string(),
+            "title": todo.title,
+            "priority": todo.priority.as_str(),
+            "due_at": todo.due_at.map(|value| value.with_timezone(&timezone).to_rfc3339())
+        }))
+    })
+}
+
 fn bounded_ids(values: &[String]) -> Vec<&str> {
     values
         .iter()
@@ -377,8 +461,8 @@ mod tests {
     };
 
     use super::{
-        GetProjectTool, ListProjectsTool, ProjectDashboardTool, parse_empty, parse_list,
-        parse_project_id,
+        GetProjectTool, ListProjectsTool, ProjectDashboardTool, ProjectReviewTool, parse_empty,
+        parse_list, parse_project_id,
     };
 
     #[tokio::test]
@@ -400,12 +484,14 @@ mod tests {
         );
         let list = ListProjectsTool::new(store.clone());
         let get = GetProjectTool::new(store.clone());
-        let dashboard = ProjectDashboardTool::new(store);
+        let dashboard = ProjectDashboardTool::new(store.clone());
+        let review = ProjectReviewTool::new(store);
 
         for tool in [
             &list as &dyn Tool,
             &get as &dyn Tool,
             &dashboard as &dyn Tool,
+            &review as &dyn Tool,
         ] {
             assert_eq!(tool.risk(), ToolRisk::ReadOnly);
             assert_eq!(tool.definition().parameters["additionalProperties"], false);
@@ -439,6 +525,8 @@ mod tests {
         let health = dashboard.execute(context(owner), &json!({})).await.unwrap();
         assert_eq!(health["projects"].as_array().unwrap().len(), 1);
         assert_eq!(health["projects"][0]["open_todos"], 0);
+        let reviewed = review.execute(context(owner), &json!({})).await.unwrap();
+        assert_eq!(reviewed["projects"][0]["review_status"], "no_next_action");
     }
 
     #[test]
@@ -462,7 +550,8 @@ mod tests {
         let registry = ToolRegistry::new(vec![
             Arc::new(ListProjectsTool::new(store.clone())),
             Arc::new(GetProjectTool::new(store.clone())),
-            Arc::new(ProjectDashboardTool::new(store)),
+            Arc::new(ProjectDashboardTool::new(store.clone())),
+            Arc::new(ProjectReviewTool::new(store)),
         ])
         .unwrap();
 

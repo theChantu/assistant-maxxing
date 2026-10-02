@@ -496,7 +496,7 @@ async fn refresh_current(client: &LocalControlClient, state: &mut WorkspaceState
             None
         }
         Tab::Todos => Some(command_text(client, "/todos all any any").await),
-        Tab::Projects => Some(command_text(client, "/project_dashboard").await),
+        Tab::Projects => Some(command_text(client, "/project_review").await),
         Tab::Schedule => {
             let reminders = command_text(client, "/reminders all").await;
             let automations = command_text(client, "/automations all").await;

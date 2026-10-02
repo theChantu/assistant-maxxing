@@ -145,6 +145,7 @@ pub(crate) enum Command {
         arguments: String,
     },
     ShowProjectDashboard,
+    ShowProjectReview,
     CreateAutomation {
         arguments: String,
     },
@@ -291,6 +292,7 @@ impl fmt::Debug for Command {
             Self::AttachProjectResource { .. } => "AttachProjectResource",
             Self::DetachProjectResource { .. } => "DetachProjectResource",
             Self::ShowProjectDashboard => "ShowProjectDashboard",
+            Self::ShowProjectReview => "ShowProjectReview",
             Self::CreateAutomation { .. } => "CreateAutomation",
             Self::ListAutomations { .. } => "ListAutomations",
             Self::ShowAutomation { .. } => "ShowAutomation",
@@ -365,6 +367,7 @@ impl Command {
             | Self::ListProjects { .. }
             | Self::ShowProject { .. }
             | Self::ShowProjectDashboard
+            | Self::ShowProjectReview
             | Self::ListAutomations { .. }
             | Self::ShowAutomation { .. }
             | Self::ListRoutines { .. }
@@ -526,6 +529,7 @@ pub(crate) fn parse(input: &str) -> ParsedInput {
             arguments: arguments.to_owned(),
         },
         CommandKind::ProjectDashboard => Command::ShowProjectDashboard,
+        CommandKind::ProjectReview => Command::ShowProjectReview,
         CommandKind::AutomationCreate => Command::CreateAutomation {
             arguments: arguments.to_owned(),
         },
@@ -948,6 +952,7 @@ mod tests {
                 },
             ),
             ("/project_dashboard", Command::ShowProjectDashboard),
+            ("/project_review", Command::ShowProjectReview),
             (
                 "/routine_policy id external_write",
                 Command::SetRoutinePolicy {

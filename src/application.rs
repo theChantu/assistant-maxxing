@@ -32,7 +32,7 @@ use crate::{
     proactive::{ProactiveError, ProactiveSettings, store::ProactiveStore},
     project::{
         Project, ProjectDetails, ProjectError, ProjectHealth, ProjectId, ProjectListFilter,
-        ProjectMutationOutcome, ProjectResourceKind, store::ProjectStore,
+        ProjectMutationOutcome, ProjectResourceKind, ProjectReviewItem, store::ProjectStore,
     },
     reminder::{
         CancelReminderOutcome, Reminder, ReminderListFilter, SnoozeReminderOutcome,
@@ -1217,6 +1217,14 @@ impl ApplicationServices {
         self.projects.dashboard(user.id, now).await
     }
 
+    pub(crate) async fn project_review(
+        &self,
+        user: &User,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<ProjectReviewItem>, ProjectError> {
+        self.projects.review(user.id, now).await
+    }
+
     pub(crate) async fn today(
         &self,
         user: &User,
@@ -1236,7 +1244,7 @@ impl ApplicationServices {
             .list_agent_actions(user, true, TODAY_SOURCE_LIMIT, now)
             .await?;
         let routines = self.agent_routine_dashboard(user, now).await?;
-        let projects = self.project_dashboard(user, now).await?;
+        let projects = self.project_review(user, now).await?;
         Ok(TodaySnapshot::build(
             TodaySources {
                 todos,

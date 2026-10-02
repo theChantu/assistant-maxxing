@@ -8,7 +8,7 @@ use crate::{
     },
     conversation::{ApprovalSummary, ConversationError},
     identity::UserId,
-    project::{ProjectError, ProjectHealth},
+    project::{ProjectError, ProjectReviewItem},
     reminder::{Reminder, store::StoreError as ReminderStoreError},
     todo::{CompletedTodo, Todo, TodoError, TodoPriority},
     transport::DeliveryTarget,
@@ -31,7 +31,7 @@ pub(crate) struct TodaySnapshot {
     pub(crate) focus: Vec<Todo>,
     pub(crate) reminders: Vec<Reminder>,
     pub(crate) completed: Vec<CompletedTodo>,
-    pub(crate) projects: Vec<ProjectHealth>,
+    pub(crate) projects: Vec<ProjectReviewItem>,
 }
 
 pub(crate) struct TodaySources {
@@ -41,7 +41,7 @@ pub(crate) struct TodaySources {
     pub(crate) approvals: Vec<ApprovalSummary>,
     pub(crate) routine_actions: Vec<AgentActionSummary>,
     pub(crate) routines: Vec<AgentRoutineDashboardItem>,
-    pub(crate) projects: Vec<ProjectHealth>,
+    pub(crate) projects: Vec<ProjectReviewItem>,
 }
 
 #[derive(Clone)]

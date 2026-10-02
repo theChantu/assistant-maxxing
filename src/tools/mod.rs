@@ -317,7 +317,11 @@ fn autonomous_tool_allowed(
 ) -> bool {
     if matches!(
         tool.name(),
-        "remember_memory" | "list_projects" | "get_project" | "project_dashboard"
+        "remember_memory"
+            | "list_projects"
+            | "get_project"
+            | "project_dashboard"
+            | "project_review"
     ) {
         return false;
     }
@@ -388,7 +392,8 @@ fn application_tools(
         )),
         Arc::new(projects::ListProjectsTool::new(project_store.clone())),
         Arc::new(projects::GetProjectTool::new(project_store.clone())),
-        Arc::new(projects::ProjectDashboardTool::new(project_store)),
+        Arc::new(projects::ProjectDashboardTool::new(project_store.clone())),
+        Arc::new(projects::ProjectReviewTool::new(project_store)),
     ];
     tools
 }

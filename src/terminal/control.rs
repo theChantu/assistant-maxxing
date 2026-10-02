@@ -667,14 +667,13 @@ async fn today(State(state): State<ControlState>) -> Json<TodayControlResponse> 
             .into_iter()
             .map(|project| TodayControlItem {
                 kind: "project".to_owned(),
-                section: "ACTIVE PROJECTS".to_owned(),
-                id: project.project.id.to_string(),
-                status: if project.overdue_todos > 0 || project.attention_routines > 0 {
-                    "needs_attention".to_owned()
-                } else {
-                    "active".to_owned()
-                },
-                summary: project.project.name,
+                section: "PROJECT REVIEW".to_owned(),
+                id: project.health.project.id.to_string(),
+                status: project.status.as_str().to_owned(),
+                summary: project.next_action.as_ref().map_or_else(
+                    || project.health.project.name.clone(),
+                    |todo| format!("{} — next: {}", project.health.project.name, todo.title),
+                ),
                 when: None,
             }),
     );
