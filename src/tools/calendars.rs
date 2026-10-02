@@ -69,6 +69,11 @@ impl Tool for ListCalendarSourcesTool {
                     "kind": source.kind.as_str(),
                     "refreshed_at": source.refreshed_at.map(|value| value.to_rfc3339()),
                     "event_count": source.event_count,
+                    "sync_cadence": source.sync_cadence.map(|cadence| cadence.as_str()),
+                    "sync_status": source.effective_sync_status(context.now).as_str(),
+                    "next_refresh_at": source.next_refresh_at.map(|value| value.to_rfc3339()),
+                    "sync_attempt": source.sync_attempt,
+                    "last_sync_error": source.last_sync_error,
                 })).collect::<Vec<_>>()
             }))
         })
@@ -187,6 +192,14 @@ fn agenda_value(agenda: &CalendarAgenda, timezone: Tz) -> Value {
         "free_windows": agenda.free_windows.iter().map(|window| json!({
             "starts_at": window.starts_at.with_timezone(&timezone).to_rfc3339(),
             "ends_at": window.ends_at.with_timezone(&timezone).to_rfc3339(),
+        })).collect::<Vec<_>>(),
+        "sync_attention": agenda.sync_attention.iter().map(|attention| json!({
+            "source_id": attention.source_id.to_string(),
+            "source_name": attention.source_name,
+            "status": attention.status.as_str(),
+            "attempt": attention.attempt,
+            "next_refresh_at": attention.next_refresh_at.map(|value| value.with_timezone(&timezone).to_rfc3339()),
+            "error_code": attention.error_code,
         })).collect::<Vec<_>>(),
     })
 }

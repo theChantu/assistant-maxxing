@@ -153,6 +153,9 @@ pub(crate) enum Command {
     RefreshCalendar {
         arguments: String,
     },
+    SetCalendarSync {
+        arguments: String,
+    },
     RemoveCalendar {
         arguments: String,
     },
@@ -309,6 +312,7 @@ impl fmt::Debug for Command {
             Self::AddCalendar { .. } => "AddCalendar",
             Self::ListCalendars => "ListCalendars",
             Self::RefreshCalendar { .. } => "RefreshCalendar",
+            Self::SetCalendarSync { .. } => "SetCalendarSync",
             Self::RemoveCalendar { .. } => "RemoveCalendar",
             Self::ShowCalendarAgenda { .. } => "ShowCalendarAgenda",
             Self::CreateAutomation { .. } => "CreateAutomation",
@@ -555,6 +559,9 @@ pub(crate) fn parse(input: &str) -> ParsedInput {
         },
         CommandKind::Calendars => Command::ListCalendars,
         CommandKind::CalendarRefresh => Command::RefreshCalendar {
+            arguments: arguments.to_owned(),
+        },
+        CommandKind::CalendarSync => Command::SetCalendarSync {
             arguments: arguments.to_owned(),
         },
         CommandKind::CalendarRemove => Command::RemoveCalendar {
@@ -995,6 +1002,12 @@ mod tests {
                 "/calendar_refresh source-id 1",
                 Command::RefreshCalendar {
                     arguments: "source-id 1".to_owned(),
+                },
+            ),
+            (
+                "/calendar_sync source-id 1 hourly",
+                Command::SetCalendarSync {
+                    arguments: "source-id 1 hourly".to_owned(),
                 },
             ),
             (

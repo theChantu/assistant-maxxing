@@ -13,7 +13,7 @@ use crate::{
         RoutineActionPolicy, RoutineActionScope,
     },
     behavior::{BehaviorError, CompanionProfile},
-    calendar::{CalendarError, CalendarSourceId, MAX_AGENDA_DAYS},
+    calendar::{CalendarError, CalendarSourceId, CalendarSyncCadence, MAX_AGENDA_DAYS},
     conversation::{ApprovalProvenance, ConversationError, InvocationOrigin, TurnOutcome},
     identity::{IdentityError, User},
     memory::{
@@ -1246,7 +1246,10 @@ pub(crate) async fn execute(
                 Ok(sources) => sources,
                 Err(error) => return calendar_failure(error),
             };
-            Ok(display(presentation::calendar_sources(&sources)))
+            Ok(display(presentation::calendar_sources(
+                &sources,
+                context.now,
+            )))
         }
         Command::RefreshCalendar { arguments } => {
             let fields = arguments.split_whitespace().collect::<Vec<_>>();
@@ -1266,6 +1269,33 @@ pub(crate) async fn execute(
                 Err(error) => return calendar_failure(error),
             };
             Ok(mutated(presentation::calendar_source_refreshed(&source)))
+        }
+        Command::SetCalendarSync { arguments } => {
+            let fields = arguments.split_whitespace().collect::<Vec<_>>();
+            let [id, revision, cadence] = fields.as_slice() else {
+                return Ok(calendar_sync_usage());
+            };
+            let (Ok(id), Ok(revision)) = (id.parse::<CalendarSourceId>(), revision.parse::<u64>())
+            else {
+                return Ok(calendar_sync_usage());
+            };
+            let cadence = if *cadence == "off" {
+                None
+            } else {
+                let Ok(cadence) = cadence.parse::<CalendarSyncCadence>() else {
+                    return Ok(calendar_sync_usage());
+                };
+                Some(cadence)
+            };
+            let key = calendar_idempotency_key(&context.origin.source, "sync");
+            let source = match services
+                .set_calendar_sync(user, id, revision, cadence, &key, context.now)
+                .await
+            {
+                Ok(source) => source,
+                Err(error) => return calendar_failure(error),
+            };
+            Ok(mutated(presentation::calendar_sync_updated(&source)))
         }
         Command::RemoveCalendar { arguments } => {
             let fields = arguments.split_whitespace().collect::<Vec<_>>();
@@ -2266,6 +2296,7 @@ fn calendar_failure(error: CalendarError) -> Result<CommandOutcome, CommandError
         | CalendarError::UnsupportedRecurrence
         | CalendarError::InvalidDateTime
         | CalendarError::InvalidDays
+        | CalendarError::InvalidCadence
         | CalendarError::InvalidRevision
         | CalendarError::InvalidIdempotencyKey => {
             Ok(validation("Calendar input is invalid or unsupported."))
@@ -2286,6 +2317,7 @@ fn calendar_failure(error: CalendarError) -> Result<CommandOutcome, CommandError
         CalendarError::SourceUnavailable => {
             Ok(conflict("The calendar source could not be read safely."))
         }
+        CalendarError::StaleClaim => Ok(conflict("The calendar refresh is no longer active.")),
         CalendarError::Database(_) | CalendarError::InvalidStoredValue => {
             Err(CommandError::internal(error))
         }
@@ -2298,6 +2330,10 @@ fn calendar_add_usage() -> CommandOutcome {
 
 fn calendar_refresh_usage() -> CommandOutcome {
     validation("Usage: /calendar_refresh <calendar-id> <revision>")
+}
+
+fn calendar_sync_usage() -> CommandOutcome {
+    validation("Usage: /calendar_sync <calendar-id> <revision> <off|hourly|6h|daily>")
 }
 
 fn calendar_remove_usage() -> CommandOutcome {
@@ -4063,6 +4099,18 @@ mod tests {
         .unwrap();
         assert!(refreshed.mutation_performed);
         assert!(refreshed.display.render().contains("1 events"));
+        let source = services.calendar_sources(&user).await.unwrap().remove(0);
+        let scheduled = execute(
+            &services,
+            Command::SetCalendarSync {
+                arguments: format!("{} {} hourly", source.id, source.revision),
+            },
+            context(&user, "calendar-sync"),
+        )
+        .await
+        .unwrap();
+        assert!(scheduled.mutation_performed);
+        assert!(scheduled.display.render().contains("hourly"));
         let agenda = execute(
             &services,
             Command::ShowCalendarAgenda {

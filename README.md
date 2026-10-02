@@ -321,6 +321,8 @@ owner-isolated; source locations are redacted from assistant tool results and de
 - `/calendar_add <name> | <absolute-path-or-https-url>` registers a source without reading it.
 - `/calendars` lists active sources, revisions, refresh times, and bounded event counts.
 - `/calendar_refresh <calendar-id> <revision>` explicitly refreshes one source.
+- `/calendar_sync <calendar-id> <revision> <off|hourly|6h|daily>` controls bounded automatic refresh;
+  it is off by default.
 - `/calendar_remove <calendar-id> <revision> confirm` permanently disables a source and removes its
   derived event cache.
 - `/calendar_agenda [1-31]` shows events, overlaps, and free windows between 08:00 and 18:00.
@@ -333,8 +335,11 @@ event cache, so a failed refresh preserves the previous agenda.
 
 Calendar events and conflicts appear in `/today`, scheduled Today delivery, and the terminal Schedule
 tab. The conversational assistant can use read-only `list_calendar_sources` and `calendar_agenda`
-tools; autonomous routines cannot. Portable user-data schema v4 includes source configuration but not
-the derived event cache, which is rebuilt by an explicit refresh.
+tools; autonomous routines cannot. Automatic refresh uses one durable claim per source, a five-attempt
+retry ceiling, bounded backoff, restart recovery, and a terminal degraded state. Failed refreshes
+preserve the last good cache; degraded health appears in `/today`, `/calendars`, and the terminal.
+Portable user-data schema v5 includes source configuration and refresh cadence but not the derived
+event cache, which is rebuilt by a manual or scheduled refresh.
 
 ## Proactive Check-Ins
 

@@ -13,7 +13,10 @@ use crate::{
         ResumeResolution, RoutineActionPolicy, RoutineActionScope, service::AutomationService,
     },
     behavior::{BehaviorError, BehaviorSettings, BehaviorStore, CompanionProfile},
-    calendar::{CalendarAgenda, CalendarError, CalendarService, CalendarSource, CalendarSourceId},
+    calendar::{
+        CalendarAgenda, CalendarError, CalendarService, CalendarSource, CalendarSourceId,
+        CalendarSyncCadence,
+    },
     conversation::{
         ApprovalAuditEvent, ApprovalDecision, ApprovalProvenance, ApprovalResult, ApprovalSummary,
         ConversationError, ConversationExport, ConversationSummary, InvocationOrigin, TurnOutcome,
@@ -1265,6 +1268,27 @@ impl ApplicationServices {
                 source_id,
                 expected_revision,
                 user.timezone,
+                idempotency_key,
+                now,
+            )
+            .await
+    }
+
+    pub(crate) async fn set_calendar_sync(
+        &self,
+        user: &User,
+        source_id: CalendarSourceId,
+        expected_revision: u64,
+        cadence: Option<CalendarSyncCadence>,
+        idempotency_key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<CalendarSource, CalendarError> {
+        self.calendars
+            .set_sync_cadence(
+                user.id,
+                source_id,
+                expected_revision,
+                cadence,
                 idempotency_key,
                 now,
             )

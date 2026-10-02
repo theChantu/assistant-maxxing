@@ -711,6 +711,22 @@ async fn today(State(state): State<ControlState>) -> Json<TodayControlResponse> 
             ),
         }
     }));
+    items.extend(
+        snapshot
+            .calendar
+            .sync_attention
+            .into_iter()
+            .map(|attention| TodayControlItem {
+                kind: "calendar_sync".to_owned(),
+                section: "CALENDAR SYNC ATTENTION".to_owned(),
+                id: attention.source_id.to_string(),
+                status: attention.status.as_str().to_owned(),
+                summary: attention.source_name,
+                when: attention
+                    .next_refresh_at
+                    .map(|value| value.with_timezone(&snapshot.timezone).to_rfc3339()),
+            }),
+    );
     Json(TodayControlResponse {
         error: None,
         local_date: snapshot.local_date.to_string(),

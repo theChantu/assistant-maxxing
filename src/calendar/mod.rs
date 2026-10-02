@@ -14,13 +14,16 @@ use chrono::{
 use chrono_tz::Tz;
 use reqwest::{Client, StatusCode};
 use sea_orm::{
-    ConnectionTrait, DatabaseConnection, DbBackend, FromQueryResult, Statement, TransactionTrait,
+    ConnectionTrait, DatabaseConnection, DbBackend, FromQueryResult, SqliteTransactionMode,
+    Statement, TransactionOptions, TransactionTrait,
 };
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
 
 use crate::{identity::UserId, web::is_public_ip};
+
+pub(crate) mod worker;
 
 pub(crate) const MAX_CALENDAR_SOURCES: u64 = 10;
 pub(crate) const MAX_CALENDAR_EVENTS: usize = 500;
@@ -33,6 +36,7 @@ const MAX_LOCATOR_BYTES: usize = 2_048;
 const MAX_TITLE_BYTES: usize = 512;
 const MAX_RECURRENCE_STEPS: usize = 20_000;
 const HTTPS_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const MAX_SYNC_ATTEMPTS: u8 = 5;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct CalendarSourceId(Uuid);
@@ -69,6 +73,79 @@ pub(crate) enum CalendarSourceKind {
     Https,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CalendarSyncCadence {
+    Hourly,
+    SixHourly,
+    Daily,
+}
+
+impl CalendarSyncCadence {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Hourly => "hourly",
+            Self::SixHourly => "six_hourly",
+            Self::Daily => "daily",
+        }
+    }
+
+    pub(crate) const fn seconds(self) -> i64 {
+        match self {
+            Self::Hourly => 60 * 60,
+            Self::SixHourly => 6 * 60 * 60,
+            Self::Daily => 24 * 60 * 60,
+        }
+    }
+}
+
+impl FromStr for CalendarSyncCadence {
+    type Err = CalendarError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "hourly" => Ok(Self::Hourly),
+            "6h" | "six_hourly" => Ok(Self::SixHourly),
+            "daily" => Ok(Self::Daily),
+            _ => Err(CalendarError::InvalidCadence),
+        }
+    }
+}
+
+impl TryFrom<&str> for CalendarSyncCadence {
+    type Error = CalendarError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        value.parse()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CalendarSyncStatus {
+    Off,
+    Scheduled,
+    Refreshing,
+    RetryWait,
+    Degraded,
+    Stale,
+}
+
+impl CalendarSyncStatus {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Scheduled => "scheduled",
+            Self::Refreshing => "refreshing",
+            Self::RetryWait => "retry_wait",
+            Self::Degraded => "degraded",
+            Self::Stale => "stale",
+        }
+    }
+
+    const fn needs_attention(self) -> bool {
+        matches!(self, Self::RetryWait | Self::Degraded | Self::Stale)
+    }
+}
+
 impl CalendarSourceKind {
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
@@ -100,6 +177,11 @@ pub(crate) struct CalendarSource {
     pub(crate) locator: String,
     pub(crate) refreshed_at: Option<DateTime<Utc>>,
     pub(crate) event_count: u64,
+    pub(crate) sync_cadence: Option<CalendarSyncCadence>,
+    pub(crate) sync_status: CalendarSyncStatus,
+    pub(crate) next_refresh_at: Option<DateTime<Utc>>,
+    pub(crate) sync_attempt: u8,
+    pub(crate) last_sync_error: Option<String>,
 }
 
 impl fmt::Debug for CalendarSource {
@@ -114,7 +196,26 @@ impl fmt::Debug for CalendarSource {
             .field("locator", &"[REDACTED]")
             .field("refreshed_at", &self.refreshed_at)
             .field("event_count", &self.event_count)
+            .field("sync_cadence", &self.sync_cadence)
+            .field("sync_status", &self.sync_status)
+            .field("next_refresh_at", &self.next_refresh_at)
+            .field("sync_attempt", &self.sync_attempt)
+            .field("last_sync_error", &self.last_sync_error)
             .finish()
+    }
+}
+
+impl CalendarSource {
+    pub(crate) fn effective_sync_status(&self, now: DateTime<Utc>) -> CalendarSyncStatus {
+        if self.sync_status == CalendarSyncStatus::Scheduled
+            && self
+                .next_refresh_at
+                .is_some_and(|due| due < now - TimeDelta::minutes(5))
+        {
+            CalendarSyncStatus::Stale
+        } else {
+            self.sync_status
+        }
     }
 }
 
@@ -165,6 +266,28 @@ pub(crate) struct CalendarAgenda {
     pub(crate) events: Vec<CalendarEvent>,
     pub(crate) conflicts: Vec<CalendarConflict>,
     pub(crate) free_windows: Vec<FreeWindow>,
+    pub(crate) sync_attention: Vec<CalendarSyncAttention>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CalendarSyncAttention {
+    pub(crate) source_id: CalendarSourceId,
+    pub(crate) source_name: String,
+    pub(crate) status: CalendarSyncStatus,
+    pub(crate) attempt: u8,
+    pub(crate) next_refresh_at: Option<DateTime<Utc>>,
+    pub(crate) error_code: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CalendarSyncClaim {
+    pub(crate) source_id: CalendarSourceId,
+    pub(crate) user_id: UserId,
+    pub(crate) timezone: Tz,
+    pub(crate) expected_revision: u64,
+    pub(crate) occurrence_id: Uuid,
+    pub(crate) claim_token: String,
+    pub(crate) attempt: u8,
 }
 
 #[derive(Clone)]
@@ -247,9 +370,14 @@ impl CalendarService {
         let rows = SourceRow::find_by_statement(Statement::from_sql_and_values(
             DbBackend::Sqlite,
             r#"SELECT s.id, s.user_id, s.revision, s.name, s.source_kind, s.locator,
-                s.refreshed_at_unix, COUNT(e.id) AS event_count
+                s.refreshed_at_unix, COUNT(e.id) AS event_count,
+                sync.cadence AS sync_cadence, sync.status AS sync_status,
+                sync.next_refresh_at_unix, COALESCE(sync.attempt, 0) AS sync_attempt,
+                sync.last_error AS last_sync_error
                 FROM calendar_sources s
                 LEFT JOIN calendar_events e ON e.source_id = s.id AND e.user_id = s.user_id
+                LEFT JOIN calendar_sync_schedules sync
+                    ON sync.source_id = s.id AND sync.user_id = s.user_id
                 WHERE s.user_id = ? AND s.status = 'active'
                 GROUP BY s.id ORDER BY s.name, s.id"#,
             [user_id.as_i64().into()],
@@ -257,6 +385,330 @@ impl CalendarService {
         .all(&self.db)
         .await?;
         rows.into_iter().map(source_from_row).collect()
+    }
+
+    pub(crate) async fn set_sync_cadence(
+        &self,
+        user_id: UserId,
+        source_id: CalendarSourceId,
+        expected_revision: u64,
+        cadence: Option<CalendarSyncCadence>,
+        idempotency_key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<CalendarSource, CalendarError> {
+        validate_idempotency_key(idempotency_key)?;
+        let cadence_value = cadence.map_or("off", CalendarSyncCadence::as_str);
+        let payload_hash = hash_parts(&[
+            "sync",
+            &source_id.to_string(),
+            &expected_revision.to_string(),
+            cadence_value,
+        ]);
+        let key_hash = hash_parts(&[idempotency_key]);
+        let transaction = self.db.begin().await?;
+        if let Some(receipt) = receipt(&transaction, user_id, &key_hash).await? {
+            ensure_receipt(&receipt, "sync", &payload_hash)?;
+            let source = source_by_id(&transaction, user_id, &receipt.source_id).await?;
+            transaction.commit().await?;
+            return source.ok_or(CalendarError::NotFound);
+        }
+        let next_revision = expected_revision
+            .checked_add(1)
+            .ok_or(CalendarError::InvalidRevision)?;
+        let updated = transaction
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "UPDATE calendar_sources SET revision = ?, updated_at_unix = ? WHERE id = ? AND user_id = ? AND status = 'active' AND revision = ?",
+                [
+                    revision_value(next_revision)?,
+                    now.timestamp().into(),
+                    source_id.to_string().into(),
+                    user_id.as_i64().into(),
+                    revision_value(expected_revision)?,
+                ],
+            ))
+            .await?;
+        if updated.rows_affected() != 1 {
+            let actual = source_revision(&transaction, user_id, source_id).await?;
+            return if actual == 0 {
+                Err(CalendarError::NotFound)
+            } else {
+                Err(CalendarError::RevisionConflict {
+                    expected: expected_revision,
+                    actual,
+                })
+            };
+        }
+        if let Some(cadence) = cadence {
+            transaction
+                .execute_raw(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    r#"INSERT INTO calendar_sync_schedules (
+                        source_id, user_id, cadence, status, next_refresh_at_unix, attempt,
+                        occurrence_id, expected_revision, claim_token, claimed_at_unix,
+                        last_error, updated_at_unix
+                    ) VALUES (?, ?, ?, 'scheduled', ?, 0, ?, ?, NULL, NULL, NULL, ?)
+                    ON CONFLICT(source_id) DO UPDATE SET
+                        cadence = excluded.cadence,
+                        status = 'scheduled',
+                        next_refresh_at_unix = excluded.next_refresh_at_unix,
+                        attempt = 0,
+                        occurrence_id = excluded.occurrence_id,
+                        expected_revision = excluded.expected_revision,
+                        claim_token = NULL,
+                        claimed_at_unix = NULL,
+                        last_error = NULL,
+                        updated_at_unix = excluded.updated_at_unix"#,
+                    [
+                        source_id.to_string().into(),
+                        user_id.as_i64().into(),
+                        cadence.as_str().into(),
+                        now.timestamp().into(),
+                        Uuid::new_v4().to_string().into(),
+                        revision_value(next_revision)?,
+                        now.timestamp().into(),
+                    ],
+                ))
+                .await?;
+        } else {
+            transaction
+                .execute_raw(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    "DELETE FROM calendar_sync_schedules WHERE source_id = ? AND user_id = ?",
+                    [source_id.to_string().into(), user_id.as_i64().into()],
+                ))
+                .await?;
+        }
+        insert_receipt(
+            &transaction,
+            user_id,
+            &key_hash,
+            &payload_hash,
+            "sync",
+            source_id,
+            next_revision,
+            0,
+            now,
+        )
+        .await?;
+        let source = source_by_id(&transaction, user_id, &source_id.to_string())
+            .await?
+            .ok_or(CalendarError::InvalidStoredValue)?;
+        transaction.commit().await?;
+        Ok(source)
+    }
+
+    pub(crate) async fn claim_due_sync(
+        &self,
+        now: DateTime<Utc>,
+        stale_before: DateTime<Utc>,
+    ) -> Result<Option<CalendarSyncClaim>, CalendarError> {
+        let transaction = self
+            .db
+            .begin_with_options(TransactionOptions {
+                sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+                ..Default::default()
+            })
+            .await?;
+        transaction
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                r#"UPDATE calendar_sync_schedules SET
+                    status = CASE WHEN attempt >= 5 THEN 'degraded' ELSE 'retry_wait' END,
+                    next_refresh_at_unix = CASE WHEN attempt >= 5 THEN NULL ELSE ? END,
+                    claim_token = NULL, claimed_at_unix = NULL,
+                    last_error = 'interrupted', updated_at_unix = ?
+                    WHERE status = 'claimed' AND claimed_at_unix <= ?"#,
+                [
+                    now.timestamp().into(),
+                    now.timestamp().into(),
+                    stale_before.timestamp().into(),
+                ],
+            ))
+            .await?;
+        let Some(row) = SyncClaimRow::find_by_statement(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            r#"SELECT sync.source_id, sync.user_id, settings.timezone,
+                sync.expected_revision, sync.occurrence_id, sync.attempt
+                FROM calendar_sync_schedules sync
+                JOIN calendar_sources source ON source.id = sync.source_id
+                    AND source.user_id = sync.user_id AND source.status = 'active'
+                JOIN users ON users.id = sync.user_id AND users.status = 'active'
+                JOIN user_settings settings ON settings.user_id = sync.user_id
+                WHERE sync.status IN ('scheduled', 'retry_wait')
+                    AND sync.next_refresh_at_unix <= ?
+                ORDER BY sync.next_refresh_at_unix, sync.updated_at_unix, sync.source_id
+                LIMIT 1"#,
+            [now.timestamp().into()],
+        ))
+        .one(&transaction)
+        .await?
+        else {
+            transaction.commit().await?;
+            return Ok(None);
+        };
+        let claim_token = Uuid::new_v4().to_string();
+        let updated = transaction
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                r#"UPDATE calendar_sync_schedules SET status = 'claimed', attempt = attempt + 1,
+                    claim_token = ?, claimed_at_unix = ?, updated_at_unix = ?
+                    WHERE source_id = ? AND user_id = ?
+                        AND status IN ('scheduled', 'retry_wait')
+                        AND next_refresh_at_unix <= ?"#,
+                [
+                    claim_token.clone().into(),
+                    now.timestamp().into(),
+                    now.timestamp().into(),
+                    row.source_id.clone().into(),
+                    row.user_id.into(),
+                    now.timestamp().into(),
+                ],
+            ))
+            .await?;
+        if updated.rows_affected() != 1 {
+            transaction.commit().await?;
+            return Ok(None);
+        }
+        transaction.commit().await?;
+        Ok(Some(CalendarSyncClaim {
+            source_id: row
+                .source_id
+                .parse()
+                .map_err(|_| CalendarError::InvalidStoredValue)?,
+            user_id: UserId::from_i64(row.user_id),
+            timezone: row
+                .timezone
+                .parse()
+                .map_err(|_| CalendarError::InvalidStoredValue)?,
+            expected_revision: u64::try_from(row.expected_revision)
+                .map_err(|_| CalendarError::InvalidStoredValue)?,
+            occurrence_id: row
+                .occurrence_id
+                .parse()
+                .map_err(|_| CalendarError::InvalidStoredValue)?,
+            claim_token,
+            attempt: u8::try_from(row.attempt + 1)
+                .map_err(|_| CalendarError::InvalidStoredValue)?,
+        }))
+    }
+
+    pub(crate) async fn complete_sync_claim(
+        &self,
+        claim: &CalendarSyncClaim,
+        resulting_revision: u64,
+        now: DateTime<Utc>,
+    ) -> Result<(), CalendarError> {
+        let row = SyncCadenceRow::find_by_statement(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "SELECT cadence FROM calendar_sync_schedules WHERE source_id = ? AND user_id = ? AND status = 'claimed' AND claim_token = ?",
+            [
+                claim.source_id.to_string().into(),
+                claim.user_id.as_i64().into(),
+                claim.claim_token.clone().into(),
+            ],
+        ))
+        .one(&self.db)
+        .await?
+        .ok_or(CalendarError::StaleClaim)?;
+        let cadence = CalendarSyncCadence::try_from(row.cadence.as_str())?;
+        let next = now + TimeDelta::seconds(cadence.seconds());
+        let result = self
+            .db
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                r#"UPDATE calendar_sync_schedules SET status = 'scheduled',
+                    next_refresh_at_unix = ?, attempt = 0, occurrence_id = ?,
+                    expected_revision = ?, claim_token = NULL, claimed_at_unix = NULL,
+                    last_error = NULL, updated_at_unix = ?
+                    WHERE source_id = ? AND user_id = ? AND status = 'claimed' AND claim_token = ?"#,
+                [
+                    next.timestamp().into(),
+                    Uuid::new_v4().to_string().into(),
+                    revision_value(resulting_revision)?,
+                    now.timestamp().into(),
+                    claim.source_id.to_string().into(),
+                    claim.user_id.as_i64().into(),
+                    claim.claim_token.clone().into(),
+                ],
+            ))
+            .await?;
+        if result.rows_affected() == 1 {
+            Ok(())
+        } else {
+            Err(CalendarError::StaleClaim)
+        }
+    }
+
+    pub(crate) async fn fail_sync_claim(
+        &self,
+        claim: &CalendarSyncClaim,
+        error_code: &str,
+        retry_at: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> Result<(), CalendarError> {
+        let (status, next) = retry_at.map_or(("degraded", None), |value| {
+            ("retry_wait", Some(value.timestamp()))
+        });
+        let result = self
+            .db
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                r#"UPDATE calendar_sync_schedules SET status = ?, next_refresh_at_unix = ?,
+                    claim_token = NULL, claimed_at_unix = NULL, last_error = ?, updated_at_unix = ?
+                    WHERE source_id = ? AND user_id = ? AND status = 'claimed' AND claim_token = ?"#,
+                [
+                    status.into(),
+                    next.into(),
+                    error_code.into(),
+                    now.timestamp().into(),
+                    claim.source_id.to_string().into(),
+                    claim.user_id.as_i64().into(),
+                    claim.claim_token.clone().into(),
+                ],
+            ))
+            .await?;
+        if result.rows_affected() == 1 {
+            Ok(())
+        } else {
+            Err(CalendarError::StaleClaim)
+        }
+    }
+
+    pub(crate) async fn supersede_sync_claim(
+        &self,
+        claim: &CalendarSyncClaim,
+        now: DateTime<Utc>,
+    ) -> Result<(), CalendarError> {
+        let actual = source_revision(&self.db, claim.user_id, claim.source_id).await?;
+        if actual == 0 {
+            return Err(CalendarError::StaleClaim);
+        }
+        let result = self
+            .db
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                r#"UPDATE calendar_sync_schedules SET status = 'scheduled',
+                    next_refresh_at_unix = ?, attempt = 0, occurrence_id = ?,
+                    expected_revision = ?, claim_token = NULL, claimed_at_unix = NULL,
+                    last_error = NULL, updated_at_unix = ?
+                    WHERE source_id = ? AND user_id = ? AND status = 'claimed' AND claim_token = ?"#,
+                [
+                    now.timestamp().into(),
+                    Uuid::new_v4().to_string().into(),
+                    revision_value(actual)?,
+                    now.timestamp().into(),
+                    claim.source_id.to_string().into(),
+                    claim.user_id.as_i64().into(),
+                    claim.claim_token.clone().into(),
+                ],
+            ))
+            .await?;
+        if result.rows_affected() == 1 {
+            Ok(())
+        } else {
+            Err(CalendarError::StaleClaim)
+        }
     }
 
     pub(crate) async fn refresh(
@@ -339,6 +791,29 @@ impl CalendarService {
                 ))
                 .await?;
         }
+        transaction
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                r#"UPDATE calendar_sync_schedules SET
+                    status = 'scheduled',
+                    next_refresh_at_unix = ? + CASE cadence
+                        WHEN 'hourly' THEN 3600
+                        WHEN 'six_hourly' THEN 21600
+                        ELSE 86400 END,
+                    attempt = 0, occurrence_id = ?, expected_revision = ?,
+                    claim_token = NULL, claimed_at_unix = NULL, last_error = NULL,
+                    updated_at_unix = ?
+                    WHERE source_id = ? AND user_id = ? AND status != 'claimed'"#,
+                [
+                    now.timestamp().into(),
+                    Uuid::new_v4().to_string().into(),
+                    revision_value(next_revision)?,
+                    now.timestamp().into(),
+                    source_id.to_string().into(),
+                    user_id.as_i64().into(),
+                ],
+            ))
+            .await?;
         insert_receipt(
             &transaction,
             user_id,
@@ -472,10 +947,28 @@ impl CalendarService {
             .collect::<Result<Vec<_>, _>>()?;
         let conflicts = find_conflicts(&events);
         let free_windows = find_free_windows(&events, timezone, local_start, days, now)?;
+        let sync_attention = self
+            .list_sources(user_id)
+            .await?
+            .into_iter()
+            .filter(|source| source.effective_sync_status(now).needs_attention())
+            .map(|source| {
+                let status = source.effective_sync_status(now);
+                CalendarSyncAttention {
+                    source_id: source.id,
+                    source_name: source.name,
+                    status,
+                    attempt: source.sync_attempt,
+                    next_refresh_at: source.next_refresh_at,
+                    error_code: source.last_sync_error,
+                }
+            })
+            .collect();
         Ok(CalendarAgenda {
             events,
             conflicts,
             free_windows,
+            sync_attention,
         })
     }
 }
@@ -506,6 +999,8 @@ pub(crate) enum CalendarError {
     InvalidDateTime,
     #[error("calendar agenda range is invalid")]
     InvalidDays,
+    #[error("calendar refresh cadence is invalid")]
+    InvalidCadence,
     #[error("calendar revision is invalid")]
     InvalidRevision,
     #[error("calendar source revision conflict (expected {expected}, actual {actual})")]
@@ -518,6 +1013,8 @@ pub(crate) enum CalendarError {
     SourceUnavailable,
     #[error("calendar stored value is invalid")]
     InvalidStoredValue,
+    #[error("calendar refresh claim is stale")]
+    StaleClaim,
 }
 
 #[derive(FromQueryResult)]
@@ -530,6 +1027,11 @@ struct SourceRow {
     locator: String,
     refreshed_at_unix: Option<i64>,
     event_count: i64,
+    sync_cadence: Option<String>,
+    sync_status: Option<String>,
+    next_refresh_at_unix: Option<i64>,
+    sync_attempt: i64,
+    last_sync_error: Option<String>,
 }
 
 #[derive(FromQueryResult)]
@@ -554,6 +1056,21 @@ struct ReceiptRow {
 #[derive(FromQueryResult)]
 struct ScalarRow {
     value: i64,
+}
+
+#[derive(FromQueryResult)]
+struct SyncClaimRow {
+    source_id: String,
+    user_id: i64,
+    timezone: String,
+    expected_revision: i64,
+    occurrence_id: String,
+    attempt: i64,
+}
+
+#[derive(FromQueryResult)]
+struct SyncCadenceRow {
+    cadence: String,
 }
 
 #[derive(Clone)]
@@ -1279,9 +1796,14 @@ async fn source_by_id<C: ConnectionTrait>(
     SourceRow::find_by_statement(Statement::from_sql_and_values(
         DbBackend::Sqlite,
         r#"SELECT s.id, s.user_id, s.revision, s.name, s.source_kind, s.locator,
-            s.refreshed_at_unix, COUNT(e.id) AS event_count
+            s.refreshed_at_unix, COUNT(e.id) AS event_count,
+            sync.cadence AS sync_cadence, sync.status AS sync_status,
+            sync.next_refresh_at_unix, COALESCE(sync.attempt, 0) AS sync_attempt,
+            sync.last_error AS last_sync_error
             FROM calendar_sources s
             LEFT JOIN calendar_events e ON e.source_id = s.id AND e.user_id = s.user_id
+            LEFT JOIN calendar_sync_schedules sync
+                ON sync.source_id = s.id AND sync.user_id = s.user_id
             WHERE s.id = ? AND s.user_id = ? GROUP BY s.id"#,
         [source_id.into(), user_id.as_i64().into()],
     ))
@@ -1305,6 +1827,23 @@ fn source_from_row(row: SourceRow) -> Result<CalendarSource, CalendarError> {
         refreshed_at: row.refreshed_at_unix.map(timestamp).transpose()?,
         event_count: u64::try_from(row.event_count)
             .map_err(|_| CalendarError::InvalidStoredValue)?,
+        sync_cadence: row
+            .sync_cadence
+            .as_deref()
+            .map(CalendarSyncCadence::try_from)
+            .transpose()?,
+        sync_status: match row.sync_status.as_deref() {
+            None => CalendarSyncStatus::Off,
+            Some("scheduled") => CalendarSyncStatus::Scheduled,
+            Some("claimed") => CalendarSyncStatus::Refreshing,
+            Some("retry_wait") => CalendarSyncStatus::RetryWait,
+            Some("degraded") => CalendarSyncStatus::Degraded,
+            Some(_) => return Err(CalendarError::InvalidStoredValue),
+        },
+        next_refresh_at: row.next_refresh_at_unix.map(timestamp).transpose()?,
+        sync_attempt: u8::try_from(row.sync_attempt)
+            .map_err(|_| CalendarError::InvalidStoredValue)?,
+        last_sync_error: row.last_sync_error,
     })
 }
 
@@ -1624,5 +2163,113 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(agenda.events[0].title, "Replacement");
+
+        let scheduled = service
+            .set_sync_cadence(
+                owner.id,
+                source.id,
+                3,
+                Some(CalendarSyncCadence::Hourly),
+                "sync-key",
+                now(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(scheduled.revision, 4);
+        assert_eq!(scheduled.sync_status, CalendarSyncStatus::Scheduled);
+        assert_eq!(scheduled.next_refresh_at, Some(now()));
+
+        let first_claim = service
+            .claim_due_sync(now(), now() - TimeDelta::minutes(5))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first_claim.attempt, 1);
+        service
+            .fail_sync_claim(
+                &first_claim,
+                "source_unavailable",
+                Some(now() + TimeDelta::minutes(1)),
+                now(),
+            )
+            .await
+            .unwrap();
+        let attention = service
+            .agenda(owner.id, chrono_tz::UTC, now(), 1)
+            .await
+            .unwrap();
+        assert_eq!(attention.sync_attention.len(), 1);
+        assert_eq!(
+            attention.sync_attention[0].status,
+            CalendarSyncStatus::RetryWait
+        );
+
+        let retry_time = now() + TimeDelta::minutes(1);
+        let second_claim = service
+            .claim_due_sync(retry_time, retry_time - TimeDelta::minutes(5))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second_claim.attempt, 2);
+        let automatically_refreshed = service
+            .refresh(
+                owner.id,
+                source.id,
+                second_claim.expected_revision,
+                second_claim.timezone,
+                &format!("calendar-auto:v1:{}", second_claim.occurrence_id),
+                retry_time,
+            )
+            .await
+            .unwrap();
+        service
+            .complete_sync_claim(&second_claim, automatically_refreshed.revision, retry_time)
+            .await
+            .unwrap();
+        let sources = service.list_sources(owner.id).await.unwrap();
+        assert_eq!(sources[0].sync_status, CalendarSyncStatus::Scheduled);
+        assert_eq!(sources[0].sync_attempt, 0);
+        assert_eq!(
+            sources[0].next_refresh_at,
+            Some(retry_time + TimeDelta::hours(1))
+        );
+
+        let next_due = retry_time + TimeDelta::hours(1);
+        assert_eq!(
+            sources[0].effective_sync_status(next_due + TimeDelta::minutes(6)),
+            CalendarSyncStatus::Stale
+        );
+        let interrupted = service
+            .claim_due_sync(next_due, next_due - TimeDelta::minutes(5))
+            .await
+            .unwrap()
+            .unwrap();
+        let recovered_at = next_due + TimeDelta::minutes(6);
+        let recovered = service
+            .claim_due_sync(recovered_at, recovered_at - TimeDelta::minutes(5))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(recovered.occurrence_id, interrupted.occurrence_id);
+        assert_ne!(recovered.claim_token, interrupted.claim_token);
+        assert_eq!(recovered.attempt, 2);
+        let disabled = service
+            .set_sync_cadence(
+                owner.id,
+                source.id,
+                automatically_refreshed.revision,
+                None,
+                "sync-off-key",
+                recovered_at,
+            )
+            .await
+            .unwrap();
+        assert_eq!(disabled.sync_status, CalendarSyncStatus::Off);
+        assert!(matches!(
+            service
+                .fail_sync_claim(&recovered, "interrupted", None, recovered_at)
+                .await,
+            Err(CalendarError::StaleClaim)
+        ));
     }
 }

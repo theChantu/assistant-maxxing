@@ -56,6 +56,7 @@ pub(crate) enum CommandKind {
     CalendarAdd,
     Calendars,
     CalendarRefresh,
+    CalendarSync,
     CalendarRemove,
     CalendarAgenda,
     AutomationCreate,
@@ -459,6 +460,12 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         "/calendar_refresh <calendar-id> <revision>",
         CommandKind::CalendarRefresh,
         ArgumentCount::AtMost(2),
+    ),
+    spec(
+        "calendar_sync",
+        "/calendar_sync <calendar-id> <revision> <off|hourly|6h|daily>",
+        CommandKind::CalendarSync,
+        ArgumentCount::AtMost(3),
     ),
     spec(
         "calendar_remove",

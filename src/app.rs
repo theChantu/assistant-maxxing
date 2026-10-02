@@ -22,6 +22,7 @@ use crate::{
             AgentRoutineWorker, AgentRoutineWorkerError, AutomationWorker, AutomationWorkerError,
         },
     },
+    calendar::worker::{CalendarSyncWorker, CalendarSyncWorkerError},
     config::Config,
     conversation::{
         ConversationError,
@@ -81,6 +82,7 @@ pub struct App {
     memory_worker: Option<MemoryWorker>,
     summary_worker: Option<SummaryWorker>,
     proactive_worker: Option<ProactiveWorker>,
+    calendar_sync_worker: CalendarSyncWorker,
     local_control_server: LocalControlServer,
     local_control_client: LocalControlClient,
     shutdown_request_tx: mpsc::Sender<()>,
@@ -131,6 +133,7 @@ impl App {
         let proactive_store = ProactiveStore::from_connection(db.clone());
         let project_store = ProjectStore::from_connection(db.clone());
         let calendar_service = crate::calendar::CalendarService::from_connection(db.clone());
+        let calendar_sync_worker = CalendarSyncWorker::new(calendar_service.clone());
         let automation_service =
             AutomationService::new(automation_store.clone(), delivery_operation_locks.clone());
         let model_gateway = ModelGateway::new(model_catalog.clone());
@@ -261,6 +264,7 @@ impl App {
             memory_worker,
             summary_worker,
             proactive_worker,
+            calendar_sync_worker,
             local_control_server,
             local_control_client,
             shutdown_request_tx,
@@ -289,6 +293,7 @@ impl App {
             memory_worker,
             summary_worker,
             proactive_worker,
+            calendar_sync_worker,
             local_control_server,
             local_control_client,
             shutdown_request_tx,
@@ -439,6 +444,17 @@ impl App {
             });
         }
 
+        let calendar_shutdown = shutdown_rx.clone();
+        tasks.spawn(async move {
+            (
+                Component::CalendarSync,
+                calendar_sync_worker
+                    .run(calendar_shutdown)
+                    .await
+                    .map_err(AppError::from),
+            )
+        });
+
         let shutdown = async move {
             tokio::select! {
                 signal = tokio::signal::ctrl_c() => signal,
@@ -580,6 +596,7 @@ enum Component {
     Memory,
     Summary,
     Proactive,
+    CalendarSync,
     LocalControl,
 }
 
@@ -595,6 +612,7 @@ impl fmt::Display for Component {
             Self::Memory => formatter.write_str("memory extraction worker"),
             Self::Summary => formatter.write_str("conversation summary worker"),
             Self::Proactive => formatter.write_str("proactive check-in worker"),
+            Self::CalendarSync => formatter.write_str("calendar refresh worker"),
             Self::LocalControl => formatter.write_str("local UI control server"),
         }
     }
@@ -745,6 +763,9 @@ enum AppErrorKind {
     ProactiveWorker(#[from] ProactiveWorkerError),
 
     #[error(transparent)]
+    CalendarSyncWorker(#[from] CalendarSyncWorkerError),
+
+    #[error(transparent)]
     Proactive(#[from] ProactiveError),
 
     #[error(transparent)]
@@ -850,6 +871,12 @@ impl From<SummaryWorkerError> for AppError {
 impl From<ProactiveWorkerError> for AppError {
     fn from(error: ProactiveWorkerError) -> Self {
         Self(AppErrorKind::ProactiveWorker(error))
+    }
+}
+
+impl From<CalendarSyncWorkerError> for AppError {
+    fn from(error: CalendarSyncWorkerError) -> Self {
+        Self(AppErrorKind::CalendarSyncWorker(error))
     }
 }
 

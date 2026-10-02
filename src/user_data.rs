@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::{identity::UserId, project::MAX_PROJECT_RESOURCES_PER_KIND};
 
-pub(crate) const ARCHIVE_SCHEMA: &str = "assistant-maxxing.user-data.v4";
+pub(crate) const ARCHIVE_SCHEMA: &str = "assistant-maxxing.user-data.v5";
 pub(crate) const MAX_ARCHIVE_BYTES: usize = 10 * 1024 * 1024;
 const MAX_RECORDS_PER_SECTION: usize = 10_000;
 
@@ -262,13 +262,21 @@ impl UserDataStore {
                 archived_at_unix: project.archived_at_unix,
             });
         }
-        let calendar_sources = CalendarSourceRow::find_by_statement(Statement::from_sql_and_values(
-            DbBackend::Sqlite,
-            "SELECT id AS archive_id, revision, name, source_kind, locator, status, created_at_unix, updated_at_unix, refreshed_at_unix, removed_at_unix FROM calendar_sources WHERE user_id = ? ORDER BY created_at_unix, id LIMIT ?",
-            [user_id.into(), limit_value()],
-        ))
-        .all(&transaction)
-        .await?;
+        let calendar_sources =
+            CalendarSourceRow::find_by_statement(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                r#"SELECT source.id AS archive_id, source.revision, source.name,
+                source.source_kind, source.locator, source.status, source.created_at_unix,
+                source.updated_at_unix, source.refreshed_at_unix, source.removed_at_unix,
+                sync.cadence AS sync_cadence
+                FROM calendar_sources source
+                LEFT JOIN calendar_sync_schedules sync ON sync.source_id = source.id
+                    AND sync.user_id = source.user_id
+                WHERE source.user_id = ? ORDER BY source.created_at_unix, source.id LIMIT ?"#,
+                [user_id.into(), limit_value()],
+            ))
+            .all(&transaction)
+            .await?;
         ensure_bounded(&calendar_sources)?;
         transaction.commit().await?;
 
@@ -1398,6 +1406,7 @@ pub(crate) struct ArchivedCalendarSource {
     pub(crate) updated_at_unix: i64,
     pub(crate) refreshed_at_unix: Option<i64>,
     pub(crate) removed_at_unix: Option<i64>,
+    pub(crate) sync_cadence: Option<String>,
 }
 
 impl fmt::Debug for ArchivedCalendarSource {
@@ -1410,6 +1419,7 @@ impl fmt::Debug for ArchivedCalendarSource {
             .field("source_kind", &self.source_kind)
             .field("locator", &"[REDACTED]")
             .field("status", &self.status)
+            .field("sync_cadence", &self.sync_cadence)
             .finish()
     }
 }
@@ -1440,6 +1450,10 @@ impl ArchivedCalendarSource {
             || self.locator.is_empty()
             || self.locator.len() > 2_048
             || !locator_valid
+            || self
+                .sync_cadence
+                .as_deref()
+                .is_some_and(|value| !matches!(value, "hourly" | "six_hourly" | "daily"))
             || !state_matches
             || self.updated_at_unix < self.created_at_unix
         {
@@ -1689,6 +1703,7 @@ struct CalendarSourceRow {
     updated_at_unix: i64,
     refreshed_at_unix: Option<i64>,
     removed_at_unix: Option<i64>,
+    sync_cadence: Option<String>,
 }
 
 impl From<CalendarSourceRow> for ArchivedCalendarSource {
@@ -1704,6 +1719,7 @@ impl From<CalendarSourceRow> for ArchivedCalendarSource {
             updated_at_unix: row.updated_at_unix,
             refreshed_at_unix: row.refreshed_at_unix,
             removed_at_unix: row.removed_at_unix,
+            sync_cadence: row.sync_cadence,
         }
     }
 }
@@ -2377,12 +2393,13 @@ async fn restore_calendar_sources<C: ConnectionTrait>(
     sources: &[ArchivedCalendarSource],
 ) -> Result<(), UserDataError> {
     for source in sources {
+        let source_id = Uuid::new_v4().to_string();
         connection
             .execute_raw(Statement::from_sql_and_values(
                 DbBackend::Sqlite,
                 "INSERT INTO calendar_sources (id, user_id, revision, name, source_kind, locator, status, created_at_unix, updated_at_unix, refreshed_at_unix, removed_at_unix) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 [
-                    Uuid::new_v4().to_string().into(),
+                    source_id.clone().into(),
                     user_id.into(),
                     i64::try_from(source.revision)
                         .map_err(|_| UserDataError::InvalidArchive("calendar revision"))?
@@ -2398,6 +2415,25 @@ async fn restore_calendar_sources<C: ConnectionTrait>(
                 ],
             ))
             .await?;
+        if let Some(cadence) = source.sync_cadence.as_deref() {
+            connection
+                .execute_raw(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    "INSERT INTO calendar_sync_schedules (source_id, user_id, cadence, status, next_refresh_at_unix, attempt, occurrence_id, expected_revision, updated_at_unix) VALUES (?, ?, ?, 'scheduled', ?, 0, ?, ?, ?)",
+                    [
+                        source_id.into(),
+                        user_id.into(),
+                        cadence.into(),
+                        source.updated_at_unix.into(),
+                        Uuid::new_v4().to_string().into(),
+                        i64::try_from(source.revision)
+                            .map_err(|_| UserDataError::InvalidArchive("calendar revision"))?
+                            .into(),
+                        source.updated_at_unix.into(),
+                    ],
+                ))
+                .await?;
+        }
     }
     Ok(())
 }
@@ -2922,6 +2958,7 @@ mod tests {
             updated_at_unix: now.timestamp(),
             refreshed_at_unix: Some(now.timestamp()),
             removed_at_unix: None,
+            sync_cadence: Some("hourly".to_owned()),
         });
         archive
     }

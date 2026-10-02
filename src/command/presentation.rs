@@ -144,6 +144,20 @@ pub(crate) fn today(snapshot: &TodaySnapshot) -> String {
             )
         })
         .collect::<Vec<_>>();
+    let calendar_sync = snapshot
+        .calendar
+        .sync_attention
+        .iter()
+        .map(|attention| {
+            format!(
+                "{} | {} | attempt {} | {}",
+                attention.source_id,
+                attention.status.as_str(),
+                attention.attempt,
+                today_preview(&attention.source_name),
+            )
+        })
+        .collect::<Vec<_>>();
 
     let mut output = format!(
         "Today — {} ({})",
@@ -163,6 +177,12 @@ pub(crate) fn today(snapshot: &TodaySnapshot) -> String {
         &mut output,
         "CALENDAR CONFLICTS",
         &calendar_conflicts,
+        TODAY_SECTION_LIMIT,
+    );
+    push_today_section(
+        &mut output,
+        "CALENDAR SYNC ATTENTION",
+        &calendar_sync,
         TODAY_SECTION_LIMIT,
     );
     push_today_section(
@@ -1118,14 +1138,30 @@ pub(crate) fn calendar_source_refreshed(source: &CalendarSource) -> String {
     )
 }
 
-pub(crate) fn calendar_sources(sources: &[CalendarSource]) -> String {
+pub(crate) fn calendar_sync_updated(source: &CalendarSource) -> String {
+    format!(
+        "Calendar refresh schedule updated: {} | revision {} | {} | next {}",
+        source.id,
+        source.revision,
+        source
+            .sync_cadence
+            .map(|cadence| cadence.as_str())
+            .unwrap_or("off"),
+        source
+            .next_refresh_at
+            .map(|value| value.to_rfc3339())
+            .unwrap_or_else(|| "none".to_owned()),
+    )
+}
+
+pub(crate) fn calendar_sources(sources: &[CalendarSource], now: DateTime<Utc>) -> String {
     if sources.is_empty() {
         return "No active calendar sources.".to_owned();
     }
     let mut output = String::from("Calendar sources:");
     for source in sources {
         let line = format!(
-            "\n{} | rev {} | {} | events {} | refreshed {} | {}",
+            "\n{} | rev {} | {} | events {} | refreshed {} | sync {} | next {} | {}",
             source.id,
             source.revision,
             source.kind.as_str(),
@@ -1134,6 +1170,11 @@ pub(crate) fn calendar_sources(sources: &[CalendarSource]) -> String {
                 .refreshed_at
                 .map(|value| value.to_rfc3339())
                 .unwrap_or_else(|| "never".to_owned()),
+            source.effective_sync_status(now).as_str(),
+            source
+                .next_refresh_at
+                .map(|value| value.to_rfc3339())
+                .unwrap_or_else(|| "none".to_owned()),
             today_preview(&source.name),
         );
         if output.len().saturating_add(line.len()) > MAX_PROJECT_OUTPUT_BYTES {
@@ -1173,6 +1214,24 @@ pub(crate) fn calendar_agenda(agenda: &CalendarAgenda, timezone: Tz, days: u32) 
             conflict.second_event_id,
             conflict.starts_at.with_timezone(&timezone).to_rfc3339(),
             conflict.ends_at.with_timezone(&timezone).to_rfc3339(),
+        ));
+    }
+    output.push_str(&format!(
+        "\n\nCalendar sync attention: {}",
+        agenda.sync_attention.len()
+    ));
+    for attention in &agenda.sync_attention {
+        let next = attention
+            .next_refresh_at
+            .map(|value| value.with_timezone(&timezone).to_rfc3339())
+            .unwrap_or_else(|| "none".to_owned());
+        output.push_str(&format!(
+            "\n{} | {} | attempt {} | next {} | {}",
+            attention.source_id,
+            attention.status.as_str(),
+            attention.attempt,
+            next,
+            today_preview(&attention.source_name),
         ));
     }
     output.push_str("\n\nFree windows (08:00–18:00, minimum 30 minutes):");
@@ -1362,6 +1421,7 @@ mod tests {
         automation::{
             AgentRoutineDashboardItem, AgentRoutineHealth, AgentRunTrigger, AutomationStatus,
         },
+        calendar::{CalendarAgenda, CalendarSyncAttention, CalendarSyncStatus},
         conversation::{
             ApprovalAuditEvent, ApprovalSummary, ConversationStatus, ConversationSummary,
         },
@@ -1383,9 +1443,38 @@ mod tests {
     };
 
     use super::{
-        agent_routine_dashboard, api_tokens, approval_audit, approvals, history, memories, memory,
-        reminders, selectable_models, today, todo, todos, truncate_chars,
+        agent_routine_dashboard, api_tokens, approval_audit, approvals, calendar_agenda, history,
+        memories, memory, reminders, selectable_models, today, todo, todos, truncate_chars,
     };
+
+    #[test]
+    fn calendar_agenda_surfaces_degraded_sync_health() {
+        let next = Utc
+            .with_ymd_and_hms(2026, 10, 1, 13, 0, 0)
+            .single()
+            .unwrap();
+        let output = calendar_agenda(
+            &CalendarAgenda {
+                events: Vec::new(),
+                conflicts: Vec::new(),
+                free_windows: Vec::new(),
+                sync_attention: vec![CalendarSyncAttention {
+                    source_id: "00000000-0000-4000-8000-000000000001".parse().unwrap(),
+                    source_name: "Work".to_owned(),
+                    status: CalendarSyncStatus::RetryWait,
+                    attempt: 2,
+                    next_refresh_at: Some(next),
+                    error_code: Some("source_unavailable".to_owned()),
+                }],
+            },
+            chrono_tz::UTC,
+            7,
+        );
+
+        assert!(output.contains("Calendar sync attention: 1"));
+        assert!(output.contains("retry_wait | attempt 2"));
+        assert!(output.contains("Work"));
+    }
 
     #[test]
     fn formats_api_token_metadata_without_credentials() {
@@ -1724,6 +1813,7 @@ mod tests {
                     events: Vec::new(),
                     conflicts: Vec::new(),
                     free_windows: Vec::new(),
+                    sync_attention: Vec::new(),
                 },
             },
             chrono_tz::America::New_York,
