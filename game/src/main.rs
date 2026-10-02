@@ -1,4 +1,5 @@
 use bevy::{
+    ecs::system::SystemParam,
     prelude::*,
     window::{PrimaryWindow, WindowResolution},
 };
@@ -20,6 +21,7 @@ fn main() {
         .init_resource::<SandboxStats>()
         .init_resource::<CombatRound>()
         .init_resource::<CameraShake>()
+        .init_resource::<CursedItemState>()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
                 title: "Assistant Maxxing — Feel Sandbox".to_owned(),
@@ -34,6 +36,7 @@ fn main() {
             Update,
             (
                 tune_feel,
+                collect_cursed_item,
                 move_player,
                 aim_player,
                 fire_projectiles,
@@ -98,6 +101,21 @@ struct SandboxStats {
 #[derive(Resource, Default)]
 struct CombatRound {
     reset_remaining: Option<f32>,
+    awaiting_item: bool,
+    last_outcome_was_kill: bool,
+}
+
+#[derive(Resource, Default)]
+struct CursedItemState {
+    equipped: bool,
+    rooms_worn: u32,
+    infected: bool,
+}
+
+impl CursedItemState {
+    fn risk_percent(&self) -> u32 {
+        infection_risk_percent(self.rooms_worn)
+    }
 }
 
 #[derive(Resource, Default)]
@@ -121,6 +139,7 @@ struct Player {
     dash_cooldown_remaining: f32,
     attack_cooldown_remaining: f32,
     health: u8,
+    max_health: u8,
     invulnerability_remaining: f32,
     knockback: Vec2,
 }
@@ -142,6 +161,7 @@ struct TestEnemy {
     phase: EnemyPhase,
     hit_flash_remaining: f32,
     knockback: Vec2,
+    infected: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -203,6 +223,24 @@ impl EnemyPhase {
 #[derive(Component)]
 struct TuningReadout;
 
+#[derive(Component)]
+struct CursedItemPickup;
+
+#[derive(SystemParam)]
+struct HitTargets<'w, 's> {
+    projectiles: Query<'w, 's, (Entity, &'static Transform), With<Projectile>>,
+    dummies: Query<
+        'w,
+        's,
+        (
+            &'static mut TargetDummy,
+            &'static Transform,
+            &'static mut Sprite,
+        ),
+    >,
+    enemies: Query<'w, 's, (Entity, &'static mut TestEnemy, &'static Transform)>,
+}
+
 fn setup(mut commands: Commands) {
     commands.spawn(Camera2d);
 
@@ -246,6 +284,7 @@ fn setup(mut commands: Commands) {
                 dash_cooldown_remaining: 0.0,
                 attack_cooldown_remaining: 0.0,
                 health: PLAYER_MAX_HEALTH,
+                max_health: PLAYER_MAX_HEALTH,
                 invulnerability_remaining: 0.0,
                 knockback: Vec2::ZERO,
             },
@@ -284,8 +323,59 @@ fn spawn_test_enemy(commands: &mut Commands) {
             phase: EnemyPhase::Chasing { attack_in: 1.0 },
             hit_flash_remaining: 0.0,
             knockback: Vec2::ZERO,
+            infected: false,
         },
     ));
+}
+
+fn spawn_cursed_item(commands: &mut Commands, position: Vec2) {
+    commands
+        .spawn((
+            Sprite::from_color(Color::srgb(0.78, 0.72, 0.67), Vec2::new(14.0, 34.0)),
+            Transform::from_translation(position.extend(0.8)),
+            CursedItemPickup,
+        ))
+        .with_children(|parent| {
+            parent.spawn((
+                Sprite::from_color(Color::srgb(0.55, 0.08, 0.12), Vec2::new(10.0, 13.0)),
+                Transform::from_xyz(0.0, -8.0, 0.1),
+            ));
+            parent.spawn((
+                Sprite::from_color(Color::srgb(0.9, 0.86, 0.8), Vec2::new(2.0, 20.0)),
+                Transform::from_xyz(0.0, -26.0, 0.1),
+            ));
+        });
+}
+
+fn collect_cursed_item(
+    mut commands: Commands,
+    keys: Res<ButtonInput<KeyCode>>,
+    mut item: ResMut<CursedItemState>,
+    mut round: ResMut<CombatRound>,
+    players: Query<&Transform, With<Player>>,
+    pickups: Query<(Entity, &Transform), With<CursedItemPickup>>,
+) {
+    if !keys.just_pressed(KeyCode::KeyE) {
+        return;
+    }
+    let Ok(player_transform) = players.single() else {
+        return;
+    };
+    for (entity, pickup_transform) in &pickups {
+        if player_transform
+            .translation
+            .truncate()
+            .distance(pickup_transform.translation.truncate())
+            <= 70.0
+        {
+            commands.entity(entity).despawn();
+            item.equipped = true;
+            round.awaiting_item = false;
+            round.last_outcome_was_kill = true;
+            round.reset_remaining = Some(0.4);
+            break;
+        }
+    }
 }
 
 fn spawn_target_dummy(commands: &mut Commands, position: Vec2) {
@@ -446,10 +536,11 @@ fn move_projectiles(
 fn update_enemy(
     time: Res<Time>,
     round: Res<CombatRound>,
+    item: Res<CursedItemState>,
     players: Query<&Transform, (With<Player>, Without<TestEnemy>)>,
     mut enemies: Query<(&mut TestEnemy, &mut Transform), Without<Player>>,
 ) {
-    if round.reset_remaining.is_some() {
+    if round.reset_remaining.is_some() || round.awaiting_item {
         return;
     }
     let Ok(player_transform) = players.single() else {
@@ -460,11 +551,15 @@ fn update_enemy(
         let to_player = player_transform.translation.truncate() - transform.translation.truncate();
         let direction = to_player.normalize_or_zero();
         enemy.phase = enemy.phase.advance(delta, direction);
+        let distance = to_player.length();
+        let infection_slowdown = if enemy.infected { 0.65 } else { 1.0 };
         let movement = match enemy.phase {
+            EnemyPhase::Chasing { .. } if item.equipped && distance < 210.0 => direction * -110.0,
+            EnemyPhase::Chasing { .. } if item.equipped && distance < 270.0 => Vec2::ZERO,
             EnemyPhase::Chasing { .. } => direction * 95.0,
             EnemyPhase::Lunging { direction, .. } => direction * 520.0,
             EnemyPhase::Telegraphing { .. } | EnemyPhase::Recovering { .. } => Vec2::ZERO,
-        };
+        } * infection_slowdown;
         transform.translation += (movement * delta + enemy.knockback * delta).extend(0.0);
         enemy.knockback *= (-8.0 * delta).exp();
         transform.translation.x = transform
@@ -484,13 +579,15 @@ fn resolve_projectile_hits(
     mut stats: ResMut<SandboxStats>,
     mut round: ResMut<CombatRound>,
     mut shake: ResMut<CameraShake>,
-    projectiles: Query<(Entity, &Transform), With<Projectile>>,
-    mut dummies: Query<(&mut TargetDummy, &Transform, &mut Sprite)>,
-    mut enemies: Query<(Entity, &mut TestEnemy, &Transform)>,
+    item: Res<CursedItemState>,
+    mut targets: HitTargets,
 ) {
-    for (projectile_entity, projectile_transform) in &projectiles {
+    for (projectile_entity, projectile_transform) in &targets.projectiles {
         let mut consumed = false;
-        for (enemy_entity, mut enemy, enemy_transform) in &mut enemies {
+        for (enemy_entity, mut enemy, enemy_transform) in &mut targets.enemies {
+            if enemy.health == 0 {
+                continue;
+            }
             if overlaps(
                 projectile_transform.translation.truncate(),
                 PROJECTILE_SIZE,
@@ -509,7 +606,13 @@ fn resolve_projectile_hits(
                 if enemy.health == 0 {
                     commands.entity(enemy_entity).despawn();
                     stats.enemy_kills = stats.enemy_kills.saturating_add(1);
-                    round.reset_remaining = Some(1.0);
+                    if item.equipped {
+                        round.last_outcome_was_kill = true;
+                        round.reset_remaining = Some(1.0);
+                    } else {
+                        spawn_cursed_item(&mut commands, enemy_transform.translation.truncate());
+                        round.awaiting_item = true;
+                    }
                     shake.kick(0.2, 9.0);
                 }
                 consumed = true;
@@ -519,7 +622,7 @@ fn resolve_projectile_hits(
         if consumed {
             continue;
         }
-        for (mut dummy, dummy_transform, mut sprite) in &mut dummies {
+        for (mut dummy, dummy_transform, mut sprite) in &mut targets.dummies {
             if overlaps(
                 projectile_transform.translation.truncate(),
                 PROJECTILE_SIZE,
@@ -545,9 +648,13 @@ fn damage_player(
     mut stats: ResMut<SandboxStats>,
     mut round: ResMut<CombatRound>,
     mut shake: ResMut<CameraShake>,
+    item: Res<CursedItemState>,
     mut players: Query<(&mut Player, &Transform)>,
     mut enemies: Query<(&mut TestEnemy, &Transform)>,
 ) {
+    if round.reset_remaining.is_some() || round.awaiting_item {
+        return;
+    }
     let Ok((mut player, player_transform)) = players.single_mut() else {
         return;
     };
@@ -572,9 +679,13 @@ fn damage_player(
         .normalize_or_zero();
         player.knockback = away * 420.0;
         enemy.phase = EnemyPhase::Recovering { remaining: 0.8 };
+        if item.infected {
+            enemy.infected = true;
+        }
         shake.kick(0.18, 8.0);
         if player.health == 0 {
             stats.player_deaths = stats.player_deaths.saturating_add(1);
+            round.last_outcome_was_kill = false;
             round.reset_remaining = Some(1.0);
         }
         break;
@@ -597,9 +708,11 @@ fn update_combat_feedback(
             Color::WHITE
         } else {
             match enemy.phase {
+                EnemyPhase::Chasing { .. } if enemy.infected => Color::srgb(0.25, 0.75, 0.35),
                 EnemyPhase::Chasing { .. } => Color::srgb(0.72, 0.3, 0.9),
                 EnemyPhase::Telegraphing { .. } => Color::srgb(1.0, 0.65, 0.15),
                 EnemyPhase::Lunging { .. } => Color::srgb(1.0, 0.2, 0.25),
+                EnemyPhase::Recovering { .. } if enemy.infected => Color::srgb(0.2, 0.5, 0.25),
                 EnemyPhase::Recovering { .. } => Color::srgb(0.45, 0.25, 0.55),
             }
         };
@@ -631,6 +744,7 @@ fn reset_combat_round(
     mut commands: Commands,
     time: Res<Time>,
     mut round: ResMut<CombatRound>,
+    mut item: ResMut<CursedItemState>,
     mut players: Query<(&mut Player, &mut Transform)>,
     enemies: Query<Entity, With<TestEnemy>>,
     projectiles: Query<Entity, With<Projectile>>,
@@ -650,7 +764,18 @@ fn reset_combat_round(
         commands.entity(entity).despawn();
     }
     if let Ok((mut player, mut transform)) = players.single_mut() {
-        player.health = PLAYER_MAX_HEALTH;
+        if item.equipped && round.last_outcome_was_kill {
+            item.rooms_worn = item.rooms_worn.saturating_add(1);
+            if !item.infected && infection_occurs(item.rooms_worn) {
+                item.infected = true;
+            }
+        }
+        player.max_health = if item.infected {
+            PLAYER_MAX_HEALTH.saturating_sub(1)
+        } else {
+            PLAYER_MAX_HEALTH
+        };
+        player.health = player.max_health;
         player.invulnerability_remaining = 0.0;
         player.knockback = Vec2::ZERO;
         player.dash_remaining = 0.0;
@@ -658,6 +783,16 @@ fn reset_combat_round(
     }
     spawn_test_enemy(&mut commands);
     round.reset_remaining = None;
+    round.last_outcome_was_kill = false;
+}
+
+fn infection_risk_percent(rooms_worn: u32) -> u32 {
+    5_u32.saturating_add(rooms_worn.saturating_mul(7)).min(60)
+}
+
+fn infection_occurs(rooms_worn: u32) -> bool {
+    let deterministic_roll = rooms_worn.saturating_mul(37).saturating_add(11) % 100;
+    deterministic_roll < infection_risk_percent(rooms_worn)
 }
 
 fn overlaps(first: Vec2, first_size: Vec2, second: Vec2, second_size: Vec2) -> bool {
@@ -677,6 +812,7 @@ fn update_readout(
     tuning: Res<FeelTuning>,
     stats: Res<SandboxStats>,
     round: Res<CombatRound>,
+    item: Res<CursedItemState>,
     players: Query<&Player>,
     enemies: Query<&TestEnemy>,
     mut readouts: Query<&mut Text, With<TuningReadout>>,
@@ -684,12 +820,32 @@ fn update_readout(
     let Ok(mut readout) = readouts.single_mut() else {
         return;
     };
-    let player_health = players.single().map_or(0, |player| player.health);
+    let (player_health, player_max_health) =
+        players.single().map_or((0, PLAYER_MAX_HEALTH), |player| {
+            (player.health, player.max_health)
+        });
     let enemy_health = enemies.single().map_or(0, |enemy| enemy.health);
-    let round_status = round.reset_remaining.map_or_else(
-        || "active".to_owned(),
-        |remaining| format!("resetting in {:.1}s", remaining.max(0.0)),
-    );
+    let round_status = if round.awaiting_item {
+        "reward dropped — approach it and press E".to_owned()
+    } else {
+        round.reset_remaining.map_or_else(
+            || "active".to_owned(),
+            |remaining| format!("resetting in {:.1}s", remaining.max(0.0)),
+        )
+    };
+    let item_status = if item.infected {
+        format!(
+            "USED TAMPON equipped · UNNAMED INFECTION · next-room risk {}%",
+            item.risk_percent()
+        )
+    } else if item.equipped {
+        format!(
+            "USED TAMPON equipped · next-room infection risk {}%",
+            item.risk_percent()
+        )
+    } else {
+        "USED TAMPON not equipped".to_owned()
+    };
     **readout = format!(
         "FEEL SANDBOX — nothing here is canon\n\
          WASD move · mouse aim/fire · Space dash · R reset\n\
@@ -700,6 +856,7 @@ fn update_readout(
          dash cooldown: {:.2} s\n\
          projectile speed: {:.0}\n\
          player health: {}/{} · enemy health: {}/{}\n\
+         {}\n\
          round: {} · kills: {} · deaths: {}\n\
          hits: {}",
         tuning.player_speed,
@@ -708,9 +865,10 @@ fn update_readout(
         tuning.dash_cooldown,
         tuning.projectile_speed,
         player_health,
-        PLAYER_MAX_HEALTH,
+        player_max_health,
         enemy_health,
         ENEMY_MAX_HEALTH,
+        item_status,
         round_status,
         stats.enemy_kills,
         stats.player_deaths,
@@ -778,5 +936,14 @@ mod tests {
         let recovery = lunge.advance(0.18, Vec2::Y);
         assert!(matches!(recovery, EnemyPhase::Recovering { .. }));
         assert!(!recovery.can_damage());
+    }
+
+    #[test]
+    fn infection_risk_grows_but_remains_bounded() {
+        assert_eq!(infection_risk_percent(0), 5);
+        assert_eq!(infection_risk_percent(3), 26);
+        assert_eq!(infection_risk_percent(1_000), 60);
+        assert!(!infection_occurs(1));
+        assert!(infection_occurs(3));
     }
 }
