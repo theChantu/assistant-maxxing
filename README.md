@@ -665,6 +665,11 @@ attachment alive, and restores the terminal when the game closes.
 `ASSISTANT_MAXXING_GAME_EXECUTABLE` can point to another absolute development build without changing
 launcher behavior.
 
+The combat sandbox now generates a bounded, deterministic nine-room grid floor with reciprocal doors,
+dead ends, a farthest-room boss marker, locked exits during combat, and a minimap. Room traversal,
+visited/cleared state, and uncollected reward state are held in a renderer-independent Rust model;
+returning to a cleared room does not respawn its encounter, and an item left behind remains available.
+
 Reset the local SQLite database and apply all migrations:
 
 ```powershell

@@ -1,0 +1,292 @@
+use std::collections::{BTreeMap, VecDeque};
+
+pub(crate) const DEFAULT_ROOM_COUNT: usize = 9;
+const MAX_ROOM_COUNT: usize = 64;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct GridPosition {
+    pub(crate) x: i32,
+    pub(crate) y: i32,
+}
+
+impl GridPosition {
+    fn neighbor(self, direction: Direction) -> Self {
+        let (x, y) = direction.offset();
+        Self {
+            x: self.x + x,
+            y: self.y + y,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Direction {
+    North,
+    East,
+    South,
+    West,
+}
+
+impl Direction {
+    pub(crate) const ALL: [Self; 4] = [Self::North, Self::East, Self::South, Self::West];
+
+    #[cfg(test)]
+    const fn opposite(self) -> Self {
+        match self {
+            Self::North => Self::South,
+            Self::East => Self::West,
+            Self::South => Self::North,
+            Self::West => Self::East,
+        }
+    }
+
+    const fn offset(self) -> (i32, i32) {
+        match self {
+            Self::North => (0, 1),
+            Self::East => (1, 0),
+            Self::South => (0, -1),
+            Self::West => (-1, 0),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RoomKind {
+    Start,
+    Normal,
+    Boss,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum RewardState {
+    #[default]
+    None,
+    Available,
+    Collected,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RoomState {
+    pub(crate) kind: RoomKind,
+    pub(crate) visited: bool,
+    pub(crate) cleared: bool,
+    pub(crate) reward: RewardState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DungeonMap {
+    rooms: BTreeMap<GridPosition, RoomState>,
+    current: GridPosition,
+}
+
+impl DungeonMap {
+    pub(crate) fn generate(seed: u64, room_count: usize) -> Self {
+        let room_count = room_count.clamp(2, MAX_ROOM_COUNT);
+        let start = GridPosition::default();
+        let mut rooms = BTreeMap::from([(
+            start,
+            RoomState {
+                kind: RoomKind::Start,
+                visited: true,
+                cleared: false,
+                reward: RewardState::None,
+            },
+        )]);
+        let mut random = DeterministicRandom::new(seed);
+
+        while rooms.len() < room_count {
+            let candidate = next_open_position(&rooms, &mut random);
+            rooms.insert(
+                candidate,
+                RoomState {
+                    kind: RoomKind::Normal,
+                    visited: false,
+                    cleared: false,
+                    reward: RewardState::None,
+                },
+            );
+        }
+
+        let boss = farthest_room(&rooms, start);
+        rooms.get_mut(&boss).expect("boss room exists").kind = RoomKind::Boss;
+        Self {
+            rooms,
+            current: start,
+        }
+    }
+
+    pub(crate) const fn current_position(&self) -> GridPosition {
+        self.current
+    }
+
+    pub(crate) fn current(&self) -> &RoomState {
+        self.rooms.get(&self.current).expect("current room exists")
+    }
+
+    pub(crate) fn current_mut(&mut self) -> &mut RoomState {
+        self.rooms
+            .get_mut(&self.current)
+            .expect("current room exists")
+    }
+
+    pub(crate) fn room(&self, position: GridPosition) -> Option<&RoomState> {
+        self.rooms.get(&position)
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (GridPosition, &RoomState)> {
+        self.rooms.iter().map(|(position, room)| (*position, room))
+    }
+
+    pub(crate) fn doors(&self, position: GridPosition) -> Vec<Direction> {
+        Direction::ALL
+            .into_iter()
+            .filter(|direction| self.rooms.contains_key(&position.neighbor(*direction)))
+            .collect()
+    }
+
+    pub(crate) fn move_current(&mut self, direction: Direction) -> bool {
+        let destination = self.current.neighbor(direction);
+        let Some(room) = self.rooms.get_mut(&destination) else {
+            return false;
+        };
+        room.visited = true;
+        self.current = destination;
+        true
+    }
+}
+
+fn next_open_position(
+    rooms: &BTreeMap<GridPosition, RoomState>,
+    random: &mut DeterministicRandom,
+) -> GridPosition {
+    let positions = rooms.keys().copied().collect::<Vec<_>>();
+    let position_offset = random.index(positions.len());
+    let direction_offset = random.index(Direction::ALL.len());
+    for position_index in 0..positions.len() {
+        let origin = positions[(position_index + position_offset) % positions.len()];
+        for direction_index in 0..Direction::ALL.len() {
+            let direction =
+                Direction::ALL[(direction_index + direction_offset) % Direction::ALL.len()];
+            let candidate = origin.neighbor(direction);
+            if !rooms.contains_key(&candidate) {
+                return candidate;
+            }
+        }
+    }
+    unreachable!("a finite room set always has an open boundary")
+}
+
+#[derive(Clone, Copy)]
+struct DeterministicRandom {
+    state: u64,
+}
+
+impl DeterministicRandom {
+    const fn new(seed: u64) -> Self {
+        Self {
+            state: seed ^ 0x9E37_79B9_7F4A_7C15,
+        }
+    }
+
+    fn next(&mut self) -> u64 {
+        self.state ^= self.state >> 12;
+        self.state ^= self.state << 25;
+        self.state ^= self.state >> 27;
+        self.state = self.state.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        self.state
+    }
+
+    fn index(&mut self, length: usize) -> usize {
+        usize::try_from(self.next() % u64::try_from(length).expect("length fits in u64"))
+            .expect("bounded index fits in usize")
+    }
+}
+
+fn farthest_room(rooms: &BTreeMap<GridPosition, RoomState>, start: GridPosition) -> GridPosition {
+    let mut queue = VecDeque::from([(start, 0_u32)]);
+    let mut distances = BTreeMap::from([(start, 0_u32)]);
+    while let Some((position, distance)) = queue.pop_front() {
+        for direction in Direction::ALL {
+            let neighbor = position.neighbor(direction);
+            if rooms.contains_key(&neighbor) && !distances.contains_key(&neighbor) {
+                distances.insert(neighbor, distance + 1);
+                queue.push_back((neighbor, distance + 1));
+            }
+        }
+    }
+    distances
+        .into_iter()
+        .max_by_key(|(position, distance)| (*distance, *position))
+        .map(|(position, _)| position)
+        .expect("generated dungeon contains the start room")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generation_is_deterministic_connected_and_reciprocal() {
+        let first = DungeonMap::generate(42, DEFAULT_ROOM_COUNT);
+        let second = DungeonMap::generate(42, DEFAULT_ROOM_COUNT);
+        assert_eq!(first, second);
+        assert_eq!(first.rooms.len(), DEFAULT_ROOM_COUNT);
+
+        let mut reached = BTreeMap::from([(GridPosition::default(), ())]);
+        let mut queue = VecDeque::from([GridPosition::default()]);
+        while let Some(position) = queue.pop_front() {
+            for direction in first.doors(position) {
+                let neighbor = position.neighbor(direction);
+                assert!(first.doors(neighbor).contains(&direction.opposite()));
+                if reached.insert(neighbor, ()).is_none() {
+                    queue.push_back(neighbor);
+                }
+            }
+        }
+        assert_eq!(reached.len(), DEFAULT_ROOM_COUNT);
+    }
+
+    #[test]
+    fn moving_away_and_back_preserves_room_state() {
+        let mut dungeon = DungeonMap::generate(7, DEFAULT_ROOM_COUNT);
+        dungeon.current_mut().cleared = true;
+        dungeon.current_mut().reward = RewardState::Collected;
+        let direction = dungeon.doors(dungeon.current_position())[0];
+
+        assert!(dungeon.move_current(direction));
+        assert!(dungeon.move_current(direction.opposite()));
+        assert!(dungeon.current().visited);
+        assert!(dungeon.current().cleared);
+        assert_eq!(dungeon.current().reward, RewardState::Collected);
+    }
+
+    #[test]
+    fn exactly_one_start_and_boss_are_generated() {
+        let dungeon = DungeonMap::generate(99, DEFAULT_ROOM_COUNT);
+        assert_eq!(
+            dungeon
+                .rooms
+                .values()
+                .filter(|room| room.kind == RoomKind::Start)
+                .count(),
+            1
+        );
+        assert_eq!(
+            dungeon
+                .rooms
+                .values()
+                .filter(|room| room.kind == RoomKind::Boss)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn requested_floor_size_is_bounded() {
+        assert_eq!(DungeonMap::generate(1, 0).rooms.len(), 2);
+        assert_eq!(
+            DungeonMap::generate(1, usize::MAX).rooms.len(),
+            MAX_ROOM_COUNT
+        );
+    }
+}

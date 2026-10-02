@@ -4,6 +4,12 @@ use bevy::{
     window::{PrimaryWindow, WindowResolution},
 };
 
+mod world;
+
+use world::{
+    DEFAULT_ROOM_COUNT, Direction as RoomDirection, DungeonMap, GridPosition, RewardState, RoomKind,
+};
+
 const ROOM_HALF_SIZE: Vec2 = Vec2::new(560.0, 300.0);
 const PLAYER_SIZE: Vec2 = Vec2::new(30.0, 30.0);
 const PROJECTILE_SIZE: Vec2 = Vec2::new(14.0, 6.0);
@@ -13,6 +19,8 @@ const PLAYER_MAX_HEALTH: u8 = 5;
 const ENEMY_MAX_HEALTH: u8 = 8;
 const PLAYER_START: Vec2 = Vec2::new(-260.0, 0.0);
 const ENEMY_START: Vec2 = Vec2::new(300.0, 0.0);
+const MAP_ORIGIN: Vec2 = Vec2::new(455.0, 235.0);
+const MAP_TILE_STEP: f32 = 19.0;
 
 fn main() {
     App::new()
@@ -22,6 +30,7 @@ fn main() {
         .init_resource::<CombatRound>()
         .init_resource::<CameraShake>()
         .init_resource::<CursedItemState>()
+        .init_resource::<RunWorld>()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
                 title: "Assistant Maxxing — Feel Sandbox".to_owned(),
@@ -47,6 +56,8 @@ fn main() {
                 update_combat_feedback,
                 update_camera_shake,
                 reset_combat_round,
+                transition_rooms,
+                update_room_visuals,
                 update_readout,
             )
                 .chain(),
@@ -102,14 +113,27 @@ struct SandboxStats {
 struct CombatRound {
     reset_remaining: Option<f32>,
     awaiting_item: bool,
-    last_outcome_was_kill: bool,
 }
 
 #[derive(Resource, Default)]
 struct CursedItemState {
+    introduced: bool,
     equipped: bool,
     rooms_worn: u32,
     infected: bool,
+}
+
+#[derive(Resource)]
+struct RunWorld {
+    map: DungeonMap,
+}
+
+impl Default for RunWorld {
+    fn default() -> Self {
+        Self {
+            map: DungeonMap::generate(1, DEFAULT_ROOM_COUNT),
+        }
+    }
 }
 
 impl CursedItemState {
@@ -226,6 +250,14 @@ struct TuningReadout;
 #[derive(Component)]
 struct CursedItemPickup;
 
+#[derive(Component)]
+struct DoorVisual;
+
+#[derive(Component)]
+struct MapTile {
+    position: GridPosition,
+}
+
 #[derive(SystemParam)]
 struct HitTargets<'w, 's> {
     projectiles: Query<'w, 's, (Entity, &'static Transform), With<Projectile>>,
@@ -241,7 +273,15 @@ struct HitTargets<'w, 's> {
     enemies: Query<'w, 's, (Entity, &'static mut TestEnemy, &'static Transform)>,
 }
 
-fn setup(mut commands: Commands) {
+#[derive(SystemParam)]
+struct DynamicRoomEntities<'w, 's> {
+    enemies: Query<'w, 's, Entity, With<TestEnemy>>,
+    projectiles: Query<'w, 's, Entity, With<Projectile>>,
+    pickups: Query<'w, 's, Entity, With<CursedItemPickup>>,
+    doors: Query<'w, 's, Entity, With<DoorVisual>>,
+}
+
+fn setup(mut commands: Commands, run: Res<RunWorld>) {
     commands.spawn(Camera2d);
 
     commands.spawn((
@@ -300,6 +340,8 @@ fn setup(mut commands: Commands) {
         spawn_target_dummy(&mut commands, position);
     }
     spawn_test_enemy(&mut commands);
+    spawn_map_tiles(&mut commands, &run.map);
+    spawn_doors(&mut commands, &run.map);
 
     commands.spawn((
         Text::new(""),
@@ -312,6 +354,36 @@ fn setup(mut commands: Commands) {
         },
         TuningReadout,
     ));
+}
+
+fn spawn_map_tiles(commands: &mut Commands, map: &DungeonMap) {
+    for (position, _) in map.iter() {
+        let offset = Vec2::new(
+            position.x as f32 * MAP_TILE_STEP,
+            position.y as f32 * MAP_TILE_STEP,
+        );
+        commands.spawn((
+            Sprite::from_color(Color::srgb(0.12, 0.13, 0.16), Vec2::splat(14.0)),
+            Transform::from_translation((MAP_ORIGIN + offset).extend(8.0)),
+            MapTile { position },
+        ));
+    }
+}
+
+fn spawn_doors(commands: &mut Commands, map: &DungeonMap) {
+    for direction in map.doors(map.current_position()) {
+        let (position, size) = match direction {
+            RoomDirection::North => (Vec2::new(0.0, ROOM_HALF_SIZE.y), Vec2::new(90.0, 18.0)),
+            RoomDirection::East => (Vec2::new(ROOM_HALF_SIZE.x, 0.0), Vec2::new(18.0, 90.0)),
+            RoomDirection::South => (Vec2::new(0.0, -ROOM_HALF_SIZE.y), Vec2::new(90.0, 18.0)),
+            RoomDirection::West => (Vec2::new(-ROOM_HALF_SIZE.x, 0.0), Vec2::new(18.0, 90.0)),
+        };
+        commands.spawn((
+            Sprite::from_color(Color::srgb(0.55, 0.12, 0.16), size),
+            Transform::from_translation(position.extend(2.0)),
+            DoorVisual,
+        ));
+    }
 }
 
 fn spawn_test_enemy(commands: &mut Commands) {
@@ -352,6 +424,7 @@ fn collect_cursed_item(
     keys: Res<ButtonInput<KeyCode>>,
     mut item: ResMut<CursedItemState>,
     mut round: ResMut<CombatRound>,
+    mut run: ResMut<RunWorld>,
     players: Query<&Transform, With<Player>>,
     pickups: Query<(Entity, &Transform), With<CursedItemPickup>>,
 ) {
@@ -370,9 +443,8 @@ fn collect_cursed_item(
         {
             commands.entity(entity).despawn();
             item.equipped = true;
+            run.map.current_mut().reward = RewardState::Collected;
             round.awaiting_item = false;
-            round.last_outcome_was_kill = true;
-            round.reset_remaining = Some(0.4);
             break;
         }
     }
@@ -579,7 +651,8 @@ fn resolve_projectile_hits(
     mut stats: ResMut<SandboxStats>,
     mut round: ResMut<CombatRound>,
     mut shake: ResMut<CameraShake>,
-    item: Res<CursedItemState>,
+    mut item: ResMut<CursedItemState>,
+    mut run: ResMut<RunWorld>,
     mut targets: HitTargets,
 ) {
     for (projectile_entity, projectile_transform) in &targets.projectiles {
@@ -606,10 +679,10 @@ fn resolve_projectile_hits(
                 if enemy.health == 0 {
                     commands.entity(enemy_entity).despawn();
                     stats.enemy_kills = stats.enemy_kills.saturating_add(1);
-                    if item.equipped {
-                        round.last_outcome_was_kill = true;
-                        round.reset_remaining = Some(1.0);
-                    } else {
+                    run.map.current_mut().cleared = true;
+                    if !item.introduced {
+                        item.introduced = true;
+                        run.map.current_mut().reward = RewardState::Available;
                         spawn_cursed_item(&mut commands, enemy_transform.translation.truncate());
                         round.awaiting_item = true;
                     }
@@ -685,7 +758,6 @@ fn damage_player(
         shake.kick(0.18, 8.0);
         if player.health == 0 {
             stats.player_deaths = stats.player_deaths.saturating_add(1);
-            round.last_outcome_was_kill = false;
             round.reset_remaining = Some(1.0);
         }
         break;
@@ -744,7 +816,7 @@ fn reset_combat_round(
     mut commands: Commands,
     time: Res<Time>,
     mut round: ResMut<CombatRound>,
-    mut item: ResMut<CursedItemState>,
+    item: Res<CursedItemState>,
     mut players: Query<(&mut Player, &mut Transform)>,
     enemies: Query<Entity, With<TestEnemy>>,
     projectiles: Query<Entity, With<Projectile>>,
@@ -764,12 +836,6 @@ fn reset_combat_round(
         commands.entity(entity).despawn();
     }
     if let Ok((mut player, mut transform)) = players.single_mut() {
-        if item.equipped && round.last_outcome_was_kill {
-            item.rooms_worn = item.rooms_worn.saturating_add(1);
-            if !item.infected && infection_occurs(item.rooms_worn) {
-                item.infected = true;
-            }
-        }
         player.max_health = if item.infected {
             PLAYER_MAX_HEALTH.saturating_sub(1)
         } else {
@@ -783,7 +849,128 @@ fn reset_combat_round(
     }
     spawn_test_enemy(&mut commands);
     round.reset_remaining = None;
-    round.last_outcome_was_kill = false;
+}
+
+fn transition_rooms(
+    mut commands: Commands,
+    keys: Res<ButtonInput<KeyCode>>,
+    mut run: ResMut<RunWorld>,
+    mut item: ResMut<CursedItemState>,
+    mut round: ResMut<CombatRound>,
+    mut players: Query<(&mut Player, &mut Transform)>,
+    entities: DynamicRoomEntities,
+) {
+    if round.reset_remaining.is_some() || !run.map.current().cleared {
+        return;
+    }
+    let Ok((mut player, mut transform)) = players.single_mut() else {
+        return;
+    };
+    let position = transform.translation.truncate();
+    let threshold = Vec2::new(
+        ROOM_HALF_SIZE.x - PLAYER_SIZE.x / 2.0 - 1.0,
+        ROOM_HALF_SIZE.y - PLAYER_SIZE.y / 2.0 - 1.0,
+    );
+    let requested = if position.y >= threshold.y && keys.pressed(KeyCode::KeyW) {
+        Some(RoomDirection::North)
+    } else if position.x >= threshold.x && keys.pressed(KeyCode::KeyD) {
+        Some(RoomDirection::East)
+    } else if position.y <= -threshold.y && keys.pressed(KeyCode::KeyS) {
+        Some(RoomDirection::South)
+    } else if position.x <= -threshold.x && keys.pressed(KeyCode::KeyA) {
+        Some(RoomDirection::West)
+    } else {
+        None
+    };
+    let Some(direction) = requested else {
+        return;
+    };
+    if !run
+        .map
+        .doors(run.map.current_position())
+        .contains(&direction)
+        || !run.map.move_current(direction)
+    {
+        return;
+    }
+
+    for entity in entities
+        .enemies
+        .iter()
+        .chain(entities.projectiles.iter())
+        .chain(entities.pickups.iter())
+        .chain(entities.doors.iter())
+    {
+        commands.entity(entity).despawn();
+    }
+    round.awaiting_item = false;
+    if item.equipped {
+        item.rooms_worn = item.rooms_worn.saturating_add(1);
+        if !item.infected && infection_occurs(item.rooms_worn) {
+            item.infected = true;
+        }
+    }
+    player.max_health = if item.infected {
+        PLAYER_MAX_HEALTH.saturating_sub(1)
+    } else {
+        PLAYER_MAX_HEALTH
+    };
+    player.health = player.health.min(player.max_health);
+    player.knockback = Vec2::ZERO;
+    player.dash_remaining = 0.0;
+    transform.translation = room_entry_position(direction).extend(1.0);
+
+    spawn_doors(&mut commands, &run.map);
+    let room = run.map.current();
+    if !room.cleared {
+        spawn_test_enemy(&mut commands);
+    } else if room.reward == RewardState::Available {
+        spawn_cursed_item(&mut commands, Vec2::ZERO);
+        round.awaiting_item = true;
+    }
+}
+
+fn room_entry_position(direction: RoomDirection) -> Vec2 {
+    let inset = 38.0;
+    match direction {
+        RoomDirection::North => Vec2::new(0.0, -ROOM_HALF_SIZE.y + inset),
+        RoomDirection::East => Vec2::new(-ROOM_HALF_SIZE.x + inset, 0.0),
+        RoomDirection::South => Vec2::new(0.0, ROOM_HALF_SIZE.y - inset),
+        RoomDirection::West => Vec2::new(ROOM_HALF_SIZE.x - inset, 0.0),
+    }
+}
+
+fn update_room_visuals(
+    run: Res<RunWorld>,
+    mut doors: Query<&mut Sprite, (With<DoorVisual>, Without<MapTile>)>,
+    mut tiles: Query<(&MapTile, &mut Sprite), Without<DoorVisual>>,
+) {
+    let doors_unlocked = run.map.current().cleared;
+    for mut sprite in &mut doors {
+        sprite.color = if doors_unlocked {
+            Color::srgb(0.3, 0.7, 0.75)
+        } else {
+            Color::srgb(0.55, 0.12, 0.16)
+        };
+    }
+    for (tile, mut sprite) in &mut tiles {
+        let Some(room) = run.map.room(tile.position) else {
+            continue;
+        };
+        sprite.color = if tile.position == run.map.current_position() {
+            Color::srgb(1.0, 0.82, 0.25)
+        } else if !room.visited {
+            Color::srgb(0.12, 0.13, 0.16)
+        } else if !room.cleared {
+            Color::srgb(0.65, 0.18, 0.22)
+        } else {
+            match room.kind {
+                RoomKind::Start => Color::srgb(0.25, 0.55, 0.8),
+                RoomKind::Normal => Color::srgb(0.45, 0.55, 0.6),
+                RoomKind::Boss => Color::srgb(0.8, 0.3, 0.25),
+            }
+        };
+    }
 }
 
 fn infection_risk_percent(rooms_worn: u32) -> u32 {
