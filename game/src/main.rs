@@ -7,12 +7,19 @@ const ROOM_HALF_SIZE: Vec2 = Vec2::new(560.0, 300.0);
 const PLAYER_SIZE: Vec2 = Vec2::new(30.0, 30.0);
 const PROJECTILE_SIZE: Vec2 = Vec2::new(14.0, 6.0);
 const DUMMY_SIZE: Vec2 = Vec2::new(42.0, 42.0);
+const ENEMY_SIZE: Vec2 = Vec2::new(46.0, 46.0);
+const PLAYER_MAX_HEALTH: u8 = 5;
+const ENEMY_MAX_HEALTH: u8 = 8;
+const PLAYER_START: Vec2 = Vec2::new(-260.0, 0.0);
+const ENEMY_START: Vec2 = Vec2::new(300.0, 0.0);
 
 fn main() {
     App::new()
         .insert_resource(ClearColor(Color::srgb(0.035, 0.04, 0.055)))
         .init_resource::<FeelTuning>()
         .init_resource::<SandboxStats>()
+        .init_resource::<CombatRound>()
+        .init_resource::<CameraShake>()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
                 title: "Assistant Maxxing — Feel Sandbox".to_owned(),
@@ -31,7 +38,12 @@ fn main() {
                 aim_player,
                 fire_projectiles,
                 move_projectiles,
-                hit_target_dummies,
+                update_enemy,
+                resolve_projectile_hits,
+                damage_player,
+                update_combat_feedback,
+                update_camera_shake,
+                reset_combat_round,
                 update_readout,
             )
                 .chain(),
@@ -79,6 +91,27 @@ impl FeelTuning {
 #[derive(Resource, Default)]
 struct SandboxStats {
     hits: u32,
+    enemy_kills: u32,
+    player_deaths: u32,
+}
+
+#[derive(Resource, Default)]
+struct CombatRound {
+    reset_remaining: Option<f32>,
+}
+
+#[derive(Resource, Default)]
+struct CameraShake {
+    remaining: f32,
+    intensity: f32,
+    phase: f32,
+}
+
+impl CameraShake {
+    fn kick(&mut self, duration: f32, intensity: f32) {
+        self.remaining = self.remaining.max(duration);
+        self.intensity = self.intensity.max(intensity);
+    }
 }
 
 #[derive(Component)]
@@ -87,6 +120,9 @@ struct Player {
     dash_remaining: f32,
     dash_cooldown_remaining: f32,
     attack_cooldown_remaining: f32,
+    health: u8,
+    invulnerability_remaining: f32,
+    knockback: Vec2,
 }
 
 #[derive(Component)]
@@ -98,6 +134,70 @@ struct Projectile {
 #[derive(Component)]
 struct TargetDummy {
     health: u8,
+}
+
+#[derive(Component)]
+struct TestEnemy {
+    health: u8,
+    phase: EnemyPhase,
+    hit_flash_remaining: f32,
+    knockback: Vec2,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum EnemyPhase {
+    Chasing { attack_in: f32 },
+    Telegraphing { remaining: f32, direction: Vec2 },
+    Lunging { remaining: f32, direction: Vec2 },
+    Recovering { remaining: f32 },
+}
+
+impl EnemyPhase {
+    fn advance(self, delta: f32, direction_to_player: Vec2) -> Self {
+        match self {
+            Self::Chasing { attack_in } if attack_in <= delta => Self::Telegraphing {
+                remaining: 0.55,
+                direction: direction_to_player,
+            },
+            Self::Chasing { attack_in } => Self::Chasing {
+                attack_in: attack_in - delta,
+            },
+            Self::Telegraphing {
+                remaining,
+                direction,
+            } if remaining <= delta => Self::Lunging {
+                remaining: 0.18,
+                direction,
+            },
+            Self::Telegraphing {
+                remaining,
+                direction,
+            } => Self::Telegraphing {
+                remaining: remaining - delta,
+                direction,
+            },
+            Self::Lunging { remaining, .. } if remaining <= delta => {
+                Self::Recovering { remaining: 0.65 }
+            }
+            Self::Lunging {
+                remaining,
+                direction,
+            } => Self::Lunging {
+                remaining: remaining - delta,
+                direction,
+            },
+            Self::Recovering { remaining } if remaining <= delta => {
+                Self::Chasing { attack_in: 0.8 }
+            }
+            Self::Recovering { remaining } => Self::Recovering {
+                remaining: remaining - delta,
+            },
+        }
+    }
+
+    const fn can_damage(self) -> bool {
+        matches!(self, Self::Lunging { .. })
+    }
 }
 
 #[derive(Component)]
@@ -139,12 +239,15 @@ fn setup(mut commands: Commands) {
     commands
         .spawn((
             Sprite::from_color(Color::srgb(0.35, 0.85, 0.95), PLAYER_SIZE),
-            Transform::from_xyz(-260.0, 0.0, 1.0),
+            Transform::from_translation(PLAYER_START.extend(1.0)),
             Player {
                 dash_direction: Vec2::ZERO,
                 dash_remaining: 0.0,
                 dash_cooldown_remaining: 0.0,
                 attack_cooldown_remaining: 0.0,
+                health: PLAYER_MAX_HEALTH,
+                invulnerability_remaining: 0.0,
+                knockback: Vec2::ZERO,
             },
         ))
         .with_children(|parent| {
@@ -154,13 +257,10 @@ fn setup(mut commands: Commands) {
             ));
         });
 
-    for position in [
-        Vec2::new(140.0, 0.0),
-        Vec2::new(320.0, 140.0),
-        Vec2::new(320.0, -140.0),
-    ] {
+    for position in [Vec2::new(320.0, 140.0), Vec2::new(320.0, -140.0)] {
         spawn_target_dummy(&mut commands, position);
     }
+    spawn_test_enemy(&mut commands);
 
     commands.spawn((
         Text::new(""),
@@ -172,6 +272,19 @@ fn setup(mut commands: Commands) {
             ..default()
         },
         TuningReadout,
+    ));
+}
+
+fn spawn_test_enemy(commands: &mut Commands) {
+    commands.spawn((
+        Sprite::from_color(Color::srgb(0.72, 0.3, 0.9), ENEMY_SIZE),
+        Transform::from_translation(ENEMY_START.extend(0.5)),
+        TestEnemy {
+            health: ENEMY_MAX_HEALTH,
+            phase: EnemyPhase::Chasing { attack_in: 1.0 },
+            hit_flash_remaining: 0.0,
+            knockback: Vec2::ZERO,
+        },
     ));
 }
 
@@ -220,6 +333,7 @@ fn move_player(
     player.dash_remaining = (player.dash_remaining - delta).max(0.0);
     player.dash_cooldown_remaining = (player.dash_cooldown_remaining - delta).max(0.0);
     player.attack_cooldown_remaining = (player.attack_cooldown_remaining - delta).max(0.0);
+    player.invulnerability_remaining = (player.invulnerability_remaining - delta).max(0.0);
 
     let direction = movement_direction(&keys);
     if keys.just_pressed(KeyCode::Space)
@@ -239,7 +353,8 @@ fn move_player(
     } else {
         (direction, tuning.player_speed)
     };
-    transform.translation += (direction * speed * delta).extend(0.0);
+    transform.translation += (direction * speed * delta + player.knockback * delta).extend(0.0);
+    player.knockback *= (-10.0 * delta).exp();
     transform.translation.x = transform.translation.x.clamp(
         -ROOM_HALF_SIZE.x + PLAYER_SIZE.x / 2.0,
         ROOM_HALF_SIZE.x - PLAYER_SIZE.x / 2.0,
@@ -328,13 +443,82 @@ fn move_projectiles(
     }
 }
 
-fn hit_target_dummies(
+fn update_enemy(
+    time: Res<Time>,
+    round: Res<CombatRound>,
+    players: Query<&Transform, (With<Player>, Without<TestEnemy>)>,
+    mut enemies: Query<(&mut TestEnemy, &mut Transform), Without<Player>>,
+) {
+    if round.reset_remaining.is_some() {
+        return;
+    }
+    let Ok(player_transform) = players.single() else {
+        return;
+    };
+    let delta = time.delta_secs();
+    for (mut enemy, mut transform) in &mut enemies {
+        let to_player = player_transform.translation.truncate() - transform.translation.truncate();
+        let direction = to_player.normalize_or_zero();
+        enemy.phase = enemy.phase.advance(delta, direction);
+        let movement = match enemy.phase {
+            EnemyPhase::Chasing { .. } => direction * 95.0,
+            EnemyPhase::Lunging { direction, .. } => direction * 520.0,
+            EnemyPhase::Telegraphing { .. } | EnemyPhase::Recovering { .. } => Vec2::ZERO,
+        };
+        transform.translation += (movement * delta + enemy.knockback * delta).extend(0.0);
+        enemy.knockback *= (-8.0 * delta).exp();
+        transform.translation.x = transform
+            .translation
+            .x
+            .clamp(-ROOM_HALF_SIZE.x + 23.0, ROOM_HALF_SIZE.x - 23.0);
+        transform.translation.y = transform
+            .translation
+            .y
+            .clamp(-ROOM_HALF_SIZE.y + 23.0, ROOM_HALF_SIZE.y - 23.0);
+        enemy.hit_flash_remaining = (enemy.hit_flash_remaining - delta).max(0.0);
+    }
+}
+
+fn resolve_projectile_hits(
     mut commands: Commands,
     mut stats: ResMut<SandboxStats>,
+    mut round: ResMut<CombatRound>,
+    mut shake: ResMut<CameraShake>,
     projectiles: Query<(Entity, &Transform), With<Projectile>>,
     mut dummies: Query<(&mut TargetDummy, &Transform, &mut Sprite)>,
+    mut enemies: Query<(Entity, &mut TestEnemy, &Transform)>,
 ) {
     for (projectile_entity, projectile_transform) in &projectiles {
+        let mut consumed = false;
+        for (enemy_entity, mut enemy, enemy_transform) in &mut enemies {
+            if overlaps(
+                projectile_transform.translation.truncate(),
+                PROJECTILE_SIZE,
+                enemy_transform.translation.truncate(),
+                ENEMY_SIZE,
+            ) {
+                commands.entity(projectile_entity).despawn();
+                stats.hits = stats.hits.saturating_add(1);
+                enemy.health = enemy.health.saturating_sub(1);
+                enemy.hit_flash_remaining = 0.08;
+                let impact_direction = (enemy_transform.translation.truncate()
+                    - projectile_transform.translation.truncate())
+                .normalize_or_zero();
+                enemy.knockback += impact_direction * 80.0;
+                shake.kick(0.09, 4.0);
+                if enemy.health == 0 {
+                    commands.entity(enemy_entity).despawn();
+                    stats.enemy_kills = stats.enemy_kills.saturating_add(1);
+                    round.reset_remaining = Some(1.0);
+                    shake.kick(0.2, 9.0);
+                }
+                consumed = true;
+                break;
+            }
+        }
+        if consumed {
+            continue;
+        }
         for (mut dummy, dummy_transform, mut sprite) in &mut dummies {
             if overlaps(
                 projectile_transform.translation.truncate(),
@@ -357,6 +541,125 @@ fn hit_target_dummies(
     }
 }
 
+fn damage_player(
+    mut stats: ResMut<SandboxStats>,
+    mut round: ResMut<CombatRound>,
+    mut shake: ResMut<CameraShake>,
+    mut players: Query<(&mut Player, &Transform)>,
+    mut enemies: Query<(&mut TestEnemy, &Transform)>,
+) {
+    let Ok((mut player, player_transform)) = players.single_mut() else {
+        return;
+    };
+    if player.invulnerability_remaining > 0.0 || player.dash_remaining > 0.0 {
+        return;
+    }
+    for (mut enemy, enemy_transform) in &mut enemies {
+        if !enemy.phase.can_damage()
+            || !overlaps(
+                player_transform.translation.truncate(),
+                PLAYER_SIZE,
+                enemy_transform.translation.truncate(),
+                ENEMY_SIZE,
+            )
+        {
+            continue;
+        }
+        player.health = player.health.saturating_sub(1);
+        player.invulnerability_remaining = 0.75;
+        let away = (player_transform.translation.truncate()
+            - enemy_transform.translation.truncate())
+        .normalize_or_zero();
+        player.knockback = away * 420.0;
+        enemy.phase = EnemyPhase::Recovering { remaining: 0.8 };
+        shake.kick(0.18, 8.0);
+        if player.health == 0 {
+            stats.player_deaths = stats.player_deaths.saturating_add(1);
+            round.reset_remaining = Some(1.0);
+        }
+        break;
+    }
+}
+
+fn update_combat_feedback(
+    mut players: Query<(&Player, &mut Sprite), Without<TestEnemy>>,
+    mut enemies: Query<(&TestEnemy, &mut Sprite), Without<Player>>,
+) {
+    for (player, mut sprite) in &mut players {
+        sprite.color = if player.invulnerability_remaining > 0.0 {
+            Color::srgb(0.85, 0.95, 1.0)
+        } else {
+            Color::srgb(0.35, 0.85, 0.95)
+        };
+    }
+    for (enemy, mut sprite) in &mut enemies {
+        sprite.color = if enemy.hit_flash_remaining > 0.0 {
+            Color::WHITE
+        } else {
+            match enemy.phase {
+                EnemyPhase::Chasing { .. } => Color::srgb(0.72, 0.3, 0.9),
+                EnemyPhase::Telegraphing { .. } => Color::srgb(1.0, 0.65, 0.15),
+                EnemyPhase::Lunging { .. } => Color::srgb(1.0, 0.2, 0.25),
+                EnemyPhase::Recovering { .. } => Color::srgb(0.45, 0.25, 0.55),
+            }
+        };
+    }
+}
+
+fn update_camera_shake(
+    time: Res<Time>,
+    mut shake: ResMut<CameraShake>,
+    mut cameras: Query<&mut Transform, (With<Camera2d>, Without<Player>)>,
+) {
+    let Ok(mut transform) = cameras.single_mut() else {
+        return;
+    };
+    if shake.remaining <= 0.0 {
+        transform.translation.x = 0.0;
+        transform.translation.y = 0.0;
+        return;
+    }
+    let delta = time.delta_secs();
+    shake.remaining = (shake.remaining - delta).max(0.0);
+    shake.phase += delta * 90.0;
+    transform.translation.x = shake.phase.sin() * shake.intensity;
+    transform.translation.y = (shake.phase * 1.7).cos() * shake.intensity * 0.7;
+    shake.intensity *= (-12.0 * delta).exp();
+}
+
+fn reset_combat_round(
+    mut commands: Commands,
+    time: Res<Time>,
+    mut round: ResMut<CombatRound>,
+    mut players: Query<(&mut Player, &mut Transform)>,
+    enemies: Query<Entity, With<TestEnemy>>,
+    projectiles: Query<Entity, With<Projectile>>,
+) {
+    let Some(remaining) = round.reset_remaining else {
+        return;
+    };
+    let remaining = remaining - time.delta_secs();
+    if remaining > 0.0 {
+        round.reset_remaining = Some(remaining);
+        return;
+    }
+    for entity in &enemies {
+        commands.entity(entity).despawn();
+    }
+    for entity in &projectiles {
+        commands.entity(entity).despawn();
+    }
+    if let Ok((mut player, mut transform)) = players.single_mut() {
+        player.health = PLAYER_MAX_HEALTH;
+        player.invulnerability_remaining = 0.0;
+        player.knockback = Vec2::ZERO;
+        player.dash_remaining = 0.0;
+        transform.translation = PLAYER_START.extend(1.0);
+    }
+    spawn_test_enemy(&mut commands);
+    round.reset_remaining = None;
+}
+
 fn overlaps(first: Vec2, first_size: Vec2, second: Vec2, second_size: Vec2) -> bool {
     let distance = (first - second).abs();
     distance.x <= (first_size.x + second_size.x) / 2.0
@@ -373,11 +676,20 @@ fn cursor_to_world(cursor: Vec2, window_size: Vec2) -> Vec2 {
 fn update_readout(
     tuning: Res<FeelTuning>,
     stats: Res<SandboxStats>,
+    round: Res<CombatRound>,
+    players: Query<&Player>,
+    enemies: Query<&TestEnemy>,
     mut readouts: Query<&mut Text, With<TuningReadout>>,
 ) {
     let Ok(mut readout) = readouts.single_mut() else {
         return;
     };
+    let player_health = players.single().map_or(0, |player| player.health);
+    let enemy_health = enemies.single().map_or(0, |enemy| enemy.health);
+    let round_status = round.reset_remaining.map_or_else(
+        || "active".to_owned(),
+        |remaining| format!("resetting in {:.1}s", remaining.max(0.0)),
+    );
     **readout = format!(
         "FEEL SANDBOX — nothing here is canon\n\
          WASD move · mouse aim/fire · Space dash · R reset\n\
@@ -387,12 +699,21 @@ fn update_readout(
          dash duration: {:.0} ms\n\
          dash cooldown: {:.2} s\n\
          projectile speed: {:.0}\n\
+         player health: {}/{} · enemy health: {}/{}\n\
+         round: {} · kills: {} · deaths: {}\n\
          hits: {}",
         tuning.player_speed,
         tuning.dash_multiplier,
         tuning.dash_duration * 1_000.0,
         tuning.dash_cooldown,
         tuning.projectile_speed,
+        player_health,
+        PLAYER_MAX_HEALTH,
+        enemy_health,
+        ENEMY_MAX_HEALTH,
+        round_status,
+        stats.enemy_kills,
+        stats.player_deaths,
         stats.hits,
     );
 }
@@ -439,5 +760,23 @@ mod tests {
             cursor_to_world(Vec2::ZERO, Vec2::new(1280.0, 720.0)),
             Vec2::new(-640.0, 360.0),
         );
+    }
+
+    #[test]
+    fn enemy_attack_cycle_has_a_readable_telegraph_and_recovery() {
+        let direction = Vec2::X;
+        let telegraph = EnemyPhase::Chasing { attack_in: 0.1 }.advance(0.1, direction);
+        assert!(matches!(
+            telegraph,
+            EnemyPhase::Telegraphing {
+                direction: Vec2::X,
+                ..
+            }
+        ));
+        let lunge = telegraph.advance(0.55, Vec2::Y);
+        assert!(lunge.can_damage());
+        let recovery = lunge.advance(0.18, Vec2::Y);
+        assert!(matches!(recovery, EnemyPhase::Recovering { .. }));
+        assert!(!recovery.can_damage());
     }
 }

@@ -653,10 +653,13 @@ cargo run -p assistant-game
 
 Use WASD to move, the mouse to aim and fire, and Space to dash. Arrow keys tune movement speed and
 dash distance at runtime; Page Up and Page Down tune projectile speed. The current values remain
-visible in the sandbox. When `assistant-game` is built beside `assistant-maxxing`, F9 in the terminal
-UI suspends the terminal, runs the game, keeps the local attachment alive, and restores the terminal
-when the game closes. `ASSISTANT_MAXXING_GAME_EXECUTABLE` can point to another absolute development
-build without changing launcher behavior.
+visible in the sandbox. A non-canonical test enemy cycles through chase, visible attack telegraph,
+lunge, and recovery states so damage, knockback, dodge timing, screen shake, death, and room reset can
+be evaluated without committing game content. When `assistant-game` is built beside
+`assistant-maxxing`, F9 in the terminal UI suspends the terminal, runs the game, keeps the local
+attachment alive, and restores the terminal when the game closes.
+`ASSISTANT_MAXXING_GAME_EXECUTABLE` can point to another absolute development build without changing
+launcher behavior.
 
 Reset the local SQLite database and apply all migrations:
 
