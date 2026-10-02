@@ -1231,6 +1231,9 @@ mod tests {
             TodoService::new(TodoStore::new(pool.clone())),
             automation_service,
             crate::project::store::ProjectStore::new(pool.clone()),
+            crate::calendar::CalendarService::from_connection(
+                sea_orm::SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone()),
+            ),
         )
         .unwrap();
         (registry, user.id, pool)

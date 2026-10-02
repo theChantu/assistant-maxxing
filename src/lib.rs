@@ -4,6 +4,7 @@ mod application;
 mod assistant;
 mod automation;
 mod behavior;
+mod calendar;
 pub mod cli;
 mod command;
 mod config;

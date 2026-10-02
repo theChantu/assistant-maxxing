@@ -8,6 +8,7 @@ use crate::{
         AgentRunActivity, AgentRunActivityDetail, Automation, AutomationStatus, RecurrenceKind,
     },
     behavior::BehaviorSettings,
+    calendar::{CalendarAgenda, CalendarEvent, CalendarSource},
     conversation::{ApprovalAuditEvent, ApprovalSummary, ConversationStatus, ConversationSummary},
     memory::{MemoryOrigin, MemoryRecord},
     model::{ModelProfile, ModelProvider, catalog::SelectableModels},
@@ -117,6 +118,32 @@ pub(crate) fn today(snapshot: &TodaySnapshot) -> String {
             )
         })
         .collect::<Vec<_>>();
+    let calendar = snapshot
+        .calendar
+        .events
+        .iter()
+        .map(|event| calendar_event_line(event, snapshot.timezone))
+        .collect::<Vec<_>>();
+    let calendar_conflicts = snapshot
+        .calendar
+        .conflicts
+        .iter()
+        .map(|conflict| {
+            format!(
+                "{} overlaps {} | {}–{}",
+                conflict.first_event_id,
+                conflict.second_event_id,
+                conflict
+                    .starts_at
+                    .with_timezone(&snapshot.timezone)
+                    .format("%H:%M"),
+                conflict
+                    .ends_at
+                    .with_timezone(&snapshot.timezone)
+                    .format("%H:%M"),
+            )
+        })
+        .collect::<Vec<_>>();
 
     let mut output = format!(
         "Today — {} ({})",
@@ -131,6 +158,13 @@ pub(crate) fn today(snapshot: &TodaySnapshot) -> String {
     );
     push_today_section(&mut output, "OVERDUE", &overdue, TODAY_SECTION_LIMIT);
     push_today_section(&mut output, "DUE TODAY", &due_today, TODAY_SECTION_LIMIT);
+    push_today_section(&mut output, "CALENDAR", &calendar, TODAY_SECTION_LIMIT);
+    push_today_section(
+        &mut output,
+        "CALENDAR CONFLICTS",
+        &calendar_conflicts,
+        TODAY_SECTION_LIMIT,
+    );
     push_today_section(
         &mut output,
         "PROJECT REVIEW",
@@ -1062,6 +1096,122 @@ pub(crate) fn project_review(items: &[ProjectReviewItem], timezone: Tz) -> Strin
     output
 }
 
+pub(crate) fn calendar_source_added(source: &CalendarSource) -> String {
+    format!(
+        "Calendar source added: {} | revision {} | {} | {}\nRefresh with /calendar_refresh {} {}",
+        source.id,
+        source.revision,
+        source.kind.as_str(),
+        today_preview(&source.name),
+        source.id,
+        source.revision,
+    )
+}
+
+pub(crate) fn calendar_source_refreshed(source: &CalendarSource) -> String {
+    format!(
+        "Calendar refreshed: {} | revision {} | {} events | {}",
+        source.id,
+        source.revision,
+        source.event_count,
+        today_preview(&source.name),
+    )
+}
+
+pub(crate) fn calendar_sources(sources: &[CalendarSource]) -> String {
+    if sources.is_empty() {
+        return "No active calendar sources.".to_owned();
+    }
+    let mut output = String::from("Calendar sources:");
+    for source in sources {
+        let line = format!(
+            "\n{} | rev {} | {} | events {} | refreshed {} | {}",
+            source.id,
+            source.revision,
+            source.kind.as_str(),
+            source.event_count,
+            source
+                .refreshed_at
+                .map(|value| value.to_rfc3339())
+                .unwrap_or_else(|| "never".to_owned()),
+            today_preview(&source.name),
+        );
+        if output.len().saturating_add(line.len()) > MAX_PROJECT_OUTPUT_BYTES {
+            return append_bounded_suffix(
+                output,
+                MAX_PROJECT_OUTPUT_BYTES,
+                "\nAdditional calendar sources omitted.",
+            );
+        }
+        output.push_str(&line);
+    }
+    output
+}
+
+pub(crate) fn calendar_agenda(agenda: &CalendarAgenda, timezone: Tz, days: u32) -> String {
+    let mut output = format!("Calendar agenda — next {days} day(s):");
+    if agenda.events.is_empty() {
+        output.push_str("\nNo events.");
+    } else {
+        for event in &agenda.events {
+            let line = format!("\n{}", calendar_event_line(event, timezone));
+            if output.len().saturating_add(line.len()) > MAX_PROJECT_OUTPUT_BYTES {
+                return append_bounded_suffix(
+                    output,
+                    MAX_PROJECT_OUTPUT_BYTES,
+                    "\nAdditional calendar details omitted.",
+                );
+            }
+            output.push_str(&line);
+        }
+    }
+    output.push_str(&format!("\n\nConflicts: {}", agenda.conflicts.len()));
+    for conflict in &agenda.conflicts {
+        output.push_str(&format!(
+            "\n{} overlaps {} | {} to {}",
+            conflict.first_event_id,
+            conflict.second_event_id,
+            conflict.starts_at.with_timezone(&timezone).to_rfc3339(),
+            conflict.ends_at.with_timezone(&timezone).to_rfc3339(),
+        ));
+    }
+    output.push_str("\n\nFree windows (08:00–18:00, minimum 30 minutes):");
+    if agenda.free_windows.is_empty() {
+        output.push_str("\nNone.");
+    } else {
+        for window in &agenda.free_windows {
+            output.push_str(&format!(
+                "\n{} to {}",
+                window.starts_at.with_timezone(&timezone).to_rfc3339(),
+                window.ends_at.with_timezone(&timezone).to_rfc3339(),
+            ));
+        }
+    }
+    truncate_utf8_bytes(output, MAX_PROJECT_OUTPUT_BYTES)
+}
+
+fn calendar_event_line(event: &CalendarEvent, timezone: Tz) -> String {
+    let when = if event.all_day {
+        format!(
+            "{} all day",
+            event.starts_at.with_timezone(&timezone).date_naive()
+        )
+    } else {
+        format!(
+            "{} to {}",
+            event.starts_at.with_timezone(&timezone).to_rfc3339(),
+            event.ends_at.with_timezone(&timezone).to_rfc3339(),
+        )
+    };
+    format!(
+        "{} | {} | {} | {}",
+        event.id,
+        when,
+        today_preview(&event.source_name),
+        today_preview(&event.title),
+    )
+}
+
 fn todo_due(todo: &Todo, timezone: Tz, now: DateTime<Utc>) -> String {
     match todo.due_at {
         Some(due_at) => {
@@ -1570,6 +1720,11 @@ mod tests {
                 routine_actions: Vec::new(),
                 routines: routines.into(),
                 projects: Vec::new(),
+                calendar: crate::calendar::CalendarAgenda {
+                    events: Vec::new(),
+                    conflicts: Vec::new(),
+                    free_windows: Vec::new(),
+                },
             },
             chrono_tz::America::New_York,
             now,

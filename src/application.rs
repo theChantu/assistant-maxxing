@@ -13,6 +13,7 @@ use crate::{
         ResumeResolution, RoutineActionPolicy, RoutineActionScope, service::AutomationService,
     },
     behavior::{BehaviorError, BehaviorSettings, BehaviorStore, CompanionProfile},
+    calendar::{CalendarAgenda, CalendarError, CalendarService, CalendarSource, CalendarSourceId},
     conversation::{
         ApprovalAuditEvent, ApprovalDecision, ApprovalProvenance, ApprovalResult, ApprovalSummary,
         ConversationError, ConversationExport, ConversationSummary, InvocationOrigin, TurnOutcome,
@@ -66,6 +67,7 @@ pub(crate) struct ApplicationServices {
     proactive_model_alias: Option<String>,
     terminal_inbox: TerminalInboxStore,
     projects: ProjectStore,
+    calendars: CalendarService,
     user_data: UserDataStore,
 }
 
@@ -90,6 +92,7 @@ pub(crate) struct ApplicationProductivity {
     proactive_model_alias: Option<String>,
     terminal_inbox: TerminalInboxStore,
     projects: ProjectStore,
+    calendars: CalendarService,
 }
 
 impl ApplicationProductivity {
@@ -103,6 +106,7 @@ impl ApplicationProductivity {
         proactive_model_alias: Option<String>,
         terminal_inbox: TerminalInboxStore,
         projects: ProjectStore,
+        calendars: CalendarService,
     ) -> Self {
         Self {
             reminders,
@@ -113,6 +117,7 @@ impl ApplicationProductivity {
             proactive_model_alias,
             terminal_inbox,
             projects,
+            calendars,
         }
     }
 }
@@ -165,6 +170,7 @@ impl ApplicationServices {
             proactive_model_alias: productivity.proactive_model_alias,
             terminal_inbox: productivity.terminal_inbox,
             projects: productivity.projects,
+            calendars: productivity.calendars,
             user_data: users.user_data,
         }
     }
@@ -1225,6 +1231,70 @@ impl ApplicationServices {
         self.projects.review(user.id, now).await
     }
 
+    pub(crate) async fn add_calendar_source(
+        &self,
+        user: &User,
+        name: &str,
+        locator: &str,
+        idempotency_key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<CalendarSource, CalendarError> {
+        self.calendars
+            .add_source(user.id, name, locator, idempotency_key, now)
+            .await
+    }
+
+    pub(crate) async fn calendar_sources(
+        &self,
+        user: &User,
+    ) -> Result<Vec<CalendarSource>, CalendarError> {
+        self.calendars.list_sources(user.id).await
+    }
+
+    pub(crate) async fn refresh_calendar_source(
+        &self,
+        user: &User,
+        source_id: CalendarSourceId,
+        expected_revision: u64,
+        idempotency_key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<CalendarSource, CalendarError> {
+        self.calendars
+            .refresh(
+                user.id,
+                source_id,
+                expected_revision,
+                user.timezone,
+                idempotency_key,
+                now,
+            )
+            .await
+    }
+
+    pub(crate) async fn remove_calendar_source(
+        &self,
+        user: &User,
+        source_id: CalendarSourceId,
+        expected_revision: u64,
+        idempotency_key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<CalendarSource, CalendarError> {
+        self.calendars
+            .remove_source(user.id, source_id, expected_revision, idempotency_key, now)
+            .await
+    }
+
+    pub(crate) async fn calendar_agenda(
+        &self,
+        user: &User,
+        days: u32,
+        now: DateTime<Utc>,
+    ) -> Result<CalendarAgenda, CalendarError> {
+        self.calendars
+            .agenda(user.id, user.timezone, now, days)
+            .await
+    }
+
     pub(crate) async fn today(
         &self,
         user: &User,
@@ -1245,6 +1315,7 @@ impl ApplicationServices {
             .await?;
         let routines = self.agent_routine_dashboard(user, now).await?;
         let projects = self.project_review(user, now).await?;
+        let calendar = self.calendar_agenda(user, 1, now).await?;
         Ok(TodaySnapshot::build(
             TodaySources {
                 todos,
@@ -1254,6 +1325,7 @@ impl ApplicationServices {
                 routine_actions,
                 routines,
                 projects,
+                calendar,
             },
             user.timezone,
             now,

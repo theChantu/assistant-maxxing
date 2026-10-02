@@ -146,6 +146,19 @@ pub(crate) enum Command {
     },
     ShowProjectDashboard,
     ShowProjectReview,
+    AddCalendar {
+        arguments: String,
+    },
+    ListCalendars,
+    RefreshCalendar {
+        arguments: String,
+    },
+    RemoveCalendar {
+        arguments: String,
+    },
+    ShowCalendarAgenda {
+        days: Option<String>,
+    },
     CreateAutomation {
         arguments: String,
     },
@@ -293,6 +306,11 @@ impl fmt::Debug for Command {
             Self::DetachProjectResource { .. } => "DetachProjectResource",
             Self::ShowProjectDashboard => "ShowProjectDashboard",
             Self::ShowProjectReview => "ShowProjectReview",
+            Self::AddCalendar { .. } => "AddCalendar",
+            Self::ListCalendars => "ListCalendars",
+            Self::RefreshCalendar { .. } => "RefreshCalendar",
+            Self::RemoveCalendar { .. } => "RemoveCalendar",
+            Self::ShowCalendarAgenda { .. } => "ShowCalendarAgenda",
             Self::CreateAutomation { .. } => "CreateAutomation",
             Self::ListAutomations { .. } => "ListAutomations",
             Self::ShowAutomation { .. } => "ShowAutomation",
@@ -368,6 +386,8 @@ impl Command {
             | Self::ShowProject { .. }
             | Self::ShowProjectDashboard
             | Self::ShowProjectReview
+            | Self::ListCalendars
+            | Self::ShowCalendarAgenda { .. }
             | Self::ListAutomations { .. }
             | Self::ShowAutomation { .. }
             | Self::ListRoutines { .. }
@@ -530,6 +550,17 @@ pub(crate) fn parse(input: &str) -> ParsedInput {
         },
         CommandKind::ProjectDashboard => Command::ShowProjectDashboard,
         CommandKind::ProjectReview => Command::ShowProjectReview,
+        CommandKind::CalendarAdd => Command::AddCalendar {
+            arguments: arguments.to_owned(),
+        },
+        CommandKind::Calendars => Command::ListCalendars,
+        CommandKind::CalendarRefresh => Command::RefreshCalendar {
+            arguments: arguments.to_owned(),
+        },
+        CommandKind::CalendarRemove => Command::RemoveCalendar {
+            arguments: arguments.to_owned(),
+        },
+        CommandKind::CalendarAgenda => Command::ShowCalendarAgenda { days: first },
         CommandKind::AutomationCreate => Command::CreateAutomation {
             arguments: arguments.to_owned(),
         },
@@ -953,6 +984,31 @@ mod tests {
             ),
             ("/project_dashboard", Command::ShowProjectDashboard),
             ("/project_review", Command::ShowProjectReview),
+            (
+                "/calendar_add Work | C:\\calendar.ics",
+                Command::AddCalendar {
+                    arguments: "Work | C:\\calendar.ics".to_owned(),
+                },
+            ),
+            ("/calendars", Command::ListCalendars),
+            (
+                "/calendar_refresh source-id 1",
+                Command::RefreshCalendar {
+                    arguments: "source-id 1".to_owned(),
+                },
+            ),
+            (
+                "/calendar_remove source-id 2 confirm",
+                Command::RemoveCalendar {
+                    arguments: "source-id 2 confirm".to_owned(),
+                },
+            ),
+            (
+                "/calendar_agenda 7",
+                Command::ShowCalendarAgenda {
+                    days: Some("7".to_owned()),
+                },
+            ),
             (
                 "/routine_policy id external_write",
                 Command::SetRoutinePolicy {

@@ -677,6 +677,40 @@ async fn today(State(state): State<ControlState>) -> Json<TodayControlResponse> 
                 when: None,
             }),
     );
+    items.extend(snapshot.calendar.events.into_iter().map(|event| {
+        TodayControlItem {
+            kind: "calendar_event".to_owned(),
+            section: "CALENDAR".to_owned(),
+            id: event.id.to_string(),
+            status: if event.all_day {
+                "all_day".to_owned()
+            } else {
+                "scheduled".to_owned()
+            },
+            summary: event.title,
+            when: Some(
+                event
+                    .starts_at
+                    .with_timezone(&snapshot.timezone)
+                    .to_rfc3339(),
+            ),
+        }
+    }));
+    items.extend(snapshot.calendar.conflicts.into_iter().map(|conflict| {
+        TodayControlItem {
+            kind: "calendar_conflict".to_owned(),
+            section: "CALENDAR CONFLICTS".to_owned(),
+            id: format!("{}:{}", conflict.first_event_id, conflict.second_event_id),
+            status: "conflict".to_owned(),
+            summary: "Calendar events overlap.".to_owned(),
+            when: Some(
+                conflict
+                    .starts_at
+                    .with_timezone(&snapshot.timezone)
+                    .to_rfc3339(),
+            ),
+        }
+    }));
     Json(TodayControlResponse {
         error: None,
         local_date: snapshot.local_date.to_string(),
@@ -1582,6 +1616,9 @@ mod tests {
                 todos.clone(),
                 automations.clone(),
                 crate::project::store::ProjectStore::new(pool.clone()),
+                crate::calendar::CalendarService::from_connection(
+                    sea_orm::SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone()),
+                ),
             )
             .unwrap(),
             None,
@@ -1606,7 +1643,10 @@ mod tests {
                 crate::proactive::store::ProactiveStore::new(pool.clone()),
                 None,
                 crate::terminal::TerminalInboxStore::new(pool.clone()),
-                crate::project::store::ProjectStore::new(pool),
+                crate::project::store::ProjectStore::new(pool.clone()),
+                crate::calendar::CalendarService::from_connection(
+                    sea_orm::SqlxSqliteConnector::from_sqlx_sqlite_pool(pool),
+                ),
             ),
         );
         (directory, services, user, reminders)

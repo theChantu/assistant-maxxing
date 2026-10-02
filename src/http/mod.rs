@@ -236,6 +236,7 @@ async fn restore_user_data(
             todos: summary.todos,
             automations: summary.automations,
             projects: summary.projects,
+            calendar_sources: summary.calendar_sources,
         })
         .into_response(),
         Err(error) => ApiError::from_user_data(error)
@@ -1943,7 +1944,7 @@ mod tests {
             .await
             .unwrap();
         let mut archive: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(archive["schema"], "assistant-maxxing.user-data.v3");
+        assert_eq!(archive["schema"], "assistant-maxxing.user-data.v4");
 
         let restore = |value: &Value| {
             Request::put("/api/v1/user-data")
@@ -2155,6 +2156,9 @@ mod tests {
                 todos.clone(),
                 automations.clone(),
                 crate::project::store::ProjectStore::new(pool.clone()),
+                crate::calendar::CalendarService::from_connection(
+                    sea_orm::SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone()),
+                ),
             )
             .unwrap(),
             None,
@@ -2180,6 +2184,9 @@ mod tests {
                 Some("default".to_owned()),
                 crate::terminal::TerminalInboxStore::new(pool.clone()),
                 crate::project::store::ProjectStore::new(pool.clone()),
+                crate::calendar::CalendarService::from_connection(
+                    sea_orm::SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone()),
+                ),
             ),
         );
 

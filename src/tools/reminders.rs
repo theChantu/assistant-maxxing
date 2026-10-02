@@ -726,6 +726,9 @@ mod tests {
                 )),
                 crate::tools::test_automation_service(&pool),
                 crate::project::store::ProjectStore::new(pool.clone()),
+                crate::calendar::CalendarService::from_connection(
+                    sea_orm::SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone()),
+                ),
             )
             .unwrap(),
             user.id,

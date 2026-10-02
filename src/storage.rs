@@ -111,6 +111,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0023_bound_project_membership",
         include_str!("../migrations/0023_bound_project_membership.sql"),
     ),
+    (
+        "0024_create_calendars",
+        include_str!("../migrations/0024_create_calendars.sql"),
+    ),
 ];
 
 pub(crate) async fn connect(

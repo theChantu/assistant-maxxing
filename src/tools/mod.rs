@@ -19,6 +19,7 @@ use crate::{
 };
 
 mod automations;
+mod calendars;
 mod memory;
 mod projects;
 mod reminders;
@@ -159,6 +160,7 @@ impl ToolRegistry {
         todo_service: TodoService,
         automation_service: AutomationService,
         project_store: ProjectStore,
+        calendar_service: crate::calendar::CalendarService,
     ) -> Result<Self, ToolError> {
         Self::new(application_tools(
             reminder_store,
@@ -166,6 +168,7 @@ impl ToolRegistry {
             todo_service,
             automation_service,
             project_store,
+            calendar_service,
         ))
     }
 
@@ -175,6 +178,7 @@ impl ToolRegistry {
         todo_service: TodoService,
         automation_service: AutomationService,
         project_store: ProjectStore,
+        calendar_service: crate::calendar::CalendarService,
         web_service: WebService,
     ) -> Result<Self, ToolError> {
         let mut tools = application_tools(
@@ -183,6 +187,7 @@ impl ToolRegistry {
             todo_service,
             automation_service,
             project_store,
+            calendar_service,
         );
         tools.push(Arc::new(web::WebSearchTool::new(web_service.clone())));
         tools.push(Arc::new(web::WebFetchTool::new(web_service)));
@@ -322,6 +327,8 @@ fn autonomous_tool_allowed(
             | "get_project"
             | "project_dashboard"
             | "project_review"
+            | "list_calendar_sources"
+            | "calendar_agenda"
     ) {
         return false;
     }
@@ -358,6 +365,7 @@ fn application_tools(
     todo_service: TodoService,
     automation_service: AutomationService,
     project_store: ProjectStore,
+    calendar_service: crate::calendar::CalendarService,
 ) -> Vec<Arc<dyn Tool>> {
     let tools: Vec<Arc<dyn Tool>> = vec![
         Arc::new(CurrentTimeTool),
@@ -394,6 +402,10 @@ fn application_tools(
         Arc::new(projects::GetProjectTool::new(project_store.clone())),
         Arc::new(projects::ProjectDashboardTool::new(project_store.clone())),
         Arc::new(projects::ProjectReviewTool::new(project_store)),
+        Arc::new(calendars::ListCalendarSourcesTool::new(
+            calendar_service.clone(),
+        )),
+        Arc::new(calendars::CalendarAgendaTool::new(calendar_service)),
     ];
     tools
 }

@@ -35,6 +35,7 @@ pub struct UserDataRestoreResponse {
     pub todos: usize,
     pub automations: usize,
     pub projects: usize,
+    pub calendar_sources: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

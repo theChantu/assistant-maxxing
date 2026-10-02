@@ -6,6 +6,7 @@ use crate::{
     automation::{
         AgentActionSummary, AgentRoutineDashboardItem, AgentRoutineHealth, AutomationError,
     },
+    calendar::{CalendarAgenda, CalendarError},
     conversation::{ApprovalSummary, ConversationError},
     identity::UserId,
     project::{ProjectError, ProjectReviewItem},
@@ -32,6 +33,7 @@ pub(crate) struct TodaySnapshot {
     pub(crate) reminders: Vec<Reminder>,
     pub(crate) completed: Vec<CompletedTodo>,
     pub(crate) projects: Vec<ProjectReviewItem>,
+    pub(crate) calendar: CalendarAgenda,
 }
 
 pub(crate) struct TodaySources {
@@ -42,6 +44,7 @@ pub(crate) struct TodaySources {
     pub(crate) routine_actions: Vec<AgentActionSummary>,
     pub(crate) routines: Vec<AgentRoutineDashboardItem>,
     pub(crate) projects: Vec<ProjectReviewItem>,
+    pub(crate) calendar: CalendarAgenda,
 }
 
 #[derive(Clone)]
@@ -127,6 +130,7 @@ impl TodaySnapshot {
             reminders,
             completed,
             projects: sources.projects,
+            calendar: sources.calendar,
         }
     }
 }
@@ -143,4 +147,6 @@ pub(crate) enum TodayError {
     Automation(#[from] AutomationError),
     #[error(transparent)]
     Project(#[from] ProjectError),
+    #[error(transparent)]
+    Calendar(#[from] CalendarError),
 }

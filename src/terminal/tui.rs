@@ -498,10 +498,11 @@ async fn refresh_current(client: &LocalControlClient, state: &mut WorkspaceState
         Tab::Todos => Some(command_text(client, "/todos all any any").await),
         Tab::Projects => Some(command_text(client, "/project_review").await),
         Tab::Schedule => {
+            let calendar = command_text(client, "/calendar_agenda 7").await;
             let reminders = command_text(client, "/reminders all").await;
             let automations = command_text(client, "/automations all").await;
             Some(format!(
-                "REMINDERS\n\n{reminders}\n\nAUTOMATIONS\n\n{automations}"
+                "CALENDAR\n\n{calendar}\n\nREMINDERS\n\n{reminders}\n\nAUTOMATIONS\n\n{automations}"
             ))
         }
         Tab::Approvals => Some(command_text(client, "/approvals").await),

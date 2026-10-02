@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::{identity::UserId, project::MAX_PROJECT_RESOURCES_PER_KIND};
 
-pub(crate) const ARCHIVE_SCHEMA: &str = "assistant-maxxing.user-data.v3";
+pub(crate) const ARCHIVE_SCHEMA: &str = "assistant-maxxing.user-data.v4";
 pub(crate) const MAX_ARCHIVE_BYTES: usize = 10 * 1024 * 1024;
 const MAX_RECORDS_PER_SECTION: usize = 10_000;
 
@@ -262,6 +262,14 @@ impl UserDataStore {
                 archived_at_unix: project.archived_at_unix,
             });
         }
+        let calendar_sources = CalendarSourceRow::find_by_statement(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "SELECT id AS archive_id, revision, name, source_kind, locator, status, created_at_unix, updated_at_unix, refreshed_at_unix, removed_at_unix FROM calendar_sources WHERE user_id = ? ORDER BY created_at_unix, id LIMIT ?",
+            [user_id.into(), limit_value()],
+        ))
+        .all(&transaction)
+        .await?;
+        ensure_bounded(&calendar_sources)?;
         transaction.commit().await?;
 
         let archive = UserDataArchive {
@@ -277,6 +285,10 @@ impl UserDataStore {
                 .map(ArchivedAutomation::from)
                 .collect(),
             projects,
+            calendar_sources: calendar_sources
+                .into_iter()
+                .map(ArchivedCalendarSource::from)
+                .collect(),
         };
         let encoded = serde_json::to_vec(&archive)
             .map_err(|_| UserDataError::InvalidArchive("serialization"))?;
@@ -319,7 +331,7 @@ impl UserDataStore {
             DbBackend::Sqlite,
             r#"
                 SELECT archive_sha256, conversation_count, memory_count, reminder_count,
-                    todo_count, automation_count, project_count
+                    todo_count, automation_count, project_count, calendar_source_count
                 FROM user_data_restore_receipts
                 WHERE user_id = ? AND idempotency_key_sha256 = ?
                 "#,
@@ -437,6 +449,7 @@ impl UserDataStore {
             &automation_map,
         )
         .await?;
+        restore_calendar_sources(&transaction, user_id_value, &archive.calendar_sources).await?;
         restore_proactive(
             &transaction,
             user_id_value,
@@ -452,6 +465,7 @@ impl UserDataStore {
             todos: archive.todos.len(),
             automations: archive.automations.len(),
             projects: archive.projects.len(),
+            calendar_sources: archive.calendar_sources.len(),
         };
         transaction
             .execute_raw(Statement::from_sql_and_values(
@@ -460,8 +474,8 @@ impl UserDataStore {
             INSERT INTO user_data_restore_receipts (
                 user_id, idempotency_key_sha256, archive_sha256, conversation_count,
                 memory_count, reminder_count, todo_count, automation_count, project_count,
-                restored_at_unix
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                calendar_source_count, restored_at_unix
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
                 [
                     user_id_value.into(),
@@ -473,6 +487,7 @@ impl UserDataStore {
                     count_value(summary.todos)?,
                     count_value(summary.automations)?,
                     count_value(summary.projects)?,
+                    count_value(summary.calendar_sources)?,
                     now.timestamp().into(),
                 ],
             ))
@@ -494,6 +509,7 @@ pub(crate) struct UserDataArchive {
     pub(crate) todos: Vec<ArchivedTodo>,
     pub(crate) automations: Vec<ArchivedAutomation>,
     pub(crate) projects: Vec<ArchivedProject>,
+    pub(crate) calendar_sources: Vec<ArchivedCalendarSource>,
 }
 
 impl fmt::Debug for UserDataArchive {
@@ -508,6 +524,7 @@ impl fmt::Debug for UserDataArchive {
             .field("todo_count", &self.todos.len())
             .field("automation_count", &self.automations.len())
             .field("project_count", &self.projects.len())
+            .field("calendar_source_count", &self.calendar_sources.len())
             .finish()
     }
 }
@@ -524,6 +541,7 @@ impl UserDataArchive {
             self.todos.len(),
             self.automations.len(),
             self.projects.len(),
+            self.calendar_sources.len(),
         ] {
             if count > MAX_RECORDS_PER_SECTION {
                 return Err(UserDataError::ArchiveTooLarge);
@@ -672,6 +690,18 @@ impl UserDataArchive {
                 return Err(UserDataError::InvalidArchive("project relationship"));
             }
         }
+        let mut calendar_source_ids = std::collections::HashSet::new();
+        let mut active_calendar_sources = 0;
+        for source in &self.calendar_sources {
+            source.validate()?;
+            active_calendar_sources += usize::from(source.status == "active");
+            if !calendar_source_ids.insert(source.archive_id.as_str()) {
+                return Err(UserDataError::InvalidArchive("duplicate calendar source"));
+            }
+        }
+        if active_calendar_sources > crate::calendar::MAX_CALENDAR_SOURCES as usize {
+            return Err(UserDataError::InvalidArchive("calendar source count"));
+        }
         Ok(())
     }
 }
@@ -684,6 +714,7 @@ pub(crate) struct RestoreSummary {
     pub(crate) todos: usize,
     pub(crate) automations: usize,
     pub(crate) projects: usize,
+    pub(crate) calendar_sources: usize,
 }
 
 #[derive(Debug, Error)]
@@ -1354,6 +1385,71 @@ impl ArchivedProject {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ArchivedCalendarSource {
+    pub(crate) archive_id: String,
+    pub(crate) revision: u64,
+    pub(crate) name: String,
+    pub(crate) source_kind: String,
+    pub(crate) locator: String,
+    pub(crate) status: String,
+    pub(crate) created_at_unix: i64,
+    pub(crate) updated_at_unix: i64,
+    pub(crate) refreshed_at_unix: Option<i64>,
+    pub(crate) removed_at_unix: Option<i64>,
+}
+
+impl fmt::Debug for ArchivedCalendarSource {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ArchivedCalendarSource")
+            .field("archive_id", &self.archive_id)
+            .field("revision", &self.revision)
+            .field("name", &"[REDACTED]")
+            .field("source_kind", &self.source_kind)
+            .field("locator", &"[REDACTED]")
+            .field("status", &self.status)
+            .finish()
+    }
+}
+
+impl ArchivedCalendarSource {
+    fn validate(&self) -> Result<(), UserDataError> {
+        let state_matches = match self.status.as_str() {
+            "active" => self.removed_at_unix.is_none(),
+            "removed" => self
+                .removed_at_unix
+                .is_some_and(|value| value >= self.created_at_unix),
+            _ => false,
+        };
+        let locator_valid = match self.source_kind.as_str() {
+            "file" => {
+                let path = std::path::Path::new(&self.locator);
+                path.is_absolute()
+                    && !self.locator.starts_with("\\\\")
+                    && !self.locator.contains("://")
+            }
+            "https" => crate::web::validate_public_url(&self.locator)
+                .is_ok_and(|url| url.scheme() == "https"),
+            _ => false,
+        };
+        if Uuid::parse_str(&self.archive_id).is_err()
+            || self.revision == 0
+            || !valid_text(&self.name, 120)
+            || self.locator.is_empty()
+            || self.locator.len() > 2_048
+            || !locator_valid
+            || !state_matches
+            || self.updated_at_unix < self.created_at_unix
+        {
+            Err(UserDataError::InvalidArchive("calendar source"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
 #[derive(FromQueryResult)]
 struct SettingsRow {
     timezone: String,
@@ -1582,6 +1678,37 @@ struct ProjectRow {
 }
 
 #[derive(FromQueryResult)]
+struct CalendarSourceRow {
+    archive_id: String,
+    revision: i64,
+    name: String,
+    source_kind: String,
+    locator: String,
+    status: String,
+    created_at_unix: i64,
+    updated_at_unix: i64,
+    refreshed_at_unix: Option<i64>,
+    removed_at_unix: Option<i64>,
+}
+
+impl From<CalendarSourceRow> for ArchivedCalendarSource {
+    fn from(row: CalendarSourceRow) -> Self {
+        Self {
+            archive_id: row.archive_id,
+            revision: u64::try_from(row.revision).unwrap_or_default(),
+            name: row.name,
+            source_kind: row.source_kind,
+            locator: row.locator,
+            status: row.status,
+            created_at_unix: row.created_at_unix,
+            updated_at_unix: row.updated_at_unix,
+            refreshed_at_unix: row.refreshed_at_unix,
+            removed_at_unix: row.removed_at_unix,
+        }
+    }
+}
+
+#[derive(FromQueryResult)]
 struct StringValueRow {
     value: String,
 }
@@ -1632,6 +1759,7 @@ struct RestoreReceiptRow {
     todo_count: i64,
     automation_count: i64,
     project_count: i64,
+    calendar_source_count: i64,
 }
 
 impl TryFrom<RestoreReceiptRow> for RestoreSummary {
@@ -1650,6 +1778,8 @@ impl TryFrom<RestoreReceiptRow> for RestoreSummary {
             automations: usize::try_from(row.automation_count)
                 .map_err(|_| UserDataError::InvalidArchive("restore receipt"))?,
             projects: usize::try_from(row.project_count)
+                .map_err(|_| UserDataError::InvalidArchive("restore receipt"))?,
+            calendar_sources: usize::try_from(row.calendar_source_count)
                 .map_err(|_| UserDataError::InvalidArchive("restore receipt"))?,
         })
     }
@@ -1698,6 +1828,7 @@ async fn clear_portable_state<C: ConnectionTrait>(
     user_id: i64,
 ) -> Result<(), UserDataError> {
     for table in [
+        "calendar_sources",
         "projects",
         "automations",
         "todos",
@@ -2240,6 +2371,37 @@ async fn restore_projects<C: ConnectionTrait>(
     Ok(())
 }
 
+async fn restore_calendar_sources<C: ConnectionTrait>(
+    connection: &C,
+    user_id: i64,
+    sources: &[ArchivedCalendarSource],
+) -> Result<(), UserDataError> {
+    for source in sources {
+        connection
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "INSERT INTO calendar_sources (id, user_id, revision, name, source_kind, locator, status, created_at_unix, updated_at_unix, refreshed_at_unix, removed_at_unix) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    Uuid::new_v4().to_string().into(),
+                    user_id.into(),
+                    i64::try_from(source.revision)
+                        .map_err(|_| UserDataError::InvalidArchive("calendar revision"))?
+                        .into(),
+                    source.name.clone().into(),
+                    source.source_kind.clone().into(),
+                    source.locator.clone().into(),
+                    source.status.clone().into(),
+                    source.created_at_unix.into(),
+                    source.updated_at_unix.into(),
+                    source.refreshed_at_unix.into(),
+                    source.removed_at_unix.into(),
+                ],
+            ))
+            .await?;
+    }
+    Ok(())
+}
+
 async fn restore_proactive<C: ConnectionTrait>(
     connection: &C,
     user_id: i64,
@@ -2310,9 +2472,9 @@ mod tests {
     };
 
     use super::{
-        ARCHIVE_SCHEMA, ArchivedAutomation, ArchivedConversation, ArchivedMemory, ArchivedMessage,
-        ArchivedProject, ArchivedReminder, ArchivedSummary, ArchivedTodo, ArchivedTodoTransition,
-        UserDataError, UserDataStore,
+        ARCHIVE_SCHEMA, ArchivedAutomation, ArchivedCalendarSource, ArchivedConversation,
+        ArchivedMemory, ArchivedMessage, ArchivedProject, ArchivedReminder, ArchivedSummary,
+        ArchivedTodo, ArchivedTodoTransition, UserDataError, UserDataStore,
     };
 
     #[tokio::test]
@@ -2336,6 +2498,7 @@ mod tests {
         assert_eq!(summary.todos, 1);
         assert_eq!(summary.automations, 1);
         assert_eq!(summary.projects, 1);
+        assert_eq!(summary.calendar_sources, 1);
         assert_eq!(exported.conversations.len(), 1);
         assert_eq!(exported.conversations[0].messages.len(), 2);
         assert_eq!(
@@ -2357,6 +2520,8 @@ mod tests {
         assert_eq!(exported.projects[0].reminder_ids.len(), 1);
         assert_eq!(exported.projects[0].memory_ids.len(), 1);
         assert_eq!(exported.projects[0].routine_ids.len(), 1);
+        assert_eq!(exported.calendar_sources.len(), 1);
+        assert_eq!(exported.calendar_sources[0].name, "private calendar");
         assert_eq!(
             exported.automations[0].agent_model_alias.as_deref(),
             Some("companion")
@@ -2742,6 +2907,21 @@ mod tests {
             reminder_ids: vec![reminder_id],
             memory_ids: vec![memory_id],
             routine_ids: vec![routine_id],
+        });
+        archive.calendar_sources.push(ArchivedCalendarSource {
+            archive_id: Uuid::new_v4().to_string(),
+            revision: 2,
+            name: "private calendar".to_owned(),
+            source_kind: "file".to_owned(),
+            locator: std::env::temp_dir()
+                .join("private-calendar.ics")
+                .to_string_lossy()
+                .into_owned(),
+            status: "active".to_owned(),
+            created_at_unix: now.timestamp(),
+            updated_at_unix: now.timestamp(),
+            refreshed_at_unix: Some(now.timestamp()),
+            removed_at_unix: None,
         });
         archive
     }

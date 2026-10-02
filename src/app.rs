@@ -130,6 +130,7 @@ impl App {
         let automation_store = AutomationStore::from_connection(db.clone());
         let proactive_store = ProactiveStore::from_connection(db.clone());
         let project_store = ProjectStore::from_connection(db.clone());
+        let calendar_service = crate::calendar::CalendarService::from_connection(db.clone());
         let automation_service =
             AutomationService::new(automation_store.clone(), delivery_operation_locks.clone());
         let model_gateway = ModelGateway::new(model_catalog.clone());
@@ -168,6 +169,7 @@ impl App {
                 todo_service.clone(),
                 automation_service.clone(),
                 project_store.clone(),
+                calendar_service.clone(),
                 WebService::from_connection(db.clone(), web_settings),
             )?
         } else {
@@ -177,6 +179,7 @@ impl App {
                 todo_service.clone(),
                 automation_service.clone(),
                 project_store.clone(),
+                calendar_service.clone(),
             )?
         };
         let routine_tools = tools.clone();
@@ -209,6 +212,7 @@ impl App {
                 proactive_alias,
                 terminal_inbox.clone(),
                 project_store,
+                calendar_service,
             ),
         );
         let telegram_bot = config.telegram.map(|telegram| {

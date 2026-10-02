@@ -238,8 +238,9 @@ its invocation metadata.
 
 `/today` builds a bounded, deterministic briefing directly from current owner-scoped data. It shows
 pending approvals and routine actions, unhealthy routines, overdue and due-today todos,
-high-priority undated work, active reminders already due or due within 24 hours, and todos completed during the current
-local calendar day. It makes no model request. Interactive briefings are not persisted.
+high-priority undated work, calendar events and conflicts, active reminders already due or due within
+24 hours, and todos completed during the current local calendar day. It makes no model request.
+Interactive briefings are not persisted.
 
 Scheduled delivery is optional and off by default:
 
@@ -310,6 +311,30 @@ portable export/restore; mutation receipts remain operational-only.
 The conversational assistant can use read-only `list_projects`, `get_project`,
 `project_dashboard`, and `project_review` tools. These tools are not available to autonomous routines. Creating,
 renaming, attaching, detaching, and archiving remain explicit slash-command operations.
+
+## Calendars
+
+Calendars are read-only. Assistant Maxxing can import local `.ics` files or public HTTPS ICS feeds,
+but it cannot create, edit, delete, accept, or decline calendar events. Sources and events are
+owner-isolated; source locations are redacted from assistant tool results and debug output.
+
+- `/calendar_add <name> | <absolute-path-or-https-url>` registers a source without reading it.
+- `/calendars` lists active sources, revisions, refresh times, and bounded event counts.
+- `/calendar_refresh <calendar-id> <revision>` explicitly refreshes one source.
+- `/calendar_remove <calendar-id> <revision> confirm` permanently disables a source and removes its
+  derived event cache.
+- `/calendar_agenda [1-31]` shows events, overlaps, and free windows between 08:00 and 18:00.
+
+Refreshes accept feeds up to 1 MiB and materialize at most 500 events from one day in the past through
+90 days ahead. Daily and weekly recurrence, exclusions, all-day events, UTC, floating times, and IANA
+timezones are supported. HTTPS redirects, credentials in URLs, private-network destinations, and
+nonstandard ports are rejected. A refresh parses the complete feed before atomically replacing its
+event cache, so a failed refresh preserves the previous agenda.
+
+Calendar events and conflicts appear in `/today`, scheduled Today delivery, and the terminal Schedule
+tab. The conversational assistant can use read-only `list_calendar_sources` and `calendar_agenda`
+tools; autonomous routines cannot. Portable user-data schema v4 includes source configuration but not
+the derived event cache, which is rebuilt by an explicit refresh.
 
 ## Proactive Check-Ins
 
@@ -551,7 +576,8 @@ local-input, authentication, conflict, and availability failures.
 
 `data-export` downloads a schema-versioned portable archive capped at 10 MiB. It includes user
 settings, conversations and rolling summaries, memories and provenance, reminders, todos and status
-history, recurring automations, and projects with their resource membership. It intentionally excludes identities, API credentials,
+history, recurring automations, projects with their resource membership, and read-only calendar
+source configuration. It intentionally excludes identities, API credentials,
 idempotency receipts, worker claims, delivery attempts, and observability telemetry.
 
 `data-restore` validates the complete archive before atomically replacing the authenticated user's

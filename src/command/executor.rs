@@ -13,6 +13,7 @@ use crate::{
         RoutineActionPolicy, RoutineActionScope,
     },
     behavior::{BehaviorError, CompanionProfile},
+    calendar::{CalendarError, CalendarSourceId, MAX_AGENDA_DAYS},
     conversation::{ApprovalProvenance, ConversationError, InvocationOrigin, TurnOutcome},
     identity::{IdentityError, User},
     memory::{
@@ -1226,6 +1227,80 @@ pub(crate) async fn execute(
                 user.timezone,
             )))
         }
+        Command::AddCalendar { arguments } => {
+            let Some((name, locator)) = arguments.split_once('|') else {
+                return Ok(calendar_add_usage());
+            };
+            let key = calendar_idempotency_key(&context.origin.source, "add");
+            let source = match services
+                .add_calendar_source(user, name, locator, &key, context.now)
+                .await
+            {
+                Ok(source) => source,
+                Err(error) => return calendar_failure(error),
+            };
+            Ok(mutated(presentation::calendar_source_added(&source)))
+        }
+        Command::ListCalendars => {
+            let sources = match services.calendar_sources(user).await {
+                Ok(sources) => sources,
+                Err(error) => return calendar_failure(error),
+            };
+            Ok(display(presentation::calendar_sources(&sources)))
+        }
+        Command::RefreshCalendar { arguments } => {
+            let fields = arguments.split_whitespace().collect::<Vec<_>>();
+            let [id, revision] = fields.as_slice() else {
+                return Ok(calendar_refresh_usage());
+            };
+            let (Ok(id), Ok(revision)) = (id.parse::<CalendarSourceId>(), revision.parse::<u64>())
+            else {
+                return Ok(calendar_refresh_usage());
+            };
+            let key = calendar_idempotency_key(&context.origin.source, "refresh");
+            let source = match services
+                .refresh_calendar_source(user, id, revision, &key, context.now)
+                .await
+            {
+                Ok(source) => source,
+                Err(error) => return calendar_failure(error),
+            };
+            Ok(mutated(presentation::calendar_source_refreshed(&source)))
+        }
+        Command::RemoveCalendar { arguments } => {
+            let fields = arguments.split_whitespace().collect::<Vec<_>>();
+            let [id, revision, "confirm"] = fields.as_slice() else {
+                return Ok(calendar_remove_usage());
+            };
+            let (Ok(id), Ok(revision)) = (id.parse::<CalendarSourceId>(), revision.parse::<u64>())
+            else {
+                return Ok(calendar_remove_usage());
+            };
+            let key = calendar_idempotency_key(&context.origin.source, "remove");
+            let source = match services
+                .remove_calendar_source(user, id, revision, &key, context.now)
+                .await
+            {
+                Ok(source) => source,
+                Err(error) => return calendar_failure(error),
+            };
+            Ok(mutated(format!("Calendar removed: {}", source.id)))
+        }
+        Command::ShowCalendarAgenda { days } => {
+            let days = match days.as_deref().unwrap_or("7").parse::<u32>() {
+                Ok(days) if (1..=MAX_AGENDA_DAYS).contains(&days) => days,
+                _ => return Ok(calendar_agenda_usage()),
+            };
+            let agenda = match services.calendar_agenda(user, days, context.now).await {
+                Ok(agenda) => agenda,
+                Err(error) => return calendar_failure(error),
+            };
+            Ok(display(presentation::calendar_agenda(
+                &agenda,
+                user.timezone,
+                days,
+            )))
+        }
         Command::CreateAutomation { arguments } => {
             let Some(recurrence_and_content) = parse_automation_create(&arguments) else {
                 return Ok(automation_create_usage());
@@ -2183,6 +2258,56 @@ fn todo_mutation_outcome(outcome: TodoMutationOutcome, message: &str) -> Command
     }
 }
 
+fn calendar_failure(error: CalendarError) -> Result<CommandOutcome, CommandError> {
+    match error {
+        CalendarError::InvalidName
+        | CalendarError::InvalidLocator
+        | CalendarError::InvalidFeed
+        | CalendarError::UnsupportedRecurrence
+        | CalendarError::InvalidDateTime
+        | CalendarError::InvalidDays
+        | CalendarError::InvalidRevision
+        | CalendarError::InvalidIdempotencyKey => {
+            Ok(validation("Calendar input is invalid or unsupported."))
+        }
+        CalendarError::NotFound => Ok(not_found("Calendar source not found.")),
+        CalendarError::AlreadyExists => {
+            Ok(conflict("A calendar source with that name already exists."))
+        }
+        CalendarError::SourceLimit => Ok(conflict(
+            "The active calendar source limit has been reached.",
+        )),
+        CalendarError::EventLimit | CalendarError::FeedTooLarge => Ok(conflict(
+            "The calendar feed exceeds its bounded import limit.",
+        )),
+        CalendarError::RevisionConflict { .. } | CalendarError::IdempotencyConflict => Ok(
+            conflict("The calendar operation conflicts with its current state."),
+        ),
+        CalendarError::SourceUnavailable => {
+            Ok(conflict("The calendar source could not be read safely."))
+        }
+        CalendarError::Database(_) | CalendarError::InvalidStoredValue => {
+            Err(CommandError::internal(error))
+        }
+    }
+}
+
+fn calendar_add_usage() -> CommandOutcome {
+    validation("Usage: /calendar_add <name> | <absolute-path-or-https-url>")
+}
+
+fn calendar_refresh_usage() -> CommandOutcome {
+    validation("Usage: /calendar_refresh <calendar-id> <revision>")
+}
+
+fn calendar_remove_usage() -> CommandOutcome {
+    validation("Usage: /calendar_remove <calendar-id> <revision> confirm")
+}
+
+fn calendar_agenda_usage() -> CommandOutcome {
+    validation("Usage: /calendar_agenda [1-31]")
+}
+
 fn project_failure(error: ProjectError) -> Result<CommandOutcome, CommandError> {
     match error {
         ProjectError::InvalidName
@@ -2350,6 +2475,7 @@ fn today_failure(error: TodayError) -> Result<CommandOutcome, CommandError> {
         TodayError::Conversation(error) => Err(conversation_error(error)),
         TodayError::Automation(error) => automation_failure(error),
         TodayError::Project(error) => project_failure(error),
+        TodayError::Calendar(error) => calendar_failure(error),
     }
 }
 
@@ -2562,6 +2688,10 @@ fn todo_idempotency_key(source: &SourceEvent, action: &str) -> String {
 
 fn project_idempotency_key(source: &SourceEvent, action: &str) -> String {
     productivity_idempotency_key("project", source, action)
+}
+
+fn calendar_idempotency_key(source: &SourceEvent, action: &str) -> String {
+    productivity_idempotency_key("calendar", source, action)
 }
 
 fn automation_idempotency_key(source: &SourceEvent, action: &str) -> String {
@@ -3895,6 +4025,60 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn executes_explicit_calendar_source_refresh_and_agenda() {
+        let (directory, services, user, _, _) = test_services(true).await;
+        let calendar_path = directory.path().join("work.ics");
+        let starts_at = timestamp() + TimeDelta::hours(1);
+        let ends_at = starts_at + TimeDelta::hours(1);
+        std::fs::write(
+            &calendar_path,
+            format!(
+                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:planning\r\nSUMMARY:Planning session\r\nDTSTART:{}\r\nDTEND:{}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+                starts_at.format("%Y%m%dT%H%M%SZ"),
+                ends_at.format("%Y%m%dT%H%M%SZ"),
+            ),
+        )
+        .unwrap();
+        let added = execute(
+            &services,
+            Command::AddCalendar {
+                arguments: format!("Work | {}", calendar_path.display()),
+            },
+            context(&user, "calendar-add"),
+        )
+        .await
+        .unwrap();
+        assert!(added.mutation_performed);
+        let source = services.calendar_sources(&user).await.unwrap().remove(0);
+
+        let refreshed = execute(
+            &services,
+            Command::RefreshCalendar {
+                arguments: format!("{} {}", source.id, source.revision),
+            },
+            context(&user, "calendar-refresh"),
+        )
+        .await
+        .unwrap();
+        assert!(refreshed.mutation_performed);
+        assert!(refreshed.display.render().contains("1 events"));
+        let agenda = execute(
+            &services,
+            Command::ShowCalendarAgenda {
+                days: Some("1".to_owned()),
+            },
+            context(&user, "calendar-agenda"),
+        )
+        .await
+        .unwrap();
+        assert!(agenda.display.render().contains("Planning session"));
+        let today = execute(&services, Command::Today, context(&user, "calendar-today"))
+            .await
+            .unwrap();
+        assert!(today.display.render().contains("Planning session"));
+    }
+
     async fn test_services(
         inference_available: bool,
     ) -> (
@@ -3957,6 +4141,9 @@ mod tests {
                 todos.clone(),
                 automations.clone(),
                 crate::project::store::ProjectStore::new(pool.clone()),
+                crate::calendar::CalendarService::from_connection(
+                    sea_orm::SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone()),
+                ),
             )
             .unwrap(),
             None,
@@ -3985,6 +4172,9 @@ mod tests {
                 Some("default".to_owned()),
                 crate::terminal::TerminalInboxStore::new(pool.clone()),
                 crate::project::store::ProjectStore::new(pool.clone()),
+                crate::calendar::CalendarService::from_connection(
+                    sea_orm::SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone()),
+                ),
             ),
         );
         (directory, services, user, memories, conversation_store)
