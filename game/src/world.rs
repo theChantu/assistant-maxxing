@@ -57,6 +57,15 @@ pub(crate) enum RoomKind {
     Boss,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RoomTemplate {
+    Open,
+    CenterBlock,
+    TwinPillars,
+    SplitLane,
+    BossArena,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum RewardState {
     #[default]
@@ -68,6 +77,7 @@ pub(crate) enum RewardState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RoomState {
     pub(crate) kind: RoomKind,
+    pub(crate) template: RoomTemplate,
     pub(crate) visited: bool,
     pub(crate) cleared: bool,
     pub(crate) reward: RewardState,
@@ -87,6 +97,7 @@ impl DungeonMap {
             start,
             RoomState {
                 kind: RoomKind::Start,
+                template: RoomTemplate::Open,
                 visited: true,
                 cleared: false,
                 reward: RewardState::None,
@@ -96,10 +107,16 @@ impl DungeonMap {
 
         while rooms.len() < room_count {
             let candidate = next_open_position(&rooms, &mut random);
+            let template = match random.index(3) {
+                0 => RoomTemplate::CenterBlock,
+                1 => RoomTemplate::TwinPillars,
+                _ => RoomTemplate::SplitLane,
+            };
             rooms.insert(
                 candidate,
                 RoomState {
                     kind: RoomKind::Normal,
+                    template,
                     visited: false,
                     cleared: false,
                     reward: RewardState::None,
@@ -108,7 +125,9 @@ impl DungeonMap {
         }
 
         let boss = farthest_room(&rooms, start);
-        rooms.get_mut(&boss).expect("boss room exists").kind = RoomKind::Boss;
+        let boss_room = rooms.get_mut(&boss).expect("boss room exists");
+        boss_room.kind = RoomKind::Boss;
+        boss_room.template = RoomTemplate::BossArena;
         Self {
             rooms,
             current: start,
@@ -288,5 +307,20 @@ mod tests {
             DungeonMap::generate(1, usize::MAX).rooms.len(),
             MAX_ROOM_COUNT
         );
+    }
+
+    #[test]
+    fn generated_rooms_keep_authored_template_categories() {
+        let dungeon = DungeonMap::generate(123, DEFAULT_ROOM_COUNT);
+        for room in dungeon.rooms.values() {
+            match room.kind {
+                RoomKind::Start => assert_eq!(room.template, RoomTemplate::Open),
+                RoomKind::Boss => assert_eq!(room.template, RoomTemplate::BossArena),
+                RoomKind::Normal => assert!(matches!(
+                    room.template,
+                    RoomTemplate::CenterBlock | RoomTemplate::TwinPillars | RoomTemplate::SplitLane
+                )),
+            }
+        }
     }
 }

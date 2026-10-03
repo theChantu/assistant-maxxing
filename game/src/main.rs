@@ -7,7 +7,8 @@ use bevy::{
 mod world;
 
 use world::{
-    DEFAULT_ROOM_COUNT, Direction as RoomDirection, DungeonMap, GridPosition, RewardState, RoomKind,
+    DEFAULT_ROOM_COUNT, Direction as RoomDirection, DungeonMap, GridPosition, RewardState,
+    RoomKind, RoomTemplate,
 };
 
 const ROOM_HALF_SIZE: Vec2 = Vec2::new(560.0, 300.0);
@@ -258,6 +259,12 @@ struct MapTile {
     position: GridPosition,
 }
 
+#[derive(Component, Clone, Copy)]
+struct RoomObstacle {
+    center: Vec2,
+    size: Vec2,
+}
+
 #[derive(SystemParam)]
 struct HitTargets<'w, 's> {
     projectiles: Query<'w, 's, (Entity, &'static Transform), With<Projectile>>,
@@ -279,6 +286,7 @@ struct DynamicRoomEntities<'w, 's> {
     projectiles: Query<'w, 's, Entity, With<Projectile>>,
     pickups: Query<'w, 's, Entity, With<CursedItemPickup>>,
     doors: Query<'w, 's, Entity, With<DoorVisual>>,
+    obstacles: Query<'w, 's, Entity, With<RoomObstacle>>,
 }
 
 fn setup(mut commands: Commands, run: Res<RunWorld>) {
@@ -342,6 +350,7 @@ fn setup(mut commands: Commands, run: Res<RunWorld>) {
     spawn_test_enemy(&mut commands);
     spawn_map_tiles(&mut commands, &run.map);
     spawn_doors(&mut commands, &run.map);
+    spawn_room_obstacles(&mut commands, run.map.current().template);
 
     commands.spawn((
         Text::new(""),
@@ -354,6 +363,37 @@ fn setup(mut commands: Commands, run: Res<RunWorld>) {
         },
         TuningReadout,
     ));
+}
+
+fn spawn_room_obstacles(commands: &mut Commands, template: RoomTemplate) {
+    let obstacles: &[(Vec2, Vec2)] = match template {
+        RoomTemplate::Open => &[],
+        RoomTemplate::CenterBlock => &[(Vec2::ZERO, Vec2::new(150.0, 110.0))],
+        RoomTemplate::TwinPillars => &[
+            (Vec2::new(-150.0, 0.0), Vec2::new(74.0, 170.0)),
+            (Vec2::new(150.0, 0.0), Vec2::new(74.0, 170.0)),
+        ],
+        RoomTemplate::SplitLane => &[
+            (Vec2::new(0.0, 155.0), Vec2::new(220.0, 70.0)),
+            (Vec2::new(0.0, -155.0), Vec2::new(220.0, 70.0)),
+        ],
+        RoomTemplate::BossArena => &[
+            (Vec2::new(-220.0, 135.0), Vec2::new(60.0, 60.0)),
+            (Vec2::new(220.0, 135.0), Vec2::new(60.0, 60.0)),
+            (Vec2::new(-220.0, -135.0), Vec2::new(60.0, 60.0)),
+            (Vec2::new(220.0, -135.0), Vec2::new(60.0, 60.0)),
+        ],
+    };
+    for (center, size) in obstacles {
+        commands.spawn((
+            Sprite::from_color(Color::srgb(0.24, 0.27, 0.34), *size),
+            Transform::from_translation(center.extend(0.2)),
+            RoomObstacle {
+                center: *center,
+                size: *size,
+            },
+        ));
+    }
 }
 
 fn spawn_map_tiles(commands: &mut Commands, map: &DungeonMap) {
@@ -487,6 +527,7 @@ fn move_player(
     keys: Res<ButtonInput<KeyCode>>,
     tuning: Res<FeelTuning>,
     mut players: Query<(&mut Player, &mut Transform)>,
+    obstacles: Query<&RoomObstacle>,
 ) {
     let Ok((mut player, mut transform)) = players.single_mut() else {
         return;
@@ -515,16 +556,59 @@ fn move_player(
     } else {
         (direction, tuning.player_speed)
     };
-    transform.translation += (direction * speed * delta + player.knockback * delta).extend(0.0);
+    let movement = direction * speed * delta + player.knockback * delta;
+    let obstacle_values = obstacles.iter().copied().collect::<Vec<_>>();
+    transform.translation = move_around_obstacles(
+        transform.translation.truncate(),
+        movement,
+        PLAYER_SIZE,
+        &obstacle_values,
+    )
+    .extend(transform.translation.z);
     player.knockback *= (-10.0 * delta).exp();
-    transform.translation.x = transform.translation.x.clamp(
-        -ROOM_HALF_SIZE.x + PLAYER_SIZE.x / 2.0,
-        ROOM_HALF_SIZE.x - PLAYER_SIZE.x / 2.0,
-    );
-    transform.translation.y = transform.translation.y.clamp(
-        -ROOM_HALF_SIZE.y + PLAYER_SIZE.y / 2.0,
-        ROOM_HALF_SIZE.y - PLAYER_SIZE.y / 2.0,
-    );
+}
+
+fn move_around_obstacles(
+    current: Vec2,
+    movement: Vec2,
+    entity_size: Vec2,
+    obstacles: &[RoomObstacle],
+) -> Vec2 {
+    let mut position = current;
+    let candidate_x =
+        bounded_entity_position(Vec2::new(current.x + movement.x, current.y), entity_size);
+    if !obstacles
+        .iter()
+        .any(|obstacle| entity_overlaps(candidate_x, entity_size, *obstacle))
+    {
+        position.x = candidate_x.x;
+    }
+    let candidate_y =
+        bounded_entity_position(Vec2::new(position.x, current.y + movement.y), entity_size);
+    if !obstacles
+        .iter()
+        .any(|obstacle| entity_overlaps(candidate_y, entity_size, *obstacle))
+    {
+        position.y = candidate_y.y;
+    }
+    position
+}
+
+fn bounded_entity_position(position: Vec2, entity_size: Vec2) -> Vec2 {
+    Vec2::new(
+        position.x.clamp(
+            -ROOM_HALF_SIZE.x + entity_size.x / 2.0,
+            ROOM_HALF_SIZE.x - entity_size.x / 2.0,
+        ),
+        position.y.clamp(
+            -ROOM_HALF_SIZE.y + entity_size.y / 2.0,
+            ROOM_HALF_SIZE.y - entity_size.y / 2.0,
+        ),
+    )
+}
+
+fn entity_overlaps(position: Vec2, entity_size: Vec2, obstacle: RoomObstacle) -> bool {
+    overlaps(position, entity_size, obstacle.center, obstacle.size)
 }
 
 fn movement_direction(keys: &ButtonInput<KeyCode>) -> Vec2 {
@@ -591,6 +675,7 @@ fn move_projectiles(
     mut commands: Commands,
     time: Res<Time>,
     mut projectiles: Query<(Entity, &mut Projectile, &mut Transform)>,
+    obstacles: Query<&RoomObstacle>,
 ) {
     let delta = time.delta_secs();
     for (entity, mut projectile, mut transform) in &mut projectiles {
@@ -599,6 +684,9 @@ fn move_projectiles(
         if projectile.remaining_seconds <= 0.0
             || transform.translation.x.abs() > ROOM_HALF_SIZE.x
             || transform.translation.y.abs() > ROOM_HALF_SIZE.y
+            || obstacles.iter().any(|obstacle| {
+                entity_overlaps(transform.translation.truncate(), PROJECTILE_SIZE, *obstacle)
+            })
         {
             commands.entity(entity).despawn();
         }
@@ -611,6 +699,7 @@ fn update_enemy(
     item: Res<CursedItemState>,
     players: Query<&Transform, (With<Player>, Without<TestEnemy>)>,
     mut enemies: Query<(&mut TestEnemy, &mut Transform), Without<Player>>,
+    obstacles: Query<&RoomObstacle>,
 ) {
     if round.reset_remaining.is_some() || round.awaiting_item {
         return;
@@ -632,16 +721,15 @@ fn update_enemy(
             EnemyPhase::Lunging { direction, .. } => direction * 520.0,
             EnemyPhase::Telegraphing { .. } | EnemyPhase::Recovering { .. } => Vec2::ZERO,
         } * infection_slowdown;
-        transform.translation += (movement * delta + enemy.knockback * delta).extend(0.0);
+        let obstacle_values = obstacles.iter().copied().collect::<Vec<_>>();
+        transform.translation = move_around_obstacles(
+            transform.translation.truncate(),
+            movement * delta + enemy.knockback * delta,
+            ENEMY_SIZE,
+            &obstacle_values,
+        )
+        .extend(transform.translation.z);
         enemy.knockback *= (-8.0 * delta).exp();
-        transform.translation.x = transform
-            .translation
-            .x
-            .clamp(-ROOM_HALF_SIZE.x + 23.0, ROOM_HALF_SIZE.x - 23.0);
-        transform.translation.y = transform
-            .translation
-            .y
-            .clamp(-ROOM_HALF_SIZE.y + 23.0, ROOM_HALF_SIZE.y - 23.0);
         enemy.hit_flash_remaining = (enemy.hit_flash_remaining - delta).max(0.0);
     }
 }
@@ -900,6 +988,7 @@ fn transition_rooms(
         .chain(entities.projectiles.iter())
         .chain(entities.pickups.iter())
         .chain(entities.doors.iter())
+        .chain(entities.obstacles.iter())
     {
         commands.entity(entity).despawn();
     }
@@ -922,6 +1011,7 @@ fn transition_rooms(
 
     spawn_doors(&mut commands, &run.map);
     let room = run.map.current();
+    spawn_room_obstacles(&mut commands, room.template);
     if !room.cleared {
         spawn_test_enemy(&mut commands);
     } else if room.reward == RewardState::Available {
@@ -1132,5 +1222,22 @@ mod tests {
         assert_eq!(infection_risk_percent(1_000), 60);
         assert!(!infection_occurs(1));
         assert!(infection_occurs(3));
+    }
+
+    #[test]
+    fn obstacle_collision_blocks_one_axis_and_preserves_sliding() {
+        let obstacle = RoomObstacle {
+            center: Vec2::ZERO,
+            size: Vec2::splat(100.0),
+        };
+        let position = move_around_obstacles(
+            Vec2::new(-80.0, 0.0),
+            Vec2::new(30.0, 20.0),
+            PLAYER_SIZE,
+            &[obstacle],
+        );
+
+        assert_eq!(position.x, -80.0);
+        assert_eq!(position.y, 20.0);
     }
 }

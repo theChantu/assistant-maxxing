@@ -669,6 +669,10 @@ The combat sandbox now generates a bounded, deterministic nine-room grid floor w
 dead ends, a farthest-room boss marker, locked exits during combat, and a minimap. Room traversal,
 visited/cleared state, and uncollected reward state are held in a renderer-independent Rust model;
 returning to a cleared room does not respawn its encounter, and an item left behind remains available.
+Generated rooms select from a small set of handcrafted, door-compatible graybox templates: open,
+central cover, twin pillars, split lanes, and a dedicated boss arena. Players, enemies, projectiles,
+and knockback respect template obstacles. Runtime tuning remains the initial balance workflow; local
+content-free run metrics and charts are deferred until complete runs provide meaningful samples.
 
 Reset the local SQLite database and apply all migrations:
 
