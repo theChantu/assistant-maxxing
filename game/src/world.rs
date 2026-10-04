@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, VecDeque};
 
+use crate::item::{ItemInstance, ItemKind};
+
 pub(crate) const DEFAULT_ROOM_COUNT: usize = 9;
 const MAX_ROOM_COUNT: usize = 64;
 
@@ -85,21 +87,13 @@ pub(crate) struct EncounterEnemy {
     pub(crate) defeated: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum RewardState {
-    #[default]
-    None,
-    Available,
-    Collected,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RoomState {
     pub(crate) kind: RoomKind,
     pub(crate) template: RoomTemplate,
     pub(crate) visited: bool,
     pub(crate) cleared: bool,
-    pub(crate) reward: RewardState,
+    pub(crate) item_reward: Option<ItemInstance>,
     pub(crate) encounter: Vec<EncounterEnemy>,
 }
 
@@ -141,7 +135,7 @@ impl DungeonMap {
                 template: RoomTemplate::Open,
                 visited: true,
                 cleared: false,
-                reward: RewardState::None,
+                item_reward: Some(ItemInstance::new(ItemKind::UsedTampon)),
                 encounter: Vec::new(),
             },
         )]);
@@ -161,7 +155,7 @@ impl DungeonMap {
                     template,
                     visited: false,
                     cleared: false,
-                    reward: RewardState::None,
+                    item_reward: None,
                     encounter: Vec::new(),
                 },
             );
@@ -360,14 +354,35 @@ mod tests {
         for slot in 0..enemy_count {
             dungeon.current_mut().defeat_enemy(slot);
         }
-        dungeon.current_mut().reward = RewardState::Collected;
+        let collected_item = dungeon.current_mut().item_reward.take();
         let direction = dungeon.doors(dungeon.current_position())[0];
 
         assert!(dungeon.move_current(direction));
         assert!(dungeon.move_current(direction.opposite()));
         assert!(dungeon.current().visited);
         assert!(dungeon.current().cleared);
-        assert_eq!(dungeon.current().reward, RewardState::Collected);
+        assert!(dungeon.current().item_reward.is_none());
+        assert_eq!(
+            collected_item.map(|item| item.kind),
+            Some(ItemKind::UsedTampon)
+        );
+    }
+
+    #[test]
+    fn item_left_in_a_room_remains_there() {
+        let mut dungeon = DungeonMap::generate(7, DEFAULT_ROOM_COUNT);
+        let enemy_count = dungeon.current().encounter.len();
+        for slot in 0..enemy_count {
+            dungeon.current_mut().defeat_enemy(slot);
+        }
+        let direction = dungeon.doors(dungeon.current_position())[0];
+
+        assert!(dungeon.move_current(direction));
+        assert!(dungeon.move_current(direction.opposite()));
+        assert_eq!(
+            dungeon.current().item_reward.as_ref().map(|item| item.kind),
+            Some(ItemKind::UsedTampon)
+        );
     }
 
     #[test]

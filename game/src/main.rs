@@ -5,14 +5,16 @@ use bevy::{
 };
 
 mod enemy;
+mod item;
 mod navigation;
 mod world;
 
 use enemy::{EnemyArchetype, EnemyBrain, EnemyCue, EnemyIntent, EnemyObservation};
+use item::{Equipment, ItemKind};
 use navigation::{NavigationObstacle, has_line_of_sight, next_navigation_direction};
 use world::{
     DEFAULT_ROOM_COUNT, Direction as RoomDirection, DungeonMap, EncounterEnemyKind, GridPosition,
-    RewardState, RoomKind, RoomState, RoomTemplate,
+    RoomKind, RoomState, RoomTemplate,
 };
 
 const ROOM_HALF_SIZE: Vec2 = Vec2::new(560.0, 300.0);
@@ -37,7 +39,7 @@ fn main() {
         .init_resource::<SandboxStats>()
         .init_resource::<CombatRound>()
         .init_resource::<CameraShake>()
-        .init_resource::<CursedItemState>()
+        .init_resource::<PlayerItems>()
         .init_resource::<RunWorld>()
         .init_resource::<AiDebug>()
         .insert_resource(Time::<Fixed>::from_hz(60.0))
@@ -57,7 +59,7 @@ fn main() {
                 tune_feel,
                 restart_completed_floor,
                 track_floor_time,
-                collect_cursed_item,
+                manage_items,
                 move_player,
                 aim_player,
                 fire_projectiles,
@@ -129,15 +131,13 @@ struct SandboxStats {
 #[derive(Resource, Default)]
 struct CombatRound {
     reset_remaining: Option<f32>,
-    awaiting_item: bool,
+    item_prompt_visible: bool,
 }
 
 #[derive(Resource, Default)]
-struct CursedItemState {
-    introduced: bool,
-    equipped: bool,
-    rooms_worn: u32,
-    infected: bool,
+struct PlayerItems {
+    equipment: Equipment,
+    inspect_open: bool,
 }
 
 #[derive(Resource)]
@@ -154,12 +154,6 @@ impl Default for RunWorld {
             floor_number: 1,
             map: DungeonMap::generate(1, DEFAULT_ROOM_COUNT),
         }
-    }
-}
-
-impl CursedItemState {
-    fn risk_percent(&self) -> u32 {
-        infection_risk_percent(self.rooms_worn)
     }
 }
 
@@ -226,7 +220,9 @@ struct TuningReadout;
 struct CompletionReadout;
 
 #[derive(Component)]
-struct CursedItemPickup;
+struct ItemPickup {
+    kind: ItemKind,
+}
 
 #[derive(Component)]
 struct DoorVisual;
@@ -254,7 +250,7 @@ struct DynamicRoomEntities<'w, 's> {
     enemies: Query<'w, 's, Entity, With<TestEnemy>>,
     projectiles: Query<'w, 's, Entity, With<Projectile>>,
     enemy_projectiles: Query<'w, 's, Entity, With<EnemyProjectile>>,
-    pickups: Query<'w, 's, Entity, With<CursedItemPickup>>,
+    pickups: Query<'w, 's, Entity, With<ItemPickup>>,
     doors: Query<'w, 's, Entity, With<DoorVisual>>,
     obstacles: Query<'w, 's, Entity, With<RoomObstacle>>,
 }
@@ -271,7 +267,7 @@ struct FloorEntities<'w, 's> {
     enemies: Query<'w, 's, Entity, With<TestEnemy>>,
     projectiles: Query<'w, 's, Entity, With<Projectile>>,
     enemy_projectiles: Query<'w, 's, Entity, With<EnemyProjectile>>,
-    pickups: Query<'w, 's, Entity, With<CursedItemPickup>>,
+    pickups: Query<'w, 's, Entity, With<ItemPickup>>,
     doors: Query<'w, 's, Entity, With<DoorVisual>>,
     obstacles: Query<'w, 's, Entity, With<RoomObstacle>>,
     map_tiles: Query<'w, 's, Entity, With<MapTile>>,
@@ -288,7 +284,7 @@ struct FloorRestartState<'w, 's> {
     run: ResMut<'w, RunWorld>,
     stats: ResMut<'w, SandboxStats>,
     round: ResMut<'w, CombatRound>,
-    item: Res<'w, CursedItemState>,
+    items: Res<'w, PlayerItems>,
     players: Query<'w, 's, (&'static mut Player, &'static mut Transform)>,
 }
 
@@ -297,7 +293,7 @@ struct ReadoutData<'w, 's> {
     tuning: Res<'w, FeelTuning>,
     stats: Res<'w, SandboxStats>,
     round: Res<'w, CombatRound>,
-    item: Res<'w, CursedItemState>,
+    items: Res<'w, PlayerItems>,
     ai_debug: Res<'w, AiDebug>,
     run: Res<'w, RunWorld>,
     players: Query<'w, 's, &'static Player>,
@@ -537,54 +533,107 @@ fn encounter_spawn_position(template: RoomTemplate, slot: usize) -> Vec2 {
     positions[slot % positions.len()]
 }
 
-fn spawn_cursed_item(commands: &mut Commands, position: Vec2) {
-    commands
-        .spawn((
-            Sprite::from_color(Color::srgb(0.78, 0.72, 0.67), Vec2::new(14.0, 34.0)),
-            Transform::from_translation(position.extend(0.8)),
-            CursedItemPickup,
-        ))
-        .with_children(|parent| {
-            parent.spawn((
-                Sprite::from_color(Color::srgb(0.55, 0.08, 0.12), Vec2::new(10.0, 13.0)),
-                Transform::from_xyz(0.0, -8.0, 0.1),
-            ));
-            parent.spawn((
-                Sprite::from_color(Color::srgb(0.9, 0.86, 0.8), Vec2::new(2.0, 20.0)),
-                Transform::from_xyz(0.0, -26.0, 0.1),
-            ));
-        });
+fn spawn_item_pickup(commands: &mut Commands, kind: ItemKind, position: Vec2) {
+    match kind {
+        ItemKind::UsedTampon => {
+            commands
+                .spawn((
+                    Sprite::from_color(Color::srgb(0.78, 0.72, 0.67), Vec2::new(14.0, 34.0)),
+                    Transform::from_translation(position.extend(0.8)),
+                    ItemPickup { kind },
+                ))
+                .with_children(|parent| {
+                    parent.spawn((
+                        Sprite::from_color(Color::srgb(0.55, 0.08, 0.12), Vec2::new(10.0, 13.0)),
+                        Transform::from_xyz(0.0, -8.0, 0.1),
+                    ));
+                    parent.spawn((
+                        Sprite::from_color(Color::srgb(0.9, 0.86, 0.8), Vec2::new(2.0, 20.0)),
+                        Transform::from_xyz(0.0, -26.0, 0.1),
+                    ));
+                });
+        }
+    }
 }
 
-fn collect_cursed_item(
+fn manage_items(
     mut commands: Commands,
     keys: Res<ButtonInput<KeyCode>>,
-    mut item: ResMut<CursedItemState>,
+    mut items: ResMut<PlayerItems>,
     mut round: ResMut<CombatRound>,
     mut run: ResMut<RunWorld>,
-    players: Query<&Transform, With<Player>>,
-    pickups: Query<(Entity, &Transform), With<CursedItemPickup>>,
+    mut players: Query<(&mut Player, &Transform)>,
+    pickups: Query<(Entity, &Transform, &ItemPickup)>,
 ) {
+    if keys.just_pressed(KeyCode::KeyI) {
+        items.inspect_open = !items.inspect_open;
+    }
+    if keys.just_pressed(KeyCode::KeyQ) {
+        round.item_prompt_visible = false;
+    }
+    let Ok((mut player, player_transform)) = players.single_mut() else {
+        return;
+    };
+
+    if keys.just_pressed(KeyCode::KeyX)
+        && items
+            .equipment
+            .drop_into(&mut run.map.current_mut().item_reward)
+    {
+        let kind = run
+            .map
+            .current()
+            .item_reward
+            .as_ref()
+            .expect("successful drop stores the item")
+            .kind;
+        spawn_item_pickup(&mut commands, kind, player_transform.translation.truncate());
+        round.item_prompt_visible = true;
+        apply_item_health(&mut player, &items.equipment);
+    }
     if !keys.just_pressed(KeyCode::KeyE) {
         return;
     }
-    let Ok(player_transform) = players.single() else {
-        return;
-    };
-    for (entity, pickup_transform) in &pickups {
+    for (entity, pickup_transform, pickup) in &pickups {
         if player_transform
             .translation
             .truncate()
             .distance(pickup_transform.translation.truncate())
             <= 70.0
         {
+            let Some(offered_kind) = run.map.current().item_reward.as_ref().map(|item| item.kind)
+            else {
+                continue;
+            };
+            if offered_kind != pickup.kind {
+                continue;
+            }
+            if !items
+                .equipment
+                .exchange_with(&mut run.map.current_mut().item_reward)
+            {
+                continue;
+            }
             commands.entity(entity).despawn();
-            item.equipped = true;
-            run.map.current_mut().reward = RewardState::Collected;
-            round.awaiting_item = false;
+            if let Some(displaced) = run.map.current().item_reward.as_ref() {
+                spawn_item_pickup(
+                    &mut commands,
+                    displaced.kind,
+                    pickup_transform.translation.truncate(),
+                );
+                round.item_prompt_visible = true;
+            } else {
+                round.item_prompt_visible = false;
+            }
+            apply_item_health(&mut player, &items.equipment);
             break;
         }
     }
+}
+
+fn apply_item_health(player: &mut Player, equipment: &Equipment) {
+    player.max_health = PLAYER_MAX_HEALTH.saturating_sub(equipment.effects().max_health_penalty);
+    player.health = player.health.min(player.max_health);
 }
 
 fn tune_feel(
@@ -643,14 +692,20 @@ fn restart_completed_floor(
     state.run.seed = state.run.seed.saturating_add(1);
     state.run.floor_number = state.run.floor_number.saturating_add(1);
     state.run.map = DungeonMap::generate(state.run.seed, DEFAULT_ROOM_COUNT);
+    let duplicate_reward = matches!(
+        (
+        state.items.equipment.equipped(),
+        state.run.map.current().item_reward.as_ref(),
+        ),
+        (Some(equipped), Some(offered)) if equipped.kind == offered.kind
+    );
+    if duplicate_reward {
+        state.run.map.current_mut().item_reward = None;
+    }
     *state.stats = SandboxStats::default();
     *state.round = CombatRound::default();
     if let Ok((mut player, mut transform)) = state.players.single_mut() {
-        player.max_health = if state.item.infected {
-            PLAYER_MAX_HEALTH.saturating_sub(1)
-        } else {
-            PLAYER_MAX_HEALTH
-        };
+        apply_item_health(&mut player, &state.items.equipment);
         player.health = player.max_health;
         player.invulnerability_remaining = 0.0;
         player.knockback = Vec2::ZERO;
@@ -878,12 +933,12 @@ fn update_enemy(
     mut commands: Commands,
     time: Res<Time<Fixed>>,
     round: Res<CombatRound>,
-    item: Res<CursedItemState>,
+    items: Res<PlayerItems>,
     players: Query<&Transform, (With<Player>, Without<TestEnemy>)>,
     mut enemies: Query<(&mut TestEnemy, &mut Transform), Without<Player>>,
     obstacles: Query<&RoomObstacle>,
 ) {
-    if round.reset_remaining.is_some() || round.awaiting_item {
+    if round.reset_remaining.is_some() {
         return;
     }
     let Ok(player_transform) = players.single() else {
@@ -937,7 +992,7 @@ fn update_enemy(
                     player_position,
                     &navigation_obstacles,
                 ),
-                repelled: item.equipped,
+                repelled: items.equipment.effects().repel_enemies,
                 health_fraction,
             },
         );
@@ -1036,7 +1091,6 @@ fn resolve_projectile_hits(
     mut stats: ResMut<SandboxStats>,
     mut round: ResMut<CombatRound>,
     mut shake: ResMut<CameraShake>,
-    mut item: ResMut<CursedItemState>,
     mut run: ResMut<RunWorld>,
     mut targets: HitTargets,
 ) {
@@ -1069,11 +1123,16 @@ fn resolve_projectile_hits(
                             commands.entity(hostile_projectile).despawn();
                         }
                     }
-                    if outcome.room_cleared && !outcome.floor_completed && !item.introduced {
-                        item.introduced = true;
-                        run.map.current_mut().reward = RewardState::Available;
-                        spawn_cursed_item(&mut commands, enemy_transform.translation.truncate());
-                        round.awaiting_item = true;
+                    if outcome.room_cleared
+                        && !outcome.floor_completed
+                        && let Some(item) = run.map.current().item_reward.as_ref()
+                    {
+                        spawn_item_pickup(
+                            &mut commands,
+                            item.kind,
+                            enemy_transform.translation.truncate(),
+                        );
+                        round.item_prompt_visible = true;
                     }
                     shake.kick(0.2, 9.0);
                 }
@@ -1088,11 +1147,11 @@ fn damage_player(
     mut stats: ResMut<SandboxStats>,
     mut round: ResMut<CombatRound>,
     mut shake: ResMut<CameraShake>,
-    item: Res<CursedItemState>,
+    items: Res<PlayerItems>,
     mut players: Query<(&mut Player, &Transform)>,
     mut sources: DamageSources,
 ) {
-    if round.reset_remaining.is_some() || round.awaiting_item {
+    if round.reset_remaining.is_some() {
         return;
     }
     let Ok((mut player, player_transform)) = players.single_mut() else {
@@ -1137,7 +1196,7 @@ fn damage_player(
             cue: EnemyCue::Recover,
             ..EnemyIntent::IDLE
         };
-        if item.infected {
+        if items.equipment.effects().infect_enemies_on_contact {
             enemy.infected = true;
         }
         break;
@@ -1260,7 +1319,7 @@ fn reset_combat_round(
     mut commands: Commands,
     time: Res<Time>,
     mut round: ResMut<CombatRound>,
-    item: Res<CursedItemState>,
+    items: Res<PlayerItems>,
     mut run: ResMut<RunWorld>,
     mut players: Query<(&mut Player, &mut Transform)>,
     entities: CombatEntities,
@@ -1282,11 +1341,7 @@ fn reset_combat_round(
         commands.entity(entity).despawn();
     }
     if let Ok((mut player, mut transform)) = players.single_mut() {
-        player.max_health = if item.infected {
-            PLAYER_MAX_HEALTH.saturating_sub(1)
-        } else {
-            PLAYER_MAX_HEALTH
-        };
+        apply_item_health(&mut player, &items.equipment);
         player.health = player.max_health;
         player.invulnerability_remaining = 0.0;
         player.knockback = Vec2::ZERO;
@@ -1302,7 +1357,7 @@ fn transition_rooms(
     mut commands: Commands,
     keys: Res<ButtonInput<KeyCode>>,
     mut run: ResMut<RunWorld>,
-    mut item: ResMut<CursedItemState>,
+    mut items: ResMut<PlayerItems>,
     mut round: ResMut<CombatRound>,
     mut players: Query<(&mut Player, &mut Transform)>,
     entities: DynamicRoomEntities,
@@ -1352,19 +1407,9 @@ fn transition_rooms(
     {
         commands.entity(entity).despawn();
     }
-    round.awaiting_item = false;
-    if item.equipped {
-        item.rooms_worn = item.rooms_worn.saturating_add(1);
-        if !item.infected && infection_occurs(item.rooms_worn) {
-            item.infected = true;
-        }
-    }
-    player.max_health = if item.infected {
-        PLAYER_MAX_HEALTH.saturating_sub(1)
-    } else {
-        PLAYER_MAX_HEALTH
-    };
-    player.health = player.health.min(player.max_health);
+    round.item_prompt_visible = false;
+    items.equipment.on_room_entered();
+    apply_item_health(&mut player, &items.equipment);
     player.knockback = Vec2::ZERO;
     player.dash_remaining = 0.0;
     transform.translation = room_entry_position(direction).extend(1.0);
@@ -1374,9 +1419,9 @@ fn transition_rooms(
     spawn_room_obstacles(&mut commands, room.template);
     if !room.cleared {
         spawn_room_encounter(&mut commands, room);
-    } else if room.reward == RewardState::Available {
-        spawn_cursed_item(&mut commands, Vec2::ZERO);
-        round.awaiting_item = true;
+    } else if let Some(item) = room.item_reward.as_ref() {
+        spawn_item_pickup(&mut commands, item.kind, Vec2::ZERO);
+        round.item_prompt_visible = true;
     }
 }
 
@@ -1423,15 +1468,6 @@ fn update_room_visuals(
     }
 }
 
-fn infection_risk_percent(rooms_worn: u32) -> u32 {
-    5_u32.saturating_add(rooms_worn.saturating_mul(7)).min(60)
-}
-
-fn infection_occurs(rooms_worn: u32) -> bool {
-    let deterministic_roll = rooms_worn.saturating_mul(37).saturating_add(11) % 100;
-    deterministic_roll < infection_risk_percent(rooms_worn)
-}
-
 fn overlaps(first: Vec2, first_size: Vec2, second: Vec2, second_size: Vec2) -> bool {
     let distance = (first - second).abs();
     distance.x <= (first_size.x + second_size.x) / 2.0
@@ -1467,30 +1503,69 @@ fn update_readout(data: ReadoutData, mut readouts: Query<&mut Text, With<TuningR
     );
     let round_status = if data.run.map.is_complete() {
         "floor complete".to_owned()
-    } else if data.round.awaiting_item {
-        "reward dropped — approach it and press E".to_owned()
+    } else if data.round.item_prompt_visible {
+        data.run.map.current().item_reward.as_ref().map_or_else(
+            || "active".to_owned(),
+            |item| {
+                let verb = if data.items.equipment.equipped().is_some() {
+                    "replace"
+                } else {
+                    "take"
+                };
+                format!(
+                    "{} available — E {} · Q leave",
+                    item.kind.definition().name,
+                    verb
+                )
+            },
+        )
     } else {
         data.round.reset_remaining.map_or_else(
             || "active".to_owned(),
             |remaining| format!("resetting in {:.1}s", remaining.max(0.0)),
         )
     };
-    let item_status = if data.item.infected {
-        format!(
-            "USED TAMPON equipped · UNNAMED INFECTION · next-room risk {}%",
-            data.item.risk_percent()
-        )
-    } else if data.item.equipped {
-        format!(
-            "USED TAMPON equipped · next-room infection risk {}%",
-            data.item.risk_percent()
-        )
-    } else {
-        "USED TAMPON not equipped".to_owned()
+    let mut item_status = match data.items.equipment.equipped() {
+        Some(item) if data.items.inspect_open => {
+            let definition = item.kind.definition();
+            format!(
+                "{} [{}]\n  benefit: {}\n  drawback: {}\n  I close inspect · X drop",
+                definition.name,
+                if item.is_infected() {
+                    "UNNAMED INFECTION"
+                } else {
+                    "equipped"
+                },
+                definition.benefit,
+                definition.drawback,
+            )
+        }
+        Some(item) => format!(
+            "{} equipped{} · next-room risk {}% · I inspect · X drop",
+            item.kind.definition().name,
+            if item.is_infected() {
+                " · UNNAMED INFECTION"
+            } else {
+                ""
+            },
+            item.risk_percent().unwrap_or(0),
+        ),
+        None => "cursed-passive slot empty".to_owned(),
     };
+    if data.items.inspect_open
+        && data.run.map.current().cleared
+        && let Some(offered) = data.run.map.current().item_reward.as_ref()
+    {
+        let definition = offered.kind.definition();
+        item_status.push_str(&format!(
+            "\n  nearby {}\n  benefit: {}\n  drawback: {}",
+            definition.name, definition.benefit, definition.drawback,
+        ));
+    }
     **readout = format!(
         "FEEL SANDBOX — nothing here is canon · floor {}\n\
          WASD move · mouse aim/fire · Space dash · R reset · F3 AI debug\n\
+         E take/replace · Q leave · I inspect · X drop\n\
          ↑/↓ move speed · ←/→ dash multiplier · PgUp/PgDn projectile speed\n\n\
          move speed: {:.0}\n\
          dash multiplier: {:.2}x\n\
@@ -1590,15 +1665,6 @@ mod tests {
             cursor_to_world(Vec2::ZERO, Vec2::new(1280.0, 720.0)),
             Vec2::new(-640.0, 360.0),
         );
-    }
-
-    #[test]
-    fn infection_risk_grows_but_remains_bounded() {
-        assert_eq!(infection_risk_percent(0), 5);
-        assert_eq!(infection_risk_percent(3), 26);
-        assert_eq!(infection_risk_percent(1_000), 60);
-        assert!(!infection_occurs(1));
-        assert!(infection_occurs(3));
     }
 
     #[test]

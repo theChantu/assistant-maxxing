@@ -667,10 +667,14 @@ charges and telegraphed three-shot spreads. Its movement and attack cadence acce
 health. Defeating it atomically completes the floor, freezes combat, and shows a local summary of
 clear time, damage, deaths, and kills; Enter generates the next deterministic floor while retaining
 the current cursed-item state.
-The first approved cursed passive, `Used Tampon`,
-drops after a kill and can be equipped with E. It creates an enemy-avoidance aura and accumulating,
-visible room-transition risk for an intentionally unnamed fictional infection; the prototype status
-reduces maximum health and can transfer a slowing infection to enemies on contact. When
+Items use typed definitions and stateful instances stored by either a persistent room reward or the
+single cursed-passive equipment slot. E takes or replaces a nearby item, Q dismisses the offer while
+leaving it in the room, I inspects equipped and offered items, and X drops the equipped instance. The
+first approved cursed passive, `Used Tampon`, creates an enemy-avoidance aura and accumulating, visible
+room-transition risk for an intentionally unnamed fictional infection; the instance preserves its
+state across swaps and floors. Infection reduces maximum health and can transfer a slowing infection
+to enemies on contact. Combat systems consume a derived item-effects snapshot rather than checking
+specific item identities. When
 `assistant-game` is built beside
 `assistant-maxxing`, F9 in the terminal UI suspends the terminal, runs the game, keeps the local
 attachment alive, and restores the terminal when the game closes.
