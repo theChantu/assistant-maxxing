@@ -1,6 +1,7 @@
 use bevy::prelude::Vec2;
 
 const LUNGER_ATTACK_RANGE: f32 = 235.0;
+const LUNGER_PANIC_RANGE: f32 = 145.0;
 const LUNGER_CHASE_SPEED: f32 = 190.0;
 const LUNGER_RETREAT_SPEED: f32 = 170.0;
 const LUNGER_ATTACK_SPEED: f32 = 680.0;
@@ -218,25 +219,16 @@ enum LungerPhase {
 
 impl LungerPhase {
     fn advance(self, delta: f32, observation: EnemyObservation) -> Self {
+        let can_attack = observation.distance_to_player <= LUNGER_ATTACK_RANGE
+            && (!observation.repelled || observation.distance_to_player <= LUNGER_PANIC_RANGE);
         match self {
-            Self::Chasing { attack_in }
-                if !observation.repelled
-                    && observation.distance_to_player <= LUNGER_ATTACK_RANGE
-                    && attack_in <= delta =>
-            {
-                Self::Telegraphing {
-                    remaining: 0.55,
-                    direction: observation.direction_to_player,
-                }
-            }
-            Self::Chasing { attack_in }
-                if !observation.repelled
-                    && observation.distance_to_player <= LUNGER_ATTACK_RANGE =>
-            {
-                Self::Chasing {
-                    attack_in: attack_in - delta,
-                }
-            }
+            Self::Chasing { attack_in } if can_attack && attack_in <= delta => Self::Telegraphing {
+                remaining: 0.55,
+                direction: observation.direction_to_player,
+            },
+            Self::Chasing { attack_in } if can_attack => Self::Chasing {
+                attack_in: attack_in - delta,
+            },
             chasing @ Self::Chasing { .. } => chasing,
             Self::Telegraphing {
                 remaining,
@@ -282,8 +274,7 @@ enum CowardPhase {
 
 impl CowardPhase {
     fn advance(self, delta: f32, observation: EnemyObservation) -> Self {
-        let can_shoot = !observation.repelled
-            && observation.has_line_of_sight
+        let can_shoot = observation.has_line_of_sight
             && observation.distance_to_player >= COWARD_MINIMUM_DISTANCE
             && observation.distance_to_player <= COWARD_MAXIMUM_DISTANCE;
         match self {
@@ -394,12 +385,12 @@ mod tests {
     }
 
     #[test]
-    fn ranged_coward_retreats_and_refuses_to_fire_when_repelled() {
+    fn ranged_coward_retreats_but_remains_dangerous_when_repelled() {
         let mut brain = EnemyBrain::ranged_coward();
         let retreat = brain.tick(
-            10.0,
+            0.1,
             EnemyObservation {
-                distance_to_player: 300.0,
+                distance_to_player: 200.0,
                 repelled: true,
                 ..observation()
             },
@@ -407,6 +398,31 @@ mod tests {
         assert_eq!(retreat.movement_direction, -Vec2::X);
         assert_eq!(retreat.speed, COWARD_RETREAT_SPEED);
         assert_eq!(retreat.projectile_direction, None);
+
+        let telegraph = brain.tick(
+            0.8,
+            EnemyObservation {
+                distance_to_player: 350.0,
+                repelled: true,
+                ..observation()
+            },
+        );
+        assert_eq!(telegraph.cue, EnemyCue::Telegraph);
+    }
+
+    #[test]
+    fn repelled_lunger_attacks_when_cornered() {
+        let mut brain = EnemyBrain::lunger();
+        let telegraph = brain.tick(
+            1.0,
+            EnemyObservation {
+                distance_to_player: 130.0,
+                repelled: true,
+                ..observation()
+            },
+        );
+
+        assert_eq!(telegraph.cue, EnemyCue::Telegraph);
     }
 
     #[test]
