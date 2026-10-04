@@ -70,6 +70,13 @@ pub(crate) enum RoomTemplate {
 pub(crate) enum EncounterEnemyKind {
     Lunger,
     RangedCoward,
+    BossPlaceholder,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EncounterOutcome {
+    pub(crate) room_cleared: bool,
+    pub(crate) floor_completed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -120,6 +127,7 @@ impl RoomState {
 pub(crate) struct DungeonMap {
     rooms: BTreeMap<GridPosition, RoomState>,
     current: GridPosition,
+    completed: bool,
 }
 
 impl DungeonMap {
@@ -169,6 +177,7 @@ impl DungeonMap {
         Self {
             rooms,
             current: start,
+            completed: false,
         }
     }
 
@@ -210,14 +219,33 @@ impl DungeonMap {
         self.current = destination;
         true
     }
+
+    pub(crate) const fn is_complete(&self) -> bool {
+        self.completed
+    }
+
+    pub(crate) fn defeat_current_enemy(&mut self, slot: usize) -> EncounterOutcome {
+        let room = self
+            .rooms
+            .get_mut(&self.current)
+            .expect("current room exists");
+        let room_cleared = room.defeat_enemy(slot);
+        if room_cleared && room.kind == RoomKind::Boss {
+            self.completed = true;
+        }
+        EncounterOutcome {
+            room_cleared,
+            floor_completed: self.completed,
+        }
+    }
 }
 
 fn encounter_for(kind: RoomKind, template: RoomTemplate) -> Vec<EncounterEnemy> {
-    use EncounterEnemyKind::{Lunger, RangedCoward};
+    use EncounterEnemyKind::{BossPlaceholder, Lunger, RangedCoward};
 
     let kinds: &[EncounterEnemyKind] = match kind {
         RoomKind::Start => &[Lunger],
-        RoomKind::Boss => &[Lunger, RangedCoward, Lunger],
+        RoomKind::Boss => &[BossPlaceholder],
         RoomKind::Normal => match template {
             RoomTemplate::CenterBlock => &[Lunger, RangedCoward],
             RoomTemplate::TwinPillars => &[RangedCoward, RangedCoward],
@@ -430,5 +458,20 @@ mod tests {
                 .iter()
                 .any(|enemy| enemy.kind == EncounterEnemyKind::RangedCoward)
         }));
+    }
+
+    #[test]
+    fn defeating_the_boss_completes_the_floor() {
+        let mut dungeon = DungeonMap::generate(123, DEFAULT_ROOM_COUNT);
+        dungeon.current = dungeon
+            .rooms
+            .iter()
+            .find_map(|(position, room)| (room.kind == RoomKind::Boss).then_some(*position))
+            .expect("boss room exists");
+
+        let outcome = dungeon.defeat_current_enemy(0);
+        assert!(outcome.room_cleared);
+        assert!(outcome.floor_completed);
+        assert!(dungeon.is_complete());
     }
 }

@@ -20,9 +20,11 @@ const PLAYER_SIZE: Vec2 = Vec2::new(30.0, 30.0);
 const PROJECTILE_SIZE: Vec2 = Vec2::new(14.0, 6.0);
 const ENEMY_PROJECTILE_SIZE: Vec2 = Vec2::new(12.0, 12.0);
 const ENEMY_SIZE: Vec2 = Vec2::new(46.0, 46.0);
+const BOSS_SIZE: Vec2 = Vec2::new(92.0, 92.0);
 const PLAYER_MAX_HEALTH: u8 = 5;
 const LUNGER_MAX_HEALTH: u8 = 8;
 const COWARD_MAX_HEALTH: u8 = 5;
+const BOSS_MAX_HEALTH: u8 = 36;
 const PLAYER_START: Vec2 = Vec2::new(-260.0, 0.0);
 const ENEMY_PROJECTILE_SPEED: f32 = 430.0;
 const MAP_ORIGIN: Vec2 = Vec2::new(455.0, 235.0);
@@ -53,6 +55,8 @@ fn main() {
             Update,
             (
                 tune_feel,
+                restart_completed_floor,
+                track_floor_time,
                 collect_cursed_item,
                 move_player,
                 aim_player,
@@ -68,6 +72,7 @@ fn main() {
                 update_room_visuals,
                 render_ai_debug,
                 update_readout,
+                update_completion_readout,
             )
                 .chain(),
         )
@@ -117,6 +122,8 @@ struct SandboxStats {
     hits: u32,
     enemy_kills: u32,
     player_deaths: u32,
+    damage_taken: u32,
+    elapsed_seconds: f32,
 }
 
 #[derive(Resource, Default)]
@@ -135,12 +142,16 @@ struct CursedItemState {
 
 #[derive(Resource)]
 struct RunWorld {
+    seed: u64,
+    floor_number: u32,
     map: DungeonMap,
 }
 
 impl Default for RunWorld {
     fn default() -> Self {
         Self {
+            seed: 1,
+            floor_number: 1,
             map: DungeonMap::generate(1, DEFAULT_ROOM_COUNT),
         }
     }
@@ -200,6 +211,7 @@ struct TestEnemy {
     encounter_slot: usize,
     health: u8,
     max_health: u8,
+    size: Vec2,
     brain: EnemyBrain,
     intent: EnemyIntent,
     hit_flash_remaining: f32,
@@ -209,6 +221,9 @@ struct TestEnemy {
 
 #[derive(Component)]
 struct TuningReadout;
+
+#[derive(Component)]
+struct CompletionReadout;
 
 #[derive(Component)]
 struct CursedItemPickup;
@@ -252,9 +267,29 @@ struct CombatEntities<'w, 's> {
 }
 
 #[derive(SystemParam)]
+struct FloorEntities<'w, 's> {
+    enemies: Query<'w, 's, Entity, With<TestEnemy>>,
+    projectiles: Query<'w, 's, Entity, With<Projectile>>,
+    enemy_projectiles: Query<'w, 's, Entity, With<EnemyProjectile>>,
+    pickups: Query<'w, 's, Entity, With<CursedItemPickup>>,
+    doors: Query<'w, 's, Entity, With<DoorVisual>>,
+    obstacles: Query<'w, 's, Entity, With<RoomObstacle>>,
+    map_tiles: Query<'w, 's, Entity, With<MapTile>>,
+}
+
+#[derive(SystemParam)]
 struct DamageSources<'w, 's> {
     enemies: Query<'w, 's, (&'static mut TestEnemy, &'static Transform)>,
     projectiles: Query<'w, 's, (Entity, &'static Transform), With<EnemyProjectile>>,
+}
+
+#[derive(SystemParam)]
+struct FloorRestartState<'w, 's> {
+    run: ResMut<'w, RunWorld>,
+    stats: ResMut<'w, SandboxStats>,
+    round: ResMut<'w, CombatRound>,
+    item: Res<'w, CursedItemState>,
+    players: Query<'w, 's, (&'static mut Player, &'static mut Transform)>,
 }
 
 #[derive(SystemParam)]
@@ -264,6 +299,7 @@ struct ReadoutData<'w, 's> {
     round: Res<'w, CombatRound>,
     item: Res<'w, CursedItemState>,
     ai_debug: Res<'w, AiDebug>,
+    run: Res<'w, RunWorld>,
     players: Query<'w, 's, &'static Player>,
     enemies: Query<'w, 's, &'static TestEnemy>,
 }
@@ -338,6 +374,18 @@ fn setup(mut commands: Commands, run: Res<RunWorld>) {
             ..default()
         },
         TuningReadout,
+    ));
+    commands.spawn((
+        Text::new(""),
+        TextColor(Color::srgb(1.0, 0.9, 0.45)),
+        Node {
+            position_type: PositionType::Absolute,
+            top: percent(34.0),
+            left: percent(30.0),
+            width: percent(40.0),
+            ..default()
+        },
+        CompletionReadout,
     ));
 }
 
@@ -421,25 +469,34 @@ fn spawn_enemy(
     kind: EncounterEnemyKind,
     position: Vec2,
 ) {
-    let (brain, health, color) = match kind {
+    let (brain, health, size, color) = match kind {
         EncounterEnemyKind::Lunger => (
             EnemyBrain::lunger(),
             LUNGER_MAX_HEALTH,
+            ENEMY_SIZE,
             Color::srgb(0.72, 0.3, 0.9),
         ),
         EncounterEnemyKind::RangedCoward => (
             EnemyBrain::ranged_coward(),
             COWARD_MAX_HEALTH,
+            ENEMY_SIZE,
             Color::srgb(0.2, 0.75, 0.72),
+        ),
+        EncounterEnemyKind::BossPlaceholder => (
+            EnemyBrain::boss_placeholder(),
+            BOSS_MAX_HEALTH,
+            BOSS_SIZE,
+            Color::srgb(0.85, 0.18, 0.48),
         ),
     };
     commands.spawn((
-        Sprite::from_color(color, ENEMY_SIZE),
+        Sprite::from_color(color, size),
         Transform::from_translation(position.extend(0.5)),
         TestEnemy {
             encounter_slot,
             health,
             max_health: health,
+            size,
             brain,
             intent: EnemyIntent::IDLE,
             hit_flash_remaining: 0.0,
@@ -561,13 +618,68 @@ fn tune_feel(
     }
 }
 
+fn restart_completed_floor(
+    mut commands: Commands,
+    keys: Res<ButtonInput<KeyCode>>,
+    mut state: FloorRestartState,
+    entities: FloorEntities,
+) {
+    if !state.run.map.is_complete() || !keys.just_pressed(KeyCode::Enter) {
+        return;
+    }
+    for entity in entities
+        .enemies
+        .iter()
+        .chain(entities.projectiles.iter())
+        .chain(entities.enemy_projectiles.iter())
+        .chain(entities.pickups.iter())
+        .chain(entities.doors.iter())
+        .chain(entities.obstacles.iter())
+        .chain(entities.map_tiles.iter())
+    {
+        commands.entity(entity).despawn();
+    }
+
+    state.run.seed = state.run.seed.saturating_add(1);
+    state.run.floor_number = state.run.floor_number.saturating_add(1);
+    state.run.map = DungeonMap::generate(state.run.seed, DEFAULT_ROOM_COUNT);
+    *state.stats = SandboxStats::default();
+    *state.round = CombatRound::default();
+    if let Ok((mut player, mut transform)) = state.players.single_mut() {
+        player.max_health = if state.item.infected {
+            PLAYER_MAX_HEALTH.saturating_sub(1)
+        } else {
+            PLAYER_MAX_HEALTH
+        };
+        player.health = player.max_health;
+        player.invulnerability_remaining = 0.0;
+        player.knockback = Vec2::ZERO;
+        player.dash_remaining = 0.0;
+        transform.translation = PLAYER_START.extend(1.0);
+    }
+    spawn_map_tiles(&mut commands, &state.run.map);
+    spawn_doors(&mut commands, &state.run.map);
+    spawn_room_obstacles(&mut commands, state.run.map.current().template);
+    spawn_room_encounter(&mut commands, state.run.map.current());
+}
+
+fn track_floor_time(time: Res<Time>, run: Res<RunWorld>, mut stats: ResMut<SandboxStats>) {
+    if !run.map.is_complete() {
+        stats.elapsed_seconds += time.delta_secs();
+    }
+}
+
 fn move_player(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
     tuning: Res<FeelTuning>,
+    run: Res<RunWorld>,
     mut players: Query<(&mut Player, &mut Transform)>,
     obstacles: Query<&RoomObstacle>,
 ) {
+    if run.map.is_complete() {
+        return;
+    }
     let Ok((mut player, mut transform)) = players.single_mut() else {
         return;
     };
@@ -685,8 +797,12 @@ fn fire_projectiles(
     mut commands: Commands,
     buttons: Res<ButtonInput<MouseButton>>,
     tuning: Res<FeelTuning>,
+    run: Res<RunWorld>,
     mut players: Query<(&mut Player, &Transform)>,
 ) {
+    if run.map.is_complete() {
+        return;
+    }
     let Ok((mut player, transform)) = players.single_mut() else {
         return;
     };
@@ -796,18 +912,19 @@ fn update_enemy(
             enemy_position,
             player_position,
             ROOM_HALF_SIZE,
-            ENEMY_SIZE,
+            enemy.size,
             &navigation_obstacles,
         );
         let retreat_target =
-            bounded_entity_position(enemy_position - direction * 220.0, ENEMY_SIZE);
+            bounded_entity_position(enemy_position - direction * 220.0, enemy.size);
         let retreat_direction = next_navigation_direction(
             enemy_position,
             retreat_target,
             ROOM_HALF_SIZE,
-            ENEMY_SIZE,
+            enemy.size,
             &navigation_obstacles,
         );
+        let health_fraction = f32::from(enemy.health) / f32::from(enemy.max_health);
         enemy.intent = enemy.brain.tick(
             delta,
             EnemyObservation {
@@ -821,6 +938,7 @@ fn update_enemy(
                     &navigation_obstacles,
                 ),
                 repelled: item.equipped,
+                health_fraction,
             },
         );
         if enemy.intent.cue == EnemyCue::Chase && enemy.intent.speed > 0.0 {
@@ -830,14 +948,26 @@ fn update_enemy(
                 (enemy.intent.movement_direction + separation * 0.8).normalize_or_zero();
         }
         if let Some(shot_direction) = enemy.intent.projectile_direction {
-            commands.spawn((
-                Sprite::from_color(Color::srgb(1.0, 0.38, 0.12), ENEMY_PROJECTILE_SIZE),
-                Transform::from_translation((enemy_position + shot_direction * 34.0).extend(0.7)),
-                EnemyProjectile {
-                    velocity: shot_direction * ENEMY_PROJECTILE_SPEED,
-                    remaining_seconds: 2.0,
-                },
-            ));
+            let spread = enemy.intent.projectile_spread_radians.unwrap_or(0.0);
+            let angles: &[f32] = if spread > 0.0 {
+                &[-spread, 0.0, spread]
+            } else {
+                &[0.0]
+            };
+            for angle in angles {
+                let projectile_direction = rotate_direction(shot_direction, *angle);
+                commands.spawn((
+                    Sprite::from_color(Color::srgb(1.0, 0.38, 0.12), ENEMY_PROJECTILE_SIZE),
+                    Transform::from_translation(
+                        (enemy_position + projectile_direction * (enemy.size.x / 2.0 + 12.0))
+                            .extend(0.7),
+                    ),
+                    EnemyProjectile {
+                        velocity: projectile_direction * ENEMY_PROJECTILE_SPEED,
+                        remaining_seconds: 2.0,
+                    },
+                ));
+            }
         }
         let infection_slowdown = if enemy.infected { 0.65 } else { 1.0 };
         let intentional_movement =
@@ -845,7 +975,7 @@ fn update_enemy(
         let new_position = move_around_obstacles(
             enemy_position,
             intentional_movement + enemy.knockback * delta,
-            ENEMY_SIZE,
+            enemy.size,
             &obstacle_values,
         );
         transform.translation = new_position.extend(transform.translation.z);
@@ -862,6 +992,14 @@ fn update_enemy(
         enemy.knockback *= (-8.0 * delta).exp();
         enemy.hit_flash_remaining = (enemy.hit_flash_remaining - delta).max(0.0);
     }
+}
+
+fn rotate_direction(direction: Vec2, radians: f32) -> Vec2 {
+    let (sin, cos) = radians.sin_cos();
+    Vec2::new(
+        direction.x * cos - direction.y * sin,
+        direction.x * sin + direction.y * cos,
+    )
 }
 
 fn enemy_separation_direction(
@@ -911,7 +1049,7 @@ fn resolve_projectile_hits(
                 projectile_transform.translation.truncate(),
                 PROJECTILE_SIZE,
                 enemy_transform.translation.truncate(),
-                ENEMY_SIZE,
+                enemy.size,
             ) {
                 commands.entity(projectile_entity).despawn();
                 stats.hits = stats.hits.saturating_add(1);
@@ -925,14 +1063,13 @@ fn resolve_projectile_hits(
                 if enemy.health == 0 {
                     commands.entity(enemy_entity).despawn();
                     stats.enemy_kills = stats.enemy_kills.saturating_add(1);
-                    let encounter_cleared =
-                        run.map.current_mut().defeat_enemy(enemy.encounter_slot);
-                    if encounter_cleared {
+                    let outcome = run.map.defeat_current_enemy(enemy.encounter_slot);
+                    if outcome.room_cleared {
                         for hostile_projectile in &targets.enemy_projectiles {
                             commands.entity(hostile_projectile).despawn();
                         }
                     }
-                    if encounter_cleared && !item.introduced {
+                    if outcome.room_cleared && !outcome.floor_completed && !item.introduced {
                         item.introduced = true;
                         run.map.current_mut().reward = RewardState::Available;
                         spawn_cursed_item(&mut commands, enemy_transform.translation.truncate());
@@ -986,7 +1123,7 @@ fn damage_player(
                 player_transform.translation.truncate(),
                 PLAYER_SIZE,
                 enemy_transform.translation.truncate(),
-                ENEMY_SIZE,
+                enemy.size,
             )
         {
             continue;
@@ -1015,6 +1152,7 @@ fn damage_player_once(
     shake: &mut CameraShake,
 ) {
     player.health = player.health.saturating_sub(1);
+    stats.damage_taken = stats.damage_taken.saturating_add(1);
     player.invulnerability_remaining = 0.75;
     player.knockback = away * 420.0;
     shake.kick(0.18, 8.0);
@@ -1039,21 +1177,37 @@ fn update_combat_feedback(
         sprite.color = if enemy.hit_flash_remaining > 0.0 {
             Color::WHITE
         } else {
-            enemy_color(enemy.brain.archetype(), enemy.brain.cue(), enemy.infected)
+            enemy_color(
+                enemy.brain.archetype(),
+                enemy.brain.cue(),
+                enemy.infected,
+                enemy.health.saturating_mul(2) <= enemy.max_health,
+            )
         };
     }
 }
 
-fn enemy_color(archetype: EnemyArchetype, cue: EnemyCue, infected: bool) -> Color {
-    match (archetype, cue, infected) {
-        (_, EnemyCue::Telegraph, _) => Color::srgb(1.0, 0.65, 0.15),
-        (_, EnemyCue::Attack, _) => Color::srgb(1.0, 0.2, 0.25),
-        (_, EnemyCue::Recover, true) => Color::srgb(0.2, 0.5, 0.25),
-        (EnemyArchetype::Lunger, EnemyCue::Recover, false) => Color::srgb(0.45, 0.25, 0.55),
-        (EnemyArchetype::RangedCoward, EnemyCue::Recover, false) => Color::srgb(0.16, 0.45, 0.43),
-        (_, EnemyCue::Chase, true) => Color::srgb(0.25, 0.75, 0.35),
-        (EnemyArchetype::Lunger, EnemyCue::Chase, false) => Color::srgb(0.72, 0.3, 0.9),
-        (EnemyArchetype::RangedCoward, EnemyCue::Chase, false) => Color::srgb(0.2, 0.75, 0.72),
+fn enemy_color(archetype: EnemyArchetype, cue: EnemyCue, infected: bool, phase_two: bool) -> Color {
+    match (archetype, cue, infected, phase_two) {
+        (_, EnemyCue::Telegraph, _, _) => Color::srgb(1.0, 0.65, 0.15),
+        (_, EnemyCue::Attack, _, _) => Color::srgb(1.0, 0.2, 0.25),
+        (_, EnemyCue::Recover, true, _) => Color::srgb(0.2, 0.5, 0.25),
+        (EnemyArchetype::Lunger, EnemyCue::Recover, false, _) => Color::srgb(0.45, 0.25, 0.55),
+        (EnemyArchetype::RangedCoward, EnemyCue::Recover, false, _) => {
+            Color::srgb(0.16, 0.45, 0.43)
+        }
+        (EnemyArchetype::BossPlaceholder, EnemyCue::Recover, false, _) => {
+            Color::srgb(0.5, 0.12, 0.28)
+        }
+        (_, EnemyCue::Chase, true, _) => Color::srgb(0.25, 0.75, 0.35),
+        (EnemyArchetype::Lunger, EnemyCue::Chase, false, _) => Color::srgb(0.72, 0.3, 0.9),
+        (EnemyArchetype::RangedCoward, EnemyCue::Chase, false, _) => Color::srgb(0.2, 0.75, 0.72),
+        (EnemyArchetype::BossPlaceholder, EnemyCue::Chase, false, false) => {
+            Color::srgb(0.85, 0.18, 0.48)
+        }
+        (EnemyArchetype::BossPlaceholder, EnemyCue::Chase, false, true) => {
+            Color::srgb(1.0, 0.08, 0.32)
+        }
     }
 }
 
@@ -1311,7 +1465,9 @@ fn update_readout(data: ReadoutData, mut readouts: Query<&mut Text, With<TuningR
             )
         },
     );
-    let round_status = if data.round.awaiting_item {
+    let round_status = if data.run.map.is_complete() {
+        "floor complete".to_owned()
+    } else if data.round.awaiting_item {
         "reward dropped — approach it and press E".to_owned()
     } else {
         data.round.reset_remaining.map_or_else(
@@ -1333,7 +1489,7 @@ fn update_readout(data: ReadoutData, mut readouts: Query<&mut Text, With<TuningR
         "USED TAMPON not equipped".to_owned()
     };
     **readout = format!(
-        "FEEL SANDBOX — nothing here is canon\n\
+        "FEEL SANDBOX — nothing here is canon · floor {}\n\
          WASD move · mouse aim/fire · Space dash · R reset · F3 AI debug\n\
          ↑/↓ move speed · ←/→ dash multiplier · PgUp/PgDn projectile speed\n\n\
          move speed: {:.0}\n\
@@ -1345,6 +1501,7 @@ fn update_readout(data: ReadoutData, mut readouts: Query<&mut Text, With<TuningR
          {}\n\
          round: {} · kills: {} · deaths: {}\n\
          hits: {} · AI debug: {}",
+        data.run.floor_number,
         data.tuning.player_speed,
         data.tuning.dash_multiplier,
         data.tuning.dash_duration * 1_000.0,
@@ -1361,6 +1518,33 @@ fn update_readout(data: ReadoutData, mut readouts: Query<&mut Text, With<TuningR
         data.stats.player_deaths,
         data.stats.hits,
         if data.ai_debug.enabled { "on" } else { "off" },
+    );
+}
+
+fn update_completion_readout(
+    run: Res<RunWorld>,
+    stats: Res<SandboxStats>,
+    mut readouts: Query<&mut Text, With<CompletionReadout>>,
+) {
+    let Ok(mut readout) = readouts.single_mut() else {
+        return;
+    };
+    if !run.map.is_complete() {
+        **readout = String::new();
+        return;
+    }
+    **readout = format!(
+        "FLOOR {} COMPLETE\n\n\
+         time: {:.1}s\n\
+         damage taken: {}\n\
+         deaths: {}\n\
+         kills: {}\n\n\
+         Press Enter for the next floor",
+        run.floor_number,
+        stats.elapsed_seconds,
+        stats.damage_taken,
+        stats.player_deaths,
+        stats.enemy_kills,
     );
 }
 

@@ -10,11 +10,17 @@ const COWARD_REPELLED_DISTANCE: f32 = 340.0;
 const COWARD_MAXIMUM_DISTANCE: f32 = 430.0;
 const COWARD_APPROACH_SPEED: f32 = 150.0;
 const COWARD_RETREAT_SPEED: f32 = 220.0;
+const BOSS_APPROACH_SPEED: f32 = 125.0;
+const BOSS_PHASE_TWO_APPROACH_SPEED: f32 = 165.0;
+const BOSS_CHARGE_SPEED: f32 = 640.0;
+const BOSS_PHASE_TWO_CHARGE_SPEED: f32 = 780.0;
+const BOSS_SPREAD_RADIANS: f32 = 0.24;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EnemyArchetype {
     Lunger,
     RangedCoward,
+    BossPlaceholder,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,6 +38,7 @@ pub(crate) struct EnemyIntent {
     pub(crate) can_damage: bool,
     pub(crate) aim_direction: Option<Vec2>,
     pub(crate) projectile_direction: Option<Vec2>,
+    pub(crate) projectile_spread_radians: Option<f32>,
     pub(crate) cue: EnemyCue,
 }
 
@@ -42,6 +49,7 @@ impl EnemyIntent {
         can_damage: false,
         aim_direction: None,
         projectile_direction: None,
+        projectile_spread_radians: None,
         cue: EnemyCue::Chase,
     };
 }
@@ -54,6 +62,7 @@ pub(crate) struct EnemyObservation {
     pub(crate) retreat_direction: Vec2,
     pub(crate) has_line_of_sight: bool,
     pub(crate) repelled: bool,
+    pub(crate) health_fraction: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -74,10 +83,20 @@ impl EnemyBrain {
         }
     }
 
+    pub(crate) const fn boss_placeholder() -> Self {
+        Self {
+            behavior: EnemyBehavior::Boss(BossPhase::Pursuing {
+                attack_in: 1.2,
+                next_attack: BossAttack::Charge,
+            }),
+        }
+    }
+
     pub(crate) const fn archetype(self) -> EnemyArchetype {
         match self.behavior {
             EnemyBehavior::Lunger(_) => EnemyArchetype::Lunger,
             EnemyBehavior::RangedCoward(_) => EnemyArchetype::RangedCoward,
+            EnemyBehavior::Boss(_) => EnemyArchetype::BossPlaceholder,
         }
     }
 
@@ -93,19 +112,30 @@ impl EnemyBrain {
                 self.behavior = EnemyBehavior::RangedCoward(phase);
                 coward_intent(phase, observation)
             }
+            EnemyBehavior::Boss(mut phase) => {
+                phase = phase.advance(delta, observation);
+                self.behavior = EnemyBehavior::Boss(phase);
+                boss_intent(phase, observation)
+            }
         }
     }
 
     pub(crate) const fn cue(self) -> EnemyCue {
         match self.behavior {
             EnemyBehavior::Lunger(LungerPhase::Chasing { .. })
-            | EnemyBehavior::RangedCoward(CowardPhase::Repositioning { .. }) => EnemyCue::Chase,
+            | EnemyBehavior::RangedCoward(CowardPhase::Repositioning { .. })
+            | EnemyBehavior::Boss(BossPhase::Pursuing { .. }) => EnemyCue::Chase,
             EnemyBehavior::Lunger(LungerPhase::Telegraphing { .. })
-            | EnemyBehavior::RangedCoward(CowardPhase::Telegraphing { .. }) => EnemyCue::Telegraph,
+            | EnemyBehavior::RangedCoward(CowardPhase::Telegraphing { .. })
+            | EnemyBehavior::Boss(BossPhase::ChargeTelegraph { .. })
+            | EnemyBehavior::Boss(BossPhase::SpreadTelegraph { .. }) => EnemyCue::Telegraph,
             EnemyBehavior::Lunger(LungerPhase::Lunging { .. })
-            | EnemyBehavior::RangedCoward(CowardPhase::Firing { .. }) => EnemyCue::Attack,
+            | EnemyBehavior::RangedCoward(CowardPhase::Firing { .. })
+            | EnemyBehavior::Boss(BossPhase::Charging { .. })
+            | EnemyBehavior::Boss(BossPhase::FiringSpread { .. }) => EnemyCue::Attack,
             EnemyBehavior::Lunger(LungerPhase::Recovering { .. })
-            | EnemyBehavior::RangedCoward(CowardPhase::Recovering { .. }) => EnemyCue::Recover,
+            | EnemyBehavior::RangedCoward(CowardPhase::Recovering { .. })
+            | EnemyBehavior::Boss(BossPhase::Recovering { .. }) => EnemyCue::Recover,
         }
     }
 
@@ -119,6 +149,10 @@ impl EnemyBrain {
                     remaining: duration,
                 })
             }
+            EnemyBehavior::Boss(_) => EnemyBehavior::Boss(BossPhase::Recovering {
+                remaining: duration,
+                next_attack: BossAttack::Spread,
+            }),
         };
     }
 }
@@ -127,6 +161,7 @@ impl EnemyBrain {
 enum EnemyBehavior {
     Lunger(LungerPhase),
     RangedCoward(CowardPhase),
+    Boss(BossPhase),
 }
 
 fn lunger_intent(phase: LungerPhase, observation: EnemyObservation) -> EnemyIntent {
@@ -158,6 +193,7 @@ fn lunger_intent(phase: LungerPhase, observation: EnemyObservation) -> EnemyInte
             can_damage: true,
             aim_direction: Some(direction),
             projectile_direction: None,
+            projectile_spread_radians: None,
             cue: EnemyCue::Attack,
         },
         LungerPhase::Recovering { .. } => EnemyIntent {
@@ -203,6 +239,62 @@ fn coward_intent(phase: CowardPhase, observation: EnemyObservation) -> EnemyInte
             ..EnemyIntent::IDLE
         },
         CowardPhase::Recovering { .. } => EnemyIntent {
+            cue: EnemyCue::Recover,
+            ..EnemyIntent::IDLE
+        },
+    }
+}
+
+fn boss_intent(phase: BossPhase, observation: EnemyObservation) -> EnemyIntent {
+    let phase_two = observation.health_fraction <= 0.5;
+    match phase {
+        BossPhase::Pursuing { .. } => {
+            let (movement_direction, speed) =
+                if observation.repelled && observation.distance_to_player < 220.0 {
+                    (observation.retreat_direction, 110.0)
+                } else {
+                    (
+                        observation.navigation_direction,
+                        if phase_two {
+                            BOSS_PHASE_TWO_APPROACH_SPEED
+                        } else {
+                            BOSS_APPROACH_SPEED
+                        },
+                    )
+                };
+            EnemyIntent {
+                movement_direction,
+                speed,
+                cue: EnemyCue::Chase,
+                ..EnemyIntent::IDLE
+            }
+        }
+        BossPhase::ChargeTelegraph { direction, .. }
+        | BossPhase::SpreadTelegraph { direction, .. } => EnemyIntent {
+            aim_direction: Some(direction),
+            cue: EnemyCue::Telegraph,
+            ..EnemyIntent::IDLE
+        },
+        BossPhase::Charging { direction, .. } => EnemyIntent {
+            movement_direction: direction,
+            speed: if phase_two {
+                BOSS_PHASE_TWO_CHARGE_SPEED
+            } else {
+                BOSS_CHARGE_SPEED
+            },
+            can_damage: true,
+            aim_direction: Some(direction),
+            cue: EnemyCue::Attack,
+            ..EnemyIntent::IDLE
+        },
+        BossPhase::FiringSpread { direction } => EnemyIntent {
+            aim_direction: Some(direction),
+            projectile_direction: Some(direction),
+            projectile_spread_radians: Some(BOSS_SPREAD_RADIANS),
+            cue: EnemyCue::Attack,
+            ..EnemyIntent::IDLE
+        },
+        BossPhase::Recovering { .. } => EnemyIntent {
             cue: EnemyCue::Recover,
             ..EnemyIntent::IDLE
         },
@@ -310,6 +402,122 @@ impl CowardPhase {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BossAttack {
+    Charge,
+    Spread,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum BossPhase {
+    Pursuing {
+        attack_in: f32,
+        next_attack: BossAttack,
+    },
+    ChargeTelegraph {
+        remaining: f32,
+        direction: Vec2,
+    },
+    Charging {
+        remaining: f32,
+        direction: Vec2,
+    },
+    SpreadTelegraph {
+        remaining: f32,
+        direction: Vec2,
+    },
+    FiringSpread {
+        direction: Vec2,
+    },
+    Recovering {
+        remaining: f32,
+        next_attack: BossAttack,
+    },
+}
+
+impl BossPhase {
+    fn advance(self, delta: f32, observation: EnemyObservation) -> Self {
+        let phase_two = observation.health_fraction <= 0.5;
+        match self {
+            Self::Pursuing {
+                attack_in,
+                next_attack: BossAttack::Charge,
+            } if attack_in <= delta => Self::ChargeTelegraph {
+                remaining: if phase_two { 0.5 } else { 0.7 },
+                direction: observation.direction_to_player,
+            },
+            Self::Pursuing {
+                attack_in,
+                next_attack: BossAttack::Spread,
+            } if attack_in <= delta && observation.has_line_of_sight => Self::SpreadTelegraph {
+                remaining: if phase_two { 0.45 } else { 0.65 },
+                direction: observation.direction_to_player,
+            },
+            Self::Pursuing {
+                attack_in,
+                next_attack,
+            } => Self::Pursuing {
+                attack_in: (attack_in - delta).max(0.0),
+                next_attack,
+            },
+            Self::ChargeTelegraph {
+                remaining,
+                direction,
+            } if remaining <= delta => Self::Charging {
+                remaining: if phase_two { 0.34 } else { 0.28 },
+                direction,
+            },
+            Self::ChargeTelegraph {
+                remaining,
+                direction,
+            } => Self::ChargeTelegraph {
+                remaining: remaining - delta,
+                direction,
+            },
+            Self::Charging { remaining, .. } if remaining <= delta => Self::Recovering {
+                remaining: if phase_two { 0.5 } else { 0.7 },
+                next_attack: BossAttack::Spread,
+            },
+            Self::Charging {
+                remaining,
+                direction,
+            } => Self::Charging {
+                remaining: remaining - delta,
+                direction,
+            },
+            Self::SpreadTelegraph {
+                remaining,
+                direction,
+            } if remaining <= delta => Self::FiringSpread { direction },
+            Self::SpreadTelegraph {
+                remaining,
+                direction,
+            } => Self::SpreadTelegraph {
+                remaining: remaining - delta,
+                direction,
+            },
+            Self::FiringSpread { .. } => Self::Recovering {
+                remaining: if phase_two { 0.5 } else { 0.7 },
+                next_attack: BossAttack::Charge,
+            },
+            Self::Recovering {
+                remaining,
+                next_attack,
+            } if remaining <= delta => Self::Pursuing {
+                attack_in: if phase_two { 0.6 } else { 0.9 },
+                next_attack,
+            },
+            Self::Recovering {
+                remaining,
+                next_attack,
+            } => Self::Recovering {
+                remaining: remaining - delta,
+                next_attack,
+            },
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,6 +530,7 @@ mod tests {
             retreat_direction: -Vec2::X,
             has_line_of_sight: true,
             repelled: false,
+            health_fraction: 1.0,
         }
     }
 
@@ -453,5 +662,52 @@ mod tests {
                 .cue,
             EnemyCue::Telegraph
         );
+    }
+
+    #[test]
+    fn boss_alternates_committed_charge_and_spread_attacks() {
+        let mut brain = EnemyBrain::boss_placeholder();
+        assert_eq!(brain.tick(1.2, observation()).cue, EnemyCue::Telegraph);
+        let charge = brain.tick(
+            0.7,
+            EnemyObservation {
+                direction_to_player: Vec2::Y,
+                ..observation()
+            },
+        );
+        assert!(charge.can_damage);
+        assert_eq!(charge.movement_direction, Vec2::X);
+
+        assert_eq!(brain.tick(0.28, observation()).cue, EnemyCue::Recover);
+        assert_eq!(brain.tick(0.7, observation()).cue, EnemyCue::Chase);
+        assert_eq!(brain.tick(0.9, observation()).cue, EnemyCue::Telegraph);
+        let spread = brain.tick(0.65, observation());
+        assert_eq!(spread.projectile_direction, Some(Vec2::X));
+        assert_eq!(spread.projectile_spread_radians, Some(BOSS_SPREAD_RADIANS));
+    }
+
+    #[test]
+    fn boss_second_phase_increases_charge_speed() {
+        let mut full_health = EnemyBrain::boss_placeholder();
+        full_health.tick(1.2, observation());
+        let first_phase = full_health.tick(0.7, observation());
+
+        let mut half_health = EnemyBrain::boss_placeholder();
+        half_health.tick(
+            1.2,
+            EnemyObservation {
+                health_fraction: 0.5,
+                ..observation()
+            },
+        );
+        let second_phase = half_health.tick(
+            0.5,
+            EnemyObservation {
+                health_fraction: 0.5,
+                ..observation()
+            },
+        );
+
+        assert!(second_phase.speed > first_phase.speed);
     }
 }

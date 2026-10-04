@@ -662,6 +662,11 @@ The cyan ranged coward seeks a clear firing lane, retreats when rushed, commits 
 and responds to the cursed avoidance effect without sharing the lunger's controller. Shared separation
 keeps enemies from stacking, rooms clear only after the complete roster is defeated, and player death
 restores a partially defeated encounter from its model-owned definition.
+The farthest room contains a deliberately non-canonical graybox boss with alternating committed
+charges and telegraphed three-shot spreads. Its movement and attack cadence accelerate below half
+health. Defeating it atomically completes the floor, freezes combat, and shows a local summary of
+clear time, damage, deaths, and kills; Enter generates the next deterministic floor while retaining
+the current cursed-item state.
 The first approved cursed passive, `Used Tampon`,
 drops after a kill and can be equipped with E. It creates an enemy-avoidance aura and accumulating,
 visible room-transition risk for an intentionally unnamed fictional infection; the prototype status
