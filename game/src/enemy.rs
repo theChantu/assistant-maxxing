@@ -1,6 +1,9 @@
 use bevy::prelude::Vec2;
 
 const LUNGER_ATTACK_RANGE: f32 = 235.0;
+const LUNGER_CHASE_SPEED: f32 = 190.0;
+const LUNGER_RETREAT_SPEED: f32 = 170.0;
+const LUNGER_ATTACK_SPEED: f32 = 680.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EnemyArchetype {
@@ -85,7 +88,7 @@ impl EnemyBrain {
             },
             LungerPhase::Lunging { direction, .. } => EnemyIntent {
                 movement_direction: direction,
-                speed: 520.0,
+                speed: LUNGER_ATTACK_SPEED,
                 can_damage: true,
                 cue: EnemyCue::Attack,
             },
@@ -100,11 +103,11 @@ impl EnemyBrain {
 fn chase_intent(observation: EnemyObservation) -> EnemyIntent {
     let (movement_direction, speed) =
         if observation.repelled && observation.distance_to_player < 210.0 {
-            (-observation.direction_to_player, 110.0)
+            (-observation.direction_to_player, LUNGER_RETREAT_SPEED)
         } else if observation.repelled && observation.distance_to_player < 270.0 {
             (Vec2::ZERO, 0.0)
         } else {
-            (observation.navigation_direction, 95.0)
+            (observation.navigation_direction, LUNGER_CHASE_SPEED)
         };
     EnemyIntent {
         movement_direction,
@@ -214,6 +217,7 @@ mod tests {
         );
         assert_eq!(attack.cue, EnemyCue::Attack);
         assert_eq!(attack.movement_direction, Vec2::X);
+        assert_eq!(attack.speed, LUNGER_ATTACK_SPEED);
         assert!(attack.can_damage);
 
         let recovery = brain.tick(0.18, observation());
@@ -233,6 +237,7 @@ mod tests {
             },
         );
         assert_eq!(retreat.movement_direction, -Vec2::X);
+        assert_eq!(retreat.speed, LUNGER_RETREAT_SPEED);
 
         let mut holding = EnemyBrain::lunger();
         let hold = holding.tick(
@@ -244,6 +249,15 @@ mod tests {
             },
         );
         assert_eq!(hold.movement_direction, Vec2::ZERO);
+    }
+
+    #[test]
+    fn lunger_chase_speed_applies_pressure_without_matching_the_player() {
+        let mut brain = EnemyBrain::lunger();
+        let chase = brain.tick(0.1, observation());
+
+        assert_eq!(chase.speed, LUNGER_CHASE_SPEED);
+        assert!(chase.speed < 260.0);
     }
 
     #[test]
