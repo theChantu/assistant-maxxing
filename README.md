@@ -657,6 +657,11 @@ debug overlay. The current values remain visible in the sandbox. A non-canonical
 fixed-rate behavior controller and obstacle-aware A* navigation, then cycles through chase, visible
 attack telegraph, committed lunge, and punishable recovery states. Its behavior, pathfinding, and Bevy
 execution are separate layers so future enemies can share navigation without sharing its personality.
+Multi-enemy rooms use deterministic encounter rosters stored in the renderer-independent room model.
+The cyan ranged coward seeks a clear firing lane, retreats when rushed, commits to telegraphed shots,
+and responds to the cursed avoidance effect without sharing the lunger's controller. Shared separation
+keeps enemies from stacking, rooms clear only after the complete roster is defeated, and player death
+restores a partially defeated encounter from its model-owned definition.
 The first approved cursed passive, `Used Tampon`,
 drops after a kill and can be equipped with E. It creates an enemy-avoidance aura and accumulating,
 visible room-transition risk for an intentionally unnamed fictional infection; the prototype status

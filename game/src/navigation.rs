@@ -31,6 +31,10 @@ pub(crate) fn next_navigation_direction(
     (grid.center(next_index) - start).normalize_or_zero()
 }
 
+pub(crate) fn has_line_of_sight(start: Vec2, goal: Vec2, obstacles: &[NavigationObstacle]) -> bool {
+    segment_is_clear(start, goal, Vec2::splat(4.0), obstacles)
+}
+
 struct NavigationGrid {
     minimum: Vec2,
     width: usize,
@@ -238,6 +242,24 @@ mod tests {
         );
         assert!(direction.x > 0.0);
         assert!(direction.y.abs() > 0.1);
+    }
+
+    #[test]
+    fn line_of_sight_is_blocked_by_cover() {
+        let obstacle = NavigationObstacle {
+            center: Vec2::ZERO,
+            size: Vec2::new(150.0, 110.0),
+        };
+        assert!(!has_line_of_sight(
+            Vec2::new(-200.0, 0.0),
+            Vec2::new(200.0, 0.0),
+            &[obstacle]
+        ));
+        assert!(has_line_of_sight(
+            Vec2::new(-200.0, 150.0),
+            Vec2::new(200.0, 150.0),
+            &[obstacle]
+        ));
     }
 
     #[test]

@@ -66,6 +66,18 @@ pub(crate) enum RoomTemplate {
     BossArena,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EncounterEnemyKind {
+    Lunger,
+    RangedCoward,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EncounterEnemy {
+    pub(crate) kind: EncounterEnemyKind,
+    pub(crate) defeated: bool,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum RewardState {
     #[default]
@@ -81,6 +93,27 @@ pub(crate) struct RoomState {
     pub(crate) visited: bool,
     pub(crate) cleared: bool,
     pub(crate) reward: RewardState,
+    pub(crate) encounter: Vec<EncounterEnemy>,
+}
+
+impl RoomState {
+    pub(crate) fn defeat_enemy(&mut self, slot: usize) -> bool {
+        let Some(enemy) = self.encounter.get_mut(slot) else {
+            return false;
+        };
+        enemy.defeated = true;
+        self.cleared = self.encounter.iter().all(|enemy| enemy.defeated);
+        self.cleared
+    }
+
+    pub(crate) fn reset_encounter(&mut self) {
+        if self.cleared {
+            return;
+        }
+        for enemy in &mut self.encounter {
+            enemy.defeated = false;
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,6 +134,7 @@ impl DungeonMap {
                 visited: true,
                 cleared: false,
                 reward: RewardState::None,
+                encounter: Vec::new(),
             },
         )]);
         let mut random = DeterministicRandom::new(seed);
@@ -120,6 +154,7 @@ impl DungeonMap {
                     visited: false,
                     cleared: false,
                     reward: RewardState::None,
+                    encounter: Vec::new(),
                 },
             );
         }
@@ -128,6 +163,9 @@ impl DungeonMap {
         let boss_room = rooms.get_mut(&boss).expect("boss room exists");
         boss_room.kind = RoomKind::Boss;
         boss_room.template = RoomTemplate::BossArena;
+        for room in rooms.values_mut() {
+            room.encounter = encounter_for(room.kind, room.template);
+        }
         Self {
             rooms,
             current: start,
@@ -172,6 +210,28 @@ impl DungeonMap {
         self.current = destination;
         true
     }
+}
+
+fn encounter_for(kind: RoomKind, template: RoomTemplate) -> Vec<EncounterEnemy> {
+    use EncounterEnemyKind::{Lunger, RangedCoward};
+
+    let kinds: &[EncounterEnemyKind] = match kind {
+        RoomKind::Start => &[Lunger],
+        RoomKind::Boss => &[Lunger, RangedCoward, Lunger],
+        RoomKind::Normal => match template {
+            RoomTemplate::CenterBlock => &[Lunger, RangedCoward],
+            RoomTemplate::TwinPillars => &[RangedCoward, RangedCoward],
+            RoomTemplate::SplitLane => &[Lunger, Lunger],
+            RoomTemplate::Open | RoomTemplate::BossArena => &[Lunger, RangedCoward],
+        },
+    };
+    kinds
+        .iter()
+        .map(|kind| EncounterEnemy {
+            kind: *kind,
+            defeated: false,
+        })
+        .collect()
 }
 
 fn next_open_position(
@@ -268,7 +328,10 @@ mod tests {
     #[test]
     fn moving_away_and_back_preserves_room_state() {
         let mut dungeon = DungeonMap::generate(7, DEFAULT_ROOM_COUNT);
-        dungeon.current_mut().cleared = true;
+        let enemy_count = dungeon.current().encounter.len();
+        for slot in 0..enemy_count {
+            dungeon.current_mut().defeat_enemy(slot);
+        }
         dungeon.current_mut().reward = RewardState::Collected;
         let direction = dungeon.doors(dungeon.current_position())[0];
 
@@ -322,5 +385,50 @@ mod tests {
                 )),
             }
         }
+    }
+
+    #[test]
+    fn encounter_clear_requires_every_enemy_and_reset_restores_partial_progress() {
+        let mut dungeon = DungeonMap::generate(123, DEFAULT_ROOM_COUNT);
+        let direction = dungeon.doors(dungeon.current_position())[0];
+        assert!(dungeon.move_current(direction));
+        assert!(dungeon.current().encounter.len() >= 2);
+
+        assert!(!dungeon.current_mut().defeat_enemy(0));
+        assert!(!dungeon.current().cleared);
+        dungeon.current_mut().reset_encounter();
+        assert!(
+            dungeon
+                .current()
+                .encounter
+                .iter()
+                .all(|enemy| !enemy.defeated)
+        );
+
+        let enemy_count = dungeon.current().encounter.len();
+        for slot in 0..enemy_count {
+            let cleared = dungeon.current_mut().defeat_enemy(slot);
+            assert_eq!(cleared, slot + 1 == enemy_count);
+        }
+        dungeon.current_mut().reset_encounter();
+        assert!(
+            dungeon
+                .current()
+                .encounter
+                .iter()
+                .all(|enemy| enemy.defeated)
+        );
+    }
+
+    #[test]
+    fn generated_floor_contains_multi_enemy_and_ranged_encounters() {
+        let dungeon = DungeonMap::generate(123, DEFAULT_ROOM_COUNT);
+
+        assert!(dungeon.rooms.values().any(|room| room.encounter.len() > 1));
+        assert!(dungeon.rooms.values().any(|room| {
+            room.encounter
+                .iter()
+                .any(|enemy| enemy.kind == EncounterEnemyKind::RangedCoward)
+        }));
     }
 }
