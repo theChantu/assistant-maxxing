@@ -4,8 +4,12 @@ use bevy::{
     window::{PrimaryWindow, WindowResolution},
 };
 
+mod enemy;
+mod navigation;
 mod world;
 
+use enemy::{EnemyBrain, EnemyCue, EnemyIntent, EnemyObservation};
+use navigation::{NavigationObstacle, next_navigation_direction};
 use world::{
     DEFAULT_ROOM_COUNT, Direction as RoomDirection, DungeonMap, GridPosition, RewardState,
     RoomKind, RoomTemplate,
@@ -32,6 +36,8 @@ fn main() {
         .init_resource::<CameraShake>()
         .init_resource::<CursedItemState>()
         .init_resource::<RunWorld>()
+        .init_resource::<AiDebug>()
+        .insert_resource(Time::<Fixed>::from_hz(60.0))
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
                 title: "Assistant Maxxing — Feel Sandbox".to_owned(),
@@ -51,7 +57,6 @@ fn main() {
                 aim_player,
                 fire_projectiles,
                 move_projectiles,
-                update_enemy,
                 resolve_projectile_hits,
                 damage_player,
                 update_combat_feedback,
@@ -59,10 +64,12 @@ fn main() {
                 reset_combat_round,
                 transition_rooms,
                 update_room_visuals,
+                render_ai_debug,
                 update_readout,
             )
                 .chain(),
         )
+        .add_systems(FixedUpdate, update_enemy)
         .run();
 }
 
@@ -150,6 +157,11 @@ struct CameraShake {
     phase: f32,
 }
 
+#[derive(Resource, Default)]
+struct AiDebug {
+    enabled: bool,
+}
+
 impl CameraShake {
     fn kick(&mut self, duration: f32, intensity: f32) {
         self.remaining = self.remaining.max(duration);
@@ -183,66 +195,11 @@ struct TargetDummy {
 #[derive(Component)]
 struct TestEnemy {
     health: u8,
-    phase: EnemyPhase,
+    brain: EnemyBrain,
+    intent: EnemyIntent,
     hit_flash_remaining: f32,
     knockback: Vec2,
     infected: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum EnemyPhase {
-    Chasing { attack_in: f32 },
-    Telegraphing { remaining: f32, direction: Vec2 },
-    Lunging { remaining: f32, direction: Vec2 },
-    Recovering { remaining: f32 },
-}
-
-impl EnemyPhase {
-    fn advance(self, delta: f32, direction_to_player: Vec2) -> Self {
-        match self {
-            Self::Chasing { attack_in } if attack_in <= delta => Self::Telegraphing {
-                remaining: 0.55,
-                direction: direction_to_player,
-            },
-            Self::Chasing { attack_in } => Self::Chasing {
-                attack_in: attack_in - delta,
-            },
-            Self::Telegraphing {
-                remaining,
-                direction,
-            } if remaining <= delta => Self::Lunging {
-                remaining: 0.18,
-                direction,
-            },
-            Self::Telegraphing {
-                remaining,
-                direction,
-            } => Self::Telegraphing {
-                remaining: remaining - delta,
-                direction,
-            },
-            Self::Lunging { remaining, .. } if remaining <= delta => {
-                Self::Recovering { remaining: 0.65 }
-            }
-            Self::Lunging {
-                remaining,
-                direction,
-            } => Self::Lunging {
-                remaining: remaining - delta,
-                direction,
-            },
-            Self::Recovering { remaining } if remaining <= delta => {
-                Self::Chasing { attack_in: 0.8 }
-            }
-            Self::Recovering { remaining } => Self::Recovering {
-                remaining: remaining - delta,
-            },
-        }
-    }
-
-    const fn can_damage(self) -> bool {
-        matches!(self, Self::Lunging { .. })
-    }
 }
 
 #[derive(Component)]
@@ -287,6 +244,17 @@ struct DynamicRoomEntities<'w, 's> {
     pickups: Query<'w, 's, Entity, With<CursedItemPickup>>,
     doors: Query<'w, 's, Entity, With<DoorVisual>>,
     obstacles: Query<'w, 's, Entity, With<RoomObstacle>>,
+}
+
+#[derive(SystemParam)]
+struct ReadoutData<'w, 's> {
+    tuning: Res<'w, FeelTuning>,
+    stats: Res<'w, SandboxStats>,
+    round: Res<'w, CombatRound>,
+    item: Res<'w, CursedItemState>,
+    ai_debug: Res<'w, AiDebug>,
+    players: Query<'w, 's, &'static Player>,
+    enemies: Query<'w, 's, &'static TestEnemy>,
 }
 
 fn setup(mut commands: Commands, run: Res<RunWorld>) {
@@ -432,7 +400,8 @@ fn spawn_test_enemy(commands: &mut Commands) {
         Transform::from_translation(ENEMY_START.extend(0.5)),
         TestEnemy {
             health: ENEMY_MAX_HEALTH,
-            phase: EnemyPhase::Chasing { attack_in: 1.0 },
+            brain: EnemyBrain::lunger(),
+            intent: EnemyIntent::IDLE,
             hit_flash_remaining: 0.0,
             knockback: Vec2::ZERO,
             infected: false,
@@ -498,7 +467,11 @@ fn spawn_target_dummy(commands: &mut Commands, position: Vec2) {
     ));
 }
 
-fn tune_feel(keys: Res<ButtonInput<KeyCode>>, mut tuning: ResMut<FeelTuning>) {
+fn tune_feel(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut tuning: ResMut<FeelTuning>,
+    mut ai_debug: ResMut<AiDebug>,
+) {
     if keys.just_pressed(KeyCode::ArrowUp) {
         tuning.adjust_speed(25.0);
     }
@@ -519,6 +492,9 @@ fn tune_feel(keys: Res<ButtonInput<KeyCode>>, mut tuning: ResMut<FeelTuning>) {
     }
     if keys.just_pressed(KeyCode::KeyR) {
         *tuning = FeelTuning::default();
+    }
+    if keys.just_pressed(KeyCode::F3) {
+        ai_debug.enabled = !ai_debug.enabled;
     }
 }
 
@@ -694,7 +670,7 @@ fn move_projectiles(
 }
 
 fn update_enemy(
-    time: Res<Time>,
+    time: Res<Time<Fixed>>,
     round: Res<CombatRound>,
     item: Res<CursedItemState>,
     players: Query<&Transform, (With<Player>, Without<TestEnemy>)>,
@@ -708,27 +684,56 @@ fn update_enemy(
         return;
     };
     let delta = time.delta_secs();
+    let obstacle_values = obstacles.iter().copied().collect::<Vec<_>>();
+    let navigation_obstacles = obstacle_values
+        .iter()
+        .map(|obstacle| NavigationObstacle {
+            center: obstacle.center,
+            size: obstacle.size,
+        })
+        .collect::<Vec<_>>();
     for (mut enemy, mut transform) in &mut enemies {
-        let to_player = player_transform.translation.truncate() - transform.translation.truncate();
+        let enemy_position = transform.translation.truncate();
+        let player_position = player_transform.translation.truncate();
+        let to_player = player_position - enemy_position;
         let direction = to_player.normalize_or_zero();
-        enemy.phase = enemy.phase.advance(delta, direction);
         let distance = to_player.length();
+        let navigation_direction = next_navigation_direction(
+            enemy_position,
+            player_position,
+            ROOM_HALF_SIZE,
+            ENEMY_SIZE,
+            &navigation_obstacles,
+        );
+        enemy.intent = enemy.brain.tick(
+            delta,
+            EnemyObservation {
+                distance_to_player: distance,
+                direction_to_player: direction,
+                navigation_direction,
+                repelled: item.equipped,
+            },
+        );
         let infection_slowdown = if enemy.infected { 0.65 } else { 1.0 };
-        let movement = match enemy.phase {
-            EnemyPhase::Chasing { .. } if item.equipped && distance < 210.0 => direction * -110.0,
-            EnemyPhase::Chasing { .. } if item.equipped && distance < 270.0 => Vec2::ZERO,
-            EnemyPhase::Chasing { .. } => direction * 95.0,
-            EnemyPhase::Lunging { direction, .. } => direction * 520.0,
-            EnemyPhase::Telegraphing { .. } | EnemyPhase::Recovering { .. } => Vec2::ZERO,
-        } * infection_slowdown;
-        let obstacle_values = obstacles.iter().copied().collect::<Vec<_>>();
-        transform.translation = move_around_obstacles(
-            transform.translation.truncate(),
-            movement * delta + enemy.knockback * delta,
+        let intentional_movement =
+            enemy.intent.movement_direction * enemy.intent.speed * infection_slowdown * delta;
+        let new_position = move_around_obstacles(
+            enemy_position,
+            intentional_movement + enemy.knockback * delta,
             ENEMY_SIZE,
             &obstacle_values,
-        )
-        .extend(transform.translation.z);
+        );
+        transform.translation = new_position.extend(transform.translation.z);
+        if enemy.intent.cue == EnemyCue::Attack
+            && intentional_movement.length_squared() > 0.0
+            && new_position.distance_squared(enemy_position + intentional_movement) > 1.0
+        {
+            enemy.brain.interrupt_into_recovery(0.65);
+            enemy.intent = EnemyIntent {
+                cue: EnemyCue::Recover,
+                ..EnemyIntent::IDLE
+            };
+        }
         enemy.knockback *= (-8.0 * delta).exp();
         enemy.hit_flash_remaining = (enemy.hit_flash_remaining - delta).max(0.0);
     }
@@ -823,7 +828,7 @@ fn damage_player(
         return;
     }
     for (mut enemy, enemy_transform) in &mut enemies {
-        if !enemy.phase.can_damage()
+        if !enemy.intent.can_damage
             || !overlaps(
                 player_transform.translation.truncate(),
                 PLAYER_SIZE,
@@ -839,7 +844,11 @@ fn damage_player(
             - enemy_transform.translation.truncate())
         .normalize_or_zero();
         player.knockback = away * 420.0;
-        enemy.phase = EnemyPhase::Recovering { remaining: 0.8 };
+        enemy.brain.interrupt_into_recovery(0.8);
+        enemy.intent = EnemyIntent {
+            cue: EnemyCue::Recover,
+            ..EnemyIntent::IDLE
+        };
         if item.infected {
             enemy.infected = true;
         }
@@ -867,15 +876,36 @@ fn update_combat_feedback(
         sprite.color = if enemy.hit_flash_remaining > 0.0 {
             Color::WHITE
         } else {
-            match enemy.phase {
-                EnemyPhase::Chasing { .. } if enemy.infected => Color::srgb(0.25, 0.75, 0.35),
-                EnemyPhase::Chasing { .. } => Color::srgb(0.72, 0.3, 0.9),
-                EnemyPhase::Telegraphing { .. } => Color::srgb(1.0, 0.65, 0.15),
-                EnemyPhase::Lunging { .. } => Color::srgb(1.0, 0.2, 0.25),
-                EnemyPhase::Recovering { .. } if enemy.infected => Color::srgb(0.2, 0.5, 0.25),
-                EnemyPhase::Recovering { .. } => Color::srgb(0.45, 0.25, 0.55),
+            match enemy.brain.cue() {
+                EnemyCue::Chase if enemy.infected => Color::srgb(0.25, 0.75, 0.35),
+                EnemyCue::Chase => Color::srgb(0.72, 0.3, 0.9),
+                EnemyCue::Telegraph => Color::srgb(1.0, 0.65, 0.15),
+                EnemyCue::Attack => Color::srgb(1.0, 0.2, 0.25),
+                EnemyCue::Recover if enemy.infected => Color::srgb(0.2, 0.5, 0.25),
+                EnemyCue::Recover => Color::srgb(0.45, 0.25, 0.55),
             }
         };
+    }
+}
+
+fn render_ai_debug(
+    ai_debug: Res<AiDebug>,
+    mut gizmos: Gizmos,
+    enemies: Query<(&TestEnemy, &Transform)>,
+) {
+    if !ai_debug.enabled {
+        return;
+    }
+    for (enemy, transform) in &enemies {
+        let start = transform.translation.truncate();
+        let direction = enemy.intent.movement_direction;
+        let color = match enemy.intent.cue {
+            EnemyCue::Chase => Color::srgb(0.25, 0.9, 0.95),
+            EnemyCue::Telegraph => Color::srgb(1.0, 0.75, 0.15),
+            EnemyCue::Attack => Color::srgb(1.0, 0.15, 0.2),
+            EnemyCue::Recover => Color::srgb(0.65, 0.4, 0.75),
+        };
+        gizmos.line_2d(start, start + direction * 90.0, color);
     }
 }
 
@@ -1085,47 +1115,41 @@ fn cursor_to_world(cursor: Vec2, window_size: Vec2) -> Vec2 {
     )
 }
 
-fn update_readout(
-    tuning: Res<FeelTuning>,
-    stats: Res<SandboxStats>,
-    round: Res<CombatRound>,
-    item: Res<CursedItemState>,
-    players: Query<&Player>,
-    enemies: Query<&TestEnemy>,
-    mut readouts: Query<&mut Text, With<TuningReadout>>,
-) {
+fn update_readout(data: ReadoutData, mut readouts: Query<&mut Text, With<TuningReadout>>) {
     let Ok(mut readout) = readouts.single_mut() else {
         return;
     };
-    let (player_health, player_max_health) =
-        players.single().map_or((0, PLAYER_MAX_HEALTH), |player| {
+    let (player_health, player_max_health) = data
+        .players
+        .single()
+        .map_or((0, PLAYER_MAX_HEALTH), |player| {
             (player.health, player.max_health)
         });
-    let enemy_health = enemies.single().map_or(0, |enemy| enemy.health);
-    let round_status = if round.awaiting_item {
+    let enemy_health = data.enemies.single().map_or(0, |enemy| enemy.health);
+    let round_status = if data.round.awaiting_item {
         "reward dropped — approach it and press E".to_owned()
     } else {
-        round.reset_remaining.map_or_else(
+        data.round.reset_remaining.map_or_else(
             || "active".to_owned(),
             |remaining| format!("resetting in {:.1}s", remaining.max(0.0)),
         )
     };
-    let item_status = if item.infected {
+    let item_status = if data.item.infected {
         format!(
             "USED TAMPON equipped · UNNAMED INFECTION · next-room risk {}%",
-            item.risk_percent()
+            data.item.risk_percent()
         )
-    } else if item.equipped {
+    } else if data.item.equipped {
         format!(
             "USED TAMPON equipped · next-room infection risk {}%",
-            item.risk_percent()
+            data.item.risk_percent()
         )
     } else {
         "USED TAMPON not equipped".to_owned()
     };
     **readout = format!(
         "FEEL SANDBOX — nothing here is canon\n\
-         WASD move · mouse aim/fire · Space dash · R reset\n\
+         WASD move · mouse aim/fire · Space dash · R reset · F3 AI debug\n\
          ↑/↓ move speed · ←/→ dash multiplier · PgUp/PgDn projectile speed\n\n\
          move speed: {:.0}\n\
          dash multiplier: {:.2}x\n\
@@ -1135,21 +1159,22 @@ fn update_readout(
          player health: {}/{} · enemy health: {}/{}\n\
          {}\n\
          round: {} · kills: {} · deaths: {}\n\
-         hits: {}",
-        tuning.player_speed,
-        tuning.dash_multiplier,
-        tuning.dash_duration * 1_000.0,
-        tuning.dash_cooldown,
-        tuning.projectile_speed,
+         hits: {} · AI debug: {}",
+        data.tuning.player_speed,
+        data.tuning.dash_multiplier,
+        data.tuning.dash_duration * 1_000.0,
+        data.tuning.dash_cooldown,
+        data.tuning.projectile_speed,
         player_health,
         player_max_health,
         enemy_health,
         ENEMY_MAX_HEALTH,
         item_status,
         round_status,
-        stats.enemy_kills,
-        stats.player_deaths,
-        stats.hits,
+        data.stats.enemy_kills,
+        data.stats.player_deaths,
+        data.stats.hits,
+        if data.ai_debug.enabled { "on" } else { "off" },
     );
 }
 
@@ -1195,24 +1220,6 @@ mod tests {
             cursor_to_world(Vec2::ZERO, Vec2::new(1280.0, 720.0)),
             Vec2::new(-640.0, 360.0),
         );
-    }
-
-    #[test]
-    fn enemy_attack_cycle_has_a_readable_telegraph_and_recovery() {
-        let direction = Vec2::X;
-        let telegraph = EnemyPhase::Chasing { attack_in: 0.1 }.advance(0.1, direction);
-        assert!(matches!(
-            telegraph,
-            EnemyPhase::Telegraphing {
-                direction: Vec2::X,
-                ..
-            }
-        ));
-        let lunge = telegraph.advance(0.55, Vec2::Y);
-        assert!(lunge.can_damage());
-        let recovery = lunge.advance(0.18, Vec2::Y);
-        assert!(matches!(recovery, EnemyPhase::Recovering { .. }));
-        assert!(!recovery.can_damage());
     }
 
     #[test]

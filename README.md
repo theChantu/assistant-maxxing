@@ -652,10 +652,12 @@ cargo run -p assistant-game
 ```
 
 Use WASD to move, the mouse to aim and fire, and Space to dash. Arrow keys tune movement speed and
-dash distance at runtime; Page Up and Page Down tune projectile speed. The current values remain
-visible in the sandbox. A non-canonical test enemy cycles through chase, visible attack telegraph,
-lunge, and recovery states so damage, knockback, dodge timing, screen shake, death, and room reset can
-be evaluated without committing most game content. The first approved cursed passive, `Used Tampon`,
+dash distance at runtime; Page Up and Page Down tune projectile speed. F3 toggles the enemy-intent
+debug overlay. The current values remain visible in the sandbox. A non-canonical test enemy uses a
+fixed-rate behavior controller and obstacle-aware A* navigation, then cycles through chase, visible
+attack telegraph, committed lunge, and punishable recovery states. Its behavior, pathfinding, and Bevy
+execution are separate layers so future enemies can share navigation without sharing its personality.
+The first approved cursed passive, `Used Tampon`,
 drops after a kill and can be equipped with E. It creates an enemy-avoidance aura and accumulating,
 visible room-transition risk for an intentionally unnamed fictional infection; the prototype status
 reduces maximum health and can transfer a slowing infection to enemies on contact. When
