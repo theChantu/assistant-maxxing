@@ -28,8 +28,6 @@ impl Plugin for ItemVisualPlugin {
         embedded_asset!(app, "src", "item_art/spiked_drink_glass_back.png");
         embedded_asset!(app, "src", "item_art/spiked_drink_liquid.png");
         embedded_asset!(app, "src", "item_art/spiked_drink_glass_front.png");
-        embedded_asset!(app, "src", "item_art/spiked_drink_hover_hand.png");
-        embedded_asset!(app, "src", "item_art/spiked_drink_mystery_cube.png");
         app.add_plugins(Material2dPlugin::<ItemEffectMaterial>::default())
             .add_systems(Startup, initialize_item_visuals)
             .add_systems(Update, animate_item_visuals);
@@ -182,26 +180,16 @@ pub(crate) enum SpikedDrinkVisualLayer {
     GlassBack,
     Liquid,
     GlassFront,
-    HoverHand,
-    MysteryCube,
 }
 
 impl SpikedDrinkVisualLayer {
-    pub(crate) const ALL: [Self; 5] = [
-        Self::GlassBack,
-        Self::Liquid,
-        Self::GlassFront,
-        Self::HoverHand,
-        Self::MysteryCube,
-    ];
+    pub(crate) const ALL: [Self; 3] = [Self::GlassBack, Self::Liquid, Self::GlassFront];
 
     const fn index(self) -> usize {
         match self {
             Self::GlassBack => 0,
             Self::Liquid => 1,
             Self::GlassFront => 2,
-            Self::HoverHand => 3,
-            Self::MysteryCube => 4,
         }
     }
 
@@ -209,7 +197,7 @@ impl SpikedDrinkVisualLayer {
         match self {
             Self::GlassBack => 3,
             Self::Liquid => 4,
-            Self::GlassFront | Self::HoverHand | Self::MysteryCube => 5,
+            Self::GlassFront => 5,
         }
     }
 }
@@ -224,7 +212,6 @@ pub(crate) struct ItemVisualMotion {
     display_scale: f32,
     interaction_size: Vec2,
     hover_amount: f32,
-    hover_time: f32,
 }
 
 impl ItemVisualMotion {
@@ -239,7 +226,6 @@ impl ItemVisualMotion {
             display_scale,
             interaction_size: profile.interaction_size * display_scale,
             hover_amount: 0.0,
-            hover_time: 0.0,
         }
     }
 }
@@ -270,14 +256,6 @@ fn initialize_item_visuals(
             asset_server.as_ref(),
             "item_art/spiked_drink_glass_front.png"
         ),
-        load_embedded_asset!(
-            asset_server.as_ref(),
-            "item_art/spiked_drink_hover_hand.png"
-        ),
-        load_embedded_asset!(
-            asset_server.as_ref(),
-            "item_art/spiked_drink_mystery_cube.png"
-        ),
     ];
     let spiked_drink_materials = SpikedDrinkVisualLayer::ALL
         .into_iter()
@@ -299,10 +277,7 @@ fn animate_item_visuals(
     windows: Query<&Window, With<PrimaryWindow>>,
     cameras: Query<(&Camera, &GlobalTransform), With<Camera2d>>,
     mut visuals: Query<(&mut ItemVisualMotion, &mut Transform, Option<&Children>)>,
-    mut layers: Query<
-        (&SpikedDrinkVisualLayer, &mut Transform, &mut Visibility),
-        Without<ItemVisualMotion>,
-    >,
+    mut layers: Query<(&SpikedDrinkVisualLayer, &mut Transform), Without<ItemVisualMotion>>,
 ) {
     let elapsed = time.elapsed_secs();
     let delta = time.delta_secs();
@@ -329,12 +304,6 @@ fn animate_item_visuals(
         let hover_target = if hovered { 1.0 } else { 0.0 };
         motion.hover_amount +=
             (hover_target - motion.hover_amount).clamp(-delta * 6.0, delta * 6.0);
-        if hovered {
-            motion.hover_time += delta;
-        } else {
-            motion.hover_time = 0.0;
-        }
-
         let tilt = normalized_cursor * motion.hover_amount;
         transform.translation.x = motion.base_position.x + tilt.x * 1.5;
         transform.translation.y = motion.base_position.y + wave.sin() * motion.bob_height;
@@ -351,16 +320,10 @@ fn animate_item_visuals(
             continue;
         };
         for child in children.iter() {
-            let Ok((layer, mut layer_transform, mut visibility)) = layers.get_mut(child) else {
+            let Ok((layer, mut layer_transform)) = layers.get_mut(child) else {
                 continue;
             };
-            animate_spiked_drink_layer(
-                *layer,
-                &mut layer_transform,
-                &mut visibility,
-                tilt,
-                motion.hover_time,
-            );
+            animate_spiked_drink_layer(*layer, &mut layer_transform, tilt);
         }
     }
 }
@@ -368,11 +331,8 @@ fn animate_item_visuals(
 fn animate_spiked_drink_layer(
     layer: SpikedDrinkVisualLayer,
     transform: &mut Transform,
-    visibility: &mut Visibility,
     tilt: Vec2,
-    hover_time: f32,
 ) {
-    *visibility = Visibility::Visible;
     transform.scale = Vec3::ONE;
     transform.rotation = Quat::IDENTITY;
     match layer {
@@ -380,46 +340,12 @@ fn animate_spiked_drink_layer(
             transform.translation = Vec3::new(-tilt.x * 1.5, -tilt.y, 0.05);
         }
         SpikedDrinkVisualLayer::Liquid => {
-            let impact = if (0.82..=1.18).contains(&hover_time) {
-                ((hover_time - 0.82) / 0.36 * std::f32::consts::PI).sin()
-            } else {
-                0.0
-            };
-            transform.translation = Vec3::new(tilt.x * 2.5, tilt.y * 1.6 - impact * 2.0, 0.1);
-            transform.scale = Vec3::new(1.0 + impact * 0.08, 1.0 - impact * 0.06, 1.0);
+            transform.translation = Vec3::new(tilt.x * 2.5, tilt.y * 1.6, 0.1);
         }
         SpikedDrinkVisualLayer::GlassFront => {
             transform.translation = Vec3::new(tilt.x * 4.0, tilt.y * 2.5, 0.15);
         }
-        SpikedDrinkVisualLayer::HoverHand => {
-            if hover_time <= 0.0 || hover_time >= 1.55 {
-                *visibility = Visibility::Hidden;
-                return;
-            }
-            let enter = smooth_step(0.0, 0.28, hover_time);
-            let exit = smooth_step(1.18, 1.55, hover_time);
-            transform.translation = Vec3::new(tilt.x * 4.0, 58.0 * (1.0 - enter + exit), 0.35);
-            transform.scale = Vec3::splat(0.82);
-        }
-        SpikedDrinkVisualLayer::MysteryCube => {
-            const DROP_START: f32 = 0.34;
-            const LIQUID_IMPACT: f32 = 0.82;
-            const DROP_DISTANCE: f32 = 40.0;
-
-            if !(DROP_START..=LIQUID_IMPACT).contains(&hover_time) {
-                *visibility = Visibility::Hidden;
-                return;
-            }
-            let progress = (hover_time - DROP_START) / (LIQUID_IMPACT - DROP_START);
-            transform.translation = Vec3::new(tilt.x * 2.0, 22.0 - progress * DROP_DISTANCE, 0.3);
-            transform.rotation = Quat::from_rotation_z(progress * 2.4);
-        }
     }
-}
-
-fn smooth_step(start: f32, end: f32, value: f32) -> f32 {
-    let normalized = ((value - start) / (end - start)).clamp(0.0, 1.0);
-    normalized * normalized * (3.0 - 2.0 * normalized)
 }
 
 fn deterministic_visual_phase(kind: ItemKind, position: Vec2) -> f32 {
@@ -467,63 +393,5 @@ mod tests {
             phase,
             deterministic_visual_phase(ItemKind::UsedTampon, position + Vec2::X)
         );
-    }
-
-    #[test]
-    fn hover_animation_easing_is_bounded() {
-        assert_eq!(smooth_step(0.0, 1.0, -1.0), 0.0);
-        assert_eq!(smooth_step(0.0, 1.0, 2.0), 1.0);
-        assert!((smooth_step(0.0, 1.0, 0.5) - 0.5).abs() < f32::EPSILON);
-    }
-
-    #[test]
-    fn spiked_drink_hover_sequence_controls_parts_and_liquid_impact() {
-        let mut transform = Transform::default();
-        let mut visibility = Visibility::Visible;
-        animate_spiked_drink_layer(
-            SpikedDrinkVisualLayer::HoverHand,
-            &mut transform,
-            &mut visibility,
-            Vec2::ZERO,
-            0.0,
-        );
-        assert_eq!(visibility, Visibility::Hidden);
-
-        animate_spiked_drink_layer(
-            SpikedDrinkVisualLayer::MysteryCube,
-            &mut transform,
-            &mut visibility,
-            Vec2::ZERO,
-            0.6,
-        );
-        assert_eq!(visibility, Visibility::Visible);
-
-        animate_spiked_drink_layer(
-            SpikedDrinkVisualLayer::Liquid,
-            &mut transform,
-            &mut visibility,
-            Vec2::ZERO,
-            1.0,
-        );
-        assert_ne!(transform.scale, Vec3::ONE);
-
-        animate_spiked_drink_layer(
-            SpikedDrinkVisualLayer::MysteryCube,
-            &mut transform,
-            &mut visibility,
-            Vec2::ZERO,
-            0.82,
-        );
-        assert_eq!(visibility, Visibility::Visible);
-        assert!((transform.translation.y + 18.0).abs() < f32::EPSILON);
-
-        animate_spiked_drink_layer(
-            SpikedDrinkVisualLayer::MysteryCube,
-            &mut transform,
-            &mut visibility,
-            Vec2::ZERO,
-            0.9,
-        );
-        assert_eq!(visibility, Visibility::Hidden);
     }
 }

@@ -747,31 +747,19 @@ fn spawn_item_visual_scaled(
             }
             ItemKind::SpikedDrink => {
                 for layer in SpikedDrinkVisualLayer::ALL {
-                    let visibility = match layer {
-                        SpikedDrinkVisualLayer::HoverHand | SpikedDrinkVisualLayer::MysteryCube => {
-                            Visibility::Hidden
-                        }
-                        _ => Visibility::Visible,
-                    };
                     parent.spawn((
                         visuals.spiked_drink_sprite(layer),
                         Transform::default(),
-                        visibility,
+                        Visibility::Visible,
                         layer,
                     ));
                 }
                 for layer in SpikedDrinkVisualLayer::ALL {
-                    let visibility = match layer {
-                        SpikedDrinkVisualLayer::HoverHand | SpikedDrinkVisualLayer::MysteryCube => {
-                            Visibility::Hidden
-                        }
-                        _ => Visibility::Visible,
-                    };
                     parent.spawn((
                         visuals.mesh(),
                         visuals.spiked_drink_material(layer),
                         Transform::default(),
-                        visibility,
+                        Visibility::Visible,
                         layer,
                     ));
                 }

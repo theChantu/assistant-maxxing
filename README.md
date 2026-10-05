@@ -691,9 +691,8 @@ World-item rendering uses a shared embedded `Material2d` shader with per-kind vi
 deterministic per-instance motion phase. Used Tampon receives moving fibers, stain depth, and damp
 shimmer. Spiked Drink uses chunky authored layers: the glass receives edge separation and a moving
 highlight while the liquid warps, pulses, and shifts color independently. Cursor proximity drives
-Balatro-like tilt and layer parallax for every item. Hovering Spiked Drink also triggers a one-shot
-hand animation that drops an intentionally unidentified cube into the liquid. CPU-side bob and tilt
-complement the fragment effects. Ordinary sprites
+Balatro-like tilt and layer parallax for every item. CPU-side bob and tilt complement the fragment
+effects. Ordinary sprites
 remain beneath the material layer as a fallback, so shader failure cannot make rewards invisible or
 uncollectable. Adding another item requires profile data rather than another rendering system.
 
