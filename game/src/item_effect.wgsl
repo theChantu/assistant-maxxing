@@ -158,7 +158,9 @@ fn authored_art(uv: vec2<f32>, time: f32, style: f32) -> vec4<f32> {
     if style < 4.5 {
         let wave = sin(uv.x * 12.0 + time * 2.4) * 0.006;
         let liquid_uv = clamp(uv + vec2<f32>(wave, sin(time * 1.6) * 0.002), vec2<f32>(0.0), vec2<f32>(1.0));
-        let liquid = textureSample(art_texture, art_sampler, liquid_uv);
+        let center = textureSample(art_texture, art_sampler, uv);
+        let warped = textureSample(art_texture, art_sampler, liquid_uv);
+        let liquid = vec4<f32>(mix(center.rgb, warped.rgb, warped.a), center.a);
         let pulse = 0.92 + 0.08 * sin(time * 2.0 + uv.y * 7.0);
         let color_shift = vec3<f32>(0.07, -0.02, 0.1) * sin(time + uv.x * 5.0);
         let depth = smoothstep(0.46, 0.84, uv.y);

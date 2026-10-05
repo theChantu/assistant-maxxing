@@ -767,23 +767,30 @@ fn toggle_item_shader_preview(
         return;
     }
     if previews.is_empty() {
-        let entity = spawn_item_visual_scaled(
-            &mut commands,
-            &visuals,
-            ItemKind::UsedTampon,
-            Vec2::new(0.0, -105.0),
-            2.0,
-        );
-        commands
-            .entity(entity)
-            .insert(ItemShaderPreview)
-            .with_children(|parent| {
-                parent.spawn((
-                    Text2d::new("MOLDY CHUNKY - HOVER ME"),
-                    TextColor(Color::WHITE),
-                    Transform::from_xyz(0.0, -45.0, 0.5).with_scale(Vec3::splat(0.5)),
-                ));
-            });
+        for (kind, label, position) in [
+            (
+                ItemKind::UsedTampon,
+                "MOLDY CHUNKY",
+                Vec2::new(-90.0, -105.0),
+            ),
+            (
+                ItemKind::SpikedDrink,
+                "SPIKED DRINK",
+                Vec2::new(90.0, -105.0),
+            ),
+        ] {
+            let entity = spawn_item_visual_scaled(&mut commands, &visuals, kind, position, 1.75);
+            commands
+                .entity(entity)
+                .insert(ItemShaderPreview)
+                .with_children(|parent| {
+                    parent.spawn((
+                        Text2d::new(label),
+                        TextColor(Color::WHITE),
+                        Transform::from_xyz(0.0, -45.0, 0.5).with_scale(Vec3::splat(0.55)),
+                    ));
+                });
+        }
     } else {
         for entity in &previews {
             commands.entity(entity).despawn();

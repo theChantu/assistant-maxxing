@@ -692,8 +692,8 @@ visual profiles, and a deterministic per-instance motion phase. Used Tampon has 
 stain, mold, and string layers; hovering compresses the cotton and pushes the stain upward and
 outward. Spiked Drink uses chunky authored layers: the glass receives edge separation and a moving
 highlight while the liquid uses a depth gradient, blocky caustics, rising bubbles, and a bright
-meniscus. Cursor proximity drives
-Balatro-like tilt and layer parallax for every item; Spiked Drink also lifts and sloshes on hover.
+meniscus. Both items share one authored canvas scale, and structural layers remain locked together
+instead of sliding like decals. Cursor proximity drives Balatro-like whole-item tilt and lift.
 CPU-side motion complements the fragment effects. Authored sprites remain visible beneath shader
 enhancements, so shader failure cannot make rewards invisible or uncollectable. Adding another item
 requires profile and layer data rather than another rendering system.
