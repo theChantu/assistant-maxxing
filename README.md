@@ -664,6 +664,11 @@ The cyan ranged coward seeks a clear firing lane, retreats when rushed, commits 
 and responds to the cursed avoidance effect without sharing the lunger's controller. Shared separation
 keeps enemies from stacking, rooms clear only after the complete roster is defeated, and player death
 restores a partially defeated encounter from its model-owned definition.
+Confirmed combat outcomes feed a presentation-only effects queue: hits produce directional chunky
+fragments and a bounded 35 ms combat freeze, deaths produce deterministic radial bursts, and room
+completion adds a brief stamp plus door emphasis. Feedback entities are capped and cleared across
+resets and room transitions. Used Tampon infection and Spiked Drink sleep each have distinct cosmetic
+bursts without giving presentation code authority over item or combat state.
 The farthest room contains a deliberately non-canonical graybox boss with alternating committed
 charges and telegraphed three-shot spreads. Its movement and attack cadence accelerate below half
 health. Defeating it offers a boss item; resolving that choice completes the floor, freezes combat,

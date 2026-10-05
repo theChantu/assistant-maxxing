@@ -44,6 +44,11 @@ const SLEEP_DURATION: f32 = 1.25;
 const MAP_ORIGIN: Vec2 = Vec2::new(455.0, 235.0);
 const MAP_TILE_STEP: f32 = 19.0;
 const BARK_DURATION: f32 = 2.5;
+const NORMAL_HIT_STOP: f32 = 0.035;
+const DEATH_HIT_STOP: f32 = 0.05;
+const MAX_HIT_STOP: f32 = 0.06;
+const MAX_FEEDBACK_ENTITIES: usize = 200;
+const MAX_FEEDBACK_MESSAGES: usize = 64;
 
 fn main() {
     App::new()
@@ -52,6 +57,9 @@ fn main() {
         .init_resource::<SandboxStats>()
         .init_resource::<CombatRound>()
         .init_resource::<CameraShake>()
+        .init_resource::<HitStop>()
+        .init_resource::<CombatFeedbackQueue>()
+        .init_resource::<RoomClearCelebration>()
         .init_resource::<PlayerItems>()
         .init_resource::<RunWorld>()
         .init_resource::<AiDebug>()
@@ -76,8 +84,16 @@ fn main() {
                 restart_completed_floor,
                 track_floor_time,
                 manage_items,
-                move_player,
                 aim_player,
+            )
+                .chain()
+                .run_if(dialogue_not_modal)
+                .after(update_dialogue),
+        )
+        .add_systems(
+            Update,
+            (
+                move_player,
                 fire_projectiles,
                 move_projectiles,
                 move_enemy_projectiles,
@@ -88,11 +104,15 @@ fn main() {
             )
                 .chain()
                 .run_if(dialogue_not_modal)
-                .after(update_dialogue),
+                .run_if(combat_not_stopped)
+                .after(aim_player),
         )
         .add_systems(
             Update,
             (
+                update_hit_stop,
+                spawn_combat_feedback,
+                animate_combat_feedback,
                 update_combat_feedback,
                 update_camera_shake,
                 toggle_item_shader_preview,
@@ -104,9 +124,14 @@ fn main() {
                 update_dialogue_readout,
             )
                 .chain()
-                .after(update_dialogue),
+                .after(transition_rooms),
         )
-        .add_systems(FixedUpdate, update_enemy.run_if(dialogue_not_modal))
+        .add_systems(
+            FixedUpdate,
+            update_enemy
+                .run_if(dialogue_not_modal)
+                .run_if(combat_not_stopped),
+        )
         .run();
 }
 
@@ -193,6 +218,67 @@ struct CameraShake {
 }
 
 #[derive(Resource, Default)]
+struct HitStop {
+    remaining: f32,
+}
+
+impl HitStop {
+    fn request(&mut self, duration: f32) {
+        self.remaining = self.remaining.max(duration).clamp(0.0, MAX_HIT_STOP);
+    }
+}
+
+#[derive(Resource, Default)]
+struct RoomClearCelebration {
+    remaining: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FeedbackPalette {
+    Player,
+    Lunger,
+    Coward,
+    Boss,
+    Infection,
+    Sleep,
+    RoomClear,
+    Wall,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CombatFeedbackKind {
+    Impact,
+    EnemyDeath,
+    PlayerDamaged,
+    RoomCleared { boss: bool },
+    Infection,
+    Sleep,
+    WallImpact,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CombatFeedback {
+    kind: CombatFeedbackKind,
+    position: Vec2,
+    direction: Vec2,
+    palette: FeedbackPalette,
+    seed: u32,
+}
+
+#[derive(Resource, Default)]
+struct CombatFeedbackQueue {
+    pending: Vec<CombatFeedback>,
+}
+
+impl CombatFeedbackQueue {
+    fn push(&mut self, feedback: CombatFeedback) {
+        if self.pending.len() < MAX_FEEDBACK_MESSAGES {
+            self.pending.push(feedback);
+        }
+    }
+}
+
+#[derive(Resource, Default)]
 struct AiDebug {
     enabled: bool,
 }
@@ -235,8 +321,8 @@ impl GameDialogue {
 
 impl CameraShake {
     fn kick(&mut self, duration: f32, intensity: f32) {
-        self.remaining = self.remaining.max(duration);
-        self.intensity = self.intensity.max(intensity);
+        self.remaining = self.remaining.max(duration).clamp(0.0, 0.35);
+        self.intensity = self.intensity.max(intensity).clamp(0.0, 12.0);
     }
 }
 
@@ -301,6 +387,29 @@ struct ItemPickup {
 struct ItemShaderPreview;
 
 #[derive(Component)]
+struct FeedbackTransient;
+
+#[derive(Component)]
+struct FeedbackParticle {
+    velocity: Vec2,
+    remaining: f32,
+    lifetime: f32,
+    angular_velocity: f32,
+}
+
+#[derive(Component)]
+struct FeedbackPulse {
+    remaining: f32,
+    lifetime: f32,
+    growth: f32,
+}
+
+#[derive(Component)]
+struct RoomClearBanner {
+    remaining: f32,
+}
+
+#[derive(Component)]
 struct DoorVisual;
 
 #[derive(Component)]
@@ -322,6 +431,25 @@ struct HitTargets<'w, 's> {
 }
 
 #[derive(SystemParam)]
+struct ProjectileHitState<'w> {
+    stats: ResMut<'w, SandboxStats>,
+    round: ResMut<'w, CombatRound>,
+    shake: ResMut<'w, CameraShake>,
+    feedback: ResMut<'w, CombatFeedbackQueue>,
+    run: ResMut<'w, RunWorld>,
+    visuals: Res<'w, ItemVisualLibrary>,
+}
+
+#[derive(SystemParam)]
+struct PlayerDamageState<'w> {
+    stats: ResMut<'w, SandboxStats>,
+    round: ResMut<'w, CombatRound>,
+    shake: ResMut<'w, CameraShake>,
+    feedback: ResMut<'w, CombatFeedbackQueue>,
+    items: Res<'w, PlayerItems>,
+}
+
+#[derive(SystemParam)]
 struct DynamicRoomEntities<'w, 's> {
     enemies: Query<'w, 's, Entity, With<TestEnemy>>,
     projectiles: Query<'w, 's, Entity, With<Projectile>>,
@@ -329,6 +457,7 @@ struct DynamicRoomEntities<'w, 's> {
     pickups: Query<'w, 's, Entity, With<ItemPickup>>,
     doors: Query<'w, 's, Entity, With<DoorVisual>>,
     obstacles: Query<'w, 's, Entity, With<RoomObstacle>>,
+    feedback: Query<'w, 's, Entity, With<FeedbackTransient>>,
 }
 
 #[derive(SystemParam)]
@@ -336,6 +465,7 @@ struct CombatEntities<'w, 's> {
     enemies: Query<'w, 's, Entity, With<TestEnemy>>,
     projectiles: Query<'w, 's, Entity, With<Projectile>>,
     enemy_projectiles: Query<'w, 's, Entity, With<EnemyProjectile>>,
+    feedback: Query<'w, 's, Entity, With<FeedbackTransient>>,
 }
 
 #[derive(SystemParam)]
@@ -347,6 +477,7 @@ struct FloorEntities<'w, 's> {
     doors: Query<'w, 's, Entity, With<DoorVisual>>,
     obstacles: Query<'w, 's, Entity, With<RoomObstacle>>,
     map_tiles: Query<'w, 's, Entity, With<MapTile>>,
+    feedback: Query<'w, 's, Entity, With<FeedbackTransient>>,
 }
 
 #[derive(SystemParam)]
@@ -362,6 +493,7 @@ struct FloorRestartState<'w, 's> {
     round: ResMut<'w, CombatRound>,
     items: ResMut<'w, PlayerItems>,
     players: Query<'w, 's, (&'static mut Player, &'static mut Transform)>,
+    feedback: ResMut<'w, CombatFeedbackQueue>,
 }
 
 #[derive(SystemParam)]
@@ -378,6 +510,7 @@ struct RoomTransitionState<'w> {
     items: ResMut<'w, PlayerItems>,
     round: ResMut<'w, CombatRound>,
     visuals: Res<'w, ItemVisualLibrary>,
+    feedback: ResMut<'w, CombatFeedbackQueue>,
 }
 
 #[derive(SystemParam)]
@@ -508,6 +641,14 @@ fn setup(mut commands: Commands, run: Res<RunWorld>) {
 
 fn dialogue_not_modal(dialogue: Res<GameDialogue>) -> bool {
     !dialogue.director.is_modal()
+}
+
+fn combat_not_stopped(hit_stop: Res<HitStop>) -> bool {
+    hit_stop.remaining <= 0.0
+}
+
+fn update_hit_stop(time: Res<Time>, mut hit_stop: ResMut<HitStop>) {
+    hit_stop.remaining = (hit_stop.remaining - time.delta_secs()).max(0.0);
 }
 
 fn update_dialogue(
@@ -946,6 +1087,7 @@ fn restart_completed_floor(
         .chain(entities.doors.iter())
         .chain(entities.obstacles.iter())
         .chain(entities.map_tiles.iter())
+        .chain(entities.feedback.iter())
     {
         commands.entity(entity).despawn();
     }
@@ -957,6 +1099,7 @@ fn restart_completed_floor(
         state.run.map.remove_item_rewards(kind);
     }
     let room_event = state.items.equipment.on_room_entered(true);
+    state.feedback.pending.clear();
     *state.stats = SandboxStats::default();
     *state.round = CombatRound::default();
     if let Ok((mut player, mut transform)) = state.players.single_mut() {
@@ -971,6 +1114,15 @@ fn restart_completed_floor(
             0.0
         };
         transform.translation = PLAYER_START.extend(1.0);
+        if room_event.fell_asleep {
+            state.feedback.push(CombatFeedback {
+                kind: CombatFeedbackKind::Sleep,
+                position: transform.translation.truncate(),
+                direction: -Vec2::Y,
+                palette: FeedbackPalette::Sleep,
+                seed: state.run.floor_number,
+            });
+        }
     }
     spawn_map_tiles(&mut commands, &state.run.map);
     spawn_doors(&mut commands, &state.run.map);
@@ -1182,6 +1334,7 @@ fn fire_projectiles(
 fn move_projectiles(
     mut commands: Commands,
     time: Res<Time>,
+    mut feedback: ResMut<CombatFeedbackQueue>,
     mut projectiles: Query<(Entity, &mut Projectile, &mut Transform)>,
     obstacles: Query<&RoomObstacle>,
 ) {
@@ -1189,13 +1342,23 @@ fn move_projectiles(
     for (entity, mut projectile, mut transform) in &mut projectiles {
         transform.translation += (projectile.velocity * delta).extend(0.0);
         projectile.remaining_seconds -= delta;
+        let hit_obstacle = obstacles.iter().any(|obstacle| {
+            entity_overlaps(transform.translation.truncate(), PROJECTILE_SIZE, *obstacle)
+        });
         if projectile.remaining_seconds <= 0.0
             || transform.translation.x.abs() > ROOM_HALF_SIZE.x
             || transform.translation.y.abs() > ROOM_HALF_SIZE.y
-            || obstacles.iter().any(|obstacle| {
-                entity_overlaps(transform.translation.truncate(), PROJECTILE_SIZE, *obstacle)
-            })
+            || hit_obstacle
         {
+            if hit_obstacle {
+                feedback.push(CombatFeedback {
+                    kind: CombatFeedbackKind::WallImpact,
+                    position: transform.translation.truncate(),
+                    direction: -projectile.velocity.normalize_or_zero(),
+                    palette: FeedbackPalette::Wall,
+                    seed: feedback_seed(transform.translation.truncate(), 0x51a7),
+                });
+            }
             commands.entity(entity).despawn();
         }
     }
@@ -1387,11 +1550,7 @@ fn enemy_separation_direction(
 
 fn resolve_projectile_hits(
     mut commands: Commands,
-    mut stats: ResMut<SandboxStats>,
-    mut round: ResMut<CombatRound>,
-    mut shake: ResMut<CameraShake>,
-    mut run: ResMut<RunWorld>,
-    visuals: Res<ItemVisualLibrary>,
+    mut state: ProjectileHitState,
     mut targets: HitTargets,
 ) {
     for (projectile_entity, projectile_transform) in &targets.projectiles {
@@ -1406,39 +1565,74 @@ fn resolve_projectile_hits(
                 enemy.size,
             ) {
                 commands.entity(projectile_entity).despawn();
-                stats.hits = stats.hits.saturating_add(1);
+                state.stats.hits = state.stats.hits.saturating_add(1);
+                let archetype = enemy.brain.archetype();
+                let palette = feedback_palette_for_enemy(archetype);
+                let shot_direction = (projectile_transform.rotation * Vec3::X)
+                    .truncate()
+                    .normalize_or_zero();
                 enemy.health = enemy.health.saturating_sub(1);
                 enemy.hit_flash_remaining = 0.08;
                 let impact_direction = (enemy_transform.translation.truncate()
                     - projectile_transform.translation.truncate())
                 .normalize_or_zero();
                 enemy.knockback += impact_direction * 80.0;
-                shake.kick(0.09, 4.0);
+                state.shake.kick(0.09, 4.0);
+                state.feedback.push(CombatFeedback {
+                    kind: CombatFeedbackKind::Impact,
+                    position: enemy_transform.translation.truncate(),
+                    direction: shot_direction,
+                    palette,
+                    seed: state.stats.hits,
+                });
                 if enemy.health == 0 {
+                    state.feedback.push(CombatFeedback {
+                        kind: CombatFeedbackKind::EnemyDeath,
+                        position: enemy_transform.translation.truncate(),
+                        direction: shot_direction,
+                        palette,
+                        seed: state.stats.enemy_kills.saturating_add(1),
+                    });
                     commands.entity(enemy_entity).despawn();
-                    stats.enemy_kills = stats.enemy_kills.saturating_add(1);
-                    let outcome = run.map.defeat_current_enemy(enemy.encounter_slot);
+                    state.stats.enemy_kills = state.stats.enemy_kills.saturating_add(1);
+                    let outcome = state.run.map.defeat_current_enemy(enemy.encounter_slot);
+                    if outcome.room_cleared {
+                        state.feedback.push(CombatFeedback {
+                            kind: CombatFeedbackKind::RoomCleared {
+                                boss: archetype == EnemyArchetype::BossPlaceholder,
+                            },
+                            position: enemy_transform.translation.truncate(),
+                            direction: Vec2::Y,
+                            palette: FeedbackPalette::RoomClear,
+                            seed: state.stats.enemy_kills,
+                        });
+                    }
                     if outcome.room_cleared {
                         for hostile_projectile in &targets.enemy_projectiles {
                             commands.entity(hostile_projectile).despawn();
                         }
                     }
                     if outcome.room_cleared && !outcome.floor_completed {
-                        if let Some(kind) =
-                            run.map.current().item_reward.as_ref().map(|item| item.kind)
+                        if let Some(kind) = state
+                            .run
+                            .map
+                            .current()
+                            .item_reward
+                            .as_ref()
+                            .map(|item| item.kind)
                         {
                             spawn_item_pickup(
                                 &mut commands,
-                                &visuals,
+                                &state.visuals,
                                 kind,
                                 enemy_transform.translation.truncate(),
                             );
-                            round.item_prompt_visible = true;
+                            state.round.item_prompt_visible = true;
                         } else {
-                            run.map.finish_floor();
+                            state.run.map.finish_floor();
                         }
                     }
-                    shake.kick(0.2, 9.0);
+                    state.shake.kick(0.2, 9.0);
                 }
                 break;
             }
@@ -1448,14 +1642,11 @@ fn resolve_projectile_hits(
 
 fn damage_player(
     mut commands: Commands,
-    mut stats: ResMut<SandboxStats>,
-    mut round: ResMut<CombatRound>,
-    mut shake: ResMut<CameraShake>,
-    items: Res<PlayerItems>,
+    mut state: PlayerDamageState,
     mut players: Query<(&mut Player, &Transform)>,
     mut sources: DamageSources,
 ) {
-    if round.reset_remaining.is_some() {
+    if state.round.reset_remaining.is_some() {
         return;
     }
     let Ok((mut player, player_transform)) = players.single_mut() else {
@@ -1477,7 +1668,15 @@ fn damage_player(
         let away = (player_transform.translation.truncate()
             - projectile_transform.translation.truncate())
         .normalize_or_zero();
-        damage_player_once(&mut player, away, &mut stats, &mut round, &mut shake);
+        damage_player_once(
+            &mut player,
+            player_transform.translation.truncate(),
+            away,
+            &mut state.stats,
+            &mut state.round,
+            &mut state.shake,
+            &mut state.feedback,
+        );
         return;
     }
     for (mut enemy, enemy_transform) in &mut sources.enemies {
@@ -1494,14 +1693,29 @@ fn damage_player(
         let away = (player_transform.translation.truncate()
             - enemy_transform.translation.truncate())
         .normalize_or_zero();
-        damage_player_once(&mut player, away, &mut stats, &mut round, &mut shake);
+        damage_player_once(
+            &mut player,
+            player_transform.translation.truncate(),
+            away,
+            &mut state.stats,
+            &mut state.round,
+            &mut state.shake,
+            &mut state.feedback,
+        );
         enemy.brain.interrupt_into_recovery(0.8);
         enemy.intent = EnemyIntent {
             cue: EnemyCue::Recover,
             ..EnemyIntent::IDLE
         };
-        if items.equipment.effects().infect_enemies_on_contact {
+        if state.items.equipment.effects().infect_enemies_on_contact && !enemy.infected {
             enemy.infected = true;
+            state.feedback.push(CombatFeedback {
+                kind: CombatFeedbackKind::Infection,
+                position: enemy_transform.translation.truncate(),
+                direction: Vec2::Y,
+                palette: FeedbackPalette::Infection,
+                seed: enemy.encounter_slot as u32,
+            });
         }
         break;
     }
@@ -1509,20 +1723,286 @@ fn damage_player(
 
 fn damage_player_once(
     player: &mut Player,
+    position: Vec2,
     away: Vec2,
     stats: &mut SandboxStats,
     round: &mut CombatRound,
     shake: &mut CameraShake,
+    feedback: &mut CombatFeedbackQueue,
 ) {
     player.health = player.health.saturating_sub(1);
     stats.damage_taken = stats.damage_taken.saturating_add(1);
     player.invulnerability_remaining = 0.75;
     player.knockback = away * 420.0;
     shake.kick(0.18, 8.0);
+    feedback.push(CombatFeedback {
+        kind: CombatFeedbackKind::PlayerDamaged,
+        position,
+        direction: away,
+        palette: FeedbackPalette::Player,
+        seed: stats.damage_taken,
+    });
     if player.health == 0 {
         stats.player_deaths = stats.player_deaths.saturating_add(1);
         round.reset_remaining = Some(1.0);
     }
+}
+
+fn spawn_combat_feedback(
+    mut commands: Commands,
+    mut queue: ResMut<CombatFeedbackQueue>,
+    mut hit_stop: ResMut<HitStop>,
+    mut celebration: ResMut<RoomClearCelebration>,
+    transients: Query<Entity, With<FeedbackTransient>>,
+) {
+    let mut budget = available_feedback_budget(transients.iter().count());
+    let pending = std::mem::take(&mut queue.pending);
+    for feedback in pending {
+        let (count, speed, lifetime, size, radial) = match feedback.kind {
+            CombatFeedbackKind::Impact => {
+                hit_stop.request(NORMAL_HIT_STOP);
+                (5, 150.0, 0.16, 7.0, false)
+            }
+            CombatFeedbackKind::EnemyDeath => {
+                hit_stop.request(DEATH_HIT_STOP);
+                (14, 230.0, 0.34, 10.0, true)
+            }
+            CombatFeedbackKind::PlayerDamaged => {
+                hit_stop.request(NORMAL_HIT_STOP);
+                (9, 190.0, 0.24, 8.0, true)
+            }
+            CombatFeedbackKind::RoomCleared { boss } => {
+                celebration.remaining = if boss { 1.0 } else { 0.7 };
+                spawn_feedback_pulse(
+                    &mut commands,
+                    feedback.position,
+                    feedback_color(feedback.palette),
+                    if boss { 130.0 } else { 90.0 },
+                    &mut budget,
+                );
+                spawn_room_clear_banner(&mut commands, boss, &mut budget);
+                (if boss { 24 } else { 18 }, 280.0, 0.5, 11.0, true)
+            }
+            CombatFeedbackKind::Infection => (9, 105.0, 0.42, 7.0, true),
+            CombatFeedbackKind::Sleep => (12, 75.0, 0.58, 8.0, false),
+            CombatFeedbackKind::WallImpact => (3, 100.0, 0.12, 5.0, false),
+        };
+        spawn_feedback_particles(
+            &mut commands,
+            feedback,
+            count,
+            speed,
+            lifetime,
+            size,
+            radial,
+            &mut budget,
+        );
+    }
+}
+
+fn available_feedback_budget(existing: usize) -> usize {
+    MAX_FEEDBACK_ENTITIES.saturating_sub(existing)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_feedback_particles(
+    commands: &mut Commands,
+    feedback: CombatFeedback,
+    count: usize,
+    speed: f32,
+    lifetime: f32,
+    size: f32,
+    radial: bool,
+    budget: &mut usize,
+) {
+    let spawn_count = count.min(*budget);
+    *budget -= spawn_count;
+    let base_color = feedback_color(feedback.palette);
+    for index in 0..spawn_count {
+        let direction = deterministic_feedback_direction(
+            feedback.seed,
+            index,
+            count,
+            feedback.direction,
+            radial,
+        );
+        let speed_variation = 0.72 + deterministic_unit(feedback.seed ^ 0xa53c, index) * 0.55;
+        let color = if index % 4 == 0 {
+            Color::WHITE
+        } else {
+            base_color
+        };
+        let particle_size = size * (0.72 + deterministic_unit(feedback.seed ^ 0x61d2, index) * 0.5);
+        commands.spawn((
+            Sprite::from_color(color, Vec2::splat(particle_size)),
+            Transform {
+                translation: feedback.position.extend(6.0),
+                rotation: Quat::from_rotation_z(direction.to_angle()),
+                ..default()
+            },
+            FeedbackParticle {
+                velocity: direction * speed * speed_variation,
+                remaining: lifetime,
+                lifetime,
+                angular_velocity: if index % 2 == 0 { 7.0 } else { -7.0 },
+            },
+            FeedbackTransient,
+        ));
+    }
+}
+
+fn spawn_feedback_pulse(
+    commands: &mut Commands,
+    position: Vec2,
+    color: Color,
+    growth: f32,
+    budget: &mut usize,
+) {
+    if *budget == 0 {
+        return;
+    }
+    *budget -= 1;
+    commands.spawn((
+        Sprite::from_color(color.with_alpha(0.42), Vec2::splat(18.0)),
+        Transform {
+            translation: position.extend(5.8),
+            rotation: Quat::from_rotation_z(std::f32::consts::FRAC_PI_4),
+            ..default()
+        },
+        FeedbackPulse {
+            remaining: 0.36,
+            lifetime: 0.36,
+            growth,
+        },
+        FeedbackTransient,
+    ));
+}
+
+fn spawn_room_clear_banner(commands: &mut Commands, boss: bool, budget: &mut usize) {
+    if *budget == 0 {
+        return;
+    }
+    *budget -= 1;
+    commands.spawn((
+        Text2d::new(if boss { "BOSS CLEARED" } else { "ROOM CLEAR" }),
+        TextColor(if boss {
+            Color::srgb(1.0, 0.45, 0.25)
+        } else {
+            Color::srgb(1.0, 0.88, 0.35)
+        }),
+        Transform::from_xyz(0.0, 90.0, 10.0),
+        RoomClearBanner {
+            remaining: if boss { 1.0 } else { 0.7 },
+        },
+        FeedbackTransient,
+    ));
+}
+
+#[allow(clippy::type_complexity)]
+fn animate_combat_feedback(
+    mut commands: Commands,
+    time: Res<Time>,
+    mut celebration: ResMut<RoomClearCelebration>,
+    mut particles: Query<
+        (Entity, &mut FeedbackParticle, &mut Transform),
+        (Without<FeedbackPulse>, Without<RoomClearBanner>),
+    >,
+    mut pulses: Query<
+        (Entity, &mut FeedbackPulse, &mut Transform),
+        (Without<FeedbackParticle>, Without<RoomClearBanner>),
+    >,
+    mut banners: Query<
+        (Entity, &mut RoomClearBanner, &mut Transform),
+        (Without<FeedbackParticle>, Without<FeedbackPulse>),
+    >,
+) {
+    let delta = time.delta_secs();
+    celebration.remaining = (celebration.remaining - delta).max(0.0);
+    for (entity, mut particle, mut transform) in &mut particles {
+        particle.remaining -= delta;
+        if particle.remaining <= 0.0 {
+            commands.entity(entity).despawn();
+            continue;
+        }
+        transform.translation += (particle.velocity * delta).extend(0.0);
+        transform.rotate_z(particle.angular_velocity * delta);
+        particle.velocity *= (-7.0 * delta).exp();
+        let life = (particle.remaining / particle.lifetime).clamp(0.0, 1.0);
+        transform.scale = Vec3::splat(0.3 + life * 0.7);
+    }
+    for (entity, mut pulse, mut transform) in &mut pulses {
+        pulse.remaining -= delta;
+        if pulse.remaining <= 0.0 {
+            commands.entity(entity).despawn();
+            continue;
+        }
+        let progress = 1.0 - pulse.remaining / pulse.lifetime;
+        transform.scale = Vec3::splat(1.0 + progress * pulse.growth / 18.0);
+        transform.rotate_z(delta * 1.5);
+    }
+    for (entity, mut banner, mut transform) in &mut banners {
+        banner.remaining -= delta;
+        if banner.remaining <= 0.0 {
+            commands.entity(entity).despawn();
+            continue;
+        }
+        let pop = (banner.remaining * 16.0).sin().abs() * 0.06;
+        transform.scale = Vec3::splat(1.0 + pop);
+    }
+}
+
+fn feedback_color(palette: FeedbackPalette) -> Color {
+    match palette {
+        FeedbackPalette::Player => Color::srgb(0.4, 0.9, 1.0),
+        FeedbackPalette::Lunger => Color::srgb(0.82, 0.35, 1.0),
+        FeedbackPalette::Coward => Color::srgb(0.25, 0.9, 0.82),
+        FeedbackPalette::Boss => Color::srgb(1.0, 0.18, 0.42),
+        FeedbackPalette::Infection => Color::srgb(0.48, 0.78, 0.2),
+        FeedbackPalette::Sleep => Color::srgb(0.68, 0.4, 1.0),
+        FeedbackPalette::RoomClear => Color::srgb(1.0, 0.82, 0.22),
+        FeedbackPalette::Wall => Color::srgb(0.62, 0.66, 0.74),
+    }
+}
+
+fn feedback_palette_for_enemy(archetype: EnemyArchetype) -> FeedbackPalette {
+    match archetype {
+        EnemyArchetype::Lunger => FeedbackPalette::Lunger,
+        EnemyArchetype::RangedCoward => FeedbackPalette::Coward,
+        EnemyArchetype::BossPlaceholder => FeedbackPalette::Boss,
+    }
+}
+
+fn deterministic_feedback_direction(
+    seed: u32,
+    index: usize,
+    count: usize,
+    base_direction: Vec2,
+    radial: bool,
+) -> Vec2 {
+    let fraction = (index as f32 + 0.5) / count.max(1) as f32;
+    let jitter = (deterministic_unit(seed, index) - 0.5) * 0.24;
+    let angle = if radial {
+        fraction * std::f32::consts::TAU + jitter
+    } else {
+        base_direction.normalize_or(Vec2::X).to_angle() + (fraction - 0.5) * 1.7 + jitter
+    };
+    Vec2::new(angle.cos(), angle.sin())
+}
+
+fn deterministic_unit(seed: u32, index: usize) -> f32 {
+    let mut value = seed ^ (index as u32).wrapping_mul(0x9e37_79b9);
+    value ^= value >> 16;
+    value = value.wrapping_mul(0x7feb_352d);
+    value ^= value >> 15;
+    value = value.wrapping_mul(0x846c_a68b);
+    value ^= value >> 16;
+    value as f32 / u32::MAX as f32
+}
+
+fn feedback_seed(position: Vec2, salt: u32) -> u32 {
+    let x = position.x.round() as i32 as u32;
+    let y = position.y.round() as i32 as u32;
+    x.wrapping_mul(0x9e37_79b9) ^ y.rotate_left(16) ^ salt
 }
 
 fn update_combat_feedback(
@@ -1531,7 +2011,11 @@ fn update_combat_feedback(
 ) {
     for (player, mut sprite) in &mut players {
         sprite.color = if player.invulnerability_remaining > 0.0 {
-            Color::srgb(0.85, 0.95, 1.0)
+            if ((player.invulnerability_remaining * 18.0).floor() as u32).is_multiple_of(2) {
+                Color::WHITE
+            } else {
+                Color::srgb(1.0, 0.28, 0.38)
+            }
         } else {
             Color::srgb(0.35, 0.85, 0.95)
         };
@@ -1641,6 +2125,7 @@ fn reset_combat_round(
         .iter()
         .chain(entities.projectiles.iter())
         .chain(entities.enemy_projectiles.iter())
+        .chain(entities.feedback.iter())
     {
         commands.entity(entity).despawn();
     }
@@ -1709,10 +2194,12 @@ fn transition_rooms(
         .chain(entities.pickups.iter())
         .chain(entities.doors.iter())
         .chain(entities.obstacles.iter())
+        .chain(entities.feedback.iter())
     {
         commands.entity(entity).despawn();
     }
     state.round.item_prompt_visible = false;
+    state.feedback.pending.clear();
     let room_event = state.items.equipment.on_room_entered(first_visit);
     apply_item_health(&mut player, &state.items.equipment);
     player.knockback = Vec2::ZERO;
@@ -1724,6 +2211,16 @@ fn transition_rooms(
     };
     player.aim_sway_intensity = 0.0;
     transform.translation = room_entry_position(direction).extend(1.0);
+    if room_event.fell_asleep {
+        state.feedback.push(CombatFeedback {
+            kind: CombatFeedbackKind::Sleep,
+            position: transform.translation.truncate(),
+            direction: -Vec2::Y,
+            palette: FeedbackPalette::Sleep,
+            seed: state.run.map.current_position().x as u32
+                ^ (state.run.map.current_position().y as u32).rotate_left(16),
+        });
+    }
 
     spawn_doors(&mut commands, &state.run.map);
     let room = state.run.map.current();
@@ -1748,12 +2245,15 @@ fn room_entry_position(direction: RoomDirection) -> Vec2 {
 
 fn update_room_visuals(
     run: Res<RunWorld>,
+    celebration: Res<RoomClearCelebration>,
     mut doors: Query<&mut Sprite, (With<DoorVisual>, Without<MapTile>)>,
     mut tiles: Query<(&MapTile, &mut Sprite), Without<DoorVisual>>,
 ) {
     let doors_unlocked = run.map.current().cleared;
     for mut sprite in &mut doors {
-        sprite.color = if doors_unlocked {
+        sprite.color = if doors_unlocked && celebration.remaining > 0.0 {
+            Color::srgb(0.95, 0.9, 0.35)
+        } else if doors_unlocked {
             Color::srgb(0.3, 0.7, 0.75)
         } else {
             Color::srgb(0.55, 0.12, 0.16)
@@ -2104,5 +2604,51 @@ mod tests {
 
         assert_eq!(dialogue.bark_remaining, BARK_DURATION);
         assert_eq!(dialogue.director.active_mode(), Some(DialogueMode::Bark));
+    }
+
+    #[test]
+    fn hit_stop_refreshes_without_stacking_and_remains_bounded() {
+        let mut hit_stop = HitStop::default();
+        hit_stop.request(NORMAL_HIT_STOP);
+        hit_stop.request(NORMAL_HIT_STOP);
+        assert_eq!(hit_stop.remaining, NORMAL_HIT_STOP);
+
+        hit_stop.request(10.0);
+        assert_eq!(hit_stop.remaining, MAX_HIT_STOP);
+    }
+
+    #[test]
+    fn feedback_directions_are_deterministic_and_normalized() {
+        let first = deterministic_feedback_direction(42, 2, 7, Vec2::X, false);
+        let second = deterministic_feedback_direction(42, 2, 7, Vec2::X, false);
+        assert_eq!(first, second);
+        assert!((first.length() - 1.0).abs() < 0.0001);
+
+        let different = deterministic_feedback_direction(43, 2, 7, Vec2::X, false);
+        assert_ne!(first, different);
+    }
+
+    #[test]
+    fn feedback_entity_budget_is_hard_capped() {
+        assert_eq!(available_feedback_budget(0), MAX_FEEDBACK_ENTITIES);
+        assert_eq!(available_feedback_budget(MAX_FEEDBACK_ENTITIES - 1), 1);
+        assert_eq!(available_feedback_budget(MAX_FEEDBACK_ENTITIES), 0);
+        assert_eq!(available_feedback_budget(MAX_FEEDBACK_ENTITIES + 50), 0);
+    }
+
+    #[test]
+    fn feedback_message_queue_is_bounded() {
+        let mut queue = CombatFeedbackQueue::default();
+        let feedback = CombatFeedback {
+            kind: CombatFeedbackKind::Impact,
+            position: Vec2::ZERO,
+            direction: Vec2::X,
+            palette: FeedbackPalette::Lunger,
+            seed: 1,
+        };
+        for _ in 0..MAX_FEEDBACK_MESSAGES + 20 {
+            queue.push(feedback);
+        }
+        assert_eq!(queue.pending.len(), MAX_FEEDBACK_MESSAGES);
     }
 }
