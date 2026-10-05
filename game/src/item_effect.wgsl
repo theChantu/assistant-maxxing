@@ -127,17 +127,41 @@ fn authored_art(uv: vec2<f32>, time: f32, style: f32) -> vec4<f32> {
         return vec4<f32>(color.rgb + grit * 0.11 * color.a, color.a);
     }
 
-    let direction = normalize(vec2<f32>(0.8, 0.35));
-    let offset = direction * (0.0025 + sin(time * 0.8) * 0.001);
-    let red = textureSample(art_texture, art_sampler, clamp(uv + offset, vec2<f32>(0.0), vec2<f32>(1.0)));
-    let center = textureSample(art_texture, art_sampler, uv);
-    let blue = textureSample(art_texture, art_sampler, clamp(uv - offset, vec2<f32>(0.0), vec2<f32>(1.0)));
-    let glint = pow(
-        max(0.0, 1.0 - abs(fract(uv.x * 0.7 + uv.y * 0.28 + time * 0.16) * 2.0 - 1.0)),
-        18.0,
-    );
-    let color = vec3<f32>(red.r, center.g, blue.b) + glint * center.a * vec3<f32>(0.2, 0.26, 0.34);
-    return vec4<f32>(color, center.a);
+    if style < 2.5 {
+        let direction = normalize(vec2<f32>(0.8, 0.35));
+        let offset = direction * (0.0025 + sin(time * 0.8) * 0.001);
+        let red = textureSample(art_texture, art_sampler, clamp(uv + offset, vec2<f32>(0.0), vec2<f32>(1.0)));
+        let center = textureSample(art_texture, art_sampler, uv);
+        let blue = textureSample(art_texture, art_sampler, clamp(uv - offset, vec2<f32>(0.0), vec2<f32>(1.0)));
+        let glint = pow(
+            max(0.0, 1.0 - abs(fract(uv.x * 0.7 + uv.y * 0.28 + time * 0.16) * 2.0 - 1.0)),
+            18.0,
+        );
+        let color = vec3<f32>(red.r, center.g, blue.b) + glint * center.a * vec3<f32>(0.2, 0.26, 0.34);
+        return vec4<f32>(color, center.a);
+    }
+
+    if style < 3.5 {
+        let center = textureSample(art_texture, art_sampler, uv);
+        let edge_offset = vec2<f32>(0.002 + sin(time) * 0.0008, 0.0);
+        let red = textureSample(art_texture, art_sampler, clamp(uv + edge_offset, vec2<f32>(0.0), vec2<f32>(1.0)));
+        let blue = textureSample(art_texture, art_sampler, clamp(uv - edge_offset, vec2<f32>(0.0), vec2<f32>(1.0)));
+        let glint = step(0.91, fract(uv.x * 0.65 + uv.y * 0.2 + time * 0.15));
+        return vec4<f32>(vec3<f32>(red.r, center.g, blue.b) + glint * center.a * 0.15, center.a);
+    }
+
+    if style < 4.5 {
+        let wave = sin(uv.x * 12.0 + time * 2.4) * 0.006;
+        let liquid_uv = clamp(uv + vec2<f32>(wave, sin(time * 1.6) * 0.002), vec2<f32>(0.0), vec2<f32>(1.0));
+        let liquid = textureSample(art_texture, art_sampler, liquid_uv);
+        let pulse = 0.92 + 0.08 * sin(time * 2.0 + uv.y * 7.0);
+        let color_shift = vec3<f32>(0.07, -0.02, 0.1) * sin(time + uv.x * 5.0);
+        return vec4<f32>((liquid.rgb * pulse + color_shift * liquid.a), liquid.a);
+    }
+
+    let foreground = textureSample(art_texture, art_sampler, uv);
+    let sparkle = step(0.965, fract(uv.x * 0.5 + uv.y * 0.4 + time * 0.12));
+    return vec4<f32>(foreground.rgb + sparkle * foreground.a * 0.12, foreground.a);
 }
 
 @fragment

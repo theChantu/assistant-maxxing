@@ -7,6 +7,7 @@ use bevy::{
     render::render_resource::{AsBindGroup, ShaderType},
     shader::{Shader, ShaderRef},
     sprite_render::{AlphaMode2d, Material2d, Material2dPlugin},
+    window::PrimaryWindow,
 };
 
 use crate::item::ItemKind;
@@ -24,9 +25,11 @@ impl Plugin for ItemVisualPlugin {
             "item_effect.wgsl",
             Shader::from_wgsl
         );
-        embedded_asset!(app, "src", "item_art/spiked_drink_a_chunky.png");
-        embedded_asset!(app, "src", "item_art/spiked_drink_b_grimy.png");
-        embedded_asset!(app, "src", "item_art/spiked_drink_c_detailed.png");
+        embedded_asset!(app, "src", "item_art/spiked_drink_glass_back.png");
+        embedded_asset!(app, "src", "item_art/spiked_drink_liquid.png");
+        embedded_asset!(app, "src", "item_art/spiked_drink_glass_front.png");
+        embedded_asset!(app, "src", "item_art/spiked_drink_hover_hand.png");
+        embedded_asset!(app, "src", "item_art/spiked_drink_mystery_cube.png");
         app.add_plugins(Material2dPlugin::<ItemEffectMaterial>::default())
             .add_systems(Startup, initialize_item_visuals)
             .add_systems(Update, animate_item_visuals);
@@ -70,6 +73,7 @@ pub(crate) struct ItemVisualProfile {
     pub(crate) bob_height: f32,
     pub(crate) bob_speed: f32,
     pub(crate) tilt_radians: f32,
+    interaction_size: Vec2,
 }
 
 impl ItemVisualProfile {
@@ -85,6 +89,7 @@ impl ItemVisualProfile {
                 bob_height: 2.4,
                 bob_speed: 1.7,
                 tilt_radians: 0.045,
+                interaction_size: Vec2::new(44.0, 64.0),
             },
             ItemKind::SpikedDrink => Self {
                 fallback_color: Color::srgb(0.72, 0.86, 0.95),
@@ -96,6 +101,7 @@ impl ItemVisualProfile {
                 bob_height: 3.8,
                 bob_speed: 2.15,
                 tilt_radians: 0.085,
+                interaction_size: Vec2::new(52.0, 70.0),
             },
         }
     }
@@ -113,7 +119,7 @@ impl ItemVisualProfile {
 }
 
 impl ItemEffectMaterial {
-    fn style_test(texture: Handle<Image>, style: usize) -> Self {
+    fn textured(texture: Handle<Image>, style: usize) -> Self {
         Self {
             uniform: ItemEffectUniform {
                 base_color: Vec4::ONE,
@@ -129,8 +135,7 @@ impl ItemEffectMaterial {
 pub(crate) struct ItemVisualLibrary {
     mesh: Handle<Mesh>,
     materials: BTreeMap<ItemKind, Handle<ItemEffectMaterial>>,
-    style_test_mesh: Handle<Mesh>,
-    style_test_materials: Vec<Handle<ItemEffectMaterial>>,
+    spiked_drink_materials: Vec<Handle<ItemEffectMaterial>>,
 }
 
 impl ItemVisualLibrary {
@@ -147,17 +152,53 @@ impl ItemVisualLibrary {
         )
     }
 
-    pub(crate) fn style_test_mesh(&self) -> Mesh2d {
-        Mesh2d(self.style_test_mesh.clone())
-    }
-
-    pub(crate) fn style_test_material(&self, style: usize) -> MeshMaterial2d<ItemEffectMaterial> {
+    pub(crate) fn spiked_drink_material(
+        &self,
+        layer: SpikedDrinkVisualLayer,
+    ) -> MeshMaterial2d<ItemEffectMaterial> {
         MeshMaterial2d(
-            self.style_test_materials
-                .get(style)
-                .expect("style test material exists")
+            self.spiked_drink_materials
+                .get(layer.index())
+                .expect("every Spiked Drink layer has a material")
                 .clone(),
         )
+    }
+}
+
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SpikedDrinkVisualLayer {
+    GlassBack,
+    Liquid,
+    GlassFront,
+    HoverHand,
+    MysteryCube,
+}
+
+impl SpikedDrinkVisualLayer {
+    pub(crate) const ALL: [Self; 5] = [
+        Self::GlassBack,
+        Self::Liquid,
+        Self::GlassFront,
+        Self::HoverHand,
+        Self::MysteryCube,
+    ];
+
+    const fn index(self) -> usize {
+        match self {
+            Self::GlassBack => 0,
+            Self::Liquid => 1,
+            Self::GlassFront => 2,
+            Self::HoverHand => 3,
+            Self::MysteryCube => 4,
+        }
+    }
+
+    const fn shader_style(self) -> usize {
+        match self {
+            Self::GlassBack => 3,
+            Self::Liquid => 4,
+            Self::GlassFront | Self::HoverHand | Self::MysteryCube => 5,
+        }
     }
 }
 
@@ -168,10 +209,14 @@ pub(crate) struct ItemVisualMotion {
     bob_height: f32,
     bob_speed: f32,
     tilt_radians: f32,
+    display_scale: f32,
+    interaction_size: Vec2,
+    hover_amount: f32,
+    hover_time: f32,
 }
 
 impl ItemVisualMotion {
-    pub(crate) fn new(kind: ItemKind, base_position: Vec2) -> Self {
+    pub(crate) fn new_scaled(kind: ItemKind, base_position: Vec2, display_scale: f32) -> Self {
         let profile = ItemVisualProfile::for_kind(kind);
         Self {
             base_position,
@@ -179,6 +224,10 @@ impl ItemVisualMotion {
             bob_height: profile.bob_height,
             bob_speed: profile.bob_speed,
             tilt_radians: profile.tilt_radians,
+            display_scale,
+            interaction_size: profile.interaction_size * display_scale,
+            hover_amount: 0.0,
+            hover_time: 0.0,
         }
     }
 }
@@ -199,37 +248,160 @@ fn initialize_item_visuals(
             )
         })
         .collect();
-    let style_test_mesh = meshes.add(Rectangle::new(96.0, 128.0));
-    let style_test_materials = [
-        load_embedded_asset!(asset_server.as_ref(), "item_art/spiked_drink_a_chunky.png"),
-        load_embedded_asset!(asset_server.as_ref(), "item_art/spiked_drink_b_grimy.png"),
+    let spiked_drink_textures = [
         load_embedded_asset!(
             asset_server.as_ref(),
-            "item_art/spiked_drink_c_detailed.png"
+            "item_art/spiked_drink_glass_back.png"
         ),
-    ]
-    .into_iter()
-    .enumerate()
-    .map(|(style, texture)| materials.add(ItemEffectMaterial::style_test(texture, style)))
-    .collect();
+        load_embedded_asset!(asset_server.as_ref(), "item_art/spiked_drink_liquid.png"),
+        load_embedded_asset!(
+            asset_server.as_ref(),
+            "item_art/spiked_drink_glass_front.png"
+        ),
+        load_embedded_asset!(
+            asset_server.as_ref(),
+            "item_art/spiked_drink_hover_hand.png"
+        ),
+        load_embedded_asset!(
+            asset_server.as_ref(),
+            "item_art/spiked_drink_mystery_cube.png"
+        ),
+    ];
+    let spiked_drink_materials = SpikedDrinkVisualLayer::ALL
+        .into_iter()
+        .zip(spiked_drink_textures)
+        .map(|(layer, texture)| {
+            materials.add(ItemEffectMaterial::textured(texture, layer.shader_style()))
+        })
+        .collect();
     commands.insert_resource(ItemVisualLibrary {
         mesh,
         materials: item_materials,
-        style_test_mesh,
-        style_test_materials,
+        spiked_drink_materials,
     });
 }
 
-fn animate_item_visuals(time: Res<Time>, mut visuals: Query<(&ItemVisualMotion, &mut Transform)>) {
+fn animate_item_visuals(
+    time: Res<Time>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    cameras: Query<(&Camera, &GlobalTransform), With<Camera2d>>,
+    mut visuals: Query<(&mut ItemVisualMotion, &mut Transform, Option<&Children>)>,
+    mut layers: Query<
+        (&SpikedDrinkVisualLayer, &mut Transform, &mut Visibility),
+        Without<ItemVisualMotion>,
+    >,
+) {
     let elapsed = time.elapsed_secs();
-    for (motion, mut transform) in &mut visuals {
+    let delta = time.delta_secs();
+    let cursor_world = windows
+        .single()
+        .ok()
+        .and_then(Window::cursor_position)
+        .and_then(|cursor| {
+            let (camera, camera_transform) = cameras.single().ok()?;
+            camera.viewport_to_world_2d(camera_transform, cursor).ok()
+        });
+
+    for (mut motion, mut transform, children) in &mut visuals {
         let wave = elapsed * motion.bob_speed + motion.phase;
-        transform.translation.x = motion.base_position.x;
+        let normalized_cursor = cursor_world.map_or(Vec2::ZERO, |cursor| {
+            ((cursor - motion.base_position) / (motion.interaction_size * 0.5))
+                .clamp(Vec2::splat(-1.0), Vec2::ONE)
+        });
+        let hovered = cursor_world.is_some_and(|cursor| {
+            let distance = (cursor - motion.base_position).abs();
+            distance.x <= motion.interaction_size.x * 0.5
+                && distance.y <= motion.interaction_size.y * 0.5
+        });
+        let hover_target = if hovered { 1.0 } else { 0.0 };
+        motion.hover_amount +=
+            (hover_target - motion.hover_amount).clamp(-delta * 6.0, delta * 6.0);
+        if hovered {
+            motion.hover_time += delta;
+        } else {
+            motion.hover_time = 0.0;
+        }
+
+        let tilt = normalized_cursor * motion.hover_amount;
+        transform.translation.x = motion.base_position.x + tilt.x * 1.5;
         transform.translation.y = motion.base_position.y + wave.sin() * motion.bob_height;
-        transform.rotation = Quat::from_rotation_z((wave * 0.73).sin() * motion.tilt_radians);
+        transform.rotation =
+            Quat::from_rotation_z((wave * 0.73).sin() * motion.tilt_radians + tilt.x * 0.12);
         let scale = 1.0 + (wave * 0.51).cos() * 0.025;
-        transform.scale = Vec3::splat(scale);
+        transform.scale = Vec3::new(
+            motion.display_scale * scale * (1.0 - tilt.x.abs() * 0.08),
+            motion.display_scale * scale * (1.0 - tilt.y.abs() * 0.06),
+            motion.display_scale,
+        );
+
+        let Some(children) = children else {
+            continue;
+        };
+        for child in children.iter() {
+            let Ok((layer, mut layer_transform, mut visibility)) = layers.get_mut(child) else {
+                continue;
+            };
+            animate_spiked_drink_layer(
+                *layer,
+                &mut layer_transform,
+                &mut visibility,
+                tilt,
+                motion.hover_time,
+            );
+        }
     }
+}
+
+fn animate_spiked_drink_layer(
+    layer: SpikedDrinkVisualLayer,
+    transform: &mut Transform,
+    visibility: &mut Visibility,
+    tilt: Vec2,
+    hover_time: f32,
+) {
+    *visibility = Visibility::Visible;
+    transform.scale = Vec3::ONE;
+    transform.rotation = Quat::IDENTITY;
+    match layer {
+        SpikedDrinkVisualLayer::GlassBack => {
+            transform.translation = Vec3::new(-tilt.x * 1.5, -tilt.y, 0.05);
+        }
+        SpikedDrinkVisualLayer::Liquid => {
+            let impact = if (0.82..=1.18).contains(&hover_time) {
+                ((hover_time - 0.82) / 0.36 * std::f32::consts::PI).sin()
+            } else {
+                0.0
+            };
+            transform.translation = Vec3::new(tilt.x * 2.5, tilt.y * 1.6 - impact * 2.0, 0.1);
+            transform.scale = Vec3::new(1.0 + impact * 0.08, 1.0 - impact * 0.06, 1.0);
+        }
+        SpikedDrinkVisualLayer::GlassFront => {
+            transform.translation = Vec3::new(tilt.x * 4.0, tilt.y * 2.5, 0.15);
+        }
+        SpikedDrinkVisualLayer::HoverHand => {
+            if hover_time <= 0.0 || hover_time >= 1.55 {
+                *visibility = Visibility::Hidden;
+                return;
+            }
+            let enter = smooth_step(0.0, 0.28, hover_time);
+            let exit = smooth_step(1.18, 1.55, hover_time);
+            transform.translation = Vec3::new(tilt.x * 4.0, 58.0 * (1.0 - enter + exit), 0.35);
+        }
+        SpikedDrinkVisualLayer::MysteryCube => {
+            if !(0.34..=1.02).contains(&hover_time) {
+                *visibility = Visibility::Hidden;
+                return;
+            }
+            let progress = (hover_time - 0.34) / 0.68;
+            transform.translation = Vec3::new(tilt.x * 2.0, 22.0 - progress * 54.0, 0.3);
+            transform.rotation = Quat::from_rotation_z(progress * 2.4);
+        }
+    }
+}
+
+fn smooth_step(start: f32, end: f32, value: f32) -> f32 {
+    let normalized = ((value - start) / (end - start)).clamp(0.0, 1.0);
+    normalized * normalized * (3.0 - 2.0 * normalized)
 }
 
 fn deterministic_visual_phase(kind: ItemKind, position: Vec2) -> f32 {
@@ -256,6 +428,7 @@ mod tests {
             assert!(profile.bob_height > 0.0 && profile.bob_height <= 8.0);
             assert!(profile.bob_speed > 0.0 && profile.bob_speed <= 4.0);
             assert!(profile.tilt_radians >= 0.0 && profile.tilt_radians <= 0.2);
+            assert!(profile.interaction_size.min_element() > 0.0);
         }
     }
 
@@ -276,5 +449,44 @@ mod tests {
             phase,
             deterministic_visual_phase(ItemKind::UsedTampon, position + Vec2::X)
         );
+    }
+
+    #[test]
+    fn hover_animation_easing_is_bounded() {
+        assert_eq!(smooth_step(0.0, 1.0, -1.0), 0.0);
+        assert_eq!(smooth_step(0.0, 1.0, 2.0), 1.0);
+        assert!((smooth_step(0.0, 1.0, 0.5) - 0.5).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn spiked_drink_hover_sequence_controls_parts_and_liquid_impact() {
+        let mut transform = Transform::default();
+        let mut visibility = Visibility::Visible;
+        animate_spiked_drink_layer(
+            SpikedDrinkVisualLayer::HoverHand,
+            &mut transform,
+            &mut visibility,
+            Vec2::ZERO,
+            0.0,
+        );
+        assert_eq!(visibility, Visibility::Hidden);
+
+        animate_spiked_drink_layer(
+            SpikedDrinkVisualLayer::MysteryCube,
+            &mut transform,
+            &mut visibility,
+            Vec2::ZERO,
+            0.6,
+        );
+        assert_eq!(visibility, Visibility::Visible);
+
+        animate_spiked_drink_layer(
+            SpikedDrinkVisualLayer::Liquid,
+            &mut transform,
+            &mut visibility,
+            Vec2::ZERO,
+            1.0,
+        );
+        assert_ne!(transform.scale, Vec3::ONE);
     }
 }

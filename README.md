@@ -654,7 +654,7 @@ cargo run -p assistant-game
 Use WASD to move, the mouse to aim and fire, and Space to dash. Arrow keys tune movement speed and
 dash distance at runtime; Page Up and Page Down tune projectile speed. F3 toggles the enemy-intent
 debug overlay. F4 opens a repeatable non-canonical dialogue fixture, F5 plays its one-shot bark, and
-F6 toggles a non-interactive A/B/C item-art style lab. Conversations use Up/Down, Enter, and Escape.
+F6 toggles an enlarged interactive item-hover lab. Conversations use Up/Down, Enter, and Escape.
 The current values remain visible in the sandbox. A non-canonical test enemy uses a
 fixed-rate behavior controller and obstacle-aware A* navigation, then cycles through chase, visible
 attack telegraph, committed lunge, and punishable recovery states. Its behavior, pathfinding, and Bevy
@@ -689,8 +689,11 @@ launcher behavior.
 
 World-item rendering uses a shared embedded `Material2d` shader with per-kind visual profiles and a
 deterministic per-instance motion phase. Used Tampon receives moving fibers, stain depth, and damp
-shimmer; Spiked Drink receives animated liquid, refraction-like edges, a moving glass highlight, and
-holographic color separation. CPU-side bob and tilt complement the fragment effects. Ordinary sprites
+shimmer. Spiked Drink uses chunky authored layers: the glass receives edge separation and a moving
+highlight while the liquid warps, pulses, and shifts color independently. Cursor proximity drives
+Balatro-like tilt and layer parallax for every item. Hovering Spiked Drink also triggers a one-shot
+hand animation that drops an intentionally unidentified cube into the liquid. CPU-side bob and tilt
+complement the fragment effects. Ordinary sprites
 remain beneath the material layer as a fallback, so shader failure cannot make rewards invisible or
 uncollectable. Adding another item requires profile data rather than another rendering system.
 
