@@ -8,6 +8,7 @@ mod dialogue;
 mod dialogue_fixture;
 mod enemy;
 mod item;
+mod item_visual;
 mod navigation;
 mod world;
 
@@ -17,6 +18,7 @@ use dialogue_fixture::{
 };
 use enemy::{EnemyArchetype, EnemyBrain, EnemyCue, EnemyIntent, EnemyObservation};
 use item::{Equipment, ItemKind};
+use item_visual::{ItemVisualLibrary, ItemVisualMotion, ItemVisualPlugin, ItemVisualProfile};
 use navigation::{NavigationObstacle, has_line_of_sight, next_navigation_direction};
 use world::{
     DEFAULT_ROOM_COUNT, Direction as RoomDirection, DungeonMap, EncounterEnemyKind, GridPosition,
@@ -61,6 +63,7 @@ fn main() {
             }),
             ..default()
         }))
+        .add_plugins(ItemVisualPlugin)
         .add_systems(Startup, setup)
         .add_systems(Update, update_dialogue)
         .add_systems(
@@ -89,6 +92,7 @@ fn main() {
             (
                 update_combat_feedback,
                 update_camera_shake,
+                toggle_item_shader_preview,
                 update_room_visuals,
                 render_ai_debug,
                 update_readout,
@@ -291,6 +295,9 @@ struct ItemPickup {
 }
 
 #[derive(Component)]
+struct ItemShaderPreview;
+
+#[derive(Component)]
 struct DoorVisual;
 
 #[derive(Component)]
@@ -352,6 +359,22 @@ struct FloorRestartState<'w, 's> {
     round: ResMut<'w, CombatRound>,
     items: ResMut<'w, PlayerItems>,
     players: Query<'w, 's, (&'static mut Player, &'static mut Transform)>,
+}
+
+#[derive(SystemParam)]
+struct ItemManagementState<'w> {
+    items: ResMut<'w, PlayerItems>,
+    round: ResMut<'w, CombatRound>,
+    run: ResMut<'w, RunWorld>,
+    visuals: Res<'w, ItemVisualLibrary>,
+}
+
+#[derive(SystemParam)]
+struct RoomTransitionState<'w> {
+    run: ResMut<'w, RunWorld>,
+    items: ResMut<'w, PlayerItems>,
+    round: ResMut<'w, CombatRound>,
+    visuals: Res<'w, ItemVisualLibrary>,
 }
 
 #[derive(SystemParam)]
@@ -665,16 +688,38 @@ fn encounter_spawn_position(template: RoomTemplate, slot: usize) -> Vec2 {
     positions[slot % positions.len()]
 }
 
-fn spawn_item_pickup(commands: &mut Commands, kind: ItemKind, position: Vec2) {
-    match kind {
-        ItemKind::UsedTampon => {
-            commands
-                .spawn((
-                    Sprite::from_color(Color::srgb(0.78, 0.72, 0.67), Vec2::new(14.0, 34.0)),
-                    Transform::from_translation(position.extend(0.8)),
-                    ItemPickup { kind },
-                ))
-                .with_children(|parent| {
+fn spawn_item_pickup(
+    commands: &mut Commands,
+    visuals: &ItemVisualLibrary,
+    kind: ItemKind,
+    position: Vec2,
+) {
+    let entity = spawn_item_visual(commands, visuals, kind, position);
+    commands.entity(entity).insert(ItemPickup { kind });
+}
+
+fn spawn_item_visual(
+    commands: &mut Commands,
+    visuals: &ItemVisualLibrary,
+    kind: ItemKind,
+    position: Vec2,
+) -> Entity {
+    // The plain sprite is a gameplay-safe fallback; the material child only enhances it.
+    let profile = ItemVisualProfile::for_kind(kind);
+    let mut entity = commands.spawn((
+        Sprite::from_color(profile.fallback_color, profile.fallback_size),
+        Transform::from_translation(position.extend(0.8)),
+        ItemVisualMotion::new(kind, position),
+    ));
+    entity
+        .with_children(|parent| {
+            parent.spawn((
+                visuals.mesh(),
+                visuals.material(kind),
+                Transform::from_xyz(0.0, 0.0, 0.2),
+            ));
+            match kind {
+                ItemKind::UsedTampon => {
                     parent.spawn((
                         Sprite::from_color(Color::srgb(0.55, 0.08, 0.12), Vec2::new(10.0, 13.0)),
                         Transform::from_xyz(0.0, -8.0, 0.1),
@@ -683,16 +728,8 @@ fn spawn_item_pickup(commands: &mut Commands, kind: ItemKind, position: Vec2) {
                         Sprite::from_color(Color::srgb(0.9, 0.86, 0.8), Vec2::new(2.0, 20.0)),
                         Transform::from_xyz(0.0, -26.0, 0.1),
                     ));
-                });
-        }
-        ItemKind::SpikedDrink => {
-            commands
-                .spawn((
-                    Sprite::from_color(Color::srgb(0.72, 0.86, 0.95), Vec2::new(24.0, 34.0)),
-                    Transform::from_translation(position.extend(0.8)),
-                    ItemPickup { kind },
-                ))
-                .with_children(|parent| {
+                }
+                ItemKind::SpikedDrink => {
                     parent.spawn((
                         Sprite::from_color(Color::srgb(0.58, 0.18, 0.72), Vec2::new(18.0, 16.0)),
                         Transform::from_xyz(0.0, -7.0, 0.1),
@@ -705,7 +742,32 @@ fn spawn_item_pickup(commands: &mut Commands, kind: ItemKind, position: Vec2) {
                             ..default()
                         },
                     ));
-                });
+                }
+            }
+        })
+        .id()
+}
+
+fn toggle_item_shader_preview(
+    mut commands: Commands,
+    keys: Res<ButtonInput<KeyCode>>,
+    visuals: Res<ItemVisualLibrary>,
+    previews: Query<Entity, With<ItemShaderPreview>>,
+) {
+    if !keys.just_pressed(KeyCode::F6) {
+        return;
+    }
+    if previews.is_empty() {
+        for (kind, position) in [
+            (ItemKind::UsedTampon, Vec2::new(-65.0, -225.0)),
+            (ItemKind::SpikedDrink, Vec2::new(65.0, -225.0)),
+        ] {
+            let entity = spawn_item_visual(&mut commands, &visuals, kind, position);
+            commands.entity(entity).insert(ItemShaderPreview);
+        }
+    } else {
+        for entity in &previews {
+            commands.entity(entity).despawn();
         }
     }
 }
@@ -713,38 +775,43 @@ fn spawn_item_pickup(commands: &mut Commands, kind: ItemKind, position: Vec2) {
 fn manage_items(
     mut commands: Commands,
     keys: Res<ButtonInput<KeyCode>>,
-    mut items: ResMut<PlayerItems>,
-    mut round: ResMut<CombatRound>,
-    mut run: ResMut<RunWorld>,
+    mut state: ItemManagementState,
     mut players: Query<(&mut Player, &Transform)>,
     pickups: Query<(Entity, &Transform, &ItemPickup)>,
 ) {
     if keys.just_pressed(KeyCode::KeyI) {
-        items.inspect_open = !items.inspect_open;
+        state.items.inspect_open = !state.items.inspect_open;
     }
-    if keys.just_pressed(KeyCode::KeyQ) && round.item_prompt_visible {
-        round.item_prompt_visible = false;
-        run.map.finish_floor();
+    if keys.just_pressed(KeyCode::KeyQ) && state.round.item_prompt_visible {
+        state.round.item_prompt_visible = false;
+        state.run.map.finish_floor();
     }
     let Ok((mut player, player_transform)) = players.single_mut() else {
         return;
     };
 
     if keys.just_pressed(KeyCode::KeyX)
-        && items
+        && state
+            .items
             .equipment
-            .drop_into(&mut run.map.current_mut().item_reward)
+            .drop_into(&mut state.run.map.current_mut().item_reward)
     {
-        let kind = run
+        let kind = state
+            .run
             .map
             .current()
             .item_reward
             .as_ref()
             .expect("successful drop stores the item")
             .kind;
-        spawn_item_pickup(&mut commands, kind, player_transform.translation.truncate());
-        round.item_prompt_visible = true;
-        apply_item_health(&mut player, &items.equipment);
+        spawn_item_pickup(
+            &mut commands,
+            &state.visuals,
+            kind,
+            player_transform.translation.truncate(),
+        );
+        state.round.item_prompt_visible = true;
+        apply_item_health(&mut player, &state.items.equipment);
         player.aim_sway_intensity = 0.0;
     }
     if !keys.just_pressed(KeyCode::KeyE) {
@@ -757,34 +824,42 @@ fn manage_items(
             .distance(pickup_transform.translation.truncate())
             <= 70.0
         {
-            let Some(offered_kind) = run.map.current().item_reward.as_ref().map(|item| item.kind)
+            let Some(offered_kind) = state
+                .run
+                .map
+                .current()
+                .item_reward
+                .as_ref()
+                .map(|item| item.kind)
             else {
                 continue;
             };
             if offered_kind != pickup.kind {
                 continue;
             }
-            if !items
+            if !state
+                .items
                 .equipment
-                .exchange_with(&mut run.map.current_mut().item_reward)
+                .exchange_with(&mut state.run.map.current_mut().item_reward)
             {
                 continue;
             }
             commands.entity(entity).despawn();
-            if let Some(displaced) = run.map.current().item_reward.as_ref() {
+            if let Some(displaced) = state.run.map.current().item_reward.as_ref() {
                 spawn_item_pickup(
                     &mut commands,
+                    &state.visuals,
                     displaced.kind,
                     pickup_transform.translation.truncate(),
                 );
-                round.item_prompt_visible = true;
+                state.round.item_prompt_visible = true;
             } else {
-                round.item_prompt_visible = false;
+                state.round.item_prompt_visible = false;
             }
-            apply_item_health(&mut player, &items.equipment);
+            apply_item_health(&mut player, &state.items.equipment);
             player.aim_sway_intensity = 0.0;
-            if run.map.finish_floor() {
-                round.item_prompt_visible = false;
+            if state.run.map.finish_floor() {
+                state.round.item_prompt_visible = false;
             }
             break;
         }
@@ -1290,6 +1365,7 @@ fn resolve_projectile_hits(
     mut round: ResMut<CombatRound>,
     mut shake: ResMut<CameraShake>,
     mut run: ResMut<RunWorld>,
+    visuals: Res<ItemVisualLibrary>,
     mut targets: HitTargets,
 ) {
     for (projectile_entity, projectile_transform) in &targets.projectiles {
@@ -1327,6 +1403,7 @@ fn resolve_projectile_hits(
                         {
                             spawn_item_pickup(
                                 &mut commands,
+                                &visuals,
                                 kind,
                                 enemy_transform.translation.truncate(),
                             );
@@ -1558,13 +1635,11 @@ fn reset_combat_round(
 fn transition_rooms(
     mut commands: Commands,
     keys: Res<ButtonInput<KeyCode>>,
-    mut run: ResMut<RunWorld>,
-    mut items: ResMut<PlayerItems>,
-    mut round: ResMut<CombatRound>,
+    mut state: RoomTransitionState,
     mut players: Query<(&mut Player, &mut Transform)>,
     entities: DynamicRoomEntities,
 ) {
-    if round.reset_remaining.is_some() || !run.map.current().cleared {
+    if state.round.reset_remaining.is_some() || !state.run.map.current().cleared {
         return;
     }
     let Ok((mut player, mut transform)) = players.single_mut() else {
@@ -1589,12 +1664,13 @@ fn transition_rooms(
     let Some(direction) = requested else {
         return;
     };
-    let first_visit = run.map.destination_is_unvisited(direction);
-    if !run
+    let first_visit = state.run.map.destination_is_unvisited(direction);
+    if !state
+        .run
         .map
-        .doors(run.map.current_position())
+        .doors(state.run.map.current_position())
         .contains(&direction)
-        || !run.map.move_current(direction)
+        || !state.run.map.move_current(direction)
     {
         return;
     }
@@ -1610,9 +1686,9 @@ fn transition_rooms(
     {
         commands.entity(entity).despawn();
     }
-    round.item_prompt_visible = false;
-    let room_event = items.equipment.on_room_entered(first_visit);
-    apply_item_health(&mut player, &items.equipment);
+    state.round.item_prompt_visible = false;
+    let room_event = state.items.equipment.on_room_entered(first_visit);
+    apply_item_health(&mut player, &state.items.equipment);
     player.knockback = Vec2::ZERO;
     player.dash_remaining = 0.0;
     player.sleep_remaining = if room_event.fell_asleep {
@@ -1623,14 +1699,14 @@ fn transition_rooms(
     player.aim_sway_intensity = 0.0;
     transform.translation = room_entry_position(direction).extend(1.0);
 
-    spawn_doors(&mut commands, &run.map);
-    let room = run.map.current();
+    spawn_doors(&mut commands, &state.run.map);
+    let room = state.run.map.current();
     spawn_room_obstacles(&mut commands, room.template);
     if !room.cleared {
         spawn_room_encounter(&mut commands, room);
     } else if let Some(item) = room.item_reward.as_ref() {
-        spawn_item_pickup(&mut commands, item.kind, Vec2::ZERO);
-        round.item_prompt_visible = true;
+        spawn_item_pickup(&mut commands, &state.visuals, item.kind, Vec2::ZERO);
+        state.round.item_prompt_visible = true;
     }
 }
 
@@ -1786,7 +1862,7 @@ fn update_readout(data: ReadoutData, mut readouts: Query<&mut Text, With<TuningR
         "FEEL SANDBOX — nothing here is canon · floor {}\n\
          WASD move · mouse aim/fire · Space dash · R reset · F3 AI debug\n\
          E take/replace · Q leave · I inspect · X drop\n\
-         F4 dialogue fixture · F5 one-shot bark\n\
+         F4 dialogue fixture · F5 one-shot bark · F6 item shader gallery\n\
          ↑/↓ move speed · ←/→ dash multiplier · PgUp/PgDn projectile speed\n\n\
          move speed: {:.0}\n\
          dash multiplier: {:.2}x\n\
