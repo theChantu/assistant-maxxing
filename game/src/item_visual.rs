@@ -92,8 +92,8 @@ impl ItemVisualProfile {
                 interaction_size: Vec2::new(44.0, 64.0),
             },
             ItemKind::SpikedDrink => Self {
-                fallback_color: Color::srgb(0.72, 0.86, 0.95),
-                fallback_size: Vec2::new(24.0, 34.0),
+                fallback_color: Color::srgb(0.58, 0.18, 0.72),
+                fallback_size: Vec2::new(22.0, 24.0),
                 shader_base_color: Vec4::new(0.34, 0.74, 0.92, 1.0),
                 shader_accent_color: Vec4::new(0.72, 0.08, 0.94, 1.0),
                 shader_profile: 1.0,
@@ -135,6 +135,7 @@ impl ItemEffectMaterial {
 pub(crate) struct ItemVisualLibrary {
     mesh: Handle<Mesh>,
     materials: BTreeMap<ItemKind, Handle<ItemEffectMaterial>>,
+    spiked_drink_textures: Vec<Handle<Image>>,
     spiked_drink_materials: Vec<Handle<ItemEffectMaterial>>,
 }
 
@@ -162,6 +163,17 @@ impl ItemVisualLibrary {
                 .expect("every Spiked Drink layer has a material")
                 .clone(),
         )
+    }
+
+    pub(crate) fn spiked_drink_sprite(&self, layer: SpikedDrinkVisualLayer) -> Sprite {
+        let image = self
+            .spiked_drink_textures
+            .get(layer.index())
+            .expect("every Spiked Drink layer has a texture")
+            .clone();
+        let mut sprite = Sprite::from_image(image);
+        sprite.custom_size = Some(Vec2::new(54.0, 72.0));
+        sprite
     }
 }
 
@@ -248,7 +260,7 @@ fn initialize_item_visuals(
             )
         })
         .collect();
-    let spiked_drink_textures = [
+    let spiked_drink_textures = vec![
         load_embedded_asset!(
             asset_server.as_ref(),
             "item_art/spiked_drink_glass_back.png"
@@ -269,7 +281,7 @@ fn initialize_item_visuals(
     ];
     let spiked_drink_materials = SpikedDrinkVisualLayer::ALL
         .into_iter()
-        .zip(spiked_drink_textures)
+        .zip(spiked_drink_textures.iter().cloned())
         .map(|(layer, texture)| {
             materials.add(ItemEffectMaterial::textured(texture, layer.shader_style()))
         })
@@ -277,6 +289,7 @@ fn initialize_item_visuals(
     commands.insert_resource(ItemVisualLibrary {
         mesh,
         materials: item_materials,
+        spiked_drink_textures,
         spiked_drink_materials,
     });
 }
@@ -386,6 +399,7 @@ fn animate_spiked_drink_layer(
             let enter = smooth_step(0.0, 0.28, hover_time);
             let exit = smooth_step(1.18, 1.55, hover_time);
             transform.translation = Vec3::new(tilt.x * 4.0, 58.0 * (1.0 - enter + exit), 0.35);
+            transform.scale = Vec3::splat(0.82);
         }
         SpikedDrinkVisualLayer::MysteryCube => {
             if !(0.34..=1.02).contains(&hover_time) {
@@ -393,7 +407,7 @@ fn animate_spiked_drink_layer(
                 return;
             }
             let progress = (hover_time - 0.34) / 0.68;
-            transform.translation = Vec3::new(tilt.x * 2.0, 22.0 - progress * 54.0, 0.3);
+            transform.translation = Vec3::new(tilt.x * 2.0, 22.0 - progress * 68.0, 0.3);
             transform.rotation = Quat::from_rotation_z(progress * 2.4);
         }
     }

@@ -717,16 +717,20 @@ fn spawn_item_visual_scaled(
     position: Vec2,
     display_scale: f32,
 ) -> Entity {
-    // The plain sprite is a gameplay-safe fallback; the material child only enhances it.
+    // The plain sprite remains behind the material children as a gameplay-safe fallback.
     let profile = ItemVisualProfile::for_kind(kind);
     let mut entity = commands.spawn((
-        Sprite::from_color(profile.fallback_color, profile.fallback_size),
         Transform::from_translation(position.extend(0.8)),
+        Visibility::Visible,
         ItemVisualMotion::new_scaled(kind, position, display_scale),
     ));
     entity
         .with_children(|parent| match kind {
             ItemKind::UsedTampon => {
+                parent.spawn((
+                    Sprite::from_color(profile.fallback_color, profile.fallback_size),
+                    Transform::from_xyz(0.0, 0.0, -0.2),
+                ));
                 parent.spawn((
                     visuals.mesh(),
                     visuals.material(kind),
@@ -742,6 +746,20 @@ fn spawn_item_visual_scaled(
                 ));
             }
             ItemKind::SpikedDrink => {
+                for layer in SpikedDrinkVisualLayer::ALL {
+                    let visibility = match layer {
+                        SpikedDrinkVisualLayer::HoverHand | SpikedDrinkVisualLayer::MysteryCube => {
+                            Visibility::Hidden
+                        }
+                        _ => Visibility::Visible,
+                    };
+                    parent.spawn((
+                        visuals.spiked_drink_sprite(layer),
+                        Transform::default(),
+                        visibility,
+                        layer,
+                    ));
+                }
                 for layer in SpikedDrinkVisualLayer::ALL {
                     let visibility = match layer {
                         SpikedDrinkVisualLayer::HoverHand | SpikedDrinkVisualLayer::MysteryCube => {
@@ -784,7 +802,7 @@ fn toggle_item_shader_preview(
             .insert(ItemShaderPreview)
             .with_children(|parent| {
                 parent.spawn((
-                    Text2d::new("CHUNKY LAYERED — HOVER ME"),
+                    Text2d::new("CHUNKY LAYERED - HOVER ME"),
                     TextColor(Color::WHITE),
                     Transform::from_xyz(0.0, -45.0, 0.5).with_scale(Vec3::splat(0.5)),
                 ));
