@@ -165,6 +165,7 @@ impl DungeonMap {
         let boss_room = rooms.get_mut(&boss).expect("boss room exists");
         boss_room.kind = RoomKind::Boss;
         boss_room.template = RoomTemplate::BossArena;
+        boss_room.item_reward = Some(ItemInstance::new(ItemKind::SpikedDrink));
         for room in rooms.values_mut() {
             room.encounter = encounter_for(room.kind, room.template);
         }
@@ -214,6 +215,12 @@ impl DungeonMap {
         true
     }
 
+    pub(crate) fn destination_is_unvisited(&self, direction: Direction) -> bool {
+        self.rooms
+            .get(&self.current.neighbor(direction))
+            .is_some_and(|room| !room.visited)
+    }
+
     pub(crate) const fn is_complete(&self) -> bool {
         self.completed
     }
@@ -224,12 +231,29 @@ impl DungeonMap {
             .get_mut(&self.current)
             .expect("current room exists");
         let room_cleared = room.defeat_enemy(slot);
-        if room_cleared && room.kind == RoomKind::Boss {
-            self.completed = true;
-        }
         EncounterOutcome {
             room_cleared,
             floor_completed: self.completed,
+        }
+    }
+
+    pub(crate) fn finish_floor(&mut self) -> bool {
+        if self.current().kind != RoomKind::Boss || !self.current().cleared {
+            return false;
+        }
+        self.completed = true;
+        true
+    }
+
+    pub(crate) fn remove_item_rewards(&mut self, kind: ItemKind) {
+        for room in self.rooms.values_mut() {
+            if room
+                .item_reward
+                .as_ref()
+                .is_some_and(|item| item.kind == kind)
+            {
+                room.item_reward = None;
+            }
         }
     }
 }
@@ -476,7 +500,7 @@ mod tests {
     }
 
     #[test]
-    fn defeating_the_boss_completes_the_floor() {
+    fn boss_reward_is_resolved_before_floor_completion() {
         let mut dungeon = DungeonMap::generate(123, DEFAULT_ROOM_COUNT);
         dungeon.current = dungeon
             .rooms
@@ -486,7 +510,29 @@ mod tests {
 
         let outcome = dungeon.defeat_current_enemy(0);
         assert!(outcome.room_cleared);
-        assert!(outcome.floor_completed);
+        assert!(!outcome.floor_completed);
+        assert_eq!(
+            dungeon.current().item_reward.as_ref().map(|item| item.kind),
+            Some(ItemKind::SpikedDrink)
+        );
+        assert!(dungeon.finish_floor());
         assert!(dungeon.is_complete());
+    }
+
+    #[test]
+    fn duplicate_item_rewards_can_be_removed_from_a_new_floor() {
+        let mut dungeon = DungeonMap::generate(123, DEFAULT_ROOM_COUNT);
+        dungeon.remove_item_rewards(ItemKind::SpikedDrink);
+
+        assert!(dungeon.rooms.values().all(|room| {
+            room.item_reward
+                .as_ref()
+                .is_none_or(|item| item.kind != ItemKind::SpikedDrink)
+        }));
+        assert!(dungeon.rooms.values().any(|room| {
+            room.item_reward
+                .as_ref()
+                .is_some_and(|item| item.kind == ItemKind::UsedTampon)
+        }));
     }
 }

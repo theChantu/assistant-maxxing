@@ -29,6 +29,7 @@ const COWARD_MAX_HEALTH: u8 = 5;
 const BOSS_MAX_HEALTH: u8 = 36;
 const PLAYER_START: Vec2 = Vec2::new(-260.0, 0.0);
 const ENEMY_PROJECTILE_SPEED: f32 = 430.0;
+const SLEEP_DURATION: f32 = 1.25;
 const MAP_ORIGIN: Vec2 = Vec2::new(455.0, 235.0);
 const MAP_TILE_STEP: f32 = 19.0;
 
@@ -74,6 +75,7 @@ fn main() {
                 update_room_visuals,
                 render_ai_debug,
                 update_readout,
+                update_sleep_readout,
                 update_completion_readout,
             )
                 .chain(),
@@ -186,6 +188,9 @@ struct Player {
     max_health: u8,
     invulnerability_remaining: f32,
     knockback: Vec2,
+    sleep_remaining: f32,
+    aim_sway_phase: f32,
+    aim_sway_intensity: f32,
 }
 
 #[derive(Component)]
@@ -218,6 +223,9 @@ struct TuningReadout;
 
 #[derive(Component)]
 struct CompletionReadout;
+
+#[derive(Component)]
+struct SleepReadout;
 
 #[derive(Component)]
 struct ItemPickup {
@@ -284,7 +292,7 @@ struct FloorRestartState<'w, 's> {
     run: ResMut<'w, RunWorld>,
     stats: ResMut<'w, SandboxStats>,
     round: ResMut<'w, CombatRound>,
-    items: Res<'w, PlayerItems>,
+    items: ResMut<'w, PlayerItems>,
     players: Query<'w, 's, (&'static mut Player, &'static mut Transform)>,
 }
 
@@ -346,6 +354,9 @@ fn setup(mut commands: Commands, run: Res<RunWorld>) {
                 max_health: PLAYER_MAX_HEALTH,
                 invulnerability_remaining: 0.0,
                 knockback: Vec2::ZERO,
+                sleep_remaining: 0.0,
+                aim_sway_phase: 0.0,
+                aim_sway_intensity: 0.0,
             },
         ))
         .with_children(|parent| {
@@ -382,6 +393,17 @@ fn setup(mut commands: Commands, run: Res<RunWorld>) {
             ..default()
         },
         CompletionReadout,
+    ));
+    commands.spawn((
+        Text::new(""),
+        TextColor(Color::srgb(0.75, 0.82, 1.0)),
+        Node {
+            position_type: PositionType::Absolute,
+            top: percent(46.0),
+            left: percent(46.0),
+            ..default()
+        },
+        SleepReadout,
     ));
 }
 
@@ -553,6 +575,28 @@ fn spawn_item_pickup(commands: &mut Commands, kind: ItemKind, position: Vec2) {
                     ));
                 });
         }
+        ItemKind::SpikedDrink => {
+            commands
+                .spawn((
+                    Sprite::from_color(Color::srgb(0.72, 0.86, 0.95), Vec2::new(24.0, 34.0)),
+                    Transform::from_translation(position.extend(0.8)),
+                    ItemPickup { kind },
+                ))
+                .with_children(|parent| {
+                    parent.spawn((
+                        Sprite::from_color(Color::srgb(0.58, 0.18, 0.72), Vec2::new(18.0, 16.0)),
+                        Transform::from_xyz(0.0, -7.0, 0.1),
+                    ));
+                    parent.spawn((
+                        Sprite::from_color(Color::srgb(0.85, 0.88, 0.92), Vec2::new(4.0, 22.0)),
+                        Transform {
+                            translation: Vec3::new(7.0, 17.0, 0.1),
+                            rotation: Quat::from_rotation_z(-0.3),
+                            ..default()
+                        },
+                    ));
+                });
+        }
     }
 }
 
@@ -568,8 +612,9 @@ fn manage_items(
     if keys.just_pressed(KeyCode::KeyI) {
         items.inspect_open = !items.inspect_open;
     }
-    if keys.just_pressed(KeyCode::KeyQ) {
+    if keys.just_pressed(KeyCode::KeyQ) && round.item_prompt_visible {
         round.item_prompt_visible = false;
+        run.map.finish_floor();
     }
     let Ok((mut player, player_transform)) = players.single_mut() else {
         return;
@@ -590,6 +635,7 @@ fn manage_items(
         spawn_item_pickup(&mut commands, kind, player_transform.translation.truncate());
         round.item_prompt_visible = true;
         apply_item_health(&mut player, &items.equipment);
+        player.aim_sway_intensity = 0.0;
     }
     if !keys.just_pressed(KeyCode::KeyE) {
         return;
@@ -626,6 +672,10 @@ fn manage_items(
                 round.item_prompt_visible = false;
             }
             apply_item_health(&mut player, &items.equipment);
+            player.aim_sway_intensity = 0.0;
+            if run.map.finish_floor() {
+                round.item_prompt_visible = false;
+            }
             break;
         }
     }
@@ -692,16 +742,10 @@ fn restart_completed_floor(
     state.run.seed = state.run.seed.saturating_add(1);
     state.run.floor_number = state.run.floor_number.saturating_add(1);
     state.run.map = DungeonMap::generate(state.run.seed, DEFAULT_ROOM_COUNT);
-    let duplicate_reward = matches!(
-        (
-        state.items.equipment.equipped(),
-        state.run.map.current().item_reward.as_ref(),
-        ),
-        (Some(equipped), Some(offered)) if equipped.kind == offered.kind
-    );
-    if duplicate_reward {
-        state.run.map.current_mut().item_reward = None;
+    if let Some(kind) = state.items.equipment.equipped().map(|item| item.kind) {
+        state.run.map.remove_item_rewards(kind);
     }
+    let room_event = state.items.equipment.on_room_entered(true);
     *state.stats = SandboxStats::default();
     *state.round = CombatRound::default();
     if let Ok((mut player, mut transform)) = state.players.single_mut() {
@@ -710,6 +754,11 @@ fn restart_completed_floor(
         player.invulnerability_remaining = 0.0;
         player.knockback = Vec2::ZERO;
         player.dash_remaining = 0.0;
+        player.sleep_remaining = if room_event.fell_asleep {
+            SLEEP_DURATION
+        } else {
+            0.0
+        };
         transform.translation = PLAYER_START.extend(1.0);
     }
     spawn_map_tiles(&mut commands, &state.run.map);
@@ -743,6 +792,12 @@ fn move_player(
     player.dash_cooldown_remaining = (player.dash_cooldown_remaining - delta).max(0.0);
     player.attack_cooldown_remaining = (player.attack_cooldown_remaining - delta).max(0.0);
     player.invulnerability_remaining = (player.invulnerability_remaining - delta).max(0.0);
+    player.sleep_remaining = (player.sleep_remaining - delta).max(0.0);
+    if player.sleep_remaining > 0.0 {
+        player.knockback = Vec2::ZERO;
+        player.dash_remaining = 0.0;
+        return;
+    }
 
     let direction = movement_direction(&keys);
     if keys.just_pressed(KeyCode::Space)
@@ -832,19 +887,43 @@ const fn axis(negative: bool, positive: bool) -> f32 {
 }
 
 fn aim_player(
+    time: Res<Time>,
+    buttons: Res<ButtonInput<MouseButton>>,
+    items: Res<PlayerItems>,
     windows: Query<&Window, With<PrimaryWindow>>,
-    mut players: Query<&mut Transform, With<Player>>,
+    mut players: Query<(&mut Player, &mut Transform)>,
 ) {
-    let (Ok(window), Ok(mut transform)) = (windows.single(), players.single_mut()) else {
+    let (Ok(window), Ok((mut player, mut transform))) = (windows.single(), players.single_mut())
+    else {
         return;
     };
+    if player.sleep_remaining > 0.0 {
+        return;
+    }
     let Some(cursor) = window.cursor_position() else {
         return;
     };
     let cursor_world = cursor_to_world(cursor, window.size());
     let direction = cursor_world - transform.translation.truncate();
     if direction.length_squared() > 0.01 {
-        transform.rotation = Quat::from_rotation_z(direction.to_angle());
+        let delta = time.delta_secs();
+        let target_intensity = if buttons.pressed(MouseButton::Left) {
+            1.0
+        } else {
+            0.0
+        };
+        let adjustment_rate = if target_intensity > player.aim_sway_intensity {
+            2.2
+        } else {
+            3.2
+        };
+        player.aim_sway_intensity += (target_intensity - player.aim_sway_intensity)
+            .clamp(-adjustment_rate * delta, adjustment_rate * delta);
+        player.aim_sway_phase += delta * 5.0;
+        let sway = player.aim_sway_phase.sin()
+            * player.aim_sway_intensity
+            * items.equipment.effects().maximum_aim_sway_radians;
+        transform.rotation = Quat::from_rotation_z(direction.to_angle() + sway);
     }
 }
 
@@ -852,6 +931,7 @@ fn fire_projectiles(
     mut commands: Commands,
     buttons: Res<ButtonInput<MouseButton>>,
     tuning: Res<FeelTuning>,
+    items: Res<PlayerItems>,
     run: Res<RunWorld>,
     mut players: Query<(&mut Player, &Transform)>,
 ) {
@@ -861,9 +941,13 @@ fn fire_projectiles(
     let Ok((mut player, transform)) = players.single_mut() else {
         return;
     };
-    if !buttons.pressed(MouseButton::Left) || player.attack_cooldown_remaining > 0.0 {
+    if player.sleep_remaining > 0.0
+        || !buttons.pressed(MouseButton::Left)
+        || player.attack_cooldown_remaining > 0.0
+    {
         return;
     }
+    let effects = items.equipment.effects();
     let direction = transform.rotation * Vec3::X;
     let origin = transform.translation + direction * 28.0;
     commands.spawn((
@@ -874,11 +958,14 @@ fn fire_projectiles(
             ..default()
         },
         Projectile {
-            velocity: direction.truncate() * tuning.projectile_speed,
+            velocity: direction.truncate()
+                * tuning.projectile_speed
+                * effects.projectile_speed_multiplier,
             remaining_seconds: 1.5,
         },
     ));
-    player.attack_cooldown_remaining = 1.0 / tuning.shots_per_second;
+    player.attack_cooldown_remaining =
+        1.0 / (tuning.shots_per_second * effects.fire_rate_multiplier);
 }
 
 fn move_projectiles(
@@ -934,14 +1021,14 @@ fn update_enemy(
     time: Res<Time<Fixed>>,
     round: Res<CombatRound>,
     items: Res<PlayerItems>,
-    players: Query<&Transform, (With<Player>, Without<TestEnemy>)>,
+    players: Query<(&Player, &Transform), Without<TestEnemy>>,
     mut enemies: Query<(&mut TestEnemy, &mut Transform), Without<Player>>,
     obstacles: Query<&RoomObstacle>,
 ) {
     if round.reset_remaining.is_some() {
         return;
     }
-    let Ok(player_transform) = players.single() else {
+    let Ok((player, player_transform)) = players.single() else {
         return;
     };
     let delta = time.delta_secs();
@@ -994,6 +1081,7 @@ fn update_enemy(
                 ),
                 repelled: items.equipment.effects().repel_enemies,
                 health_fraction,
+                attacks_allowed: player.sleep_remaining <= 0.35,
             },
         );
         if enemy.intent.cue == EnemyCue::Chase && enemy.intent.speed > 0.0 {
@@ -1123,16 +1211,19 @@ fn resolve_projectile_hits(
                             commands.entity(hostile_projectile).despawn();
                         }
                     }
-                    if outcome.room_cleared
-                        && !outcome.floor_completed
-                        && let Some(item) = run.map.current().item_reward.as_ref()
-                    {
-                        spawn_item_pickup(
-                            &mut commands,
-                            item.kind,
-                            enemy_transform.translation.truncate(),
-                        );
-                        round.item_prompt_visible = true;
+                    if outcome.room_cleared && !outcome.floor_completed {
+                        if let Some(kind) =
+                            run.map.current().item_reward.as_ref().map(|item| item.kind)
+                        {
+                            spawn_item_pickup(
+                                &mut commands,
+                                kind,
+                                enemy_transform.translation.truncate(),
+                            );
+                            round.item_prompt_visible = true;
+                        } else {
+                            run.map.finish_floor();
+                        }
                     }
                     shake.kick(0.2, 9.0);
                 }
@@ -1346,6 +1437,7 @@ fn reset_combat_round(
         player.invulnerability_remaining = 0.0;
         player.knockback = Vec2::ZERO;
         player.dash_remaining = 0.0;
+        player.sleep_remaining = 0.0;
         transform.translation = PLAYER_START.extend(1.0);
     }
     run.map.current_mut().reset_encounter();
@@ -1387,6 +1479,7 @@ fn transition_rooms(
     let Some(direction) = requested else {
         return;
     };
+    let first_visit = run.map.destination_is_unvisited(direction);
     if !run
         .map
         .doors(run.map.current_position())
@@ -1408,10 +1501,16 @@ fn transition_rooms(
         commands.entity(entity).despawn();
     }
     round.item_prompt_visible = false;
-    items.equipment.on_room_entered();
+    let room_event = items.equipment.on_room_entered(first_visit);
     apply_item_health(&mut player, &items.equipment);
     player.knockback = Vec2::ZERO;
     player.dash_remaining = 0.0;
+    player.sleep_remaining = if room_event.fell_asleep {
+        SLEEP_DURATION
+    } else {
+        0.0
+    };
+    player.aim_sway_intensity = 0.0;
     transform.translation = room_entry_position(direction).extend(1.0);
 
     spawn_doors(&mut commands, &run.map);
@@ -1540,16 +1639,27 @@ fn update_readout(data: ReadoutData, mut readouts: Query<&mut Text, With<TuningR
                 definition.drawback,
             )
         }
-        Some(item) => format!(
-            "{} equipped{} · next-room risk {}% · I inspect · X drop",
-            item.kind.definition().name,
-            if item.is_infected() {
+        Some(item) => {
+            let condition = if item.is_infected() {
                 " · UNNAMED INFECTION"
             } else {
                 ""
-            },
-            item.risk_percent().unwrap_or(0),
-        ),
+            };
+            if let Some(risk) = item.risk_percent() {
+                format!(
+                    "{} equipped{} · next-room risk {}% · I inspect · X drop",
+                    item.kind.definition().name,
+                    condition,
+                    risk,
+                )
+            } else {
+                format!(
+                    "{} equipped · room-sleep chance {}% · I inspect · X drop",
+                    item.kind.definition().name,
+                    data.items.equipment.effects().sleep_chance_percent,
+                )
+            }
+        }
         None => "cursed-passive slot empty".to_owned(),
     };
     if data.items.inspect_open
@@ -1621,6 +1731,20 @@ fn update_completion_readout(
         stats.player_deaths,
         stats.enemy_kills,
     );
+}
+
+fn update_sleep_readout(
+    players: Query<&Player>,
+    mut readouts: Query<&mut Text, With<SleepReadout>>,
+) {
+    let (Ok(player), Ok(mut readout)) = (players.single(), readouts.single_mut()) else {
+        return;
+    };
+    **readout = if player.sleep_remaining > 0.0 {
+        format!("ZZZ\n{:.1}s", player.sleep_remaining)
+    } else {
+        String::new()
+    };
 }
 
 #[cfg(test)]

@@ -63,6 +63,7 @@ pub(crate) struct EnemyObservation {
     pub(crate) has_line_of_sight: bool,
     pub(crate) repelled: bool,
     pub(crate) health_fraction: f32,
+    pub(crate) attacks_allowed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -312,6 +313,7 @@ enum LungerPhase {
 impl LungerPhase {
     fn advance(self, delta: f32, observation: EnemyObservation) -> Self {
         let can_attack = observation.distance_to_player <= LUNGER_ATTACK_RANGE
+            && observation.attacks_allowed
             && (!observation.repelled || observation.distance_to_player <= LUNGER_PANIC_RANGE);
         match self {
             Self::Chasing { attack_in } if can_attack && attack_in <= delta => Self::Telegraphing {
@@ -366,7 +368,8 @@ enum CowardPhase {
 
 impl CowardPhase {
     fn advance(self, delta: f32, observation: EnemyObservation) -> Self {
-        let can_shoot = observation.has_line_of_sight
+        let can_shoot = observation.attacks_allowed
+            && observation.has_line_of_sight
             && observation.distance_to_player >= COWARD_MINIMUM_DISTANCE
             && observation.distance_to_player <= COWARD_MAXIMUM_DISTANCE;
         match self {
@@ -442,17 +445,22 @@ impl BossPhase {
             Self::Pursuing {
                 attack_in,
                 next_attack: BossAttack::Charge,
-            } if attack_in <= delta => Self::ChargeTelegraph {
+            } if attack_in <= delta && observation.attacks_allowed => Self::ChargeTelegraph {
                 remaining: if phase_two { 0.5 } else { 0.7 },
                 direction: observation.direction_to_player,
             },
             Self::Pursuing {
                 attack_in,
                 next_attack: BossAttack::Spread,
-            } if attack_in <= delta && observation.has_line_of_sight => Self::SpreadTelegraph {
-                remaining: if phase_two { 0.45 } else { 0.65 },
-                direction: observation.direction_to_player,
-            },
+            } if attack_in <= delta
+                && observation.attacks_allowed
+                && observation.has_line_of_sight =>
+            {
+                Self::SpreadTelegraph {
+                    remaining: if phase_two { 0.45 } else { 0.65 },
+                    direction: observation.direction_to_player,
+                }
+            }
             Self::Pursuing {
                 attack_in,
                 next_attack,
@@ -531,6 +539,7 @@ mod tests {
             has_line_of_sight: true,
             repelled: false,
             health_fraction: 1.0,
+            attacks_allowed: true,
         }
     }
 
@@ -709,5 +718,27 @@ mod tests {
         );
 
         assert!(second_phase.speed > first_phase.speed);
+    }
+
+    #[test]
+    fn sleeping_player_blocks_new_attack_telegraphs() {
+        let sleeping = EnemyObservation {
+            distance_to_player: 130.0,
+            attacks_allowed: false,
+            ..observation()
+        };
+
+        assert_eq!(
+            EnemyBrain::lunger().tick(10.0, sleeping).cue,
+            EnemyCue::Chase
+        );
+        assert_eq!(
+            EnemyBrain::ranged_coward().tick(10.0, sleeping).cue,
+            EnemyCue::Chase
+        );
+        assert_eq!(
+            EnemyBrain::boss_placeholder().tick(10.0, sleeping).cue,
+            EnemyCue::Chase
+        );
     }
 }

@@ -673,8 +673,12 @@ leaving it in the room, I inspects equipped and offered items, and X drops the e
 first approved cursed passive, `Used Tampon`, creates an enemy-avoidance aura and accumulating, visible
 room-transition risk for an intentionally unnamed fictional infection; the instance preserves its
 state across swaps and floors. Infection reduces maximum health and can transfer a slowing infection
-to enemies on contact. Combat systems consume a derived item-effects snapshot rather than checking
-specific item identities. When
+to enemies on contact. The boss offers the second approved passive, `Spiked Drink`, before floor
+completion: it increases fire rate and projectile speed, adds compensable aim sway while firing, and
+has a deterministic 10% chance to put the player to sleep on a combat room's first visit. Sleeping
+blocks input for 1.25 seconds while enemies reposition, but new enemy attack telegraphs remain gated
+until wake-up is imminent. Taking, replacing, or explicitly leaving the boss reward resolves the floor.
+Combat systems consume a derived item-effects snapshot rather than checking specific item identities. When
 `assistant-game` is built beside
 `assistant-maxxing`, F9 in the terminal UI suspends the terminal, runs the game, keeps the local
 attachment alive, and restores the terminal when the game closes.
