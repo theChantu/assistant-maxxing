@@ -28,6 +28,9 @@ impl Plugin for ItemVisualPlugin {
         embedded_asset!(app, "src", "item_art/spiked_drink_glass_back.png");
         embedded_asset!(app, "src", "item_art/spiked_drink_liquid.png");
         embedded_asset!(app, "src", "item_art/spiked_drink_glass_front.png");
+        embedded_asset!(app, "src", "item_art/used_tampon_a_chunky.png");
+        embedded_asset!(app, "src", "item_art/used_tampon_b_filthy.png");
+        embedded_asset!(app, "src", "item_art/used_tampon_c_clinical.png");
         app.add_plugins(Material2dPlugin::<ItemEffectMaterial>::default())
             .add_systems(Startup, initialize_item_visuals)
             .add_systems(Update, animate_item_visuals);
@@ -135,6 +138,7 @@ pub(crate) struct ItemVisualLibrary {
     materials: BTreeMap<ItemKind, Handle<ItemEffectMaterial>>,
     spiked_drink_textures: Vec<Handle<Image>>,
     spiked_drink_materials: Vec<Handle<ItemEffectMaterial>>,
+    used_tampon_style_textures: Vec<Handle<Image>>,
 }
 
 impl ItemVisualLibrary {
@@ -171,6 +175,17 @@ impl ItemVisualLibrary {
             .clone();
         let mut sprite = Sprite::from_image(image);
         sprite.custom_size = Some(Vec2::new(54.0, 72.0));
+        sprite
+    }
+
+    pub(crate) fn used_tampon_style_sprite(&self, style: usize) -> Sprite {
+        let image = self
+            .used_tampon_style_textures
+            .get(style)
+            .expect("every Used Tampon style has a texture")
+            .clone();
+        let mut sprite = Sprite::from_image(image);
+        sprite.custom_size = Some(Vec2::new(96.0, 128.0));
         sprite
     }
 }
@@ -266,11 +281,17 @@ fn initialize_item_visuals(
             materials.add(ItemEffectMaterial::textured(texture, layer.shader_style()))
         })
         .collect();
+    let used_tampon_style_textures = vec![
+        load_embedded_asset!(asset_server.as_ref(), "item_art/used_tampon_a_chunky.png"),
+        load_embedded_asset!(asset_server.as_ref(), "item_art/used_tampon_b_filthy.png"),
+        load_embedded_asset!(asset_server.as_ref(), "item_art/used_tampon_c_clinical.png"),
+    ];
     commands.insert_resource(ItemVisualLibrary {
         mesh,
         materials: item_materials,
         spiked_drink_textures,
         spiked_drink_materials,
+        used_tampon_style_textures,
     });
 }
 

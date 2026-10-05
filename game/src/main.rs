@@ -778,23 +778,28 @@ fn toggle_item_shader_preview(
         return;
     }
     if previews.is_empty() {
-        let entity = spawn_item_visual_scaled(
-            &mut commands,
-            &visuals,
-            ItemKind::SpikedDrink,
-            Vec2::new(0.0, -105.0),
-            2.0,
-        );
-        commands
-            .entity(entity)
-            .insert(ItemShaderPreview)
-            .with_children(|parent| {
-                parent.spawn((
-                    Text2d::new("CHUNKY LAYERED - HOVER ME"),
-                    TextColor(Color::WHITE),
-                    Transform::from_xyz(0.0, -45.0, 0.5).with_scale(Vec3::splat(0.5)),
-                ));
-            });
+        for (style, (label, position)) in [
+            ("A - CHUNKY", Vec2::new(-180.0, -105.0)),
+            ("B - FILTHY", Vec2::new(0.0, -105.0)),
+            ("C - CLINICAL", Vec2::new(180.0, -105.0)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            commands
+                .spawn((
+                    visuals.used_tampon_style_sprite(style),
+                    Transform::from_translation(position.extend(5.0)),
+                    ItemShaderPreview,
+                ))
+                .with_children(|parent| {
+                    parent.spawn((
+                        Text2d::new(label),
+                        TextColor(Color::WHITE),
+                        Transform::from_xyz(0.0, -82.0, 0.2),
+                    ));
+                });
+        }
     } else {
         for entity in &previews {
             commands.entity(entity).despawn();
@@ -1892,7 +1897,7 @@ fn update_readout(data: ReadoutData, mut readouts: Query<&mut Text, With<TuningR
         "FEEL SANDBOX — nothing here is canon · floor {}\n\
          WASD move · mouse aim/fire · Space dash · R reset · F3 AI debug\n\
          E take/replace · Q leave · I inspect · X drop\n\
-         F4 dialogue fixture · F5 one-shot bark · F6 item hover lab\n\
+         F4 dialogue fixture · F5 one-shot bark · F6 A/B/C item lab\n\
          ↑/↓ move speed · ←/→ dash multiplier · PgUp/PgDn projectile speed\n\n\
          move speed: {:.0}\n\
          dash multiplier: {:.2}x\n\

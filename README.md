@@ -654,7 +654,7 @@ cargo run -p assistant-game
 Use WASD to move, the mouse to aim and fire, and Space to dash. Arrow keys tune movement speed and
 dash distance at runtime; Page Up and Page Down tune projectile speed. F3 toggles the enemy-intent
 debug overlay. F4 opens a repeatable non-canonical dialogue fixture, F5 plays its one-shot bark, and
-F6 toggles an enlarged interactive item-hover lab. Conversations use Up/Down, Enter, and Escape.
+F6 toggles the current A/B/C item-art lab. Conversations use Up/Down, Enter, and Escape.
 The current values remain visible in the sandbox. A non-canonical test enemy uses a
 fixed-rate behavior controller and obstacle-aware A* navigation, then cycles through chase, visible
 attack telegraph, committed lunge, and punishable recovery states. Its behavior, pathfinding, and Bevy
