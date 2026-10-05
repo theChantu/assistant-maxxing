@@ -402,12 +402,16 @@ fn animate_spiked_drink_layer(
             transform.scale = Vec3::splat(0.82);
         }
         SpikedDrinkVisualLayer::MysteryCube => {
-            if !(0.34..=1.02).contains(&hover_time) {
+            const DROP_START: f32 = 0.34;
+            const LIQUID_IMPACT: f32 = 0.82;
+            const DROP_DISTANCE: f32 = 40.0;
+
+            if !(DROP_START..=LIQUID_IMPACT).contains(&hover_time) {
                 *visibility = Visibility::Hidden;
                 return;
             }
-            let progress = (hover_time - 0.34) / 0.68;
-            transform.translation = Vec3::new(tilt.x * 2.0, 22.0 - progress * 68.0, 0.3);
+            let progress = (hover_time - DROP_START) / (LIQUID_IMPACT - DROP_START);
+            transform.translation = Vec3::new(tilt.x * 2.0, 22.0 - progress * DROP_DISTANCE, 0.3);
             transform.rotation = Quat::from_rotation_z(progress * 2.4);
         }
     }
@@ -502,5 +506,24 @@ mod tests {
             1.0,
         );
         assert_ne!(transform.scale, Vec3::ONE);
+
+        animate_spiked_drink_layer(
+            SpikedDrinkVisualLayer::MysteryCube,
+            &mut transform,
+            &mut visibility,
+            Vec2::ZERO,
+            0.82,
+        );
+        assert_eq!(visibility, Visibility::Visible);
+        assert!((transform.translation.y + 18.0).abs() < f32::EPSILON);
+
+        animate_spiked_drink_layer(
+            SpikedDrinkVisualLayer::MysteryCube,
+            &mut transform,
+            &mut visibility,
+            Vec2::ZERO,
+            0.9,
+        );
+        assert_eq!(visibility, Visibility::Hidden);
     }
 }
