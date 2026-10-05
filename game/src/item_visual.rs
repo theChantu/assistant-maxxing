@@ -212,6 +212,7 @@ pub(crate) struct ItemVisualMotion {
     display_scale: f32,
     interaction_size: Vec2,
     hover_amount: f32,
+    hover_time: f32,
 }
 
 impl ItemVisualMotion {
@@ -226,6 +227,7 @@ impl ItemVisualMotion {
             display_scale,
             interaction_size: profile.interaction_size * display_scale,
             hover_amount: 0.0,
+            hover_time: 0.0,
         }
     }
 }
@@ -304,15 +306,23 @@ fn animate_item_visuals(
         let hover_target = if hovered { 1.0 } else { 0.0 };
         motion.hover_amount +=
             (hover_target - motion.hover_amount).clamp(-delta * 6.0, delta * 6.0);
+        if hovered {
+            motion.hover_time += delta;
+        } else {
+            motion.hover_time = 0.0;
+        }
         let tilt = normalized_cursor * motion.hover_amount;
         transform.translation.x = motion.base_position.x + tilt.x * 1.5;
-        transform.translation.y = motion.base_position.y + wave.sin() * motion.bob_height;
+        transform.translation.y =
+            motion.base_position.y + wave.sin() * motion.bob_height + motion.hover_amount * 2.5;
         transform.rotation =
             Quat::from_rotation_z((wave * 0.73).sin() * motion.tilt_radians + tilt.x * 0.12);
         let scale = 1.0 + (wave * 0.51).cos() * 0.025;
+        let hover_scale =
+            1.0 + motion.hover_amount * (0.035 + (motion.hover_time * 5.0).sin() * 0.008);
         transform.scale = Vec3::new(
-            motion.display_scale * scale * (1.0 - tilt.x.abs() * 0.08),
-            motion.display_scale * scale * (1.0 - tilt.y.abs() * 0.06),
+            motion.display_scale * scale * hover_scale * (1.0 - tilt.x.abs() * 0.08),
+            motion.display_scale * scale * hover_scale * (1.0 - tilt.y.abs() * 0.06),
             motion.display_scale,
         );
 
@@ -323,7 +333,13 @@ fn animate_item_visuals(
             let Ok((layer, mut layer_transform)) = layers.get_mut(child) else {
                 continue;
             };
-            animate_spiked_drink_layer(*layer, &mut layer_transform, tilt);
+            animate_spiked_drink_layer(
+                *layer,
+                &mut layer_transform,
+                tilt,
+                motion.hover_amount,
+                motion.hover_time,
+            );
         }
     }
 }
@@ -332,6 +348,8 @@ fn animate_spiked_drink_layer(
     layer: SpikedDrinkVisualLayer,
     transform: &mut Transform,
     tilt: Vec2,
+    hover_amount: f32,
+    hover_time: f32,
 ) {
     transform.scale = Vec3::ONE;
     transform.rotation = Quat::IDENTITY;
@@ -340,7 +358,14 @@ fn animate_spiked_drink_layer(
             transform.translation = Vec3::new(-tilt.x * 1.5, -tilt.y, 0.05);
         }
         SpikedDrinkVisualLayer::Liquid => {
-            transform.translation = Vec3::new(tilt.x * 2.5, tilt.y * 1.6, 0.1);
+            let slosh = (hover_time * 6.0).sin() * hover_amount;
+            transform.translation = Vec3::new(
+                tilt.x * 2.5 + slosh * 1.4,
+                tilt.y * 1.6 + slosh.abs() * 0.45,
+                0.1,
+            );
+            transform.rotation = Quat::from_rotation_z(slosh * 0.035);
+            transform.scale = Vec3::new(1.0 + slosh.abs() * 0.025, 1.0 - slosh.abs() * 0.02, 1.0);
         }
         SpikedDrinkVisualLayer::GlassFront => {
             transform.translation = Vec3::new(tilt.x * 4.0, tilt.y * 2.5, 0.15);
@@ -393,5 +418,29 @@ mod tests {
             phase,
             deterministic_visual_phase(ItemKind::UsedTampon, position + Vec2::X)
         );
+    }
+
+    #[test]
+    fn spiked_drink_liquid_only_sloshes_while_hovered() {
+        let mut transform = Transform::default();
+        animate_spiked_drink_layer(
+            SpikedDrinkVisualLayer::Liquid,
+            &mut transform,
+            Vec2::ZERO,
+            0.0,
+            1.0,
+        );
+        assert_eq!(transform.rotation, Quat::IDENTITY);
+        assert_eq!(transform.scale, Vec3::ONE);
+
+        animate_spiked_drink_layer(
+            SpikedDrinkVisualLayer::Liquid,
+            &mut transform,
+            Vec2::ZERO,
+            1.0,
+            std::f32::consts::FRAC_PI_2 / 6.0,
+        );
+        assert_ne!(transform.rotation, Quat::IDENTITY);
+        assert_ne!(transform.scale, Vec3::ONE);
     }
 }
