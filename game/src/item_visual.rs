@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use bevy::{
-    asset::{load_internal_asset, uuid_handle},
+    asset::{embedded_asset, load_embedded_asset, load_internal_asset, uuid_handle},
     prelude::*,
     reflect::TypePath,
     render::render_resource::{AsBindGroup, ShaderType},
@@ -24,6 +24,9 @@ impl Plugin for ItemVisualPlugin {
             "item_effect.wgsl",
             Shader::from_wgsl
         );
+        embedded_asset!(app, "src", "item_art/spiked_drink_a_chunky.png");
+        embedded_asset!(app, "src", "item_art/spiked_drink_b_grimy.png");
+        embedded_asset!(app, "src", "item_art/spiked_drink_c_detailed.png");
         app.add_plugins(Material2dPlugin::<ItemEffectMaterial>::default())
             .add_systems(Startup, initialize_item_visuals)
             .add_systems(Update, animate_item_visuals);
@@ -41,6 +44,9 @@ struct ItemEffectUniform {
 pub(crate) struct ItemEffectMaterial {
     #[uniform(0)]
     uniform: ItemEffectUniform,
+    #[texture(1)]
+    #[sampler(2)]
+    texture: Option<Handle<Image>>,
 }
 
 impl Material2d for ItemEffectMaterial {
@@ -101,6 +107,20 @@ impl ItemVisualProfile {
                 accent_color: self.shader_accent_color,
                 parameters: Vec4::new(self.shader_profile, self.shader_speed, 0.0, 0.0),
             },
+            texture: None,
+        }
+    }
+}
+
+impl ItemEffectMaterial {
+    fn style_test(texture: Handle<Image>, style: usize) -> Self {
+        Self {
+            uniform: ItemEffectUniform {
+                base_color: Vec4::ONE,
+                accent_color: Vec4::ONE,
+                parameters: Vec4::new(2.0, 1.0, style as f32, 0.0),
+            },
+            texture: Some(texture),
         }
     }
 }
@@ -109,6 +129,8 @@ impl ItemVisualProfile {
 pub(crate) struct ItemVisualLibrary {
     mesh: Handle<Mesh>,
     materials: BTreeMap<ItemKind, Handle<ItemEffectMaterial>>,
+    style_test_mesh: Handle<Mesh>,
+    style_test_materials: Vec<Handle<ItemEffectMaterial>>,
 }
 
 impl ItemVisualLibrary {
@@ -121,6 +143,19 @@ impl ItemVisualLibrary {
             self.materials
                 .get(&kind)
                 .expect("every item kind has a visual material")
+                .clone(),
+        )
+    }
+
+    pub(crate) fn style_test_mesh(&self) -> Mesh2d {
+        Mesh2d(self.style_test_mesh.clone())
+    }
+
+    pub(crate) fn style_test_material(&self, style: usize) -> MeshMaterial2d<ItemEffectMaterial> {
+        MeshMaterial2d(
+            self.style_test_materials
+                .get(style)
+                .expect("style test material exists")
                 .clone(),
         )
     }
@@ -152,9 +187,10 @@ fn initialize_item_visuals(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<ItemEffectMaterial>>,
+    asset_server: Res<AssetServer>,
 ) {
     let mesh = meshes.add(Rectangle::new(44.0, 64.0));
-    let materials = [ItemKind::UsedTampon, ItemKind::SpikedDrink]
+    let item_materials = [ItemKind::UsedTampon, ItemKind::SpikedDrink]
         .into_iter()
         .map(|kind| {
             (
@@ -163,7 +199,25 @@ fn initialize_item_visuals(
             )
         })
         .collect();
-    commands.insert_resource(ItemVisualLibrary { mesh, materials });
+    let style_test_mesh = meshes.add(Rectangle::new(96.0, 128.0));
+    let style_test_materials = [
+        load_embedded_asset!(asset_server.as_ref(), "item_art/spiked_drink_a_chunky.png"),
+        load_embedded_asset!(asset_server.as_ref(), "item_art/spiked_drink_b_grimy.png"),
+        load_embedded_asset!(
+            asset_server.as_ref(),
+            "item_art/spiked_drink_c_detailed.png"
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(style, texture)| materials.add(ItemEffectMaterial::style_test(texture, style)))
+    .collect();
+    commands.insert_resource(ItemVisualLibrary {
+        mesh,
+        materials: item_materials,
+        style_test_mesh,
+        style_test_materials,
+    });
 }
 
 fn animate_item_visuals(time: Res<Time>, mut visuals: Query<(&ItemVisualMotion, &mut Transform)>) {

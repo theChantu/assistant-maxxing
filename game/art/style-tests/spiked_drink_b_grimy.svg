@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="96" height="128" viewBox="0 0 96 128">
+  <defs>
+    <filter id="wobble" x="-20%" y="-20%" width="140%" height="140%">
+      <feTurbulence baseFrequency="0.035" numOctaves="2" seed="7" result="noise"/>
+      <feDisplacementMap in="SourceGraphic" in2="noise" scale="2.2"/>
+    </filter>
+  </defs>
+  <g filter="url(#wobble)" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M58 7c7 2 7 9 8 17l10 3" fill="none" stroke="#17121e" stroke-width="8"/>
+    <path d="M58 7c7 2 7 9 8 17l10 3" fill="none" stroke="#d9e8dc" stroke-width="3"/>
+    <path d="M19 28c8-5 51-5 59 1l-7 79c-7 9-36 10-45-1z" fill="#a8c8bd" stroke="#17121e" stroke-width="7"/>
+    <path d="M26 59c12 5 31-7 46 1l-3 46c-10 8-32 8-40 0z" fill="#7d275f" stroke="#17121e" stroke-width="3"/>
+    <path d="M29 65c9 6 19-5 39 0" fill="none" stroke="#d04785" stroke-width="5"/>
+    <path d="M31 37c-2 17 1 39 0 54" fill="none" stroke="#e7eee6" stroke-width="5" opacity=".65"/>
+    <path d="M66 34c5 14 0 32 2 51" fill="none" stroke="#485f58" stroke-width="3" opacity=".8"/>
+    <path d="M42 75l7 8-9 8m19-20l-7 10 10 9" fill="none" stroke="#e793b8" stroke-width="2"/>
+    <g fill="#201622">
+      <circle cx="20" cy="56" r="2"/><circle cx="76" cy="73" r="2"/><circle cx="39" cy="112" r="2"/>
+      <circle cx="60" cy="97" r="1.5"/><circle cx="32" cy="48" r="1.5"/>
+    </g>
+  </g>
+</svg>

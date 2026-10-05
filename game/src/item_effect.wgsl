@@ -10,6 +10,8 @@ struct ItemEffectUniform {
 }
 
 @group(#{MATERIAL_BIND_GROUP}) @binding(0) var<uniform> effect: ItemEffectUniform;
+@group(#{MATERIAL_BIND_GROUP}) @binding(1) var art_texture: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(2) var art_sampler: sampler;
 
 fn hash(position: vec2<f32>) -> f32 {
     return fract(sin(dot(position, vec2<f32>(127.1, 311.7))) * 43758.5453);
@@ -108,6 +110,36 @@ fn spiked_drink(uv: vec2<f32>, time: f32) -> vec4<f32> {
     return vec4<f32>(color, max(glass_alpha * 0.78, straw_alpha));
 }
 
+fn authored_art(uv: vec2<f32>, time: f32, style: f32) -> vec4<f32> {
+    if style < 0.5 {
+        let color = textureSample(art_texture, art_sampler, uv);
+        let band = step(0.82, fract(uv.x * 0.55 + uv.y * 0.3 + time * 0.18));
+        return vec4<f32>(color.rgb + band * color.a * vec3<f32>(0.12, 0.16, 0.13), color.a);
+    }
+
+    if style < 1.5 {
+        let jitter = vec2<f32>(
+            (noise(vec2<f32>(floor(time * 5.0), uv.y * 9.0)) - 0.5) * 0.009,
+            sin(uv.x * 15.0 + time) * 0.002,
+        );
+        let color = textureSample(art_texture, art_sampler, clamp(uv + jitter, vec2<f32>(0.0), vec2<f32>(1.0)));
+        let grit = noise(uv * 38.0 + vec2<f32>(time * 0.12, 0.0)) - 0.5;
+        return vec4<f32>(color.rgb + grit * 0.11 * color.a, color.a);
+    }
+
+    let direction = normalize(vec2<f32>(0.8, 0.35));
+    let offset = direction * (0.0025 + sin(time * 0.8) * 0.001);
+    let red = textureSample(art_texture, art_sampler, clamp(uv + offset, vec2<f32>(0.0), vec2<f32>(1.0)));
+    let center = textureSample(art_texture, art_sampler, uv);
+    let blue = textureSample(art_texture, art_sampler, clamp(uv - offset, vec2<f32>(0.0), vec2<f32>(1.0)));
+    let glint = pow(
+        max(0.0, 1.0 - abs(fract(uv.x * 0.7 + uv.y * 0.28 + time * 0.16) * 2.0 - 1.0)),
+        18.0,
+    );
+    let color = vec3<f32>(red.r, center.g, blue.b) + glint * center.a * vec3<f32>(0.2, 0.26, 0.34);
+    return vec4<f32>(color, center.a);
+}
+
 @fragment
 fn fragment(mesh: VertexOutput) -> @location(0) vec4<f32> {
     let position_phase = mesh.world_position.x * 0.013 + mesh.world_position.y * 0.019;
@@ -115,5 +147,8 @@ fn fragment(mesh: VertexOutput) -> @location(0) vec4<f32> {
     if effect.parameters.x < 0.5 {
         return tampon(mesh.uv, time);
     }
-    return spiked_drink(mesh.uv, time);
+    if effect.parameters.x < 1.5 {
+        return spiked_drink(mesh.uv, time);
+    }
+    return authored_art(mesh.uv, time, effect.parameters.z);
 }

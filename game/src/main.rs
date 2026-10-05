@@ -758,12 +758,28 @@ fn toggle_item_shader_preview(
         return;
     }
     if previews.is_empty() {
-        for (kind, position) in [
-            (ItemKind::UsedTampon, Vec2::new(-65.0, -225.0)),
-            (ItemKind::SpikedDrink, Vec2::new(65.0, -225.0)),
-        ] {
-            let entity = spawn_item_visual(&mut commands, &visuals, kind, position);
-            commands.entity(entity).insert(ItemShaderPreview);
+        for (style, (label, position)) in [
+            ("A — CHUNKY", Vec2::new(-180.0, -120.0)),
+            ("B — GRIMY", Vec2::new(0.0, -120.0)),
+            ("C — DETAILED", Vec2::new(180.0, -120.0)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            commands
+                .spawn((
+                    visuals.style_test_mesh(),
+                    visuals.style_test_material(style),
+                    Transform::from_translation(position.extend(5.0)),
+                    ItemShaderPreview,
+                ))
+                .with_children(|parent| {
+                    parent.spawn((
+                        Text2d::new(label),
+                        TextColor(Color::WHITE),
+                        Transform::from_xyz(0.0, -82.0, 0.2),
+                    ));
+                });
         }
     } else {
         for entity in &previews {
@@ -1862,7 +1878,7 @@ fn update_readout(data: ReadoutData, mut readouts: Query<&mut Text, With<TuningR
         "FEEL SANDBOX — nothing here is canon · floor {}\n\
          WASD move · mouse aim/fire · Space dash · R reset · F3 AI debug\n\
          E take/replace · Q leave · I inspect · X drop\n\
-         F4 dialogue fixture · F5 one-shot bark · F6 item shader gallery\n\
+         F4 dialogue fixture · F5 one-shot bark · F6 A/B/C style lab\n\
          ↑/↓ move speed · ←/→ dash multiplier · PgUp/PgDn projectile speed\n\n\
          move speed: {:.0}\n\
          dash multiplier: {:.2}x\n\
