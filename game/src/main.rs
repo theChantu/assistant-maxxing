@@ -4,11 +4,17 @@ use bevy::{
     window::{PrimaryWindow, WindowResolution},
 };
 
+mod dialogue;
+mod dialogue_fixture;
 mod enemy;
 mod item;
 mod navigation;
 mod world;
 
+use dialogue::{DialogueDirector, DialogueId, DialogueMode, DialogueNodeId};
+use dialogue_fixture::{
+    bark_id as developer_bark_id, conversation_id as developer_conversation_id,
+};
 use enemy::{EnemyArchetype, EnemyBrain, EnemyCue, EnemyIntent, EnemyObservation};
 use item::{Equipment, ItemKind};
 use navigation::{NavigationObstacle, has_line_of_sight, next_navigation_direction};
@@ -32,6 +38,7 @@ const ENEMY_PROJECTILE_SPEED: f32 = 430.0;
 const SLEEP_DURATION: f32 = 1.25;
 const MAP_ORIGIN: Vec2 = Vec2::new(455.0, 235.0);
 const MAP_TILE_STEP: f32 = 19.0;
+const BARK_DURATION: f32 = 2.5;
 
 fn main() {
     App::new()
@@ -43,6 +50,7 @@ fn main() {
         .init_resource::<PlayerItems>()
         .init_resource::<RunWorld>()
         .init_resource::<AiDebug>()
+        .init_resource::<GameDialogue>()
         .insert_resource(Time::<Fixed>::from_hz(60.0))
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
@@ -54,6 +62,7 @@ fn main() {
             ..default()
         }))
         .add_systems(Startup, setup)
+        .add_systems(Update, update_dialogue)
         .add_systems(
             Update,
             (
@@ -68,19 +77,29 @@ fn main() {
                 move_enemy_projectiles,
                 resolve_projectile_hits,
                 damage_player,
-                update_combat_feedback,
-                update_camera_shake,
                 reset_combat_round,
                 transition_rooms,
+            )
+                .chain()
+                .run_if(dialogue_not_modal)
+                .after(update_dialogue),
+        )
+        .add_systems(
+            Update,
+            (
+                update_combat_feedback,
+                update_camera_shake,
                 update_room_visuals,
                 render_ai_debug,
                 update_readout,
                 update_sleep_readout,
                 update_completion_readout,
+                update_dialogue_readout,
             )
-                .chain(),
+                .chain()
+                .after(update_dialogue),
         )
-        .add_systems(FixedUpdate, update_enemy)
+        .add_systems(FixedUpdate, update_enemy.run_if(dialogue_not_modal))
         .run();
 }
 
@@ -171,6 +190,42 @@ struct AiDebug {
     enabled: bool,
 }
 
+#[derive(Resource)]
+struct GameDialogue {
+    director: DialogueDirector,
+    bark_remaining: f32,
+    displayed_node: Option<(DialogueId, DialogueNodeId)>,
+}
+
+impl Default for GameDialogue {
+    fn default() -> Self {
+        Self {
+            director: DialogueDirector::new(dialogue_fixture::definitions())
+                .expect("developer dialogue definitions are valid"),
+            bark_remaining: 0.0,
+            displayed_node: None,
+        }
+    }
+}
+
+impl GameDialogue {
+    fn sync_displayed_node(&mut self) {
+        let active_node = self
+            .director
+            .active_view()
+            .map(|view| (view.id.clone(), view.node.clone()));
+        if self.displayed_node == active_node {
+            return;
+        }
+        self.bark_remaining = if self.director.active_mode() == Some(DialogueMode::Bark) {
+            BARK_DURATION
+        } else {
+            0.0
+        };
+        self.displayed_node = active_node;
+    }
+}
+
 impl CameraShake {
     fn kick(&mut self, duration: f32, intensity: f32) {
         self.remaining = self.remaining.max(duration);
@@ -226,6 +281,9 @@ struct CompletionReadout;
 
 #[derive(Component)]
 struct SleepReadout;
+
+#[derive(Component)]
+struct DialogueReadout;
 
 #[derive(Component)]
 struct ItemPickup {
@@ -405,6 +463,58 @@ fn setup(mut commands: Commands, run: Res<RunWorld>) {
         },
         SleepReadout,
     ));
+    commands.spawn((
+        Text::new(""),
+        TextColor(Color::srgb(0.95, 0.95, 1.0)),
+        BackgroundColor(Color::srgba(0.035, 0.04, 0.07, 0.94)),
+        Node {
+            position_type: PositionType::Absolute,
+            bottom: px(24.0),
+            left: percent(14.0),
+            width: percent(72.0),
+            padding: UiRect::all(px(16.0)),
+            ..default()
+        },
+        Visibility::Hidden,
+        DialogueReadout,
+    ));
+}
+
+fn dialogue_not_modal(dialogue: Res<GameDialogue>) -> bool {
+    !dialogue.director.is_modal()
+}
+
+fn update_dialogue(
+    time: Res<Time>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mut dialogue: ResMut<GameDialogue>,
+) {
+    if keys.just_pressed(KeyCode::F4) {
+        let _ = dialogue.director.queue(developer_conversation_id());
+    }
+    if keys.just_pressed(KeyCode::F5) {
+        let _ = dialogue.director.queue_once(developer_bark_id());
+    }
+    dialogue.sync_displayed_node();
+
+    if dialogue.director.is_modal() {
+        if keys.just_pressed(KeyCode::ArrowUp) {
+            dialogue.director.select_previous();
+        } else if keys.just_pressed(KeyCode::ArrowDown) {
+            dialogue.director.select_next();
+        } else if keys.just_pressed(KeyCode::Enter) {
+            dialogue.director.advance();
+        } else if keys.just_pressed(KeyCode::Escape) {
+            dialogue.director.dismiss();
+        }
+    } else if dialogue.director.active_mode() == Some(DialogueMode::Bark) {
+        dialogue.bark_remaining = (dialogue.bark_remaining - time.delta_secs()).max(0.0);
+        if dialogue.bark_remaining <= 0.0 {
+            dialogue.director.advance();
+        }
+    }
+
+    dialogue.sync_displayed_node();
 }
 
 fn spawn_room_obstacles(commands: &mut Commands, template: RoomTemplate) {
@@ -1676,6 +1786,7 @@ fn update_readout(data: ReadoutData, mut readouts: Query<&mut Text, With<TuningR
         "FEEL SANDBOX — nothing here is canon · floor {}\n\
          WASD move · mouse aim/fire · Space dash · R reset · F3 AI debug\n\
          E take/replace · Q leave · I inspect · X drop\n\
+         F4 dialogue fixture · F5 one-shot bark\n\
          ↑/↓ move speed · ←/→ dash multiplier · PgUp/PgDn projectile speed\n\n\
          move speed: {:.0}\n\
          dash multiplier: {:.2}x\n\
@@ -1745,6 +1856,42 @@ fn update_sleep_readout(
     } else {
         String::new()
     };
+}
+
+fn update_dialogue_readout(
+    dialogue: Res<GameDialogue>,
+    mut readouts: Query<(&mut Text, &mut Visibility), With<DialogueReadout>>,
+) {
+    let Ok((mut readout, mut visibility)) = readouts.single_mut() else {
+        return;
+    };
+    let Some(view) = dialogue.director.active_view() else {
+        **readout = String::new();
+        *visibility = Visibility::Hidden;
+        return;
+    };
+
+    let mut rendered = format!("[{}]\n{}", view.speaker.as_str(), view.text);
+    match view.mode {
+        DialogueMode::Bark => {}
+        DialogueMode::Conversation if view.choices.is_empty() => {
+            rendered.push_str("\n\n[Enter] continue · [Esc] close");
+        }
+        DialogueMode::Conversation => {
+            rendered.push('\n');
+            for (index, choice) in view.choices.iter().enumerate() {
+                let marker = if index == view.selected_choice {
+                    ">"
+                } else {
+                    " "
+                };
+                rendered.push_str(&format!("\n{marker} {}", choice.label));
+            }
+            rendered.push_str("\n\n[↑/↓] choose · [Enter] confirm · [Esc] close");
+        }
+    }
+    **readout = rendered;
+    *visibility = Visibility::Visible;
 }
 
 #[cfg(test)]
@@ -1841,5 +1988,19 @@ mod tests {
             enemy_separation_direction(1, Vec2::ZERO, &positions),
             Vec2::X
         );
+    }
+
+    #[test]
+    fn newly_displayed_bark_receives_its_full_timer() {
+        let mut dialogue = GameDialogue::default();
+        dialogue
+            .director
+            .queue_once(developer_bark_id())
+            .expect("fixture bark exists");
+
+        dialogue.sync_displayed_node();
+
+        assert_eq!(dialogue.bark_remaining, BARK_DURATION);
+        assert_eq!(dialogue.director.active_mode(), Some(DialogueMode::Bark));
     }
 }

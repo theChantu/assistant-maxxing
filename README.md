@@ -653,7 +653,8 @@ cargo run -p assistant-game
 
 Use WASD to move, the mouse to aim and fire, and Space to dash. Arrow keys tune movement speed and
 dash distance at runtime; Page Up and Page Down tune projectile speed. F3 toggles the enemy-intent
-debug overlay. The current values remain visible in the sandbox. A non-canonical test enemy uses a
+debug overlay. F4 opens a repeatable non-canonical dialogue fixture and F5 plays its one-shot bark;
+conversations use Up/Down, Enter, and Escape. The current values remain visible in the sandbox. A non-canonical test enemy uses a
 fixed-rate behavior controller and obstacle-aware A* navigation, then cycles through chase, visible
 attack telegraph, committed lunge, and punishable recovery states. Its behavior, pathfinding, and Bevy
 execution are separate layers so future enemies can share navigation without sharing its personality.
@@ -664,9 +665,9 @@ keeps enemies from stacking, rooms clear only after the complete roster is defea
 restores a partially defeated encounter from its model-owned definition.
 The farthest room contains a deliberately non-canonical graybox boss with alternating committed
 charges and telegraphed three-shot spreads. Its movement and attack cadence accelerate below half
-health. Defeating it atomically completes the floor, freezes combat, and shows a local summary of
-clear time, damage, deaths, and kills; Enter generates the next deterministic floor while retaining
-the current cursed-item state.
+health. Defeating it offers a boss item; resolving that choice completes the floor, freezes combat,
+and shows a local summary of clear time, damage, deaths, and kills. Enter generates the next
+deterministic floor while retaining the current cursed-item state.
 Items use typed definitions and stateful instances stored by either a persistent room reward or the
 single cursed-passive equipment slot. E takes or replaces a nearby item, Q dismisses the offer while
 leaving it in the room, I inspects equipped and offered items, and X drops the equipped instance. The
@@ -684,6 +685,13 @@ Combat systems consume a derived item-effects snapshot rather than checking spec
 attachment alive, and restores the terminal when the game closes.
 `ASSISTANT_MAXXING_GAME_EXECUTABLE` can point to another absolute development build without changing
 launcher behavior.
+
+Dialogue uses a renderer-independent validated graph model with typed dialogue, node, speaker, and
+flag IDs. It supports queued non-blocking barks, combat-pausing conversations, conditional choices,
+one-shot requests, and persistent flags. Conversations may only set or clear dialogue flags; they
+cannot directly rewrite combat, room, or inventory state. Presentation and the deliberately
+non-canonical developer fixture are separate from the dialogue runtime, leaving a narrow boundary for
+future authored content or cosmetic companion reactions.
 
 The combat sandbox now generates a bounded, deterministic nine-room grid floor with reciprocal doors,
 dead ends, a farthest-room boss marker, locked exits during combat, and a minimap. Room traversal,
