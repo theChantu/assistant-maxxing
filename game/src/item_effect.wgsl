@@ -30,6 +30,11 @@ fn noise(position: vec2<f32>) -> f32 {
     return mix(bottom, top, smooth_fraction.y);
 }
 
+fn bubble_ring(position: vec2<f32>, center: vec2<f32>, radius: f32) -> f32 {
+    let distance_from_ring = abs(distance(position, center) - radius);
+    return 1.0 - smoothstep(0.006, 0.014, distance_from_ring);
+}
+
 fn capsule_distance(position: vec2<f32>, start: vec2<f32>, end: vec2<f32>, radius: f32) -> f32 {
     let from_start = position - start;
     let axis = end - start;
@@ -156,7 +161,34 @@ fn authored_art(uv: vec2<f32>, time: f32, style: f32) -> vec4<f32> {
         let liquid = textureSample(art_texture, art_sampler, liquid_uv);
         let pulse = 0.92 + 0.08 * sin(time * 2.0 + uv.y * 7.0);
         let color_shift = vec3<f32>(0.07, -0.02, 0.1) * sin(time + uv.x * 5.0);
-        return vec4<f32>((liquid.rgb * pulse + color_shift * liquid.a), liquid.a);
+        let depth = smoothstep(0.46, 0.84, uv.y);
+        let depth_tint = mix(vec3<f32>(0.12, 0.035, 0.16), vec3<f32>(-0.08, -0.025, 0.08), depth);
+
+        let chunky_uv = floor(uv * vec2<f32>(48.0, 64.0)) / vec2<f32>(48.0, 64.0);
+        let caustic_field =
+            sin(chunky_uv.x * 24.0 + time * 1.4) +
+            sin(chunky_uv.x * 14.0 + chunky_uv.y * 18.0 - time * 1.1);
+        let caustic = smoothstep(1.35, 1.82, caustic_field) * liquid.a;
+
+        let bubble_one = bubble_ring(
+            liquid_uv,
+            vec2<f32>(0.43 + sin(time * 0.7) * 0.035, fract(0.84 - time * 0.075)),
+            0.023,
+        );
+        let bubble_two = bubble_ring(
+            liquid_uv,
+            vec2<f32>(0.59 + sin(time * 0.5 + 1.7) * 0.025, fract(0.72 - time * 0.052)),
+            0.016,
+        );
+        let bubbles = min(1.0, bubble_one + bubble_two) * liquid.a;
+        let meniscus =
+            (1.0 - smoothstep(0.0, 0.018, abs(uv.y - 0.465))) * liquid.a;
+
+        var liquid_color = liquid.rgb * pulse + (color_shift + depth_tint) * liquid.a;
+        liquid_color += caustic * vec3<f32>(0.24, 0.09, 0.34);
+        liquid_color += bubbles * vec3<f32>(0.65, 0.5, 0.78);
+        liquid_color += meniscus * vec3<f32>(0.42, 0.19, 0.34);
+        return vec4<f32>(liquid_color, liquid.a);
     }
 
     let foreground = textureSample(art_texture, art_sampler, uv);

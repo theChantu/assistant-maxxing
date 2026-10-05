@@ -690,7 +690,8 @@ launcher behavior.
 World-item rendering uses a shared embedded `Material2d` shader with per-kind visual profiles and a
 deterministic per-instance motion phase. Used Tampon receives moving fibers, stain depth, and damp
 shimmer. Spiked Drink uses chunky authored layers: the glass receives edge separation and a moving
-highlight while the liquid warps, pulses, and shifts color independently. Cursor proximity drives
+highlight while the liquid uses a depth gradient, blocky caustics, rising bubbles, and a bright
+meniscus. Cursor proximity drives
 Balatro-like tilt and layer parallax for every item; Spiked Drink also lifts and sloshes on hover.
 CPU-side motion complements the fragment effects. Ordinary sprites remain beneath the material layer
 as a fallback, so shader failure cannot make rewards invisible or uncollectable. Adding another item
