@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-
 use bevy::{
     asset::{embedded_asset, load_embedded_asset, load_internal_asset, uuid_handle},
     prelude::*,
@@ -28,9 +26,10 @@ impl Plugin for ItemVisualPlugin {
         embedded_asset!(app, "src", "item_art/spiked_drink_glass_back.png");
         embedded_asset!(app, "src", "item_art/spiked_drink_liquid.png");
         embedded_asset!(app, "src", "item_art/spiked_drink_glass_front.png");
-        embedded_asset!(app, "src", "item_art/used_tampon_a_chunky.png");
-        embedded_asset!(app, "src", "item_art/used_tampon_b_filthy.png");
-        embedded_asset!(app, "src", "item_art/used_tampon_c_clinical.png");
+        embedded_asset!(app, "src", "item_art/used_tampon_body.png");
+        embedded_asset!(app, "src", "item_art/used_tampon_stain.png");
+        embedded_asset!(app, "src", "item_art/used_tampon_mold.png");
+        embedded_asset!(app, "src", "item_art/used_tampon_string.png");
         app.add_plugins(Material2dPlugin::<ItemEffectMaterial>::default())
             .add_systems(Startup, initialize_item_visuals)
             .add_systems(Update, animate_item_visuals);
@@ -67,10 +66,6 @@ impl Material2d for ItemEffectMaterial {
 pub(crate) struct ItemVisualProfile {
     pub(crate) fallback_color: Color,
     pub(crate) fallback_size: Vec2,
-    shader_base_color: Vec4,
-    shader_accent_color: Vec4,
-    shader_profile: f32,
-    shader_speed: f32,
     pub(crate) bob_height: f32,
     pub(crate) bob_speed: f32,
     pub(crate) tilt_radians: f32,
@@ -83,10 +78,6 @@ impl ItemVisualProfile {
             ItemKind::UsedTampon => Self {
                 fallback_color: Color::srgb(0.78, 0.72, 0.67),
                 fallback_size: Vec2::new(14.0, 34.0),
-                shader_base_color: Vec4::new(0.78, 0.7, 0.63, 1.0),
-                shader_accent_color: Vec4::new(0.62, 0.025, 0.07, 1.0),
-                shader_profile: 0.0,
-                shader_speed: 0.75,
                 bob_height: 2.4,
                 bob_speed: 1.7,
                 tilt_radians: 0.045,
@@ -95,26 +86,11 @@ impl ItemVisualProfile {
             ItemKind::SpikedDrink => Self {
                 fallback_color: Color::srgb(0.58, 0.18, 0.72),
                 fallback_size: Vec2::new(22.0, 24.0),
-                shader_base_color: Vec4::new(0.34, 0.74, 0.92, 1.0),
-                shader_accent_color: Vec4::new(0.72, 0.08, 0.94, 1.0),
-                shader_profile: 1.0,
-                shader_speed: 1.2,
                 bob_height: 3.8,
                 bob_speed: 2.15,
                 tilt_radians: 0.085,
                 interaction_size: Vec2::new(52.0, 70.0),
             },
-        }
-    }
-
-    fn material(self) -> ItemEffectMaterial {
-        ItemEffectMaterial {
-            uniform: ItemEffectUniform {
-                base_color: self.shader_base_color,
-                accent_color: self.shader_accent_color,
-                parameters: Vec4::new(self.shader_profile, self.shader_speed, 0.0, 0.0),
-            },
-            texture: None,
         }
     }
 }
@@ -135,24 +111,14 @@ impl ItemEffectMaterial {
 #[derive(Resource)]
 pub(crate) struct ItemVisualLibrary {
     mesh: Handle<Mesh>,
-    materials: BTreeMap<ItemKind, Handle<ItemEffectMaterial>>,
     spiked_drink_textures: Vec<Handle<Image>>,
     spiked_drink_materials: Vec<Handle<ItemEffectMaterial>>,
-    used_tampon_style_textures: Vec<Handle<Image>>,
+    used_tampon_textures: Vec<Handle<Image>>,
 }
 
 impl ItemVisualLibrary {
     pub(crate) fn mesh(&self) -> Mesh2d {
         Mesh2d(self.mesh.clone())
-    }
-
-    pub(crate) fn material(&self, kind: ItemKind) -> MeshMaterial2d<ItemEffectMaterial> {
-        MeshMaterial2d(
-            self.materials
-                .get(&kind)
-                .expect("every item kind has a visual material")
-                .clone(),
-        )
     }
 
     pub(crate) fn spiked_drink_material(
@@ -178,23 +144,50 @@ impl ItemVisualLibrary {
         sprite
     }
 
-    pub(crate) fn used_tampon_style_sprite(&self, style: usize) -> Sprite {
+    pub(crate) fn used_tampon_sprite(&self, layer: UsedTamponVisualLayer) -> Sprite {
         let image = self
-            .used_tampon_style_textures
-            .get(style)
-            .expect("every Used Tampon style has a texture")
+            .used_tampon_textures
+            .get(layer.index())
+            .expect("every Used Tampon layer has a texture")
             .clone();
         let mut sprite = Sprite::from_image(image);
-        sprite.custom_size = Some(Vec2::new(96.0, 128.0));
+        sprite.custom_size = Some(Vec2::new(48.0, 64.0));
         sprite
     }
 }
 
-#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SpikedDrinkVisualLayer {
     GlassBack,
     Liquid,
     GlassFront,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UsedTamponVisualLayer {
+    String,
+    Body,
+    Stain,
+    Mold,
+}
+
+impl UsedTamponVisualLayer {
+    pub(crate) const ALL: [Self; 4] = [Self::String, Self::Body, Self::Stain, Self::Mold];
+
+    const fn index(self) -> usize {
+        match self {
+            Self::String => 0,
+            Self::Body => 1,
+            Self::Stain => 2,
+            Self::Mold => 3,
+        }
+    }
+}
+
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ItemVisualLayer {
+    SpikedDrink(SpikedDrinkVisualLayer),
+    UsedTampon(UsedTamponVisualLayer),
 }
 
 impl SpikedDrinkVisualLayer {
@@ -254,15 +247,6 @@ fn initialize_item_visuals(
     asset_server: Res<AssetServer>,
 ) {
     let mesh = meshes.add(Rectangle::new(44.0, 64.0));
-    let item_materials = [ItemKind::UsedTampon, ItemKind::SpikedDrink]
-        .into_iter()
-        .map(|kind| {
-            (
-                kind,
-                materials.add(ItemVisualProfile::for_kind(kind).material()),
-            )
-        })
-        .collect();
     let spiked_drink_textures = vec![
         load_embedded_asset!(
             asset_server.as_ref(),
@@ -281,17 +265,17 @@ fn initialize_item_visuals(
             materials.add(ItemEffectMaterial::textured(texture, layer.shader_style()))
         })
         .collect();
-    let used_tampon_style_textures = vec![
-        load_embedded_asset!(asset_server.as_ref(), "item_art/used_tampon_a_chunky.png"),
-        load_embedded_asset!(asset_server.as_ref(), "item_art/used_tampon_b_filthy.png"),
-        load_embedded_asset!(asset_server.as_ref(), "item_art/used_tampon_c_clinical.png"),
+    let used_tampon_textures = vec![
+        load_embedded_asset!(asset_server.as_ref(), "item_art/used_tampon_string.png"),
+        load_embedded_asset!(asset_server.as_ref(), "item_art/used_tampon_body.png"),
+        load_embedded_asset!(asset_server.as_ref(), "item_art/used_tampon_stain.png"),
+        load_embedded_asset!(asset_server.as_ref(), "item_art/used_tampon_mold.png"),
     ];
     commands.insert_resource(ItemVisualLibrary {
         mesh,
-        materials: item_materials,
         spiked_drink_textures,
         spiked_drink_materials,
-        used_tampon_style_textures,
+        used_tampon_textures,
     });
 }
 
@@ -300,7 +284,7 @@ fn animate_item_visuals(
     windows: Query<&Window, With<PrimaryWindow>>,
     cameras: Query<(&Camera, &GlobalTransform), With<Camera2d>>,
     mut visuals: Query<(&mut ItemVisualMotion, &mut Transform, Option<&Children>)>,
-    mut layers: Query<(&SpikedDrinkVisualLayer, &mut Transform), Without<ItemVisualMotion>>,
+    mut layers: Query<(&ItemVisualLayer, &mut Transform), Without<ItemVisualMotion>>,
 ) {
     let elapsed = time.elapsed_secs();
     let delta = time.delta_secs();
@@ -354,13 +338,30 @@ fn animate_item_visuals(
             let Ok((layer, mut layer_transform)) = layers.get_mut(child) else {
                 continue;
             };
-            animate_spiked_drink_layer(
+            animate_item_layer(
                 *layer,
                 &mut layer_transform,
                 tilt,
                 motion.hover_amount,
                 motion.hover_time,
             );
+        }
+    }
+}
+
+fn animate_item_layer(
+    layer: ItemVisualLayer,
+    transform: &mut Transform,
+    tilt: Vec2,
+    hover_amount: f32,
+    hover_time: f32,
+) {
+    match layer {
+        ItemVisualLayer::SpikedDrink(layer) => {
+            animate_spiked_drink_layer(layer, transform, tilt, hover_amount, hover_time);
+        }
+        ItemVisualLayer::UsedTampon(layer) => {
+            animate_used_tampon_layer(layer, transform, tilt, hover_amount, hover_time);
         }
     }
 }
@@ -394,6 +395,36 @@ fn animate_spiked_drink_layer(
     }
 }
 
+fn animate_used_tampon_layer(
+    layer: UsedTamponVisualLayer,
+    transform: &mut Transform,
+    tilt: Vec2,
+    hover_amount: f32,
+    hover_time: f32,
+) {
+    let squeeze = hover_amount * (0.12 + (hover_time * 4.2).sin() * 0.015);
+    transform.rotation = Quat::IDENTITY;
+    transform.scale = Vec3::ONE;
+    match layer {
+        UsedTamponVisualLayer::String => {
+            transform.translation = Vec3::new(-tilt.x, -squeeze * 10.0, 0.05);
+            transform.scale = Vec3::new(1.0 + squeeze * 0.25, 1.0 - squeeze * 0.35, 1.0);
+        }
+        UsedTamponVisualLayer::Body => {
+            transform.translation = Vec3::new(-tilt.x * 1.2, -squeeze * 2.0, 0.1);
+            transform.scale = Vec3::new(1.0 + squeeze * 0.55, 1.0 - squeeze, 1.0);
+        }
+        UsedTamponVisualLayer::Stain => {
+            transform.translation = Vec3::new(tilt.x * 1.5, squeeze * 25.0, 0.15);
+            transform.scale = Vec3::new(1.0 + squeeze * 0.9, 1.0 + squeeze * 0.7, 1.0);
+        }
+        UsedTamponVisualLayer::Mold => {
+            transform.translation = Vec3::new(tilt.x * 3.0, tilt.y * 2.0 + squeeze * 4.0, 0.2);
+            transform.scale = Vec3::splat(1.0 + squeeze * 0.2);
+        }
+    }
+}
+
 fn deterministic_visual_phase(kind: ItemKind, position: Vec2) -> f32 {
     let kind_seed = match kind {
         ItemKind::UsedTampon => 0.37,
@@ -412,7 +443,7 @@ mod tests {
         let tampon = ItemVisualProfile::for_kind(ItemKind::UsedTampon);
         let drink = ItemVisualProfile::for_kind(ItemKind::SpikedDrink);
 
-        assert_ne!(tampon.shader_profile, drink.shader_profile);
+        assert_ne!(tampon.bob_speed, drink.bob_speed);
         for profile in [tampon, drink] {
             assert!(profile.fallback_size.min_element() > 0.0);
             assert!(profile.bob_height > 0.0 && profile.bob_height <= 8.0);
@@ -463,5 +494,25 @@ mod tests {
         );
         assert_ne!(transform.rotation, Quat::IDENTITY);
         assert_ne!(transform.scale, Vec3::ONE);
+    }
+
+    #[test]
+    fn used_tampon_squeeze_compresses_cotton_and_redistributes_stain() {
+        let mut body = Transform::default();
+        animate_used_tampon_layer(UsedTamponVisualLayer::Body, &mut body, Vec2::ZERO, 1.0, 0.0);
+        assert!(body.scale.x > 1.0);
+        assert!(body.scale.y < 1.0);
+
+        let mut stain = Transform::default();
+        animate_used_tampon_layer(
+            UsedTamponVisualLayer::Stain,
+            &mut stain,
+            Vec2::ZERO,
+            1.0,
+            0.0,
+        );
+        assert!(stain.translation.y > 0.0);
+        assert!(stain.scale.x > 1.0);
+        assert!(stain.scale.y > 1.0);
     }
 }

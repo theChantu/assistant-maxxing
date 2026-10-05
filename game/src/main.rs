@@ -19,8 +19,8 @@ use dialogue_fixture::{
 use enemy::{EnemyArchetype, EnemyBrain, EnemyCue, EnemyIntent, EnemyObservation};
 use item::{Equipment, ItemKind};
 use item_visual::{
-    ItemVisualLibrary, ItemVisualMotion, ItemVisualPlugin, ItemVisualProfile,
-    SpikedDrinkVisualLayer,
+    ItemVisualLayer, ItemVisualLibrary, ItemVisualMotion, ItemVisualPlugin, SpikedDrinkVisualLayer,
+    UsedTamponVisualLayer,
 };
 use navigation::{NavigationObstacle, has_line_of_sight, next_navigation_direction};
 use world::{
@@ -717,8 +717,6 @@ fn spawn_item_visual_scaled(
     position: Vec2,
     display_scale: f32,
 ) -> Entity {
-    // The plain sprite remains behind the material children as a gameplay-safe fallback.
-    let profile = ItemVisualProfile::for_kind(kind);
     let mut entity = commands.spawn((
         Transform::from_translation(position.extend(0.8)),
         Visibility::Visible,
@@ -727,23 +725,14 @@ fn spawn_item_visual_scaled(
     entity
         .with_children(|parent| match kind {
             ItemKind::UsedTampon => {
-                parent.spawn((
-                    Sprite::from_color(profile.fallback_color, profile.fallback_size),
-                    Transform::from_xyz(0.0, 0.0, -0.2),
-                ));
-                parent.spawn((
-                    visuals.mesh(),
-                    visuals.material(kind),
-                    Transform::from_xyz(0.0, 0.0, 0.2),
-                ));
-                parent.spawn((
-                    Sprite::from_color(Color::srgb(0.55, 0.08, 0.12), Vec2::new(10.0, 13.0)),
-                    Transform::from_xyz(0.0, -8.0, 0.1),
-                ));
-                parent.spawn((
-                    Sprite::from_color(Color::srgb(0.9, 0.86, 0.8), Vec2::new(2.0, 20.0)),
-                    Transform::from_xyz(0.0, -26.0, 0.1),
-                ));
+                for layer in UsedTamponVisualLayer::ALL {
+                    parent.spawn((
+                        visuals.used_tampon_sprite(layer),
+                        Transform::default(),
+                        Visibility::Visible,
+                        ItemVisualLayer::UsedTampon(layer),
+                    ));
+                }
             }
             ItemKind::SpikedDrink => {
                 for layer in SpikedDrinkVisualLayer::ALL {
@@ -751,7 +740,7 @@ fn spawn_item_visual_scaled(
                         visuals.spiked_drink_sprite(layer),
                         Transform::default(),
                         Visibility::Visible,
-                        layer,
+                        ItemVisualLayer::SpikedDrink(layer),
                     ));
                 }
                 for layer in SpikedDrinkVisualLayer::ALL {
@@ -760,7 +749,7 @@ fn spawn_item_visual_scaled(
                         visuals.spiked_drink_material(layer),
                         Transform::default(),
                         Visibility::Visible,
-                        layer,
+                        ItemVisualLayer::SpikedDrink(layer),
                     ));
                 }
             }
@@ -778,28 +767,23 @@ fn toggle_item_shader_preview(
         return;
     }
     if previews.is_empty() {
-        for (style, (label, position)) in [
-            ("A - CHUNKY", Vec2::new(-180.0, -105.0)),
-            ("B - FILTHY", Vec2::new(0.0, -105.0)),
-            ("C - CLINICAL", Vec2::new(180.0, -105.0)),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            commands
-                .spawn((
-                    visuals.used_tampon_style_sprite(style),
-                    Transform::from_translation(position.extend(5.0)),
-                    ItemShaderPreview,
-                ))
-                .with_children(|parent| {
-                    parent.spawn((
-                        Text2d::new(label),
-                        TextColor(Color::WHITE),
-                        Transform::from_xyz(0.0, -82.0, 0.2),
-                    ));
-                });
-        }
+        let entity = spawn_item_visual_scaled(
+            &mut commands,
+            &visuals,
+            ItemKind::UsedTampon,
+            Vec2::new(0.0, -105.0),
+            2.0,
+        );
+        commands
+            .entity(entity)
+            .insert(ItemShaderPreview)
+            .with_children(|parent| {
+                parent.spawn((
+                    Text2d::new("MOLDY CHUNKY - HOVER ME"),
+                    TextColor(Color::WHITE),
+                    Transform::from_xyz(0.0, -45.0, 0.5).with_scale(Vec3::splat(0.5)),
+                ));
+            });
     } else {
         for entity in &previews {
             commands.entity(entity).despawn();
@@ -1897,7 +1881,7 @@ fn update_readout(data: ReadoutData, mut readouts: Query<&mut Text, With<TuningR
         "FEEL SANDBOX — nothing here is canon · floor {}\n\
          WASD move · mouse aim/fire · Space dash · R reset · F3 AI debug\n\
          E take/replace · Q leave · I inspect · X drop\n\
-         F4 dialogue fixture · F5 one-shot bark · F6 A/B/C item lab\n\
+         F4 dialogue fixture · F5 one-shot bark · F6 item hover lab\n\
          ↑/↓ move speed · ←/→ dash multiplier · PgUp/PgDn projectile speed\n\n\
          move speed: {:.0}\n\
          dash multiplier: {:.2}x\n\

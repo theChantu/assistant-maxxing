@@ -654,7 +654,7 @@ cargo run -p assistant-game
 Use WASD to move, the mouse to aim and fire, and Space to dash. Arrow keys tune movement speed and
 dash distance at runtime; Page Up and Page Down tune projectile speed. F3 toggles the enemy-intent
 debug overlay. F4 opens a repeatable non-canonical dialogue fixture, F5 plays its one-shot bark, and
-F6 toggles the current A/B/C item-art lab. Conversations use Up/Down, Enter, and Escape.
+F6 toggles the current interactive item-hover lab. Conversations use Up/Down, Enter, and Escape.
 The current values remain visible in the sandbox. A non-canonical test enemy uses a
 fixed-rate behavior controller and obstacle-aware A* navigation, then cycles through chase, visible
 attack telegraph, committed lunge, and punishable recovery states. Its behavior, pathfinding, and Bevy
@@ -687,15 +687,16 @@ attachment alive, and restores the terminal when the game closes.
 `ASSISTANT_MAXXING_GAME_EXECUTABLE` can point to another absolute development build without changing
 launcher behavior.
 
-World-item rendering uses a shared embedded `Material2d` shader with per-kind visual profiles and a
-deterministic per-instance motion phase. Used Tampon receives moving fibers, stain depth, and damp
-shimmer. Spiked Drink uses chunky authored layers: the glass receives edge separation and a moving
+World-item rendering uses authored sprite layers, shared embedded `Material2d` effects, per-kind
+visual profiles, and a deterministic per-instance motion phase. Used Tampon has separate cotton,
+stain, mold, and string layers; hovering compresses the cotton and pushes the stain upward and
+outward. Spiked Drink uses chunky authored layers: the glass receives edge separation and a moving
 highlight while the liquid uses a depth gradient, blocky caustics, rising bubbles, and a bright
 meniscus. Cursor proximity drives
 Balatro-like tilt and layer parallax for every item; Spiked Drink also lifts and sloshes on hover.
-CPU-side motion complements the fragment effects. Ordinary sprites remain beneath the material layer
-as a fallback, so shader failure cannot make rewards invisible or uncollectable. Adding another item
-requires profile data rather than another rendering system.
+CPU-side motion complements the fragment effects. Authored sprites remain visible beneath shader
+enhancements, so shader failure cannot make rewards invisible or uncollectable. Adding another item
+requires profile and layer data rather than another rendering system.
 
 Dialogue uses a renderer-independent validated graph model with typed dialogue, node, speaker, and
 flag IDs. It supports queued non-blocking barks, combat-pausing conversations, conditional choices,
