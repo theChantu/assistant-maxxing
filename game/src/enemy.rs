@@ -15,6 +15,10 @@ const BOSS_PHASE_TWO_APPROACH_SPEED: f32 = 165.0;
 const BOSS_CHARGE_SPEED: f32 = 640.0;
 const BOSS_PHASE_TWO_CHARGE_SPEED: f32 = 780.0;
 const BOSS_SPREAD_RADIANS: f32 = 0.24;
+const LUNGER_TELEGRAPH_DURATION: f32 = 0.55;
+const LUNGER_ATTACK_DURATION: f32 = 0.18;
+const COWARD_TELEGRAPH_DURATION: f32 = 0.65;
+const ENEMY_PROJECTILE_RANGE: f32 = 860.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EnemyArchetype {
@@ -31,6 +35,23 @@ pub(crate) enum EnemyCue {
     Recover,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EnemyAttackPattern {
+    Lunge,
+    SingleShot,
+    Charge,
+    Spread,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct EnemyAttackPreview {
+    pub(crate) pattern: EnemyAttackPattern,
+    pub(crate) direction: Vec2,
+    pub(crate) progress: f32,
+    pub(crate) maximum_distance: f32,
+    pub(crate) spread_radians: f32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct EnemyIntent {
     pub(crate) movement_direction: Vec2,
@@ -39,6 +60,8 @@ pub(crate) struct EnemyIntent {
     pub(crate) aim_direction: Option<Vec2>,
     pub(crate) projectile_direction: Option<Vec2>,
     pub(crate) projectile_spread_radians: Option<f32>,
+    pub(crate) attack_preview: Option<EnemyAttackPreview>,
+    pub(crate) recovery_progress: Option<f32>,
     pub(crate) cue: EnemyCue,
 }
 
@@ -50,6 +73,8 @@ impl EnemyIntent {
         aim_direction: None,
         projectile_direction: None,
         projectile_spread_radians: None,
+        attack_preview: None,
+        recovery_progress: None,
         cue: EnemyCue::Chase,
     };
 }
@@ -144,14 +169,17 @@ impl EnemyBrain {
         self.behavior = match self.behavior {
             EnemyBehavior::Lunger(_) => EnemyBehavior::Lunger(LungerPhase::Recovering {
                 remaining: duration,
+                duration,
             }),
             EnemyBehavior::RangedCoward(_) => {
                 EnemyBehavior::RangedCoward(CowardPhase::Recovering {
                     remaining: duration,
+                    duration,
                 })
             }
             EnemyBehavior::Boss(_) => EnemyBehavior::Boss(BossPhase::Recovering {
                 remaining: duration,
+                duration,
                 next_attack: BossAttack::Spread,
             }),
         };
@@ -183,21 +211,48 @@ fn lunger_intent(phase: LungerPhase, observation: EnemyObservation) -> EnemyInte
                 ..EnemyIntent::IDLE
             }
         }
-        LungerPhase::Telegraphing { direction, .. } => EnemyIntent {
+        LungerPhase::Telegraphing {
+            remaining,
+            duration,
+            direction,
+        } => EnemyIntent {
             aim_direction: Some(direction),
+            attack_preview: Some(EnemyAttackPreview {
+                pattern: EnemyAttackPattern::Lunge,
+                direction,
+                progress: phase_progress(remaining, duration),
+                maximum_distance: LUNGER_ATTACK_SPEED * LUNGER_ATTACK_DURATION,
+                spread_radians: 0.0,
+            }),
             cue: EnemyCue::Telegraph,
             ..EnemyIntent::IDLE
         },
-        LungerPhase::Lunging { direction, .. } => EnemyIntent {
+        LungerPhase::Lunging {
+            direction,
+            duration,
+            ..
+        } => EnemyIntent {
             movement_direction: direction,
             speed: LUNGER_ATTACK_SPEED,
             can_damage: true,
             aim_direction: Some(direction),
             projectile_direction: None,
             projectile_spread_radians: None,
+            attack_preview: Some(EnemyAttackPreview {
+                pattern: EnemyAttackPattern::Lunge,
+                direction,
+                progress: 1.0,
+                maximum_distance: LUNGER_ATTACK_SPEED * duration,
+                spread_radians: 0.0,
+            }),
+            recovery_progress: None,
             cue: EnemyCue::Attack,
         },
-        LungerPhase::Recovering { .. } => EnemyIntent {
+        LungerPhase::Recovering {
+            remaining,
+            duration,
+        } => EnemyIntent {
+            recovery_progress: Some(phase_progress(remaining, duration)),
             cue: EnemyCue::Recover,
             ..EnemyIntent::IDLE
         },
@@ -228,18 +283,40 @@ fn coward_intent(phase: CowardPhase, observation: EnemyObservation) -> EnemyInte
                 ..EnemyIntent::IDLE
             }
         }
-        CowardPhase::Telegraphing { direction, .. } => EnemyIntent {
+        CowardPhase::Telegraphing {
+            remaining,
+            duration,
+            direction,
+        } => EnemyIntent {
             aim_direction: Some(direction),
+            attack_preview: Some(EnemyAttackPreview {
+                pattern: EnemyAttackPattern::SingleShot,
+                direction,
+                progress: phase_progress(remaining, duration),
+                maximum_distance: ENEMY_PROJECTILE_RANGE,
+                spread_radians: 0.0,
+            }),
             cue: EnemyCue::Telegraph,
             ..EnemyIntent::IDLE
         },
         CowardPhase::Firing { direction } => EnemyIntent {
             aim_direction: Some(direction),
             projectile_direction: Some(direction),
+            attack_preview: Some(EnemyAttackPreview {
+                pattern: EnemyAttackPattern::SingleShot,
+                direction,
+                progress: 1.0,
+                maximum_distance: ENEMY_PROJECTILE_RANGE,
+                spread_radians: 0.0,
+            }),
             cue: EnemyCue::Attack,
             ..EnemyIntent::IDLE
         },
-        CowardPhase::Recovering { .. } => EnemyIntent {
+        CowardPhase::Recovering {
+            remaining,
+            duration,
+        } => EnemyIntent {
+            recovery_progress: Some(phase_progress(remaining, duration)),
             cue: EnemyCue::Recover,
             ..EnemyIntent::IDLE
         },
@@ -270,21 +347,54 @@ fn boss_intent(phase: BossPhase, observation: EnemyObservation) -> EnemyIntent {
                 ..EnemyIntent::IDLE
             }
         }
-        BossPhase::ChargeTelegraph { direction, .. }
-        | BossPhase::SpreadTelegraph { direction, .. } => EnemyIntent {
+        BossPhase::ChargeTelegraph {
+            remaining,
+            duration,
+            direction,
+        } => EnemyIntent {
             aim_direction: Some(direction),
+            attack_preview: Some(EnemyAttackPreview {
+                pattern: EnemyAttackPattern::Charge,
+                direction,
+                progress: phase_progress(remaining, duration),
+                maximum_distance: boss_charge_speed(phase_two) * boss_charge_duration(phase_two),
+                spread_radians: 0.0,
+            }),
             cue: EnemyCue::Telegraph,
             ..EnemyIntent::IDLE
         },
-        BossPhase::Charging { direction, .. } => EnemyIntent {
+        BossPhase::SpreadTelegraph {
+            remaining,
+            duration,
+            direction,
+        } => EnemyIntent {
+            aim_direction: Some(direction),
+            attack_preview: Some(EnemyAttackPreview {
+                pattern: EnemyAttackPattern::Spread,
+                direction,
+                progress: phase_progress(remaining, duration),
+                maximum_distance: ENEMY_PROJECTILE_RANGE,
+                spread_radians: BOSS_SPREAD_RADIANS,
+            }),
+            cue: EnemyCue::Telegraph,
+            ..EnemyIntent::IDLE
+        },
+        BossPhase::Charging {
+            direction,
+            duration,
+            ..
+        } => EnemyIntent {
             movement_direction: direction,
-            speed: if phase_two {
-                BOSS_PHASE_TWO_CHARGE_SPEED
-            } else {
-                BOSS_CHARGE_SPEED
-            },
+            speed: boss_charge_speed(phase_two),
             can_damage: true,
             aim_direction: Some(direction),
+            attack_preview: Some(EnemyAttackPreview {
+                pattern: EnemyAttackPattern::Charge,
+                direction,
+                progress: 1.0,
+                maximum_distance: boss_charge_speed(phase_two) * duration,
+                spread_radians: 0.0,
+            }),
             cue: EnemyCue::Attack,
             ..EnemyIntent::IDLE
         },
@@ -292,10 +402,22 @@ fn boss_intent(phase: BossPhase, observation: EnemyObservation) -> EnemyIntent {
             aim_direction: Some(direction),
             projectile_direction: Some(direction),
             projectile_spread_radians: Some(BOSS_SPREAD_RADIANS),
+            attack_preview: Some(EnemyAttackPreview {
+                pattern: EnemyAttackPattern::Spread,
+                direction,
+                progress: 1.0,
+                maximum_distance: ENEMY_PROJECTILE_RANGE,
+                spread_radians: BOSS_SPREAD_RADIANS,
+            }),
             cue: EnemyCue::Attack,
             ..EnemyIntent::IDLE
         },
-        BossPhase::Recovering { .. } => EnemyIntent {
+        BossPhase::Recovering {
+            remaining,
+            duration,
+            ..
+        } => EnemyIntent {
+            recovery_progress: Some(phase_progress(remaining, duration)),
             cue: EnemyCue::Recover,
             ..EnemyIntent::IDLE
         },
@@ -304,10 +426,23 @@ fn boss_intent(phase: BossPhase, observation: EnemyObservation) -> EnemyIntent {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum LungerPhase {
-    Chasing { attack_in: f32 },
-    Telegraphing { remaining: f32, direction: Vec2 },
-    Lunging { remaining: f32, direction: Vec2 },
-    Recovering { remaining: f32 },
+    Chasing {
+        attack_in: f32,
+    },
+    Telegraphing {
+        remaining: f32,
+        duration: f32,
+        direction: Vec2,
+    },
+    Lunging {
+        remaining: f32,
+        duration: f32,
+        direction: Vec2,
+    },
+    Recovering {
+        remaining: f32,
+        duration: f32,
+    },
 }
 
 impl LungerPhase {
@@ -317,7 +452,8 @@ impl LungerPhase {
             && (!observation.repelled || observation.distance_to_player <= LUNGER_PANIC_RANGE);
         match self {
             Self::Chasing { attack_in } if can_attack && attack_in <= delta => Self::Telegraphing {
-                remaining: 0.55,
+                remaining: LUNGER_TELEGRAPH_DURATION,
+                duration: LUNGER_TELEGRAPH_DURATION,
                 direction: observation.direction_to_player,
             },
             Self::Chasing { attack_in } if can_attack => Self::Chasing {
@@ -326,33 +462,44 @@ impl LungerPhase {
             chasing @ Self::Chasing { .. } => chasing,
             Self::Telegraphing {
                 remaining,
+                duration: _,
                 direction,
             } if remaining <= delta => Self::Lunging {
-                remaining: 0.18,
+                remaining: LUNGER_ATTACK_DURATION,
+                duration: LUNGER_ATTACK_DURATION,
                 direction,
             },
             Self::Telegraphing {
                 remaining,
+                duration,
                 direction,
             } => Self::Telegraphing {
                 remaining: remaining - delta,
+                duration,
                 direction,
             },
-            Self::Lunging { remaining, .. } if remaining <= delta => {
-                Self::Recovering { remaining: 0.65 }
-            }
+            Self::Lunging { remaining, .. } if remaining <= delta => Self::Recovering {
+                remaining: 0.65,
+                duration: 0.65,
+            },
             Self::Lunging {
                 remaining,
+                duration,
                 direction,
             } => Self::Lunging {
                 remaining: remaining - delta,
+                duration,
                 direction,
             },
-            Self::Recovering { remaining } if remaining <= delta => {
+            Self::Recovering { remaining, .. } if remaining <= delta => {
                 Self::Chasing { attack_in: 0.8 }
             }
-            Self::Recovering { remaining } => Self::Recovering {
+            Self::Recovering {
+                remaining,
+                duration,
+            } => Self::Recovering {
                 remaining: remaining - delta,
+                duration,
             },
         }
     }
@@ -360,10 +507,21 @@ impl LungerPhase {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum CowardPhase {
-    Repositioning { shot_in: f32 },
-    Telegraphing { remaining: f32, direction: Vec2 },
-    Firing { direction: Vec2 },
-    Recovering { remaining: f32 },
+    Repositioning {
+        shot_in: f32,
+    },
+    Telegraphing {
+        remaining: f32,
+        duration: f32,
+        direction: Vec2,
+    },
+    Firing {
+        direction: Vec2,
+    },
+    Recovering {
+        remaining: f32,
+        duration: f32,
+    },
 }
 
 impl CowardPhase {
@@ -375,7 +533,8 @@ impl CowardPhase {
         match self {
             Self::Repositioning { shot_in } if can_shoot && shot_in <= delta => {
                 Self::Telegraphing {
-                    remaining: 0.65,
+                    remaining: COWARD_TELEGRAPH_DURATION,
+                    duration: COWARD_TELEGRAPH_DURATION,
                     direction: observation.direction_to_player,
                 }
             }
@@ -385,21 +544,31 @@ impl CowardPhase {
             repositioning @ Self::Repositioning { .. } => repositioning,
             Self::Telegraphing {
                 remaining,
+                duration: _,
                 direction,
             } if remaining <= delta => Self::Firing { direction },
             Self::Telegraphing {
                 remaining,
+                duration,
                 direction,
             } => Self::Telegraphing {
                 remaining: remaining - delta,
+                duration,
                 direction,
             },
-            Self::Firing { .. } => Self::Recovering { remaining: 0.45 },
-            Self::Recovering { remaining } if remaining <= delta => {
+            Self::Firing { .. } => Self::Recovering {
+                remaining: 0.45,
+                duration: 0.45,
+            },
+            Self::Recovering { remaining, .. } if remaining <= delta => {
                 Self::Repositioning { shot_in: 1.0 }
             }
-            Self::Recovering { remaining } => Self::Recovering {
+            Self::Recovering {
+                remaining,
+                duration,
+            } => Self::Recovering {
                 remaining: remaining - delta,
+                duration,
             },
         }
     }
@@ -419,14 +588,17 @@ enum BossPhase {
     },
     ChargeTelegraph {
         remaining: f32,
+        duration: f32,
         direction: Vec2,
     },
     Charging {
         remaining: f32,
+        duration: f32,
         direction: Vec2,
     },
     SpreadTelegraph {
         remaining: f32,
+        duration: f32,
         direction: Vec2,
     },
     FiringSpread {
@@ -434,6 +606,7 @@ enum BossPhase {
     },
     Recovering {
         remaining: f32,
+        duration: f32,
         next_attack: BossAttack,
     },
 }
@@ -445,10 +618,14 @@ impl BossPhase {
             Self::Pursuing {
                 attack_in,
                 next_attack: BossAttack::Charge,
-            } if attack_in <= delta && observation.attacks_allowed => Self::ChargeTelegraph {
-                remaining: if phase_two { 0.5 } else { 0.7 },
-                direction: observation.direction_to_player,
-            },
+            } if attack_in <= delta && observation.attacks_allowed => {
+                let duration = if phase_two { 0.5 } else { 0.7 };
+                Self::ChargeTelegraph {
+                    remaining: duration,
+                    duration,
+                    direction: observation.direction_to_player,
+                }
+            }
             Self::Pursuing {
                 attack_in,
                 next_attack: BossAttack::Spread,
@@ -456,8 +633,10 @@ impl BossPhase {
                 && observation.attacks_allowed
                 && observation.has_line_of_sight =>
             {
+                let duration = if phase_two { 0.45 } else { 0.65 };
                 Self::SpreadTelegraph {
-                    remaining: if phase_two { 0.45 } else { 0.65 },
+                    remaining: duration,
+                    duration,
                     direction: observation.direction_to_player,
                 }
             }
@@ -470,46 +649,58 @@ impl BossPhase {
             },
             Self::ChargeTelegraph {
                 remaining,
+                duration: _,
                 direction,
             } if remaining <= delta => Self::Charging {
-                remaining: if phase_two { 0.34 } else { 0.28 },
+                remaining: boss_charge_duration(phase_two),
+                duration: boss_charge_duration(phase_two),
                 direction,
             },
             Self::ChargeTelegraph {
                 remaining,
+                duration,
                 direction,
             } => Self::ChargeTelegraph {
                 remaining: remaining - delta,
+                duration,
                 direction,
             },
             Self::Charging { remaining, .. } if remaining <= delta => Self::Recovering {
-                remaining: if phase_two { 0.5 } else { 0.7 },
+                remaining: boss_recovery_duration(phase_two),
+                duration: boss_recovery_duration(phase_two),
                 next_attack: BossAttack::Spread,
             },
             Self::Charging {
                 remaining,
+                duration,
                 direction,
             } => Self::Charging {
                 remaining: remaining - delta,
+                duration,
                 direction,
             },
             Self::SpreadTelegraph {
                 remaining,
+                duration: _,
                 direction,
             } if remaining <= delta => Self::FiringSpread { direction },
             Self::SpreadTelegraph {
                 remaining,
+                duration,
                 direction,
             } => Self::SpreadTelegraph {
                 remaining: remaining - delta,
+                duration,
                 direction,
             },
             Self::FiringSpread { .. } => Self::Recovering {
-                remaining: if phase_two { 0.5 } else { 0.7 },
+                remaining: boss_recovery_duration(phase_two),
+                duration: boss_recovery_duration(phase_two),
                 next_attack: BossAttack::Charge,
             },
             Self::Recovering {
                 remaining,
+                duration: _,
                 next_attack,
             } if remaining <= delta => Self::Pursuing {
                 attack_in: if phase_two { 0.6 } else { 0.9 },
@@ -517,13 +708,35 @@ impl BossPhase {
             },
             Self::Recovering {
                 remaining,
+                duration,
                 next_attack,
             } => Self::Recovering {
                 remaining: remaining - delta,
+                duration,
                 next_attack,
             },
         }
     }
+}
+
+fn phase_progress(remaining: f32, duration: f32) -> f32 {
+    (1.0 - remaining / duration.max(f32::EPSILON)).clamp(0.0, 1.0)
+}
+
+fn boss_charge_speed(phase_two: bool) -> f32 {
+    if phase_two {
+        BOSS_PHASE_TWO_CHARGE_SPEED
+    } else {
+        BOSS_CHARGE_SPEED
+    }
+}
+
+fn boss_charge_duration(phase_two: bool) -> f32 {
+    if phase_two { 0.34 } else { 0.28 }
+}
+
+fn boss_recovery_duration(phase_two: bool) -> f32 {
+    if phase_two { 0.5 } else { 0.7 }
 }
 
 #[cfg(test)]
@@ -556,6 +769,12 @@ mod tests {
         assert_eq!(telegraph.cue, EnemyCue::Telegraph);
         assert_eq!(telegraph.aim_direction, Some(Vec2::X));
         assert!(!telegraph.can_damage);
+        let preview = telegraph
+            .attack_preview
+            .expect("lunger previews its attack");
+        assert_eq!(preview.pattern, EnemyAttackPattern::Lunge);
+        assert_eq!(preview.direction, Vec2::X);
+        assert_eq!(preview.progress, 0.0);
 
         let attack = brain.tick(
             0.55,
@@ -591,6 +810,10 @@ mod tests {
         let telegraph = brain.tick(0.8, observation());
         assert_eq!(telegraph.cue, EnemyCue::Telegraph);
         assert_eq!(telegraph.aim_direction, Some(Vec2::X));
+        assert_eq!(
+            telegraph.attack_preview.map(|preview| preview.pattern),
+            Some(EnemyAttackPattern::SingleShot)
+        );
         let shot = brain.tick(
             0.65,
             EnemyObservation {
@@ -676,7 +899,12 @@ mod tests {
     #[test]
     fn boss_alternates_committed_charge_and_spread_attacks() {
         let mut brain = EnemyBrain::boss_placeholder();
-        assert_eq!(brain.tick(1.2, observation()).cue, EnemyCue::Telegraph);
+        let charge_warning = brain.tick(1.2, observation());
+        assert_eq!(charge_warning.cue, EnemyCue::Telegraph);
+        assert_eq!(
+            charge_warning.attack_preview.map(|preview| preview.pattern),
+            Some(EnemyAttackPattern::Charge)
+        );
         let charge = brain.tick(
             0.7,
             EnemyObservation {
@@ -689,7 +917,12 @@ mod tests {
 
         assert_eq!(brain.tick(0.28, observation()).cue, EnemyCue::Recover);
         assert_eq!(brain.tick(0.7, observation()).cue, EnemyCue::Chase);
-        assert_eq!(brain.tick(0.9, observation()).cue, EnemyCue::Telegraph);
+        let spread_warning = brain.tick(0.9, observation());
+        assert_eq!(spread_warning.cue, EnemyCue::Telegraph);
+        assert_eq!(
+            spread_warning.attack_preview.map(|preview| preview.pattern),
+            Some(EnemyAttackPattern::Spread)
+        );
         let spread = brain.tick(0.65, observation());
         assert_eq!(spread.projectile_direction, Some(Vec2::X));
         assert_eq!(spread.projectile_spread_radians, Some(BOSS_SPREAD_RADIANS));
@@ -740,5 +973,44 @@ mod tests {
             EnemyBrain::boss_placeholder().tick(10.0, sleeping).cue,
             EnemyCue::Chase
         );
+    }
+
+    #[test]
+    fn telegraph_progress_is_bounded_and_monotonic() {
+        let mut brain = EnemyBrain::lunger();
+        let start = brain.tick(
+            1.0,
+            EnemyObservation {
+                distance_to_player: 200.0,
+                ..observation()
+            },
+        );
+        let middle = brain.tick(
+            LUNGER_TELEGRAPH_DURATION * 0.5,
+            EnemyObservation {
+                distance_to_player: 200.0,
+                ..observation()
+            },
+        );
+        let start_progress = start.attack_preview.expect("preview exists").progress;
+        let middle_progress = middle.attack_preview.expect("preview exists").progress;
+
+        assert!((0.0..=1.0).contains(&start_progress));
+        assert!((0.0..=1.0).contains(&middle_progress));
+        assert!(middle_progress > start_progress);
+    }
+
+    #[test]
+    fn spread_preview_matches_projectile_spread() {
+        let mut brain = EnemyBrain::boss_placeholder();
+        brain.tick(1.2, observation());
+        brain.tick(0.7, observation());
+        brain.tick(0.28, observation());
+        brain.tick(0.7, observation());
+        let warning = brain.tick(0.9, observation());
+        let preview = warning.attack_preview.expect("spread preview exists");
+
+        assert_eq!(preview.pattern, EnemyAttackPattern::Spread);
+        assert_eq!(preview.spread_radians, BOSS_SPREAD_RADIANS);
     }
 }

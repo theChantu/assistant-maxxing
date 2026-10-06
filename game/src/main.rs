@@ -16,7 +16,10 @@ use dialogue::{DialogueDirector, DialogueId, DialogueMode, DialogueNodeId};
 use dialogue_fixture::{
     bark_id as developer_bark_id, conversation_id as developer_conversation_id,
 };
-use enemy::{EnemyArchetype, EnemyBrain, EnemyCue, EnemyIntent, EnemyObservation};
+use enemy::{
+    EnemyArchetype, EnemyAttackPattern, EnemyAttackPreview, EnemyBrain, EnemyCue, EnemyIntent,
+    EnemyObservation,
+};
 use item::{Equipment, ItemKind};
 use item_visual::{
     ItemVisualLayer, ItemVisualLibrary, ItemVisualMotion, ItemVisualPlugin, SpikedDrinkVisualLayer,
@@ -113,6 +116,7 @@ fn main() {
                 update_hit_stop,
                 spawn_combat_feedback,
                 animate_combat_feedback,
+                update_attack_visuals,
                 update_combat_feedback,
                 update_camera_shake,
                 toggle_item_shader_preview,
@@ -254,6 +258,8 @@ enum CombatFeedbackKind {
     Infection,
     Sleep,
     WallImpact,
+    EnemyAttack { pattern: EnemyAttackPattern },
+    BossPhaseTransition,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -409,6 +415,28 @@ struct RoomClearBanner {
     remaining: f32,
 }
 
+#[derive(Clone, Copy)]
+enum TelegraphLayer {
+    Base,
+    Fill,
+}
+
+#[derive(Component)]
+struct AttackTelegraphBand {
+    owner: Entity,
+    ray_index: i8,
+    layer: TelegraphLayer,
+    last_preview: Option<EnemyAttackPreview>,
+    last_origin: Vec2,
+    trail_remaining: f32,
+}
+
+#[derive(Component)]
+struct RecoverySegment {
+    owner: Entity,
+    index: u8,
+}
+
 #[derive(Component)]
 struct DoorVisual;
 
@@ -447,6 +475,13 @@ struct PlayerDamageState<'w> {
     shake: ResMut<'w, CameraShake>,
     feedback: ResMut<'w, CombatFeedbackQueue>,
     items: Res<'w, PlayerItems>,
+}
+
+#[derive(SystemParam)]
+struct EnemyUpdateState<'w> {
+    round: Res<'w, CombatRound>,
+    items: Res<'w, PlayerItems>,
+    feedback: ResMut<'w, CombatFeedbackQueue>,
 }
 
 #[derive(SystemParam)]
@@ -784,21 +819,52 @@ fn spawn_enemy(
             Color::srgb(0.85, 0.18, 0.48),
         ),
     };
-    commands.spawn((
-        Sprite::from_color(color, size),
-        Transform::from_translation(position.extend(0.5)),
-        TestEnemy {
-            encounter_slot,
-            health,
-            max_health: health,
-            size,
-            brain,
-            intent: EnemyIntent::IDLE,
-            hit_flash_remaining: 0.0,
-            knockback: Vec2::ZERO,
-            infected: false,
-        },
-    ));
+    let owner = commands
+        .spawn((
+            Sprite::from_color(color, size),
+            Transform::from_translation(position.extend(0.5)),
+            TestEnemy {
+                encounter_slot,
+                health,
+                max_health: health,
+                size,
+                brain,
+                intent: EnemyIntent::IDLE,
+                hit_flash_remaining: 0.0,
+                knockback: Vec2::ZERO,
+                infected: false,
+            },
+        ))
+        .id();
+    spawn_attack_visual_rig(commands, owner);
+}
+
+fn spawn_attack_visual_rig(commands: &mut Commands, owner: Entity) {
+    for ray_index in -1..=1 {
+        for layer in [TelegraphLayer::Base, TelegraphLayer::Fill] {
+            commands.spawn((
+                Sprite::from_color(Color::NONE, Vec2::ONE),
+                Transform::from_xyz(0.0, 0.0, 0.25),
+                Visibility::Hidden,
+                AttackTelegraphBand {
+                    owner,
+                    ray_index,
+                    layer,
+                    last_preview: None,
+                    last_origin: Vec2::ZERO,
+                    trail_remaining: 0.0,
+                },
+            ));
+        }
+    }
+    for index in 0..4 {
+        commands.spawn((
+            Sprite::from_color(Color::NONE, Vec2::ONE),
+            Transform::from_xyz(0.0, 0.0, 0.28),
+            Visibility::Hidden,
+            RecoverySegment { owner, index },
+        ));
+    }
 }
 
 fn encounter_spawn_position(template: RoomTemplate, slot: usize) -> Vec2 {
@@ -1393,13 +1459,12 @@ fn move_enemy_projectiles(
 fn update_enemy(
     mut commands: Commands,
     time: Res<Time<Fixed>>,
-    round: Res<CombatRound>,
-    items: Res<PlayerItems>,
+    mut state: EnemyUpdateState,
     players: Query<(&Player, &Transform), Without<TestEnemy>>,
     mut enemies: Query<(&mut TestEnemy, &mut Transform), Without<Player>>,
     obstacles: Query<&RoomObstacle>,
 ) {
-    if round.reset_remaining.is_some() {
+    if state.round.reset_remaining.is_some() {
         return;
     }
     let Ok((player, player_transform)) = players.single() else {
@@ -1441,6 +1506,7 @@ fn update_enemy(
             &navigation_obstacles,
         );
         let health_fraction = f32::from(enemy.health) / f32::from(enemy.max_health);
+        let previous_cue = enemy.intent.cue;
         enemy.intent = enemy.brain.tick(
             delta,
             EnemyObservation {
@@ -1453,11 +1519,25 @@ fn update_enemy(
                     player_position,
                     &navigation_obstacles,
                 ),
-                repelled: items.equipment.effects().repel_enemies,
+                repelled: state.items.equipment.effects().repel_enemies,
                 health_fraction,
                 attacks_allowed: player.sleep_remaining <= 0.35,
             },
         );
+        if previous_cue != EnemyCue::Attack
+            && enemy.intent.cue == EnemyCue::Attack
+            && let Some(preview) = enemy.intent.attack_preview
+        {
+            state.feedback.push(CombatFeedback {
+                kind: CombatFeedbackKind::EnemyAttack {
+                    pattern: preview.pattern,
+                },
+                position: enemy_position,
+                direction: preview.direction,
+                palette: feedback_palette_for_enemy(enemy.brain.archetype()),
+                seed: feedback_seed(enemy_position, enemy.encounter_slot as u32),
+            });
+        }
         if enemy.intent.cue == EnemyCue::Chase && enemy.intent.speed > 0.0 {
             let separation =
                 enemy_separation_direction(enemy.encounter_slot, enemy_position, &enemy_positions);
@@ -1571,6 +1651,7 @@ fn resolve_projectile_hits(
                 let shot_direction = (projectile_transform.rotation * Vec3::X)
                     .truncate()
                     .normalize_or_zero();
+                let previous_health = enemy.health;
                 enemy.health = enemy.health.saturating_sub(1);
                 enemy.hit_flash_remaining = 0.08;
                 let impact_direction = (enemy_transform.translation.truncate()
@@ -1585,6 +1666,18 @@ fn resolve_projectile_hits(
                     palette,
                     seed: state.stats.hits,
                 });
+                if archetype == EnemyArchetype::BossPlaceholder
+                    && crossed_half_health(previous_health, enemy.health, enemy.max_health)
+                {
+                    enemy.hit_flash_remaining = 0.2;
+                    state.feedback.push(CombatFeedback {
+                        kind: CombatFeedbackKind::BossPhaseTransition,
+                        position: enemy_transform.translation.truncate(),
+                        direction: shot_direction,
+                        palette: FeedbackPalette::Boss,
+                        seed: feedback_seed(enemy_transform.translation.truncate(), 0xb055),
+                    });
+                }
                 if enemy.health == 0 {
                     state.feedback.push(CombatFeedback {
                         kind: CombatFeedbackKind::EnemyDeath,
@@ -1638,6 +1731,10 @@ fn resolve_projectile_hits(
             }
         }
     }
+}
+
+fn crossed_half_health(previous: u8, current: u8, maximum: u8) -> bool {
+    previous.saturating_mul(2) > maximum && current.saturating_mul(2) <= maximum
 }
 
 fn damage_player(
@@ -1786,6 +1883,23 @@ fn spawn_combat_feedback(
             CombatFeedbackKind::Infection => (9, 105.0, 0.42, 7.0, true),
             CombatFeedbackKind::Sleep => (12, 75.0, 0.58, 8.0, false),
             CombatFeedbackKind::WallImpact => (3, 100.0, 0.12, 5.0, false),
+            CombatFeedbackKind::EnemyAttack { pattern } => match pattern {
+                EnemyAttackPattern::Lunge => (4, 125.0, 0.14, 6.0, false),
+                EnemyAttackPattern::SingleShot => (6, 145.0, 0.16, 6.0, false),
+                EnemyAttackPattern::Charge => (8, 175.0, 0.18, 8.0, false),
+                EnemyAttackPattern::Spread => (10, 165.0, 0.2, 7.0, false),
+            },
+            CombatFeedbackKind::BossPhaseTransition => {
+                hit_stop.request(MAX_HIT_STOP);
+                spawn_feedback_pulse(
+                    &mut commands,
+                    feedback.position,
+                    feedback_color(feedback.palette),
+                    155.0,
+                    &mut budget,
+                );
+                (26, 310.0, 0.58, 12.0, true)
+            }
         };
         spawn_feedback_particles(
             &mut commands,
@@ -2003,6 +2117,248 @@ fn feedback_seed(position: Vec2, salt: u32) -> u32 {
     let x = position.x.round() as i32 as u32;
     let y = position.y.round() as i32 as u32;
     x.wrapping_mul(0x9e37_79b9) ^ y.rotate_left(16) ^ salt
+}
+
+#[allow(clippy::type_complexity)]
+fn update_attack_visuals(
+    mut commands: Commands,
+    time: Res<Time>,
+    obstacles: Query<&RoomObstacle>,
+    enemies: Query<
+        (&TestEnemy, &Transform),
+        (
+            With<TestEnemy>,
+            Without<AttackTelegraphBand>,
+            Without<RecoverySegment>,
+        ),
+    >,
+    mut bands: Query<
+        (
+            Entity,
+            &mut AttackTelegraphBand,
+            &mut Sprite,
+            &mut Transform,
+            &mut Visibility,
+        ),
+        (Without<TestEnemy>, Without<RecoverySegment>),
+    >,
+    mut recovery_segments: Query<
+        (
+            Entity,
+            &RecoverySegment,
+            &mut Sprite,
+            &mut Transform,
+            &mut Visibility,
+        ),
+        (Without<TestEnemy>, Without<AttackTelegraphBand>),
+    >,
+) {
+    let delta = time.delta_secs();
+    let obstacle_values = obstacles.iter().copied().collect::<Vec<_>>();
+    for (entity, mut band, mut sprite, mut transform, mut visibility) in &mut bands {
+        let Ok((enemy, enemy_transform)) = enemies.get(band.owner) else {
+            commands.entity(entity).despawn();
+            continue;
+        };
+        let enemy_position = enemy_transform.translation.truncate();
+        let active_preview = match enemy.intent.cue {
+            EnemyCue::Telegraph => {
+                if let Some(preview) = enemy.intent.attack_preview {
+                    band.last_preview = Some(preview);
+                    band.last_origin = enemy_position;
+                    band.trail_remaining = 0.0;
+                }
+                enemy.intent.attack_preview
+            }
+            EnemyCue::Attack => {
+                if band.last_preview.is_none() {
+                    band.last_origin = enemy_position;
+                }
+                if let Some(preview) = enemy.intent.attack_preview {
+                    band.last_preview = Some(preview);
+                }
+                band.trail_remaining = 0.16;
+                band.last_preview
+            }
+            EnemyCue::Recover if band.trail_remaining > 0.0 => {
+                band.trail_remaining = (band.trail_remaining - delta).max(0.0);
+                band.last_preview
+            }
+            EnemyCue::Chase | EnemyCue::Recover => {
+                band.last_preview = None;
+                None
+            }
+        };
+        let Some(preview) = active_preview else {
+            *visibility = Visibility::Hidden;
+            continue;
+        };
+        let Some(direction) = preview_ray_direction(preview, band.ray_index) else {
+            *visibility = Visibility::Hidden;
+            continue;
+        };
+        let warning_active = enemy.intent.cue == EnemyCue::Telegraph;
+        let trail_active = enemy.intent.cue != EnemyCue::Telegraph;
+        if trail_active && matches!(band.layer, TelegraphLayer::Base) {
+            *visibility = Visibility::Hidden;
+            continue;
+        }
+        let collision_half_width = preview_collision_half_width(preview.pattern, enemy.size);
+        let full_distance = predicted_attack_distance(
+            band.last_origin,
+            direction,
+            preview.maximum_distance,
+            collision_half_width,
+            &obstacle_values,
+        );
+        let displayed_distance = if warning_active && matches!(band.layer, TelegraphLayer::Fill) {
+            full_distance * (0.12 + preview.progress * 0.88)
+        } else {
+            full_distance
+        };
+        if displayed_distance <= 1.0 {
+            *visibility = Visibility::Hidden;
+            continue;
+        }
+        let alpha = if warning_active {
+            match band.layer {
+                TelegraphLayer::Base => 0.16,
+                TelegraphLayer::Fill => 0.48 + preview.progress * 0.3,
+            }
+        } else {
+            0.68 * (band.trail_remaining / 0.16).clamp(0.0, 1.0)
+        };
+        sprite.color = if warning_active {
+            Color::srgba(1.0, 0.58, 0.08, alpha)
+        } else {
+            Color::srgba(1.0, 0.08, 0.14, alpha)
+        };
+        sprite.custom_size = Some(Vec2::new(
+            displayed_distance,
+            preview_visual_width(preview.pattern),
+        ));
+        transform.translation = (band.last_origin + direction * displayed_distance * 0.5)
+            .extend(transform.translation.z);
+        transform.rotation = Quat::from_rotation_z(direction.to_angle());
+        *visibility = Visibility::Visible;
+    }
+
+    for (entity, segment, mut sprite, mut transform, mut visibility) in &mut recovery_segments {
+        let Ok((enemy, enemy_transform)) = enemies.get(segment.owner) else {
+            commands.entity(entity).despawn();
+            continue;
+        };
+        let Some(progress) = enemy.intent.recovery_progress else {
+            *visibility = Visibility::Hidden;
+            continue;
+        };
+        let angle = f32::from(segment.index) * std::f32::consts::FRAC_PI_2;
+        let radius = enemy.size.max_element() * (0.68 - progress * 0.18);
+        let direction = Vec2::new(angle.cos(), angle.sin());
+        sprite.color = Color::srgba(0.64, 0.32, 0.78, 0.62 - progress * 0.2);
+        sprite.custom_size = Some(Vec2::new(enemy.size.max_element() * 0.28, 5.0));
+        transform.translation =
+            (enemy_transform.translation.truncate() + direction * radius).extend(0.28);
+        transform.rotation = Quat::from_rotation_z(angle + std::f32::consts::FRAC_PI_2);
+        *visibility = Visibility::Visible;
+    }
+}
+
+fn preview_ray_direction(preview: EnemyAttackPreview, ray_index: i8) -> Option<Vec2> {
+    match preview.pattern {
+        EnemyAttackPattern::Spread => Some(rotate_direction(
+            preview.direction,
+            f32::from(ray_index) * preview.spread_radians,
+        )),
+        _ if ray_index == 0 => Some(preview.direction),
+        _ => None,
+    }
+}
+
+fn preview_visual_width(pattern: EnemyAttackPattern) -> f32 {
+    match pattern {
+        EnemyAttackPattern::Lunge => 32.0,
+        EnemyAttackPattern::SingleShot => 8.0,
+        EnemyAttackPattern::Charge => 72.0,
+        EnemyAttackPattern::Spread => 10.0,
+    }
+}
+
+fn preview_collision_half_width(pattern: EnemyAttackPattern, enemy_size: Vec2) -> f32 {
+    match pattern {
+        EnemyAttackPattern::Lunge | EnemyAttackPattern::Charge => enemy_size.max_element() * 0.5,
+        EnemyAttackPattern::SingleShot | EnemyAttackPattern::Spread => {
+            ENEMY_PROJECTILE_SIZE.max_element() * 0.5
+        }
+    }
+}
+
+fn predicted_attack_distance(
+    origin: Vec2,
+    direction: Vec2,
+    maximum_distance: f32,
+    half_width: f32,
+    obstacles: &[RoomObstacle],
+) -> f32 {
+    let direction = direction.normalize_or_zero();
+    if direction == Vec2::ZERO {
+        return 0.0;
+    }
+    let room_min = -ROOM_HALF_SIZE + Vec2::splat(half_width);
+    let room_max = ROOM_HALF_SIZE - Vec2::splat(half_width);
+    let mut distance = ray_aabb_exit(origin, direction, room_min, room_max)
+        .unwrap_or(0.0)
+        .min(maximum_distance);
+    for obstacle in obstacles {
+        let extent = obstacle.size * 0.5 + Vec2::splat(half_width);
+        if let Some(entry) = ray_aabb_entry(
+            origin,
+            direction,
+            obstacle.center - extent,
+            obstacle.center + extent,
+        ) && entry >= 0.0
+        {
+            distance = distance.min(entry);
+        }
+    }
+    distance.max(0.0)
+}
+
+fn ray_aabb_entry(origin: Vec2, direction: Vec2, minimum: Vec2, maximum: Vec2) -> Option<f32> {
+    ray_aabb_interval(origin, direction, minimum, maximum).map(|(entry, _)| entry.max(0.0))
+}
+
+fn ray_aabb_exit(origin: Vec2, direction: Vec2, minimum: Vec2, maximum: Vec2) -> Option<f32> {
+    ray_aabb_interval(origin, direction, minimum, maximum).map(|(_, exit)| exit.max(0.0))
+}
+
+fn ray_aabb_interval(
+    origin: Vec2,
+    direction: Vec2,
+    minimum: Vec2,
+    maximum: Vec2,
+) -> Option<(f32, f32)> {
+    let mut entry = f32::NEG_INFINITY;
+    let mut exit = f32::INFINITY;
+    for (origin_axis, direction_axis, minimum_axis, maximum_axis) in [
+        (origin.x, direction.x, minimum.x, maximum.x),
+        (origin.y, direction.y, minimum.y, maximum.y),
+    ] {
+        if direction_axis.abs() <= f32::EPSILON {
+            if origin_axis < minimum_axis || origin_axis > maximum_axis {
+                return None;
+            }
+            continue;
+        }
+        let first = (minimum_axis - origin_axis) / direction_axis;
+        let second = (maximum_axis - origin_axis) / direction_axis;
+        entry = entry.max(first.min(second));
+        exit = exit.min(first.max(second));
+        if entry > exit {
+            return None;
+        }
+    }
+    (exit >= 0.0).then_some((entry, exit))
 }
 
 fn update_combat_feedback(
@@ -2555,6 +2911,45 @@ mod tests {
 
         assert_eq!(position.x, -80.0);
         assert_eq!(position.y, 20.0);
+    }
+
+    #[test]
+    fn predicted_attack_paths_stop_at_obstacles_and_room_bounds() {
+        let obstacle = RoomObstacle {
+            center: Vec2::new(100.0, 0.0),
+            size: Vec2::new(40.0, 80.0),
+        };
+        let blocked = predicted_attack_distance(Vec2::ZERO, Vec2::X, 1_000.0, 5.0, &[obstacle]);
+        let room_limited = predicted_attack_distance(Vec2::ZERO, Vec2::X, 1_000.0, 5.0, &[]);
+
+        assert!((blocked - 75.0).abs() < 0.001);
+        assert!((room_limited - (ROOM_HALF_SIZE.x - 5.0)).abs() < 0.001);
+    }
+
+    #[test]
+    fn spread_preview_generates_three_committed_rays() {
+        let preview = EnemyAttackPreview {
+            pattern: EnemyAttackPattern::Spread,
+            direction: Vec2::X,
+            progress: 0.5,
+            maximum_distance: 500.0,
+            spread_radians: 0.24,
+        };
+
+        let lower = preview_ray_direction(preview, -1).expect("lower ray");
+        let center = preview_ray_direction(preview, 0).expect("center ray");
+        let upper = preview_ray_direction(preview, 1).expect("upper ray");
+        assert_eq!(center, Vec2::X);
+        assert!((lower.to_angle() + 0.24).abs() < 0.0001);
+        assert!((upper.to_angle() - 0.24).abs() < 0.0001);
+    }
+
+    #[test]
+    fn boss_phase_transition_only_occurs_at_the_half_health_crossing() {
+        assert!(!crossed_half_health(36, 35, 36));
+        assert!(crossed_half_health(19, 18, 36));
+        assert!(!crossed_half_health(18, 17, 36));
+        assert!(!crossed_half_health(1, 0, 36));
     }
 
     #[test]

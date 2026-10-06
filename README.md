@@ -669,6 +669,10 @@ fragments and a bounded 35 ms combat freeze, deaths produce deterministic radial
 completion adds a brief stamp plus door emphasis. Feedback entities are capped and cleared across
 resets and room transitions. Used Tampon infection and Spiked Drink sleep each have distinct cosmetic
 bursts without giving presentation code authority over item or combat state.
+Enemy controllers also publish typed attack previews. Reused chunky bands show committed lunge,
+single-shot, boss-charge, and three-ray spread geometry, clip against cover and room bounds, then fade
+into short red attack trails. Broken violet recovery markers expose punish windows, while the boss's
+half-health crossing produces a one-shot heavy burst through the same bounded feedback system.
 The farthest room contains a deliberately non-canonical graybox boss with alternating committed
 charges and telegraphed three-shot spreads. Its movement and attack cadence accelerate below half
 health. Defeating it offers a boss item; resolving that choice completes the floor, freezes combat,
