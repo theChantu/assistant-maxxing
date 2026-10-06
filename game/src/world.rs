@@ -1,11 +1,12 @@
 use std::collections::{BTreeMap, VecDeque};
 
+use serde::{Deserialize, Serialize};
+
 use crate::item::{ItemInstance, ItemKind};
 
-pub(crate) const DEFAULT_ROOM_COUNT: usize = 9;
 const MAX_ROOM_COUNT: usize = 64;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(crate) struct GridPosition {
     pub(crate) x: i32,
     pub(crate) y: i32,
@@ -21,7 +22,7 @@ impl GridPosition {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Direction {
     North,
     East,
@@ -52,14 +53,16 @@ impl Direction {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum RoomKind {
     Start,
-    Normal,
+    Combat,
+    Reward,
+    Respite,
     Boss,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum RoomTemplate {
     Open,
     CenterBlock,
@@ -68,7 +71,7 @@ pub(crate) enum RoomTemplate {
     BossArena,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum EncounterEnemyKind {
     Lunger,
     RangedCoward,
@@ -78,22 +81,24 @@ pub(crate) enum EncounterEnemyKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct EncounterOutcome {
     pub(crate) room_cleared: bool,
-    pub(crate) floor_completed: bool,
+    pub(crate) newly_cleared: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct EncounterEnemy {
     pub(crate) kind: EncounterEnemyKind,
+    pub(crate) health_bonus: u8,
     pub(crate) defeated: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RoomState {
     pub(crate) kind: RoomKind,
     pub(crate) template: RoomTemplate,
     pub(crate) visited: bool,
     pub(crate) cleared: bool,
     pub(crate) item_reward: Option<ItemInstance>,
+    pub(crate) respite_available: bool,
     pub(crate) encounter: Vec<EncounterEnemy>,
 }
 
@@ -107,6 +112,7 @@ impl RoomState {
         self.cleared
     }
 
+    #[cfg(test)]
     pub(crate) fn reset_encounter(&mut self) {
         if self.cleared {
             return;
@@ -117,16 +123,59 @@ impl RoomState {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FloorSpec {
+    pub(crate) room_count: usize,
+    pub(crate) threat_budget: u8,
+    pub(crate) max_enemies: usize,
+    pub(crate) health_bonus: u8,
+    pub(crate) boss_health_bonus: u8,
+    pub(crate) reward_kind: ItemKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct DungeonMap {
+    #[serde(with = "room_map_serde")]
     rooms: BTreeMap<GridPosition, RoomState>,
     current: GridPosition,
-    completed: bool,
+}
+
+mod room_map_serde {
+    use std::collections::BTreeMap;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
+
+    use super::{GridPosition, RoomState};
+
+    pub(super) fn serialize<S>(
+        rooms: &BTreeMap<GridPosition, RoomState>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        rooms.iter().collect::<Vec<_>>().serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D>(
+        deserializer: D,
+    ) -> Result<BTreeMap<GridPosition, RoomState>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let entries = Vec::<(GridPosition, RoomState)>::deserialize(deserializer)?;
+        let entry_count = entries.len();
+        let rooms = entries.into_iter().collect::<BTreeMap<_, _>>();
+        if rooms.len() != entry_count {
+            return Err(D::Error::custom("duplicate room position"));
+        }
+        Ok(rooms)
+    }
 }
 
 impl DungeonMap {
-    pub(crate) fn generate(seed: u64, room_count: usize) -> Self {
-        let room_count = room_count.clamp(2, MAX_ROOM_COUNT);
+    pub(crate) fn generate(seed: u64, spec: FloorSpec) -> Self {
+        let room_count = spec.room_count.clamp(5, MAX_ROOM_COUNT);
         let start = GridPosition::default();
         let mut rooms = BTreeMap::from([(
             start,
@@ -134,8 +183,9 @@ impl DungeonMap {
                 kind: RoomKind::Start,
                 template: RoomTemplate::Open,
                 visited: true,
-                cleared: false,
-                item_reward: Some(ItemInstance::new(ItemKind::UsedTampon)),
+                cleared: true,
+                item_reward: None,
+                respite_available: false,
                 encounter: Vec::new(),
             },
         )]);
@@ -151,11 +201,12 @@ impl DungeonMap {
             rooms.insert(
                 candidate,
                 RoomState {
-                    kind: RoomKind::Normal,
+                    kind: RoomKind::Combat,
                     template,
                     visited: false,
                     cleared: false,
                     item_reward: None,
+                    respite_available: false,
                     encounter: Vec::new(),
                 },
             );
@@ -165,14 +216,26 @@ impl DungeonMap {
         let boss_room = rooms.get_mut(&boss).expect("boss room exists");
         boss_room.kind = RoomKind::Boss;
         boss_room.template = RoomTemplate::BossArena;
-        boss_room.item_reward = Some(ItemInstance::new(ItemKind::SpikedDrink));
+        let primary_path = shortest_path(&rooms, start, boss);
+        let (reward_position, respite_position) = role_positions(&rooms, &primary_path, boss);
+        let reward_room = rooms
+            .get_mut(&reward_position)
+            .expect("reward position exists");
+        reward_room.kind = RoomKind::Reward;
+        reward_room.item_reward = Some(ItemInstance::new(spec.reward_kind));
+        let respite_room = rooms
+            .get_mut(&respite_position)
+            .expect("respite position exists");
+        respite_room.kind = RoomKind::Respite;
+        respite_room.cleared = true;
+        respite_room.respite_available = true;
+        let mut encounter_random = DeterministicRandom::new(seed ^ 0xd1ff_1c01);
         for room in rooms.values_mut() {
-            room.encounter = encounter_for(room.kind, room.template);
+            room.encounter = encounter_for(room.kind, room.template, spec, &mut encounter_random);
         }
         Self {
             rooms,
             current: start,
-            completed: false,
         }
     }
 
@@ -221,63 +284,156 @@ impl DungeonMap {
             .is_some_and(|room| !room.visited)
     }
 
-    pub(crate) const fn is_complete(&self) -> bool {
-        self.completed
-    }
-
     pub(crate) fn defeat_current_enemy(&mut self, slot: usize) -> EncounterOutcome {
         let room = self
             .rooms
             .get_mut(&self.current)
             .expect("current room exists");
+        let was_cleared = room.cleared;
         let room_cleared = room.defeat_enemy(slot);
         EncounterOutcome {
             room_cleared,
-            floor_completed: self.completed,
+            newly_cleared: room_cleared && !was_cleared,
         }
     }
 
-    pub(crate) fn finish_floor(&mut self) -> bool {
-        if self.current().kind != RoomKind::Boss || !self.current().cleared {
+    pub(crate) fn use_current_respite(&mut self) -> bool {
+        let room = self.current_mut();
+        if room.kind != RoomKind::Respite || !room.respite_available {
             return false;
         }
-        self.completed = true;
+        room.respite_available = false;
         true
     }
 
-    pub(crate) fn remove_item_rewards(&mut self, kind: ItemKind) {
-        for room in self.rooms.values_mut() {
-            if room
-                .item_reward
-                .as_ref()
-                .is_some_and(|item| item.kind == kind)
-            {
-                room.item_reward = None;
+    pub(crate) fn is_valid(&self) -> bool {
+        if self.rooms.len() < 5
+            || self.rooms.len() > MAX_ROOM_COUNT
+            || !self.rooms.contains_key(&self.current)
+        {
+            return false;
+        }
+        for kind in [
+            RoomKind::Start,
+            RoomKind::Reward,
+            RoomKind::Respite,
+            RoomKind::Boss,
+        ] {
+            if self.rooms.values().filter(|room| room.kind == kind).count() != 1 {
+                return false;
             }
         }
+        if self.rooms.values().any(|room| {
+            if room.encounter.len() > 4 {
+                return true;
+            }
+            match room.kind {
+                RoomKind::Start | RoomKind::Respite => !room.cleared || !room.encounter.is_empty(),
+                RoomKind::Combat | RoomKind::Reward => {
+                    room.encounter.is_empty()
+                        || room
+                            .encounter
+                            .iter()
+                            .any(|enemy| enemy.kind == EncounterEnemyKind::BossPlaceholder)
+                        || room.cleared != room.encounter.iter().all(|enemy| enemy.defeated)
+                }
+                RoomKind::Boss => {
+                    room.encounter.len() != 1
+                        || room.encounter[0].kind != EncounterEnemyKind::BossPlaceholder
+                        || room.cleared != room.encounter[0].defeated
+                }
+            }
+        }) {
+            return false;
+        }
+        let start = self
+            .rooms
+            .iter()
+            .find_map(|(position, room)| (room.kind == RoomKind::Start).then_some(*position))
+            .expect("validated start count is one");
+        let mut reached = BTreeMap::from([(start, ())]);
+        let mut queue = VecDeque::from([start]);
+        while let Some(position) = queue.pop_front() {
+            for direction in Direction::ALL {
+                let neighbor = position.neighbor(direction);
+                if self.rooms.contains_key(&neighbor) && reached.insert(neighbor, ()).is_none() {
+                    queue.push_back(neighbor);
+                }
+            }
+        }
+        reached.len() == self.rooms.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_current_for_test(&mut self, position: GridPosition) {
+        assert!(self.rooms.contains_key(&position));
+        self.current = position;
     }
 }
 
-fn encounter_for(kind: RoomKind, template: RoomTemplate) -> Vec<EncounterEnemy> {
+fn encounter_for(
+    kind: RoomKind,
+    template: RoomTemplate,
+    spec: FloorSpec,
+    random: &mut DeterministicRandom,
+) -> Vec<EncounterEnemy> {
     use EncounterEnemyKind::{BossPlaceholder, Lunger, RangedCoward};
 
-    let kinds: &[EncounterEnemyKind] = match kind {
-        RoomKind::Start => &[Lunger],
-        RoomKind::Boss => &[BossPlaceholder],
-        RoomKind::Normal => match template {
-            RoomTemplate::CenterBlock => &[Lunger, RangedCoward],
-            RoomTemplate::TwinPillars => &[RangedCoward, RangedCoward],
-            RoomTemplate::SplitLane => &[Lunger, Lunger],
-            RoomTemplate::Open | RoomTemplate::BossArena => &[Lunger, RangedCoward],
-        },
-    };
-    kinds
-        .iter()
-        .map(|kind| EncounterEnemy {
-            kind: *kind,
+    if kind == RoomKind::Boss {
+        return vec![EncounterEnemy {
+            kind: BossPlaceholder,
+            health_bonus: spec.boss_health_bonus,
             defeated: false,
-        })
-        .collect()
+        }];
+    }
+    if matches!(kind, RoomKind::Start | RoomKind::Respite) {
+        return Vec::new();
+    }
+    let mut budget = spec.threat_budget.max(2);
+    let mut encounter: Vec<EncounterEnemy> = Vec::new();
+    while encounter.len() < spec.max_enemies.max(1) && budget >= 2 {
+        let prefers_coward = match template {
+            RoomTemplate::TwinPillars => true,
+            RoomTemplate::SplitLane => false,
+            _ => random.index(2) == 0,
+        };
+        let repeated_kind = if encounter.len() >= 2
+            && encounter[encounter.len() - 1].kind == encounter[encounter.len() - 2].kind
+        {
+            Some(encounter[encounter.len() - 1].kind)
+        } else {
+            None
+        };
+        if repeated_kind == Some(EncounterEnemyKind::Lunger) && budget < 3 {
+            break;
+        }
+        let prefers_coward = match repeated_kind {
+            Some(EncounterEnemyKind::RangedCoward) => false,
+            Some(EncounterEnemyKind::Lunger) if budget >= 3 => true,
+            _ => prefers_coward,
+        };
+        let kind = if prefers_coward && budget >= 3 {
+            RangedCoward
+        } else {
+            Lunger
+        };
+        let cost = threat_cost(kind);
+        encounter.push(EncounterEnemy {
+            kind,
+            health_bonus: spec.health_bonus,
+            defeated: false,
+        });
+        budget = budget.saturating_sub(cost);
+    }
+    encounter
+}
+
+const fn threat_cost(kind: EncounterEnemyKind) -> u8 {
+    match kind {
+        EncounterEnemyKind::Lunger => 2,
+        EncounterEnemyKind::RangedCoward => 3,
+        EncounterEnemyKind::BossPlaceholder => 0,
+    }
 }
 
 fn next_open_position(
@@ -299,6 +455,75 @@ fn next_open_position(
         }
     }
     unreachable!("a finite room set always has an open boundary")
+}
+
+fn shortest_path(
+    rooms: &BTreeMap<GridPosition, RoomState>,
+    start: GridPosition,
+    destination: GridPosition,
+) -> Vec<GridPosition> {
+    let mut queue = VecDeque::from([start]);
+    let mut previous = BTreeMap::from([(start, None)]);
+    while let Some(position) = queue.pop_front() {
+        if position == destination {
+            break;
+        }
+        for direction in Direction::ALL {
+            let neighbor = position.neighbor(direction);
+            if rooms.contains_key(&neighbor) && !previous.contains_key(&neighbor) {
+                previous.insert(neighbor, Some(position));
+                queue.push_back(neighbor);
+            }
+        }
+    }
+    let mut path = vec![destination];
+    let mut cursor = destination;
+    while cursor != start {
+        cursor = previous
+            .get(&cursor)
+            .copied()
+            .flatten()
+            .expect("generated destination is connected to start");
+        path.push(cursor);
+    }
+    path.reverse();
+    path
+}
+
+fn role_positions(
+    rooms: &BTreeMap<GridPosition, RoomState>,
+    primary_path: &[GridPosition],
+    boss: GridPosition,
+) -> (GridPosition, GridPosition) {
+    let mut candidates = primary_path
+        .iter()
+        .copied()
+        .filter(|position| *position != GridPosition::default() && *position != boss)
+        .collect::<Vec<_>>();
+    for position in rooms.keys().copied() {
+        if position != GridPosition::default()
+            && position != boss
+            && !candidates.contains(&position)
+        {
+            candidates.push(position);
+        }
+    }
+    debug_assert!(candidates.len() >= 2);
+    let reward_index = candidates.len() / 3;
+    let reward = candidates[reward_index.min(candidates.len() - 1)];
+    let respite = candidates
+        .iter()
+        .copied()
+        .skip((candidates.len() * 2 / 3).min(candidates.len() - 1))
+        .find(|position| *position != reward)
+        .or_else(|| {
+            candidates
+                .iter()
+                .copied()
+                .find(|position| *position != reward)
+        })
+        .expect("floor has distinct reward and respite candidates");
+    (reward, respite)
 }
 
 #[derive(Clone, Copy)]
@@ -350,12 +575,23 @@ fn farthest_room(rooms: &BTreeMap<GridPosition, RoomState>, start: GridPosition)
 mod tests {
     use super::*;
 
+    fn spec(room_count: usize) -> FloorSpec {
+        FloorSpec {
+            room_count,
+            threat_budget: 6,
+            max_enemies: 3,
+            health_bonus: 1,
+            boss_health_bonus: 4,
+            reward_kind: ItemKind::UsedTampon,
+        }
+    }
+
     #[test]
     fn generation_is_deterministic_connected_and_reciprocal() {
-        let first = DungeonMap::generate(42, DEFAULT_ROOM_COUNT);
-        let second = DungeonMap::generate(42, DEFAULT_ROOM_COUNT);
+        let first = DungeonMap::generate(42, spec(9));
+        let second = DungeonMap::generate(42, spec(9));
         assert_eq!(first, second);
-        assert_eq!(first.rooms.len(), DEFAULT_ROOM_COUNT);
+        assert_eq!(first.rooms.len(), 9);
 
         let mut reached = BTreeMap::from([(GridPosition::default(), ())]);
         let mut queue = VecDeque::from([GridPosition::default()]);
@@ -368,12 +604,14 @@ mod tests {
                 }
             }
         }
-        assert_eq!(reached.len(), DEFAULT_ROOM_COUNT);
+        assert_eq!(reached.len(), 9);
     }
 
     #[test]
     fn moving_away_and_back_preserves_room_state() {
-        let mut dungeon = DungeonMap::generate(7, DEFAULT_ROOM_COUNT);
+        let mut dungeon = DungeonMap::generate(7, spec(9));
+        let direction = dungeon.doors(dungeon.current_position())[0];
+        assert!(dungeon.move_current(direction));
         let enemy_count = dungeon.current().encounter.len();
         for slot in 0..enemy_count {
             dungeon.current_mut().defeat_enemy(slot);
@@ -386,37 +624,51 @@ mod tests {
         assert!(dungeon.current().visited);
         assert!(dungeon.current().cleared);
         assert!(dungeon.current().item_reward.is_none());
-        assert_eq!(
-            collected_item.map(|item| item.kind),
-            Some(ItemKind::UsedTampon)
-        );
+        assert_eq!(collected_item.map(|item| item.kind), None);
     }
 
     #[test]
     fn item_left_in_a_room_remains_there() {
-        let mut dungeon = DungeonMap::generate(7, DEFAULT_ROOM_COUNT);
-        let enemy_count = dungeon.current().encounter.len();
-        for slot in 0..enemy_count {
-            dungeon.current_mut().defeat_enemy(slot);
-        }
+        let mut dungeon = DungeonMap::generate(7, spec(9));
+        dungeon.current = dungeon
+            .rooms
+            .iter()
+            .find_map(|(position, room)| (room.kind == RoomKind::Reward).then_some(*position))
+            .expect("reward room exists");
+        let item = dungeon.current().item_reward.clone();
         let direction = dungeon.doors(dungeon.current_position())[0];
-
         assert!(dungeon.move_current(direction));
         assert!(dungeon.move_current(direction.opposite()));
         assert_eq!(
             dungeon.current().item_reward.as_ref().map(|item| item.kind),
-            Some(ItemKind::UsedTampon)
+            item.map(|item| item.kind)
         );
     }
 
     #[test]
     fn exactly_one_start_and_boss_are_generated() {
-        let dungeon = DungeonMap::generate(99, DEFAULT_ROOM_COUNT);
+        let dungeon = DungeonMap::generate(99, spec(9));
         assert_eq!(
             dungeon
                 .rooms
                 .values()
                 .filter(|room| room.kind == RoomKind::Start)
+                .count(),
+            1
+        );
+        assert_eq!(
+            dungeon
+                .rooms
+                .values()
+                .filter(|room| room.kind == RoomKind::Reward)
+                .count(),
+            1
+        );
+        assert_eq!(
+            dungeon
+                .rooms
+                .values()
+                .filter(|room| room.kind == RoomKind::Respite)
                 .count(),
             1
         );
@@ -432,21 +684,21 @@ mod tests {
 
     #[test]
     fn requested_floor_size_is_bounded() {
-        assert_eq!(DungeonMap::generate(1, 0).rooms.len(), 2);
+        assert_eq!(DungeonMap::generate(1, spec(0)).rooms.len(), 5);
         assert_eq!(
-            DungeonMap::generate(1, usize::MAX).rooms.len(),
+            DungeonMap::generate(1, spec(usize::MAX)).rooms.len(),
             MAX_ROOM_COUNT
         );
     }
 
     #[test]
     fn generated_rooms_keep_authored_template_categories() {
-        let dungeon = DungeonMap::generate(123, DEFAULT_ROOM_COUNT);
+        let dungeon = DungeonMap::generate(123, spec(9));
         for room in dungeon.rooms.values() {
             match room.kind {
                 RoomKind::Start => assert_eq!(room.template, RoomTemplate::Open),
                 RoomKind::Boss => assert_eq!(room.template, RoomTemplate::BossArena),
-                RoomKind::Normal => assert!(matches!(
+                RoomKind::Combat | RoomKind::Reward | RoomKind::Respite => assert!(matches!(
                     room.template,
                     RoomTemplate::CenterBlock | RoomTemplate::TwinPillars | RoomTemplate::SplitLane
                 )),
@@ -456,9 +708,14 @@ mod tests {
 
     #[test]
     fn encounter_clear_requires_every_enemy_and_reset_restores_partial_progress() {
-        let mut dungeon = DungeonMap::generate(123, DEFAULT_ROOM_COUNT);
-        let direction = dungeon.doors(dungeon.current_position())[0];
-        assert!(dungeon.move_current(direction));
+        let mut dungeon = DungeonMap::generate(123, spec(9));
+        dungeon.current = dungeon
+            .rooms
+            .iter()
+            .find_map(|(position, room)| {
+                (room.kind == RoomKind::Combat && room.encounter.len() >= 2).then_some(*position)
+            })
+            .expect("multi-enemy combat room exists");
         assert!(dungeon.current().encounter.len() >= 2);
 
         assert!(!dungeon.current_mut().defeat_enemy(0));
@@ -489,7 +746,7 @@ mod tests {
 
     #[test]
     fn generated_floor_contains_multi_enemy_and_ranged_encounters() {
-        let dungeon = DungeonMap::generate(123, DEFAULT_ROOM_COUNT);
+        let dungeon = DungeonMap::generate(123, spec(9));
 
         assert!(dungeon.rooms.values().any(|room| room.encounter.len() > 1));
         assert!(dungeon.rooms.values().any(|room| {
@@ -500,8 +757,8 @@ mod tests {
     }
 
     #[test]
-    fn boss_reward_is_resolved_before_floor_completion() {
-        let mut dungeon = DungeonMap::generate(123, DEFAULT_ROOM_COUNT);
+    fn boss_clear_is_reported_once() {
+        let mut dungeon = DungeonMap::generate(123, spec(9));
         dungeon.current = dungeon
             .rooms
             .iter()
@@ -510,29 +767,44 @@ mod tests {
 
         let outcome = dungeon.defeat_current_enemy(0);
         assert!(outcome.room_cleared);
-        assert!(!outcome.floor_completed);
-        assert_eq!(
-            dungeon.current().item_reward.as_ref().map(|item| item.kind),
-            Some(ItemKind::SpikedDrink)
-        );
-        assert!(dungeon.finish_floor());
-        assert!(dungeon.is_complete());
+        assert!(outcome.newly_cleared);
+        assert!(!dungeon.defeat_current_enemy(0).newly_cleared);
     }
 
     #[test]
-    fn duplicate_item_rewards_can_be_removed_from_a_new_floor() {
-        let mut dungeon = DungeonMap::generate(123, DEFAULT_ROOM_COUNT);
-        dungeon.remove_item_rewards(ItemKind::SpikedDrink);
+    fn respite_is_consumed_exactly_once() {
+        let mut dungeon = DungeonMap::generate(123, spec(9));
+        dungeon.current = dungeon
+            .rooms
+            .iter()
+            .find_map(|(position, room)| (room.kind == RoomKind::Respite).then_some(*position))
+            .expect("respite room exists");
+        assert!(dungeon.use_current_respite());
+        assert!(!dungeon.use_current_respite());
+    }
 
-        assert!(dungeon.rooms.values().all(|room| {
-            room.item_reward
-                .as_ref()
-                .is_none_or(|item| item.kind != ItemKind::SpikedDrink)
-        }));
-        assert!(dungeon.rooms.values().any(|room| {
-            room.item_reward
-                .as_ref()
-                .is_some_and(|item| item.kind == ItemKind::UsedTampon)
-        }));
+    #[test]
+    fn generated_roles_and_encounters_remain_bounded_across_seeds() {
+        for seed in 0..100 {
+            let floor_spec = spec(13);
+            let dungeon = DungeonMap::generate(seed, floor_spec);
+            assert!(dungeon.is_valid());
+            for room in dungeon.rooms.values() {
+                assert!(room.encounter.len() <= floor_spec.max_enemies);
+                if room.kind != RoomKind::Boss {
+                    let spent = room
+                        .encounter
+                        .iter()
+                        .map(|enemy| threat_cost(enemy.kind))
+                        .sum::<u8>();
+                    assert!(spent <= floor_spec.threat_budget);
+                    for window in room.encounter.windows(3) {
+                        assert!(
+                            !(window[0].kind == window[1].kind && window[1].kind == window[2].kind)
+                        );
+                    }
+                }
+            }
+        }
     }
 }

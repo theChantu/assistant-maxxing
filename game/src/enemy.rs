@@ -89,6 +89,7 @@ pub(crate) struct EnemyObservation {
     pub(crate) repelled: bool,
     pub(crate) health_fraction: f32,
     pub(crate) attacks_allowed: bool,
+    pub(crate) cadence_multiplier: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -447,17 +448,20 @@ enum LungerPhase {
 
 impl LungerPhase {
     fn advance(self, delta: f32, observation: EnemyObservation) -> Self {
+        let paced_delta = delta * observation.cadence_multiplier.clamp(1.0, 1.2);
         let can_attack = observation.distance_to_player <= LUNGER_ATTACK_RANGE
             && observation.attacks_allowed
             && (!observation.repelled || observation.distance_to_player <= LUNGER_PANIC_RANGE);
         match self {
-            Self::Chasing { attack_in } if can_attack && attack_in <= delta => Self::Telegraphing {
-                remaining: LUNGER_TELEGRAPH_DURATION,
-                duration: LUNGER_TELEGRAPH_DURATION,
-                direction: observation.direction_to_player,
-            },
+            Self::Chasing { attack_in } if can_attack && attack_in <= paced_delta => {
+                Self::Telegraphing {
+                    remaining: LUNGER_TELEGRAPH_DURATION,
+                    duration: LUNGER_TELEGRAPH_DURATION,
+                    direction: observation.direction_to_player,
+                }
+            }
             Self::Chasing { attack_in } if can_attack => Self::Chasing {
-                attack_in: attack_in - delta,
+                attack_in: attack_in - paced_delta,
             },
             chasing @ Self::Chasing { .. } => chasing,
             Self::Telegraphing {
@@ -491,14 +495,14 @@ impl LungerPhase {
                 duration,
                 direction,
             },
-            Self::Recovering { remaining, .. } if remaining <= delta => {
+            Self::Recovering { remaining, .. } if remaining <= paced_delta => {
                 Self::Chasing { attack_in: 0.8 }
             }
             Self::Recovering {
                 remaining,
                 duration,
             } => Self::Recovering {
-                remaining: remaining - delta,
+                remaining: remaining - paced_delta,
                 duration,
             },
         }
@@ -526,12 +530,13 @@ enum CowardPhase {
 
 impl CowardPhase {
     fn advance(self, delta: f32, observation: EnemyObservation) -> Self {
+        let paced_delta = delta * observation.cadence_multiplier.clamp(1.0, 1.2);
         let can_shoot = observation.attacks_allowed
             && observation.has_line_of_sight
             && observation.distance_to_player >= COWARD_MINIMUM_DISTANCE
             && observation.distance_to_player <= COWARD_MAXIMUM_DISTANCE;
         match self {
-            Self::Repositioning { shot_in } if can_shoot && shot_in <= delta => {
+            Self::Repositioning { shot_in } if can_shoot && shot_in <= paced_delta => {
                 Self::Telegraphing {
                     remaining: COWARD_TELEGRAPH_DURATION,
                     duration: COWARD_TELEGRAPH_DURATION,
@@ -539,7 +544,7 @@ impl CowardPhase {
                 }
             }
             Self::Repositioning { shot_in } if can_shoot => Self::Repositioning {
-                shot_in: shot_in - delta,
+                shot_in: shot_in - paced_delta,
             },
             repositioning @ Self::Repositioning { .. } => repositioning,
             Self::Telegraphing {
@@ -560,14 +565,14 @@ impl CowardPhase {
                 remaining: 0.45,
                 duration: 0.45,
             },
-            Self::Recovering { remaining, .. } if remaining <= delta => {
+            Self::Recovering { remaining, .. } if remaining <= paced_delta => {
                 Self::Repositioning { shot_in: 1.0 }
             }
             Self::Recovering {
                 remaining,
                 duration,
             } => Self::Recovering {
-                remaining: remaining - delta,
+                remaining: remaining - paced_delta,
                 duration,
             },
         }
@@ -614,11 +619,12 @@ enum BossPhase {
 impl BossPhase {
     fn advance(self, delta: f32, observation: EnemyObservation) -> Self {
         let phase_two = observation.health_fraction <= 0.5;
+        let paced_delta = delta * observation.cadence_multiplier.clamp(1.0, 1.2);
         match self {
             Self::Pursuing {
                 attack_in,
                 next_attack: BossAttack::Charge,
-            } if attack_in <= delta && observation.attacks_allowed => {
+            } if attack_in <= paced_delta && observation.attacks_allowed => {
                 let duration = if phase_two { 0.5 } else { 0.7 };
                 Self::ChargeTelegraph {
                     remaining: duration,
@@ -629,7 +635,7 @@ impl BossPhase {
             Self::Pursuing {
                 attack_in,
                 next_attack: BossAttack::Spread,
-            } if attack_in <= delta
+            } if attack_in <= paced_delta
                 && observation.attacks_allowed
                 && observation.has_line_of_sight =>
             {
@@ -644,7 +650,7 @@ impl BossPhase {
                 attack_in,
                 next_attack,
             } => Self::Pursuing {
-                attack_in: (attack_in - delta).max(0.0),
+                attack_in: (attack_in - paced_delta).max(0.0),
                 next_attack,
             },
             Self::ChargeTelegraph {
@@ -702,7 +708,7 @@ impl BossPhase {
                 remaining,
                 duration: _,
                 next_attack,
-            } if remaining <= delta => Self::Pursuing {
+            } if remaining <= paced_delta => Self::Pursuing {
                 attack_in: if phase_two { 0.6 } else { 0.9 },
                 next_attack,
             },
@@ -711,7 +717,7 @@ impl BossPhase {
                 duration,
                 next_attack,
             } => Self::Recovering {
-                remaining: remaining - delta,
+                remaining: remaining - paced_delta,
                 duration,
                 next_attack,
             },
@@ -753,6 +759,7 @@ mod tests {
             repelled: false,
             health_fraction: 1.0,
             attacks_allowed: true,
+            cadence_multiplier: 1.0,
         }
     }
 

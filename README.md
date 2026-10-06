@@ -655,6 +655,8 @@ Use WASD to move, the mouse to aim and fire, and Space to dash. Arrow keys tune 
 dash distance at runtime; Page Up and Page Down tune projectile speed. F3 toggles the enemy-intent
 debug overlay. F4 opens a repeatable non-canonical dialogue fixture, F5 plays its one-shot bark, and
 F6 toggles the current interactive item-hover lab. Conversations use Up/Down, Enter, and Escape.
+The title, extraction, and terminal menus use Up/Down and Enter. Escape pauses an active run; T from
+the pause screen returns to the title and discards progress after the latest safe room checkpoint.
 The current values remain visible in the sandbox. A non-canonical test enemy uses a
 fixed-rate behavior controller and obstacle-aware A* navigation, then cycles through chase, visible
 attack telegraph, committed lunge, and punishable recovery states. Its behavior, pathfinding, and Bevy
@@ -663,7 +665,7 @@ Multi-enemy rooms use deterministic encounter rosters stored in the renderer-ind
 The cyan ranged coward seeks a clear firing lane, retreats when rushed, commits to telegraphed shots,
 and responds to the cursed avoidance effect without sharing the lunger's controller. Shared separation
 keeps enemies from stacking, rooms clear only after the complete roster is defeated, and player death
-restores a partially defeated encounter from its model-owned definition.
+ends the run. Retry recreates the complete run from its displayed root seed.
 Confirmed combat outcomes feed a presentation-only effects queue: hits produce directional chunky
 fragments and a bounded 35 ms combat freeze, deaths produce deterministic radial bursts, and room
 completion adds a brief stamp plus door emphasis. Feedback entities are capped and cleared across
@@ -675,20 +677,21 @@ into short red attack trails. Broken violet recovery markers expose punish windo
 half-health crossing produces a one-shot heavy burst through the same bounded feedback system.
 The farthest room contains a deliberately non-canonical graybox boss with alternating committed
 charges and telegraphed three-shot spreads. Its movement and attack cadence accelerate below half
-health. Defeating it offers a boss item; resolving that choice completes the floor, freezes combat,
-and shows a local summary of clear time, damage, deaths, and kills. Enter generates the next
-deterministic floor while retaining the current cursed-item state.
+health. Defeating it freezes combat and opens an explicit extraction decision: cash out into a run
+summary or descend while retaining cursed-item state and recovering two health. Death is terminal;
+room clears, kills, damage, elapsed time, deepest floor, seed, and non-farmable score accumulate until
+extraction or defeat.
 Items use typed definitions and stateful instances stored by either a persistent room reward or the
 single cursed-passive equipment slot. E takes or replaces a nearby item, Q dismisses the offer while
 leaving it in the room, I inspects equipped and offered items, and X drops the equipped instance. The
 first approved cursed passive, `Used Tampon`, creates an enemy-avoidance aura and accumulating, visible
 room-transition risk for an intentionally unnamed fictional infection; the instance preserves its
 state across swaps and floors. Infection reduces maximum health and can transfer a slowing infection
-to enemies on contact. The boss offers the second approved passive, `Spiked Drink`, before floor
-completion: it increases fire rate and projectile speed, adds compensable aim sway while firing, and
-has a deterministic 10% chance to put the player to sleep on a combat room's first visit. Sleeping
+to enemies on contact. Guarded reward rooms can offer the second approved passive, `Spiked Drink`:
+it increases fire rate and projectile speed, adds compensable aim sway while firing, and has a
+deterministic 10% chance to put the player to sleep on a new room's first visit. Sleeping
 blocks input for 1.25 seconds while enemies reposition, but new enemy attack telegraphs remain gated
-until wake-up is imminent. Taking, replacing, or explicitly leaving the boss reward resolves the floor.
+until wake-up is imminent. Reward generation never duplicates the currently equipped item.
 Combat systems consume a derived item-effects snapshot rather than checking specific item identities. When
 `assistant-game` is built beside
 `assistant-maxxing`, F9 in the terminal UI suspends the terminal, runs the game, keeps the local
@@ -714,14 +717,19 @@ cannot directly rewrite combat, room, or inventory state. Presentation and the d
 non-canonical developer fixture are separate from the dialogue runtime, leaving a narrow boundary for
 future authored content or cosmetic companion reactions.
 
-The combat sandbox now generates a bounded, deterministic nine-room grid floor with reciprocal doors,
-dead ends, a farthest-room boss marker, locked exits during combat, and a minimap. Room traversal,
+The combat sandbox now generates bounded deterministic grid floors with reciprocal doors, dead ends,
+a safe start, a guarded reward, a one-use one-health respite, a farthest-room boss, locked exits during
+combat, and a minimap. Floors grow from nine to thirteen rooms. Encounter budgets, compositions,
+health, and downtime scale to a hard-capped eighth difficulty tier; telegraph timings and a four-enemy
+limit preserve readability after the endless difficulty plateau. Room traversal,
 visited/cleared state, and uncollected reward state are held in a renderer-independent Rust model;
 returning to a cleared room does not respawn its encounter, and an item left behind remains available.
 Generated rooms select from a small set of handcrafted, door-compatible graybox templates: open,
 central cover, twin pillars, split lanes, and a dedicated boss arena. Players, enemies, projectiles,
-and knockback respect template obstacles. Runtime tuning remains the initial balance workflow; local
-content-free run metrics and charts are deferred until complete runs provide meaningful samples.
+and knockback respect template obstacles. Active runs are persisted only at stable room boundaries and
+item transactions using a checksummed two-slot journal. A torn newest write falls back to the previous
+valid generation, while extraction and death write a newer tombstone so stale runs cannot reappear.
+Save schemas are exact and intentionally have no legacy migration path while the game is undeployed.
 
 Reset the local SQLite database and apply all migrations:
 

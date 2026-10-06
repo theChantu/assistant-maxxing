@@ -1,8 +1,10 @@
 use bevy::{
+    app::AppExit,
     ecs::system::SystemParam,
     prelude::*,
     window::{PrimaryWindow, WindowResolution},
 };
+use std::time::{SystemTime, UNIX_EPOCH};
 
 mod dialogue;
 mod dialogue_fixture;
@@ -10,6 +12,8 @@ mod enemy;
 mod item;
 mod item_visual;
 mod navigation;
+mod run;
+mod save;
 mod world;
 
 use dialogue::{DialogueDirector, DialogueId, DialogueMode, DialogueNodeId};
@@ -26,9 +30,11 @@ use item_visual::{
     UsedTamponVisualLayer,
 };
 use navigation::{NavigationObstacle, has_line_of_sight, next_navigation_direction};
+use run::{RunPhase, RunSession};
+use save::{RunCheckpoint, SaveJournal, SaveRecord};
 use world::{
-    DEFAULT_ROOM_COUNT, Direction as RoomDirection, DungeonMap, EncounterEnemyKind, GridPosition,
-    RoomKind, RoomState, RoomTemplate,
+    Direction as RoomDirection, DungeonMap, EncounterEnemyKind, GridPosition, RoomKind, RoomState,
+    RoomTemplate,
 };
 
 const ROOM_HALF_SIZE: Vec2 = Vec2::new(560.0, 300.0);
@@ -54,17 +60,95 @@ const MAX_FEEDBACK_ENTITIES: usize = 200;
 const MAX_FEEDBACK_MESSAGES: usize = 64;
 
 fn main() {
+    let journal = SaveJournal::local();
+    let loaded = journal.load();
+    let (
+        run,
+        equipment,
+        player_health,
+        player_position,
+        generation,
+        has_continue,
+        last_seed,
+        save_error,
+    ) = match loaded {
+        Ok(Some(loaded)) => match loaded.record {
+            SaveRecord::Active(checkpoint) => {
+                let seed = checkpoint.run.root_seed;
+                (
+                    checkpoint.run,
+                    checkpoint.equipment,
+                    checkpoint.player_health,
+                    Vec2::new(
+                        f32::from(checkpoint.player_position[0]),
+                        f32::from(checkpoint.player_position[1]),
+                    ),
+                    loaded.generation,
+                    true,
+                    Some(seed),
+                    None,
+                )
+            }
+            SaveRecord::Inactive { last_seed } => (
+                RunSession::new(fresh_seed(), None),
+                Equipment::default(),
+                PLAYER_MAX_HEALTH,
+                PLAYER_START,
+                loaded.generation,
+                false,
+                Some(last_seed),
+                None,
+            ),
+        },
+        Ok(None) => (
+            RunSession::new(fresh_seed(), None),
+            Equipment::default(),
+            PLAYER_MAX_HEALTH,
+            PLAYER_START,
+            0,
+            false,
+            None,
+            None,
+        ),
+        Err(error) => (
+            RunSession::new(fresh_seed(), None),
+            Equipment::default(),
+            PLAYER_MAX_HEALTH,
+            PLAYER_START,
+            0,
+            false,
+            None,
+            Some(error.to_string()),
+        ),
+    };
+    let item_prompt_visible = run.map.current().cleared && run.map.current().item_reward.is_some();
     App::new()
         .insert_resource(ClearColor(Color::srgb(0.035, 0.04, 0.055)))
         .init_resource::<FeelTuning>()
-        .init_resource::<SandboxStats>()
-        .init_resource::<CombatRound>()
+        .insert_resource(CombatRound {
+            item_prompt_visible,
+        })
         .init_resource::<CameraShake>()
         .init_resource::<HitStop>()
         .init_resource::<CombatFeedbackQueue>()
         .init_resource::<RoomClearCelebration>()
-        .init_resource::<PlayerItems>()
-        .init_resource::<RunWorld>()
+        .insert_resource(PlayerItems {
+            equipment,
+            inspect_open: false,
+        })
+        .insert_resource(RunWorld(run))
+        .insert_resource(InitialPlayerHealth(player_health))
+        .insert_resource(InitialPlayerPosition(player_position))
+        .insert_resource(GameScreen::Title)
+        .insert_resource(RunMenu::new(has_continue))
+        .insert_resource(SaveRuntime {
+            journal,
+            generation,
+            has_continue,
+            last_seed,
+            error: save_error,
+        })
+        .init_resource::<CheckpointRequest>()
         .init_resource::<AiDebug>()
         .init_resource::<GameDialogue>()
         .insert_resource(Time::<Fixed>::from_hz(60.0))
@@ -78,19 +162,14 @@ fn main() {
             ..default()
         }))
         .add_plugins(ItemVisualPlugin)
-        .add_systems(Startup, setup)
-        .add_systems(Update, update_dialogue)
+        .add_systems(Startup, setup.after(item_visual::initialize_item_visuals))
+        .add_systems(Update, (update_run_menu, update_dialogue).chain())
         .add_systems(
             Update,
-            (
-                tune_feel,
-                restart_completed_floor,
-                track_floor_time,
-                manage_items,
-                aim_player,
-            )
+            (tune_feel, track_floor_time, manage_items, aim_player)
                 .chain()
                 .run_if(dialogue_not_modal)
+                .run_if(gameplay_simulation_active)
                 .after(update_dialogue),
         )
         .add_systems(
@@ -102,11 +181,12 @@ fn main() {
                 move_enemy_projectiles,
                 resolve_projectile_hits,
                 damage_player,
-                reset_combat_round,
+                cleanup_terminal_combat,
                 transition_rooms,
             )
                 .chain()
                 .run_if(dialogue_not_modal)
+                .run_if(gameplay_simulation_active)
                 .run_if(combat_not_stopped)
                 .after(aim_player),
         )
@@ -126,6 +206,7 @@ fn main() {
                 update_sleep_readout,
                 update_completion_readout,
                 update_dialogue_readout,
+                persist_requested_checkpoint,
             )
                 .chain()
                 .after(transition_rooms),
@@ -134,6 +215,7 @@ fn main() {
             FixedUpdate,
             update_enemy
                 .run_if(dialogue_not_modal)
+                .run_if(gameplay_simulation_active)
                 .run_if(combat_not_stopped),
         )
         .run();
@@ -177,17 +259,7 @@ impl FeelTuning {
 }
 
 #[derive(Resource, Default)]
-struct SandboxStats {
-    hits: u32,
-    enemy_kills: u32,
-    player_deaths: u32,
-    damage_taken: u32,
-    elapsed_seconds: f32,
-}
-
-#[derive(Resource, Default)]
 struct CombatRound {
-    reset_remaining: Option<f32>,
     item_prompt_visible: bool,
 }
 
@@ -198,19 +270,93 @@ struct PlayerItems {
 }
 
 #[derive(Resource)]
-struct RunWorld {
-    seed: u64,
-    floor_number: u32,
-    map: DungeonMap,
-}
+struct RunWorld(RunSession);
 
 impl Default for RunWorld {
     fn default() -> Self {
+        Self(RunSession::new(1, None))
+    }
+}
+
+#[derive(Resource)]
+struct InitialPlayerHealth(u8);
+
+#[derive(Resource)]
+struct InitialPlayerPosition(Vec2);
+
+#[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
+enum GameScreen {
+    Title,
+    Gameplay,
+    Paused,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TitleChoice {
+    Continue,
+    NewRun,
+    RetrySeed,
+    Quit,
+}
+
+#[derive(Resource)]
+struct RunMenu {
+    title_selection: usize,
+    extraction_selection: usize,
+    terminal_selection: usize,
+    input_lock_remaining: f32,
+}
+
+impl RunMenu {
+    const fn new(has_continue: bool) -> Self {
         Self {
-            seed: 1,
-            floor_number: 1,
-            map: DungeonMap::generate(1, DEFAULT_ROOM_COUNT),
+            title_selection: if has_continue { 0 } else { 1 },
+            extraction_selection: 0,
+            terminal_selection: 0,
+            input_lock_remaining: 0.0,
         }
+    }
+}
+
+#[derive(Resource)]
+struct SaveRuntime {
+    journal: SaveJournal,
+    generation: u64,
+    has_continue: bool,
+    last_seed: Option<u64>,
+    error: Option<String>,
+}
+
+#[derive(Resource, Default)]
+struct CheckpointRequest {
+    active: bool,
+    tombstone_seed: Option<u64>,
+}
+
+impl CheckpointRequest {
+    fn active(&mut self) {
+        if self.tombstone_seed.is_none() {
+            self.active = true;
+        }
+    }
+
+    fn tombstone(&mut self, seed: u64) {
+        self.active = false;
+        self.tombstone_seed = Some(seed);
+    }
+}
+
+impl std::ops::Deref for RunWorld {
+    type Target = RunSession;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for RunWorld {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
     }
 }
 
@@ -460,27 +606,27 @@ struct HitTargets<'w, 's> {
 
 #[derive(SystemParam)]
 struct ProjectileHitState<'w> {
-    stats: ResMut<'w, SandboxStats>,
     round: ResMut<'w, CombatRound>,
     shake: ResMut<'w, CameraShake>,
     feedback: ResMut<'w, CombatFeedbackQueue>,
     run: ResMut<'w, RunWorld>,
     visuals: Res<'w, ItemVisualLibrary>,
+    checkpoint: ResMut<'w, CheckpointRequest>,
 }
 
 #[derive(SystemParam)]
 struct PlayerDamageState<'w> {
-    stats: ResMut<'w, SandboxStats>,
-    round: ResMut<'w, CombatRound>,
     shake: ResMut<'w, CameraShake>,
     feedback: ResMut<'w, CombatFeedbackQueue>,
     items: Res<'w, PlayerItems>,
+    run: ResMut<'w, RunWorld>,
+    checkpoint: ResMut<'w, CheckpointRequest>,
 }
 
 #[derive(SystemParam)]
 struct EnemyUpdateState<'w> {
-    round: Res<'w, CombatRound>,
     items: Res<'w, PlayerItems>,
+    run: Res<'w, RunWorld>,
     feedback: ResMut<'w, CombatFeedbackQueue>,
 }
 
@@ -492,14 +638,6 @@ struct DynamicRoomEntities<'w, 's> {
     pickups: Query<'w, 's, Entity, With<ItemPickup>>,
     doors: Query<'w, 's, Entity, With<DoorVisual>>,
     obstacles: Query<'w, 's, Entity, With<RoomObstacle>>,
-    feedback: Query<'w, 's, Entity, With<FeedbackTransient>>,
-}
-
-#[derive(SystemParam)]
-struct CombatEntities<'w, 's> {
-    enemies: Query<'w, 's, Entity, With<TestEnemy>>,
-    projectiles: Query<'w, 's, Entity, With<Projectile>>,
-    enemy_projectiles: Query<'w, 's, Entity, With<EnemyProjectile>>,
     feedback: Query<'w, 's, Entity, With<FeedbackTransient>>,
 }
 
@@ -522,13 +660,18 @@ struct DamageSources<'w, 's> {
 }
 
 #[derive(SystemParam)]
-struct FloorRestartState<'w, 's> {
+struct RunMenuState<'w, 's> {
+    screen: ResMut<'w, GameScreen>,
+    menu: ResMut<'w, RunMenu>,
+    save: ResMut<'w, SaveRuntime>,
     run: ResMut<'w, RunWorld>,
-    stats: ResMut<'w, SandboxStats>,
-    round: ResMut<'w, CombatRound>,
     items: ResMut<'w, PlayerItems>,
-    players: Query<'w, 's, (&'static mut Player, &'static mut Transform)>,
+    round: ResMut<'w, CombatRound>,
     feedback: ResMut<'w, CombatFeedbackQueue>,
+    checkpoint: ResMut<'w, CheckpointRequest>,
+    visuals: Res<'w, ItemVisualLibrary>,
+    dialogue: Res<'w, GameDialogue>,
+    players: Query<'w, 's, (&'static mut Player, &'static mut Transform)>,
 }
 
 #[derive(SystemParam)]
@@ -537,6 +680,7 @@ struct ItemManagementState<'w> {
     round: ResMut<'w, CombatRound>,
     run: ResMut<'w, RunWorld>,
     visuals: Res<'w, ItemVisualLibrary>,
+    checkpoint: ResMut<'w, CheckpointRequest>,
 }
 
 #[derive(SystemParam)]
@@ -546,21 +690,30 @@ struct RoomTransitionState<'w> {
     round: ResMut<'w, CombatRound>,
     visuals: Res<'w, ItemVisualLibrary>,
     feedback: ResMut<'w, CombatFeedbackQueue>,
+    checkpoint: ResMut<'w, CheckpointRequest>,
 }
 
 #[derive(SystemParam)]
 struct ReadoutData<'w, 's> {
     tuning: Res<'w, FeelTuning>,
-    stats: Res<'w, SandboxStats>,
     round: Res<'w, CombatRound>,
     items: Res<'w, PlayerItems>,
     ai_debug: Res<'w, AiDebug>,
     run: Res<'w, RunWorld>,
+    screen: Res<'w, GameScreen>,
+    save: Res<'w, SaveRuntime>,
     players: Query<'w, 's, &'static Player>,
     enemies: Query<'w, 's, &'static TestEnemy>,
 }
 
-fn setup(mut commands: Commands, run: Res<RunWorld>) {
+fn setup(
+    mut commands: Commands,
+    run: Res<RunWorld>,
+    items: Res<PlayerItems>,
+    initial_health: Res<InitialPlayerHealth>,
+    initial_position: Res<InitialPlayerPosition>,
+    visuals: Res<ItemVisualLibrary>,
+) {
     commands.spawn(Camera2d);
 
     commands.spawn((
@@ -593,17 +746,18 @@ fn setup(mut commands: Commands, run: Res<RunWorld>) {
         ));
     }
 
+    let max_health = PLAYER_MAX_HEALTH.saturating_sub(items.equipment.effects().max_health_penalty);
     commands
         .spawn((
             Sprite::from_color(Color::srgb(0.35, 0.85, 0.95), PLAYER_SIZE),
-            Transform::from_translation(PLAYER_START.extend(1.0)),
+            Transform::from_translation(initial_position.0.extend(1.0)),
             Player {
                 dash_direction: Vec2::ZERO,
                 dash_remaining: 0.0,
                 dash_cooldown_remaining: 0.0,
                 attack_cooldown_remaining: 0.0,
-                health: PLAYER_MAX_HEALTH,
-                max_health: PLAYER_MAX_HEALTH,
+                health: initial_health.0.min(max_health),
+                max_health,
                 invulnerability_remaining: 0.0,
                 knockback: Vec2::ZERO,
                 sleep_remaining: 0.0,
@@ -618,7 +772,11 @@ fn setup(mut commands: Commands, run: Res<RunWorld>) {
             ));
         });
 
-    spawn_room_encounter(&mut commands, run.map.current());
+    if !run.map.current().cleared {
+        spawn_room_encounter(&mut commands, run.map.current());
+    } else if let Some(item) = run.map.current().item_reward.as_ref() {
+        spawn_item_pickup(&mut commands, &visuals, item.kind, Vec2::ZERO);
+    }
     spawn_map_tiles(&mut commands, &run.map);
     spawn_doors(&mut commands, &run.map);
     spawn_room_obstacles(&mut commands, run.map.current().template);
@@ -678,6 +836,10 @@ fn dialogue_not_modal(dialogue: Res<GameDialogue>) -> bool {
     !dialogue.director.is_modal()
 }
 
+fn gameplay_simulation_active(screen: Res<GameScreen>, run: Res<RunWorld>) -> bool {
+    *screen == GameScreen::Gameplay && run.phase == RunPhase::Playing
+}
+
 fn combat_not_stopped(hit_stop: Res<HitStop>) -> bool {
     hit_stop.remaining <= 0.0
 }
@@ -689,12 +851,13 @@ fn update_hit_stop(time: Res<Time>, mut hit_stop: ResMut<HitStop>) {
 fn update_dialogue(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
+    screen: Res<GameScreen>,
     mut dialogue: ResMut<GameDialogue>,
 ) {
-    if keys.just_pressed(KeyCode::F4) {
+    if *screen == GameScreen::Gameplay && keys.just_pressed(KeyCode::F4) {
         let _ = dialogue.director.queue(developer_conversation_id());
     }
-    if keys.just_pressed(KeyCode::F5) {
+    if *screen == GameScreen::Gameplay && keys.just_pressed(KeyCode::F5) {
         let _ = dialogue.director.queue_once(developer_bark_id());
     }
     dialogue.sync_displayed_node();
@@ -787,6 +950,7 @@ fn spawn_room_encounter(commands: &mut Commands, room: &RoomState) {
                 commands,
                 slot,
                 enemy.kind,
+                enemy.health_bonus,
                 encounter_spawn_position(room.template, slot),
             );
         }
@@ -797,6 +961,7 @@ fn spawn_enemy(
     commands: &mut Commands,
     encounter_slot: usize,
     kind: EncounterEnemyKind,
+    health_bonus: u8,
     position: Vec2,
 ) {
     let (brain, health, size, color) = match kind {
@@ -819,6 +984,7 @@ fn spawn_enemy(
             Color::srgb(0.85, 0.18, 0.48),
         ),
     };
+    let health = health.saturating_add(health_bonus);
     let owner = commands
         .spawn((
             Sprite::from_color(color, size),
@@ -1017,7 +1183,6 @@ fn manage_items(
     }
     if keys.just_pressed(KeyCode::KeyQ) && state.round.item_prompt_visible {
         state.round.item_prompt_visible = false;
-        state.run.map.finish_floor();
     }
     let Ok((mut player, player_transform)) = players.single_mut() else {
         return;
@@ -1046,6 +1211,7 @@ fn manage_items(
         state.round.item_prompt_visible = true;
         apply_item_health(&mut player, &state.items.equipment);
         player.aim_sway_intensity = 0.0;
+        state.checkpoint.active();
     }
     if !keys.just_pressed(KeyCode::KeyE) {
         return;
@@ -1091,9 +1257,7 @@ fn manage_items(
             }
             apply_item_health(&mut player, &state.items.equipment);
             player.aim_sway_intensity = 0.0;
-            if state.run.map.finish_floor() {
-                state.round.item_prompt_visible = false;
-            }
+            state.checkpoint.active();
             break;
         }
     }
@@ -1135,15 +1299,289 @@ fn tune_feel(
     }
 }
 
-fn restart_completed_floor(
+fn update_run_menu(
     mut commands: Commands,
+    time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
-    mut state: FloorRestartState,
+    mut exits: MessageWriter<AppExit>,
+    mut state: RunMenuState,
     entities: FloorEntities,
 ) {
-    if !state.run.map.is_complete() || !keys.just_pressed(KeyCode::Enter) {
+    state.menu.input_lock_remaining =
+        (state.menu.input_lock_remaining - time.delta_secs()).max(0.0);
+    if state.dialogue.director.is_modal() {
         return;
     }
+    if *state.screen == GameScreen::Gameplay
+        && state.run.phase == RunPhase::Playing
+        && keys.just_pressed(KeyCode::Escape)
+    {
+        *state.screen = GameScreen::Paused;
+        state.menu.input_lock_remaining = 0.15;
+        return;
+    }
+    if *state.screen == GameScreen::Paused {
+        if keys.just_pressed(KeyCode::Escape) {
+            *state.screen = GameScreen::Gameplay;
+            state.menu.input_lock_remaining = 0.15;
+        } else if keys.just_pressed(KeyCode::KeyT) {
+            restore_latest_checkpoint(&mut commands, &mut state, &entities);
+            *state.screen = GameScreen::Title;
+            state.menu.input_lock_remaining = 0.15;
+        }
+        return;
+    }
+    if *state.screen == GameScreen::Title {
+        update_title_selection(
+            &keys,
+            &mut state.menu,
+            state.save.has_continue,
+            state.save.last_seed,
+        );
+        if state.menu.input_lock_remaining > 0.0 || !keys.just_pressed(KeyCode::Enter) {
+            return;
+        }
+        match title_choice(state.menu.title_selection) {
+            TitleChoice::Continue if state.save.has_continue => {
+                *state.screen = GameScreen::Gameplay;
+            }
+            TitleChoice::NewRun => {
+                start_new_run(&mut commands, &mut state, &entities, fresh_seed());
+            }
+            TitleChoice::RetrySeed => {
+                if let Some(seed) = state.save.last_seed {
+                    start_new_run(&mut commands, &mut state, &entities, seed);
+                }
+            }
+            TitleChoice::Quit => {
+                exits.write(AppExit::Success);
+            }
+            TitleChoice::Continue => {}
+        }
+        state.menu.input_lock_remaining = 0.15;
+        return;
+    }
+
+    if state.menu.input_lock_remaining > 0.0 {
+        return;
+    }
+    match state.run.phase {
+        RunPhase::ExtractionDecision => {
+            update_binary_selection(&keys, &mut state.menu.extraction_selection);
+            if !keys.just_pressed(KeyCode::Enter) {
+                return;
+            }
+            if state.menu.extraction_selection == 0 {
+                if state.run.extract() {
+                    state.checkpoint.tombstone(state.run.root_seed);
+                }
+            } else {
+                descend_to_next_floor(&mut commands, &mut state, &entities);
+            }
+            state.menu.input_lock_remaining = 0.15;
+        }
+        RunPhase::Extracted | RunPhase::Defeated => {
+            update_ternary_selection(&keys, &mut state.menu.terminal_selection);
+            if !keys.just_pressed(KeyCode::Enter) {
+                return;
+            }
+            match state.menu.terminal_selection {
+                0 => {
+                    let seed = state.run.root_seed;
+                    start_new_run(&mut commands, &mut state, &entities, seed);
+                }
+                1 => start_new_run(&mut commands, &mut state, &entities, fresh_seed()),
+                _ => *state.screen = GameScreen::Title,
+            }
+            state.menu.input_lock_remaining = 0.15;
+        }
+        RunPhase::Playing => {}
+    }
+}
+
+fn title_choice(selection: usize) -> TitleChoice {
+    match selection % 4 {
+        0 => TitleChoice::Continue,
+        1 => TitleChoice::NewRun,
+        2 => TitleChoice::RetrySeed,
+        _ => TitleChoice::Quit,
+    }
+}
+
+fn update_title_selection(
+    keys: &ButtonInput<KeyCode>,
+    menu: &mut RunMenu,
+    has_continue: bool,
+    last_seed: Option<u64>,
+) {
+    let direction = selection_direction(keys);
+    if direction == 0 {
+        return;
+    }
+    for _ in 0..4 {
+        menu.title_selection = wrap_selection(menu.title_selection, direction, 4);
+        let enabled = match title_choice(menu.title_selection) {
+            TitleChoice::Continue => has_continue,
+            TitleChoice::RetrySeed => last_seed.is_some(),
+            TitleChoice::NewRun | TitleChoice::Quit => true,
+        };
+        if enabled {
+            break;
+        }
+    }
+}
+
+fn update_binary_selection(keys: &ButtonInput<KeyCode>, selection: &mut usize) {
+    let direction = selection_direction(keys);
+    if direction != 0 {
+        *selection = wrap_selection(*selection, direction, 2);
+    }
+}
+
+fn update_ternary_selection(keys: &ButtonInput<KeyCode>, selection: &mut usize) {
+    let direction = selection_direction(keys);
+    if direction != 0 {
+        *selection = wrap_selection(*selection, direction, 3);
+    }
+}
+
+fn selection_direction(keys: &ButtonInput<KeyCode>) -> i32 {
+    if keys.just_pressed(KeyCode::ArrowUp) || keys.just_pressed(KeyCode::KeyW) {
+        -1
+    } else if keys.just_pressed(KeyCode::ArrowDown) || keys.just_pressed(KeyCode::KeyS) {
+        1
+    } else {
+        0
+    }
+}
+
+fn wrap_selection(current: usize, direction: i32, length: usize) -> usize {
+    usize::try_from((current as i32 + direction).rem_euclid(length as i32))
+        .expect("wrapped selection is nonnegative")
+}
+
+fn start_new_run(
+    commands: &mut Commands,
+    state: &mut RunMenuState,
+    entities: &FloorEntities,
+    seed: u64,
+) {
+    despawn_floor_entities(commands, entities);
+    state.items.equipment = Equipment::default();
+    state.items.inspect_open = false;
+    state.run.0 = RunSession::new(seed, None);
+    reset_player_for_floor(
+        &mut state.players,
+        &state.items.equipment,
+        PLAYER_MAX_HEALTH,
+        false,
+    );
+    *state.round = CombatRound::default();
+    state.feedback.pending.clear();
+    spawn_current_floor(commands, &state.run.map, &state.visuals);
+    state.save.last_seed = Some(seed);
+    state.save.has_continue = true;
+    state.checkpoint.active();
+    *state.screen = GameScreen::Gameplay;
+}
+
+fn descend_to_next_floor(
+    commands: &mut Commands,
+    state: &mut RunMenuState,
+    entities: &FloorEntities,
+) {
+    despawn_floor_entities(commands, entities);
+    let equipped = state.items.equipment.equipped().map(|item| item.kind);
+    if !state.run.descend(equipped) {
+        return;
+    }
+    let room_event = state.items.equipment.on_room_entered(true);
+    let current_health = state
+        .players
+        .single()
+        .map_or(PLAYER_MAX_HEALTH, |(player, _)| player.health);
+    let max_health =
+        PLAYER_MAX_HEALTH.saturating_sub(state.items.equipment.effects().max_health_penalty);
+    reset_player_for_floor(
+        &mut state.players,
+        &state.items.equipment,
+        floor_recovery_health(current_health, max_health),
+        room_event.fell_asleep,
+    );
+    *state.round = CombatRound::default();
+    state.feedback.pending.clear();
+    spawn_current_floor(commands, &state.run.map, &state.visuals);
+    state.checkpoint.active();
+}
+
+fn floor_recovery_health(current: u8, maximum: u8) -> u8 {
+    current.saturating_add(2).min(maximum)
+}
+
+fn restore_latest_checkpoint(
+    commands: &mut Commands,
+    state: &mut RunMenuState,
+    entities: &FloorEntities,
+) {
+    match state.save.journal.load() {
+        Ok(Some(loaded)) => {
+            state.save.generation = loaded.generation;
+            state.save.last_seed = Some(loaded.record.last_seed());
+            if let SaveRecord::Active(checkpoint) = loaded.record {
+                despawn_floor_entities(commands, entities);
+                state.run.0 = checkpoint.run;
+                state.items.equipment = checkpoint.equipment;
+                reset_player_for_floor(
+                    &mut state.players,
+                    &state.items.equipment,
+                    checkpoint.player_health,
+                    false,
+                );
+                if let Ok((_, mut transform)) = state.players.single_mut() {
+                    transform.translation = Vec2::new(
+                        f32::from(checkpoint.player_position[0]),
+                        f32::from(checkpoint.player_position[1]),
+                    )
+                    .extend(1.0);
+                }
+                *state.round = CombatRound {
+                    item_prompt_visible: state.run.map.current().cleared
+                        && state.run.map.current().item_reward.is_some(),
+                };
+                state.feedback.pending.clear();
+                spawn_current_floor(commands, &state.run.map, &state.visuals);
+                state.save.has_continue = true;
+            }
+        }
+        Ok(None) => state.save.has_continue = false,
+        Err(error) => {
+            state.save.error = Some(error.to_string());
+            state.save.has_continue = false;
+        }
+    }
+}
+
+fn reset_player_for_floor(
+    players: &mut Query<(&mut Player, &mut Transform)>,
+    equipment: &Equipment,
+    health: u8,
+    sleeping: bool,
+) {
+    if let Ok((mut player, mut transform)) = players.single_mut() {
+        apply_item_health(&mut player, equipment);
+        player.health = health.min(player.max_health);
+        player.invulnerability_remaining = 0.0;
+        player.knockback = Vec2::ZERO;
+        player.dash_remaining = 0.0;
+        player.dash_cooldown_remaining = 0.0;
+        player.attack_cooldown_remaining = 0.0;
+        player.sleep_remaining = if sleeping { SLEEP_DURATION } else { 0.0 };
+        player.aim_sway_intensity = 0.0;
+        transform.translation = PLAYER_START.extend(1.0);
+    }
+}
+
+fn despawn_floor_entities(commands: &mut Commands, entities: &FloorEntities) {
     for entity in entities
         .enemies
         .iter()
@@ -1157,48 +1595,70 @@ fn restart_completed_floor(
     {
         commands.entity(entity).despawn();
     }
-
-    state.run.seed = state.run.seed.saturating_add(1);
-    state.run.floor_number = state.run.floor_number.saturating_add(1);
-    state.run.map = DungeonMap::generate(state.run.seed, DEFAULT_ROOM_COUNT);
-    if let Some(kind) = state.items.equipment.equipped().map(|item| item.kind) {
-        state.run.map.remove_item_rewards(kind);
-    }
-    let room_event = state.items.equipment.on_room_entered(true);
-    state.feedback.pending.clear();
-    *state.stats = SandboxStats::default();
-    *state.round = CombatRound::default();
-    if let Ok((mut player, mut transform)) = state.players.single_mut() {
-        apply_item_health(&mut player, &state.items.equipment);
-        player.health = player.max_health;
-        player.invulnerability_remaining = 0.0;
-        player.knockback = Vec2::ZERO;
-        player.dash_remaining = 0.0;
-        player.sleep_remaining = if room_event.fell_asleep {
-            SLEEP_DURATION
-        } else {
-            0.0
-        };
-        transform.translation = PLAYER_START.extend(1.0);
-        if room_event.fell_asleep {
-            state.feedback.push(CombatFeedback {
-                kind: CombatFeedbackKind::Sleep,
-                position: transform.translation.truncate(),
-                direction: -Vec2::Y,
-                palette: FeedbackPalette::Sleep,
-                seed: state.run.floor_number,
-            });
-        }
-    }
-    spawn_map_tiles(&mut commands, &state.run.map);
-    spawn_doors(&mut commands, &state.run.map);
-    spawn_room_obstacles(&mut commands, state.run.map.current().template);
-    spawn_room_encounter(&mut commands, state.run.map.current());
 }
 
-fn track_floor_time(time: Res<Time>, run: Res<RunWorld>, mut stats: ResMut<SandboxStats>) {
-    if !run.map.is_complete() {
-        stats.elapsed_seconds += time.delta_secs();
+fn spawn_current_floor(commands: &mut Commands, map: &DungeonMap, visuals: &ItemVisualLibrary) {
+    spawn_map_tiles(commands, map);
+    spawn_doors(commands, map);
+    spawn_room_obstacles(commands, map.current().template);
+    if !map.current().cleared {
+        spawn_room_encounter(commands, map.current());
+    } else if let Some(item) = map.current().item_reward.as_ref() {
+        spawn_item_pickup(commands, visuals, item.kind, Vec2::ZERO);
+    }
+}
+
+fn fresh_seed() -> u64 {
+    let duration = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    duration.as_secs() ^ u64::from(duration.subsec_nanos()).rotate_left(32)
+}
+
+fn persist_requested_checkpoint(
+    mut request: ResMut<CheckpointRequest>,
+    mut save: ResMut<SaveRuntime>,
+    run: Res<RunWorld>,
+    items: Res<PlayerItems>,
+    players: Query<(&Player, &Transform)>,
+) {
+    let record = if let Some(last_seed) = request.tombstone_seed.take() {
+        Some(SaveRecord::Inactive { last_seed })
+    } else if request.active {
+        request.active = false;
+        let Ok((player, transform)) = players.single() else {
+            return;
+        };
+        Some(SaveRecord::Active(RunCheckpoint {
+            run: run.0.clone(),
+            equipment: items.equipment.clone(),
+            player_health: player.health,
+            player_position: [
+                transform.translation.x.round() as i16,
+                transform.translation.y.round() as i16,
+            ],
+        }))
+    } else {
+        None
+    };
+    let Some(record) = record else {
+        return;
+    };
+    match save.journal.store(&record) {
+        Ok(generation) => {
+            save.generation = generation;
+            save.last_seed = Some(record.last_seed());
+            save.has_continue = matches!(record, SaveRecord::Active(_));
+            save.error = None;
+        }
+        Err(error) => save.error = Some(error.to_string()),
+    }
+}
+
+fn track_floor_time(time: Res<Time>, mut run: ResMut<RunWorld>) {
+    if run.phase == RunPhase::Playing {
+        let millis = u64::try_from(time.delta().as_millis()).unwrap_or(u64::MAX);
+        run.add_elapsed_millis(millis);
     }
 }
 
@@ -1210,7 +1670,7 @@ fn move_player(
     mut players: Query<(&mut Player, &mut Transform)>,
     obstacles: Query<&RoomObstacle>,
 ) {
-    if run.map.is_complete() {
+    if run.phase != RunPhase::Playing {
         return;
     }
     let Ok((mut player, mut transform)) = players.single_mut() else {
@@ -1364,7 +1824,7 @@ fn fire_projectiles(
     run: Res<RunWorld>,
     mut players: Query<(&mut Player, &Transform)>,
 ) {
-    if run.map.is_complete() {
+    if run.phase != RunPhase::Playing {
         return;
     }
     let Ok((mut player, transform)) = players.single_mut() else {
@@ -1464,9 +1924,6 @@ fn update_enemy(
     mut enemies: Query<(&mut TestEnemy, &mut Transform), Without<Player>>,
     obstacles: Query<&RoomObstacle>,
 ) {
-    if state.round.reset_remaining.is_some() {
-        return;
-    }
     let Ok((player, player_transform)) = players.single() else {
         return;
     };
@@ -1522,6 +1979,7 @@ fn update_enemy(
                 repelled: state.items.equipment.effects().repel_enemies,
                 health_fraction,
                 attacks_allowed: player.sleep_remaining <= 0.35,
+                cadence_multiplier: state.run.difficulty().cadence_multiplier,
             },
         );
         if previous_cue != EnemyCue::Attack
@@ -1645,7 +2103,7 @@ fn resolve_projectile_hits(
                 enemy.size,
             ) {
                 commands.entity(projectile_entity).despawn();
-                state.stats.hits = state.stats.hits.saturating_add(1);
+                state.run.record_hit();
                 let archetype = enemy.brain.archetype();
                 let palette = feedback_palette_for_enemy(archetype);
                 let shot_direction = (projectile_transform.rotation * Vec3::X)
@@ -1664,7 +2122,7 @@ fn resolve_projectile_hits(
                     position: enemy_transform.translation.truncate(),
                     direction: shot_direction,
                     palette,
-                    seed: state.stats.hits,
+                    seed: state.run.stats.shots_hit,
                 });
                 if archetype == EnemyArchetype::BossPlaceholder
                     && crossed_half_health(previous_health, enemy.health, enemy.max_health)
@@ -1684,11 +2142,13 @@ fn resolve_projectile_hits(
                         position: enemy_transform.translation.truncate(),
                         direction: shot_direction,
                         palette,
-                        seed: state.stats.enemy_kills.saturating_add(1),
+                        seed: state.run.stats.enemies_defeated.saturating_add(1),
                     });
                     commands.entity(enemy_entity).despawn();
-                    state.stats.enemy_kills = state.stats.enemy_kills.saturating_add(1);
-                    let outcome = state.run.map.defeat_current_enemy(enemy.encounter_slot);
+                    let outcome = state.run.defeat_current_enemy(enemy.encounter_slot);
+                    if outcome.newly_cleared {
+                        state.checkpoint.active();
+                    }
                     if outcome.room_cleared {
                         state.feedback.push(CombatFeedback {
                             kind: CombatFeedbackKind::RoomCleared {
@@ -1697,7 +2157,7 @@ fn resolve_projectile_hits(
                             position: enemy_transform.translation.truncate(),
                             direction: Vec2::Y,
                             palette: FeedbackPalette::RoomClear,
-                            seed: state.stats.enemy_kills,
+                            seed: state.run.stats.enemies_defeated,
                         });
                     }
                     if outcome.room_cleared {
@@ -1705,25 +2165,22 @@ fn resolve_projectile_hits(
                             commands.entity(hostile_projectile).despawn();
                         }
                     }
-                    if outcome.room_cleared && !outcome.floor_completed {
-                        if let Some(kind) = state
+                    if outcome.room_cleared
+                        && let Some(kind) = state
                             .run
                             .map
                             .current()
                             .item_reward
                             .as_ref()
                             .map(|item| item.kind)
-                        {
-                            spawn_item_pickup(
-                                &mut commands,
-                                &state.visuals,
-                                kind,
-                                enemy_transform.translation.truncate(),
-                            );
-                            state.round.item_prompt_visible = true;
-                        } else {
-                            state.run.map.finish_floor();
-                        }
+                    {
+                        spawn_item_pickup(
+                            &mut commands,
+                            &state.visuals,
+                            kind,
+                            enemy_transform.translation.truncate(),
+                        );
+                        state.round.item_prompt_visible = true;
                     }
                     state.shake.kick(0.2, 9.0);
                 }
@@ -1743,7 +2200,7 @@ fn damage_player(
     mut players: Query<(&mut Player, &Transform)>,
     mut sources: DamageSources,
 ) {
-    if state.round.reset_remaining.is_some() {
+    if state.run.phase != RunPhase::Playing {
         return;
     }
     let Ok((mut player, player_transform)) = players.single_mut() else {
@@ -1769,10 +2226,10 @@ fn damage_player(
             &mut player,
             player_transform.translation.truncate(),
             away,
-            &mut state.stats,
-            &mut state.round,
             &mut state.shake,
             &mut state.feedback,
+            &mut state.run,
+            &mut state.checkpoint,
         );
         return;
     }
@@ -1794,10 +2251,10 @@ fn damage_player(
             &mut player,
             player_transform.translation.truncate(),
             away,
-            &mut state.stats,
-            &mut state.round,
             &mut state.shake,
             &mut state.feedback,
+            &mut state.run,
+            &mut state.checkpoint,
         );
         enemy.brain.interrupt_into_recovery(0.8);
         enemy.intent = EnemyIntent {
@@ -1822,13 +2279,13 @@ fn damage_player_once(
     player: &mut Player,
     position: Vec2,
     away: Vec2,
-    stats: &mut SandboxStats,
-    round: &mut CombatRound,
     shake: &mut CameraShake,
     feedback: &mut CombatFeedbackQueue,
+    run: &mut RunWorld,
+    checkpoint: &mut CheckpointRequest,
 ) {
     player.health = player.health.saturating_sub(1);
-    stats.damage_taken = stats.damage_taken.saturating_add(1);
+    run.record_damage();
     player.invulnerability_remaining = 0.75;
     player.knockback = away * 420.0;
     shake.kick(0.18, 8.0);
@@ -1837,11 +2294,27 @@ fn damage_player_once(
         position,
         direction: away,
         palette: FeedbackPalette::Player,
-        seed: stats.damage_taken,
+        seed: run.stats.damage_taken,
     });
-    if player.health == 0 {
-        stats.player_deaths = stats.player_deaths.saturating_add(1);
-        round.reset_remaining = Some(1.0);
+    if player.health == 0 && run.defeat() {
+        checkpoint.tombstone(run.root_seed);
+    }
+}
+
+fn cleanup_terminal_combat(
+    mut commands: Commands,
+    run: Res<RunWorld>,
+    mut enemies: Query<&mut TestEnemy>,
+    projectiles: Query<Entity, With<EnemyProjectile>>,
+) {
+    if !matches!(run.phase, RunPhase::Defeated | RunPhase::Extracted) {
+        return;
+    }
+    for entity in &projectiles {
+        commands.entity(entity).despawn();
+    }
+    for mut enemy in &mut enemies {
+        enemy.intent = EnemyIntent::IDLE;
     }
 }
 
@@ -2459,46 +2932,6 @@ fn update_camera_shake(
     shake.intensity *= (-12.0 * delta).exp();
 }
 
-fn reset_combat_round(
-    mut commands: Commands,
-    time: Res<Time>,
-    mut round: ResMut<CombatRound>,
-    items: Res<PlayerItems>,
-    mut run: ResMut<RunWorld>,
-    mut players: Query<(&mut Player, &mut Transform)>,
-    entities: CombatEntities,
-) {
-    let Some(remaining) = round.reset_remaining else {
-        return;
-    };
-    let remaining = remaining - time.delta_secs();
-    if remaining > 0.0 {
-        round.reset_remaining = Some(remaining);
-        return;
-    }
-    for entity in entities
-        .enemies
-        .iter()
-        .chain(entities.projectiles.iter())
-        .chain(entities.enemy_projectiles.iter())
-        .chain(entities.feedback.iter())
-    {
-        commands.entity(entity).despawn();
-    }
-    if let Ok((mut player, mut transform)) = players.single_mut() {
-        apply_item_health(&mut player, &items.equipment);
-        player.health = player.max_health;
-        player.invulnerability_remaining = 0.0;
-        player.knockback = Vec2::ZERO;
-        player.dash_remaining = 0.0;
-        player.sleep_remaining = 0.0;
-        transform.translation = PLAYER_START.extend(1.0);
-    }
-    run.map.current_mut().reset_encounter();
-    spawn_room_encounter(&mut commands, run.map.current());
-    round.reset_remaining = None;
-}
-
 fn transition_rooms(
     mut commands: Commands,
     keys: Res<ButtonInput<KeyCode>>,
@@ -2506,7 +2939,7 @@ fn transition_rooms(
     mut players: Query<(&mut Player, &mut Transform)>,
     entities: DynamicRoomEntities,
 ) {
-    if state.round.reset_remaining.is_some() || !state.run.map.current().cleared {
+    if state.run.phase != RunPhase::Playing || !state.run.map.current().cleared {
         return;
     }
     let Ok((mut player, mut transform)) = players.single_mut() else {
@@ -2558,6 +2991,9 @@ fn transition_rooms(
     state.feedback.pending.clear();
     let room_event = state.items.equipment.on_room_entered(first_visit);
     apply_item_health(&mut player, &state.items.equipment);
+    if state.run.map.use_current_respite() {
+        player.health = player.health.saturating_add(1).min(player.max_health);
+    }
     player.knockback = Vec2::ZERO;
     player.dash_remaining = 0.0;
     player.sleep_remaining = if room_event.fell_asleep {
@@ -2587,6 +3023,7 @@ fn transition_rooms(
         spawn_item_pickup(&mut commands, &state.visuals, item.kind, Vec2::ZERO);
         state.round.item_prompt_visible = true;
     }
+    state.checkpoint.active();
 }
 
 fn room_entry_position(direction: RoomDirection) -> Vec2 {
@@ -2628,7 +3065,9 @@ fn update_room_visuals(
         } else {
             match room.kind {
                 RoomKind::Start => Color::srgb(0.25, 0.55, 0.8),
-                RoomKind::Normal => Color::srgb(0.45, 0.55, 0.6),
+                RoomKind::Combat => Color::srgb(0.45, 0.55, 0.6),
+                RoomKind::Reward => Color::srgb(0.78, 0.62, 0.2),
+                RoomKind::Respite => Color::srgb(0.3, 0.72, 0.48),
                 RoomKind::Boss => Color::srgb(0.8, 0.3, 0.25),
             }
         };
@@ -2648,9 +3087,17 @@ fn cursor_to_world(cursor: Vec2, window_size: Vec2) -> Vec2 {
     )
 }
 
-fn update_readout(data: ReadoutData, mut readouts: Query<&mut Text, With<TuningReadout>>) {
-    let Ok(mut readout) = readouts.single_mut() else {
+fn update_readout(
+    data: ReadoutData,
+    mut readouts: Query<(&mut Text, &mut Visibility), With<TuningReadout>>,
+) {
+    let Ok((mut readout, mut visibility)) = readouts.single_mut() else {
         return;
+    };
+    *visibility = if *data.screen == GameScreen::Gameplay && data.run.phase == RunPhase::Playing {
+        Visibility::Visible
+    } else {
+        Visibility::Hidden
     };
     let (player_health, player_max_health) = data
         .players
@@ -2668,7 +3115,7 @@ fn update_readout(data: ReadoutData, mut readouts: Query<&mut Text, With<TuningR
             )
         },
     );
-    let round_status = if data.run.map.is_complete() {
+    let round_status = if data.run.phase == RunPhase::ExtractionDecision {
         "floor complete".to_owned()
     } else if data.round.item_prompt_visible {
         data.run.map.current().item_reward.as_ref().map_or_else(
@@ -2687,10 +3134,7 @@ fn update_readout(data: ReadoutData, mut readouts: Query<&mut Text, With<TuningR
             },
         )
     } else {
-        data.round.reset_remaining.map_or_else(
-            || "active".to_owned(),
-            |remaining| format!("resetting in {:.1}s", remaining.max(0.0)),
-        )
+        "active".to_owned()
     };
     let mut item_status = match data.items.equipment.equipped() {
         Some(item) if data.items.inspect_open => {
@@ -2741,7 +3185,8 @@ fn update_readout(data: ReadoutData, mut readouts: Query<&mut Text, With<TuningR
         ));
     }
     **readout = format!(
-        "FEEL SANDBOX — nothing here is canon · floor {}\n\
+        "FEEL SANDBOX — nothing here is canon · floor {} · tier {}\n\
+         seed {} · score {}\n\
          WASD move · mouse aim/fire · Space dash · R reset · F3 AI debug\n\
          E take/replace · Q leave · I inspect · X drop\n\
          F4 dialogue fixture · F5 one-shot bark · F6 item hover lab\n\
@@ -2753,9 +3198,12 @@ fn update_readout(data: ReadoutData, mut readouts: Query<&mut Text, With<TuningR
          projectile speed: {:.0}\n\
          player health: {}/{} · enemies: {} · combined health: {}/{}\n\
          {}\n\
-         round: {} · kills: {} · deaths: {}\n\
-         hits: {} · AI debug: {}",
+         round: {} · kills: {} · damage taken: {}\n\
+         hits: {} · AI debug: {} · save: {}",
         data.run.floor_number,
+        data.run.difficulty().tier,
+        data.run.root_seed,
+        data.run.score,
         data.tuning.player_speed,
         data.tuning.dash_multiplier,
         data.tuning.dash_duration * 1_000.0,
@@ -2768,38 +3216,110 @@ fn update_readout(data: ReadoutData, mut readouts: Query<&mut Text, With<TuningR
         enemy_max_health,
         item_status,
         round_status,
-        data.stats.enemy_kills,
-        data.stats.player_deaths,
-        data.stats.hits,
+        data.run.stats.enemies_defeated,
+        data.run.stats.damage_taken,
+        data.run.stats.shots_hit,
         if data.ai_debug.enabled { "on" } else { "off" },
+        if data.save.error.is_some() {
+            "warning"
+        } else {
+            "ok"
+        },
     );
 }
 
 fn update_completion_readout(
+    screen: Res<GameScreen>,
+    menu: Res<RunMenu>,
+    save: Res<SaveRuntime>,
     run: Res<RunWorld>,
-    stats: Res<SandboxStats>,
     mut readouts: Query<&mut Text, With<CompletionReadout>>,
 ) {
     let Ok(mut readout) = readouts.single_mut() else {
         return;
     };
-    if !run.map.is_complete() {
-        **readout = String::new();
-        return;
-    }
-    **readout = format!(
-        "FLOOR {} COMPLETE\n\n\
-         time: {:.1}s\n\
-         damage taken: {}\n\
-         deaths: {}\n\
-         kills: {}\n\n\
-         Press Enter for the next floor",
-        run.floor_number,
-        stats.elapsed_seconds,
-        stats.damage_taken,
-        stats.player_deaths,
-        stats.enemy_kills,
-    );
+    **readout = match *screen {
+        GameScreen::Title => {
+            let choices = [
+                ("CONTINUE", save.has_continue),
+                ("NEW RUN", true),
+                ("RETRY LAST SEED", save.last_seed.is_some()),
+                ("QUIT", true),
+            ];
+            let options = choices
+                .iter()
+                .enumerate()
+                .map(|(index, (label, enabled))| {
+                    let marker = if index == menu.title_selection { ">" } else { " " };
+                    let suffix = if *enabled { "" } else { " (unavailable)" };
+                    format!("{marker} {label}{suffix}")
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let error = save
+                .error
+                .as_ref()
+                .map_or(String::new(), |error| format!("\n\nsave warning: {error}"));
+            format!(
+                "ASSISTANT MAXXING\nENDLESS EXTRACTION\n\n{options}\n\nUp/Down · Enter{error}"
+            )
+        }
+        GameScreen::Paused => {
+            "PAUSED\n\nEscape — resume\nT — return to title\n\nCombat resumes from the latest room checkpoint."
+                .to_owned()
+        }
+        GameScreen::Gameplay => match run.phase {
+            RunPhase::Playing => String::new(),
+            RunPhase::ExtractionDecision => {
+                let extract = if menu.extraction_selection == 0 {
+                    "> EXTRACT"
+                } else {
+                    "  EXTRACT"
+                };
+                let descend = if menu.extraction_selection == 1 {
+                    "> DESCEND"
+                } else {
+                    "  DESCEND"
+                };
+                format!(
+                    "FLOOR {} CLEARED\n\nscore: {}\nhealth carried forward · descending heals 2\n\n{}\n{}\n\nUp/Down · Enter",
+                    run.floor_number, run.score, extract, descend,
+                )
+            }
+            RunPhase::Extracted | RunPhase::Defeated => {
+                let title = if run.phase == RunPhase::Extracted {
+                    "EXTRACTED"
+                } else {
+                    "RUN ENDED"
+                };
+                let labels = ["RETRY SEED", "NEW RUN", "TITLE"];
+                let options = labels
+                    .iter()
+                    .enumerate()
+                    .map(|(index, label)| {
+                        if index == menu.terminal_selection {
+                            format!("> {label}")
+                        } else {
+                            format!("  {label}")
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                format!(
+                    "{title}\n\nseed: {}\nfloor reached: {}\nfloors cleared: {}\nrooms cleared: {}\nkills: {}\ndamage taken: {}\ntime: {:.1}s\nscore: {}\n\n{}\n\nUp/Down · Enter",
+                    run.root_seed,
+                    run.floor_number,
+                    run.stats.floors_cleared,
+                    run.stats.rooms_cleared,
+                    run.stats.enemies_defeated,
+                    run.stats.damage_taken,
+                    run.stats.elapsed_millis as f32 / 1_000.0,
+                    run.score,
+                    options,
+                )
+            }
+        },
+    };
 }
 
 fn update_sleep_readout(
@@ -2866,6 +3386,32 @@ mod tests {
         assert_eq!(tuning.player_speed, 100.0);
         assert_eq!(tuning.dash_multiplier, 8.0);
         assert_eq!(tuning.projectile_speed, 200.0);
+    }
+
+    #[test]
+    fn floor_recovery_restores_exactly_two_health_with_a_cap() {
+        assert_eq!(floor_recovery_health(1, 5), 3);
+        assert_eq!(floor_recovery_health(4, 5), 5);
+        assert_eq!(floor_recovery_health(5, 5), 5);
+        assert_eq!(floor_recovery_health(3, 4), 4);
+    }
+
+    #[test]
+    fn menu_selection_wraps_in_both_directions() {
+        assert_eq!(wrap_selection(0, -1, 4), 3);
+        assert_eq!(wrap_selection(3, 1, 4), 0);
+        assert_eq!(title_choice(2), TitleChoice::RetrySeed);
+    }
+
+    #[test]
+    fn terminal_checkpoint_request_supersedes_pending_active_save() {
+        let mut request = CheckpointRequest::default();
+        request.active();
+        request.tombstone(42);
+        request.active();
+
+        assert!(!request.active);
+        assert_eq!(request.tombstone_seed, Some(42));
     }
 
     #[test]

@@ -241,7 +241,7 @@ impl ItemVisualMotion {
     }
 }
 
-fn initialize_item_visuals(
+pub(crate) fn initialize_item_visuals(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<ItemEffectMaterial>>,

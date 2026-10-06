@@ -1,6 +1,8 @@
+use serde::{Deserialize, Serialize};
+
 const SPIKED_DRINK_SLEEP_CHANCE_PERCENT: u8 = 10;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(crate) enum ItemKind {
     UsedTampon,
     SpikedDrink,
@@ -38,7 +40,7 @@ impl ItemKind {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ItemInstance {
     pub(crate) kind: ItemKind,
     state: ItemState,
@@ -116,7 +118,7 @@ impl ItemInstance {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum ItemState {
     UsedTampon { rooms_worn: u32, infected: bool },
     SpikedDrink { rooms_sampled: u32 },
@@ -152,7 +154,7 @@ pub(crate) struct ItemRoomEvent {
     pub(crate) fell_asleep: bool,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Equipment {
     cursed_passive: Option<ItemInstance>,
 }
