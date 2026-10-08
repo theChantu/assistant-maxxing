@@ -714,16 +714,15 @@ attachment alive, and restores the terminal when the game closes.
 `ASSISTANT_MAXXING_GAME_EXECUTABLE` can point to another absolute development build without changing
 launcher behavior.
 
-World-item rendering uses authored sprite layers, shared embedded `Material2d` effects, per-kind
-visual profiles, and a deterministic per-instance motion phase. Used Tampon has separate cotton,
-stain, mold, and string layers; hovering compresses the cotton and pushes the stain upward and
-outward. Spiked Drink uses chunky authored layers: the glass receives edge separation and a moving
-highlight while the liquid uses a depth gradient, blocky caustics, rising bubbles, and a bright
-meniscus. Both items share one authored canvas scale, and structural layers remain locked together
-instead of sliding like decals. Cursor proximity drives Balatro-like whole-item tilt and lift.
-CPU-side motion complements the fragment effects. Authored sprites remain visible beneath shader
-enhancements, so shader failure cannot make rewards invisible or uncollectable. Adding another item
-requires profile and layer data rather than another rendering system.
+World-item rendering uses genuinely pixel-authored 24×32 sprite layers, nearest-neighbor 2× display,
+small shared palettes, per-kind visual profiles, and a deterministic per-instance motion phase. Used
+Tampon keeps separate cotton, stain, mold, and string layers; Spiked Drink keeps glass, liquid, and
+foreground layers. Every layer remains locked to the same pixel canvas while cursor proximity drives
+Balatro-like whole-item tilt, lift, and squash. Shared `Material2d` overlays are deliberately limited
+to stepped glints, palette tint, and coarse dithering instead of simulated glass optics, gradients,
+bubbles, or liquid physics. Authored sprites remain visible beneath the optional overlays, so shader
+failure cannot make rewards invisible or uncollectable. Adding another item requires profile and layer
+data rather than another rendering system.
 
 Dialogue uses a renderer-independent validated graph model with typed dialogue, node, speaker, and
 flag IDs. It supports queued non-blocking barks, combat-pausing conversations, conditional choices,

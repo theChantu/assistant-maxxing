@@ -12,7 +12,8 @@ use crate::item::ItemKind;
 
 const ITEM_EFFECT_SHADER_HANDLE: Handle<Shader> =
     uuid_handle!("3a91f47b-d7f9-4f8d-a11d-3fc4f76ca9e2");
-const AUTHORED_ITEM_SIZE: Vec2 = Vec2::new(48.0, 64.0);
+const PIXEL_ITEM_SIZE: Vec2 = Vec2::new(24.0, 32.0);
+const AUTHORED_ITEM_SIZE: Vec2 = Vec2::new(PIXEL_ITEM_SIZE.x * 2.0, PIXEL_ITEM_SIZE.y * 2.0);
 
 pub(crate) struct ItemVisualPlugin;
 
@@ -339,88 +340,49 @@ fn animate_item_visuals(
             let Ok((layer, mut layer_transform)) = layers.get_mut(child) else {
                 continue;
             };
-            animate_item_layer(
-                *layer,
-                &mut layer_transform,
-                motion.hover_amount,
-                motion.hover_time,
-            );
+            position_item_layer(*layer, &mut layer_transform);
         }
     }
 }
 
-fn animate_item_layer(
-    layer: ItemVisualLayer,
-    transform: &mut Transform,
-    hover_amount: f32,
-    hover_time: f32,
-) {
+fn position_item_layer(layer: ItemVisualLayer, transform: &mut Transform) {
     match layer {
         ItemVisualLayer::SpikedDrink(layer) => {
-            animate_spiked_drink_layer(layer, transform, hover_amount, hover_time);
+            position_spiked_drink_layer(layer, transform);
         }
         ItemVisualLayer::UsedTampon(layer) => {
-            animate_used_tampon_layer(layer, transform, hover_amount, hover_time);
+            position_used_tampon_layer(layer, transform);
         }
     }
 }
 
-fn animate_spiked_drink_layer(
-    layer: SpikedDrinkVisualLayer,
-    transform: &mut Transform,
-    hover_amount: f32,
-    hover_time: f32,
-) {
+fn position_spiked_drink_layer(layer: SpikedDrinkVisualLayer, transform: &mut Transform) {
     transform.scale = Vec3::ONE;
     transform.rotation = Quat::IDENTITY;
-    match layer {
-        SpikedDrinkVisualLayer::GlassBack => {
-            transform.translation = Vec3::new(0.0, 0.0, 0.05);
-        }
-        SpikedDrinkVisualLayer::Liquid => {
-            let slosh = (hover_time * 6.0).sin() * hover_amount;
-            transform.translation = Vec3::new(0.0, slosh.abs() * 0.15, 0.1);
-            transform.scale = Vec3::new(1.0 + slosh.abs() * 0.008, 1.0 - slosh.abs() * 0.006, 1.0);
-        }
-        SpikedDrinkVisualLayer::GlassFront => {
-            transform.translation = Vec3::new(0.0, 0.0, 0.15);
-        }
-    }
+    transform.translation = Vec3::new(
+        0.0,
+        0.0,
+        match layer {
+            SpikedDrinkVisualLayer::GlassBack => 0.05,
+            SpikedDrinkVisualLayer::Liquid => 0.1,
+            SpikedDrinkVisualLayer::GlassFront => 0.15,
+        },
+    );
 }
 
-fn animate_used_tampon_layer(
-    layer: UsedTamponVisualLayer,
-    transform: &mut Transform,
-    hover_amount: f32,
-    hover_time: f32,
-) {
-    let squeeze = hover_amount * (0.12 + (hover_time * 4.2).sin() * 0.015);
-    let body_scale = Vec3::new(1.0 + squeeze * 0.55, 1.0 - squeeze, 1.0);
-    let body_translation = Vec3::new(0.0, -squeeze * 2.0, 0.0);
+fn position_used_tampon_layer(layer: UsedTamponVisualLayer, transform: &mut Transform) {
     transform.rotation = Quat::IDENTITY;
     transform.scale = Vec3::ONE;
-    match layer {
-        UsedTamponVisualLayer::String => {
-            transform.translation = Vec3::new(0.0, -squeeze * 6.0, 0.05);
-            transform.scale = Vec3::new(1.0 + squeeze * 0.25, 1.0 - squeeze * 0.35, 1.0);
-        }
-        UsedTamponVisualLayer::Body => {
-            transform.translation = body_translation.with_z(0.1);
-            transform.scale = body_scale;
-        }
-        UsedTamponVisualLayer::Stain => {
-            transform.translation = Vec3::new(0.0, body_translation.y + squeeze * 9.0, 0.15);
-            transform.scale = Vec3::new(
-                body_scale.x + squeeze * 0.18,
-                body_scale.y + squeeze * 0.16,
-                1.0,
-            );
-        }
-        UsedTamponVisualLayer::Mold => {
-            transform.translation = body_translation.with_z(0.2);
-            transform.scale = body_scale;
-        }
-    }
+    transform.translation = Vec3::new(
+        0.0,
+        0.0,
+        match layer {
+            UsedTamponVisualLayer::String => 0.05,
+            UsedTamponVisualLayer::Body => 0.1,
+            UsedTamponVisualLayer::Stain => 0.15,
+            UsedTamponVisualLayer::Mold => 0.2,
+        },
+    );
 }
 
 fn deterministic_visual_phase(kind: ItemKind, position: Vec2) -> f32 {
@@ -452,6 +414,11 @@ mod tests {
     }
 
     #[test]
+    fn authored_item_canvas_is_an_exact_two_x_pixel_scale() {
+        assert_eq!(AUTHORED_ITEM_SIZE, PIXEL_ITEM_SIZE * 2.0);
+    }
+
+    #[test]
     fn per_instance_phase_is_deterministic_and_varies_by_item_and_position() {
         let position = Vec2::new(12.0, -40.0);
         let phase = deterministic_visual_phase(ItemKind::UsedTampon, position);
@@ -471,32 +438,32 @@ mod tests {
     }
 
     #[test]
-    fn spiked_drink_liquid_only_sloshes_while_hovered() {
-        let mut transform = Transform::default();
-        animate_spiked_drink_layer(SpikedDrinkVisualLayer::Liquid, &mut transform, 0.0, 1.0);
-        assert_eq!(transform.rotation, Quat::IDENTITY);
-        assert_eq!(transform.scale, Vec3::ONE);
+    fn spiked_drink_layers_remain_locked_to_one_pixel_canvas() {
+        let mut back = Transform::default();
+        let mut liquid = Transform::default();
+        let mut front = Transform::default();
+        position_spiked_drink_layer(SpikedDrinkVisualLayer::GlassBack, &mut back);
+        position_spiked_drink_layer(SpikedDrinkVisualLayer::Liquid, &mut liquid);
+        position_spiked_drink_layer(SpikedDrinkVisualLayer::GlassFront, &mut front);
 
-        animate_spiked_drink_layer(
-            SpikedDrinkVisualLayer::Liquid,
-            &mut transform,
-            1.0,
-            std::f32::consts::FRAC_PI_2 / 6.0,
-        );
-        assert_ne!(transform.scale, Vec3::ONE);
+        assert_eq!(back.translation.truncate(), Vec2::ZERO);
+        assert_eq!(liquid.translation.truncate(), Vec2::ZERO);
+        assert_eq!(front.translation.truncate(), Vec2::ZERO);
+        assert!(back.translation.z < liquid.translation.z);
+        assert!(liquid.translation.z < front.translation.z);
+        assert_eq!(liquid.scale, Vec3::ONE);
     }
 
     #[test]
-    fn used_tampon_squeeze_compresses_cotton_and_redistributes_stain() {
+    fn used_tampon_layers_only_differ_by_depth() {
         let mut body = Transform::default();
-        animate_used_tampon_layer(UsedTamponVisualLayer::Body, &mut body, 1.0, 0.0);
-        assert!(body.scale.x > 1.0);
-        assert!(body.scale.y < 1.0);
-
         let mut stain = Transform::default();
-        animate_used_tampon_layer(UsedTamponVisualLayer::Stain, &mut stain, 1.0, 0.0);
-        assert!(stain.translation.y > 0.0);
-        assert!(stain.scale.x > body.scale.x);
-        assert!(stain.scale.y > body.scale.y);
+        position_used_tampon_layer(UsedTamponVisualLayer::Body, &mut body);
+        position_used_tampon_layer(UsedTamponVisualLayer::Stain, &mut stain);
+
+        assert_eq!(body.translation.truncate(), Vec2::ZERO);
+        assert_eq!(stain.translation.truncate(), Vec2::ZERO);
+        assert!(stain.translation.z > body.translation.z);
+        assert_eq!(body.scale, stain.scale);
     }
 }

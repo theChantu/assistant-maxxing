@@ -179,15 +179,19 @@ fn main() {
         .init_resource::<AiDebug>()
         .init_resource::<GameDialogue>()
         .insert_resource(Time::<Fixed>::from_hz(60.0))
-        .add_plugins(DefaultPlugins.set(WindowPlugin {
-            primary_window: Some(Window {
-                title: "Assistant Maxxing — Feel Sandbox".to_owned(),
-                resolution: WindowResolution::new(1280, 720),
-                resizable: false,
-                ..default()
-            }),
-            ..default()
-        }))
+        .add_plugins(
+            DefaultPlugins
+                .set(ImagePlugin::default_nearest())
+                .set(WindowPlugin {
+                    primary_window: Some(Window {
+                        title: "Assistant Maxxing — Feel Sandbox".to_owned(),
+                        resolution: WindowResolution::new(1280, 720),
+                        resizable: false,
+                        ..default()
+                    }),
+                    ..default()
+                }),
+        )
         .add_plugins(ItemVisualPlugin)
         .add_plugins(GameAudioPlugin)
         .add_systems(Startup, setup.after(item_visual::initialize_item_visuals))
@@ -1397,7 +1401,7 @@ fn toggle_item_shader_preview(
         for (kind, label, position) in [
             (
                 ItemKind::UsedTampon,
-                "MOLDY CHUNKY",
+                "USED TAMPON",
                 Vec2::new(-90.0, -105.0),
             ),
             (
@@ -1406,7 +1410,7 @@ fn toggle_item_shader_preview(
                 Vec2::new(90.0, -105.0),
             ),
         ] {
-            let entity = spawn_item_visual_scaled(&mut commands, &visuals, kind, position, 1.75);
+            let entity = spawn_item_visual_scaled(&mut commands, &visuals, kind, position, 2.0);
             commands
                 .entity(entity)
                 .insert(ItemShaderPreview)
