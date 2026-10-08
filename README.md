@@ -655,9 +655,13 @@ Use WASD to move, the mouse to aim and fire, and Space to dash. Arrow keys tune 
 dash distance at runtime; Page Up and Page Down tune projectile speed. F3 toggles the enemy-intent
 debug overlay. F4 opens a repeatable non-canonical dialogue fixture, F5 plays its one-shot bark, and
 F6 toggles the current interactive item-hover lab. F7 mutes audio, while F8 and F9 lower and raise the
-master volume. Conversations use Up/Down, Enter, and Escape.
+master volume. F10 toggles the developer tuning dashboard; normal play uses a compact HUD instead.
+Conversations use Up/Down, Enter, and Escape.
 The title, extraction, and terminal menus use Up/Down and Enter. Escape pauses an active run; T from
 the pause screen returns to the title and discards progress after the latest safe room checkpoint.
+Title and pause menus expose persistent settings for master, effects, and music volume plus screen
+shake, hit-stop, damage flashes, and telegraph intensity. Settings use their own exact-schema,
+checksummed two-slot journal, so a torn write falls back without touching run checkpoints.
 The current values remain visible in the sandbox. A non-canonical test enemy uses a
 fixed-rate behavior controller and obstacle-aware A* navigation, then cycles through chase, visible
 attack telegraph, committed lunge, and punishable recovery states. Its behavior, pathfinding, and Bevy
@@ -682,6 +686,10 @@ Enemy controllers also publish typed attack previews. Reused chunky bands show c
 single-shot, boss-charge, and three-ray spread geometry, clip against cover and room bounds, then fade
 into short red attack trails. Broken violet recovery markers expose punish windows, while the boss's
 half-health crossing produces a one-shot heavy burst through the same bounded feedback system.
+The gameplay HUD shows bounded health blocks, floor, difficulty tier, score, seed, equipped cursed
+item state, nearby reward controls, a dedicated boss-health bar, and role icons for discovered reward,
+respite, and boss rooms. Short dark fades mark room, floor, menu, extraction, and defeat transitions
+without changing simulation timing.
 The farthest room contains a deliberately non-canonical graybox boss with alternating committed
 charges and telegraphed three-shot spreads. Its movement and attack cadence accelerate below half
 health. Defeating it freezes combat and opens an explicit extraction decision: cash out into a run

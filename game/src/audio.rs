@@ -21,7 +21,7 @@ impl Plugin for GameAudioPlugin {
             .add_systems(Startup, initialize_audio_assets)
             .add_systems(
                 Update,
-                (update_audio_controls, update_soundscape, play_audio_cues).chain(),
+                (sync_audio_volumes, update_soundscape, play_audio_cues).chain(),
             );
     }
 }
@@ -205,25 +205,11 @@ fn initialize_audio_assets(mut commands: Commands, mut sources: ResMut<Assets<Au
     });
 }
 
-fn update_audio_controls(
-    keys: Res<ButtonInput<KeyCode>>,
-    mut settings: ResMut<AudioSettings>,
+fn sync_audio_volumes(
+    settings: Res<AudioSettings>,
     mut sinks: Query<(&AudioVoice, &mut AudioSink)>,
 ) {
-    let mut changed = false;
-    if keys.just_pressed(KeyCode::F7) {
-        settings.muted = !settings.muted;
-        changed = true;
-    }
-    if keys.just_pressed(KeyCode::F8) {
-        settings.master_volume = (settings.master_volume - 0.1).clamp(0.0, 1.0);
-        changed = true;
-    }
-    if keys.just_pressed(KeyCode::F9) {
-        settings.master_volume = (settings.master_volume + 0.1).clamp(0.0, 1.0);
-        changed = true;
-    }
-    if !changed {
+    if !settings.is_changed() {
         return;
     }
     for (voice, mut sink) in &mut sinks {

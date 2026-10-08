@@ -15,6 +15,7 @@ mod item_visual;
 mod navigation;
 mod run;
 mod save;
+mod settings;
 mod world;
 
 use audio::{AudioCue, AudioCueQueue, AudioMixer, AudioSettings, GameAudioPlugin, Soundscape};
@@ -34,6 +35,7 @@ use item_visual::{
 use navigation::{NavigationObstacle, has_line_of_sight, next_navigation_direction};
 use run::{RunPhase, RunSession};
 use save::{RunCheckpoint, SaveJournal, SaveRecord};
+use settings::{AccessibilitySettings, PreferenceStore, Preferences};
 use world::{
     Direction as RoomDirection, DungeonMap, EncounterEnemyKind, GridPosition, RoomKind, RoomState,
     RoomTemplate,
@@ -62,6 +64,19 @@ const MAX_FEEDBACK_ENTITIES: usize = 200;
 const MAX_FEEDBACK_MESSAGES: usize = 64;
 
 fn main() {
+    let preference_store = PreferenceStore::local();
+    let (preference_generation, preferences, preference_error) = match preference_store.load() {
+        Ok(Some((generation, preferences))) => (generation, preferences, None),
+        Ok(None) => (0, Preferences::default(), None),
+        Err(error) => (0, Preferences::default(), Some(error.to_string())),
+    };
+    let audio_settings = AudioSettings {
+        muted: preferences.muted,
+        master_volume: f32::from(preferences.master_percent) / 100.0,
+        effects_volume: f32::from(preferences.effects_percent) / 100.0,
+        music_volume: f32::from(preferences.music_percent) / 100.0,
+    };
+    let accessibility_settings = AccessibilitySettings::from_preferences(&preferences);
     let journal = SaveJournal::local();
     let loaded = journal.load();
     let (
@@ -134,6 +149,16 @@ fn main() {
         .init_resource::<HitStop>()
         .init_resource::<CombatFeedbackQueue>()
         .init_resource::<RoomClearCelebration>()
+        .insert_resource(audio_settings)
+        .insert_resource(accessibility_settings)
+        .insert_resource(PreferenceRuntime {
+            store: preference_store,
+            generation: preference_generation,
+            error: preference_error,
+            last_attempted: preferences,
+        })
+        .init_resource::<DeveloperHud>()
+        .init_resource::<UiTransition>()
         .insert_resource(PlayerItems {
             equipment,
             inspect_open: false,
@@ -169,7 +194,13 @@ fn main() {
         .add_systems(Update, (update_run_menu, update_dialogue).chain())
         .add_systems(
             Update,
-            (tune_feel, track_floor_time, manage_items, aim_player)
+            (
+                toggle_developer_hud,
+                tune_feel,
+                track_floor_time,
+                manage_items,
+                aim_player,
+            )
                 .chain()
                 .run_if(dialogue_not_modal)
                 .run_if(gameplay_simulation_active)
@@ -204,13 +235,16 @@ fn main() {
                 update_camera_shake,
                 toggle_item_shader_preview,
                 update_room_visuals,
+                update_hud,
                 render_ai_debug,
                 update_readout,
                 update_sleep_readout,
                 update_completion_readout,
                 update_dialogue_readout,
                 persist_requested_checkpoint,
+                persist_preferences,
                 sync_audio_soundscape,
+                update_ui_transition,
             )
                 .chain()
                 .after(transition_rooms),
@@ -293,6 +327,7 @@ enum GameScreen {
     Title,
     Gameplay,
     Paused,
+    Settings,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -300,14 +335,24 @@ enum TitleChoice {
     Continue,
     NewRun,
     RetrySeed,
+    Settings,
     Quit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsReturn {
+    Title,
+    Paused,
 }
 
 #[derive(Resource)]
 struct RunMenu {
     title_selection: usize,
+    pause_selection: usize,
     extraction_selection: usize,
     terminal_selection: usize,
+    settings_selection: usize,
+    settings_return: SettingsReturn,
     input_lock_remaining: f32,
 }
 
@@ -315,8 +360,11 @@ impl RunMenu {
     const fn new(has_continue: bool) -> Self {
         Self {
             title_selection: if has_continue { 0 } else { 1 },
+            pause_selection: 0,
             extraction_selection: 0,
             terminal_selection: 0,
+            settings_selection: 0,
+            settings_return: SettingsReturn::Title,
             input_lock_remaining: 0.0,
         }
     }
@@ -329,6 +377,40 @@ struct SaveRuntime {
     has_continue: bool,
     last_seed: Option<u64>,
     error: Option<String>,
+}
+
+#[derive(Resource)]
+struct PreferenceRuntime {
+    store: PreferenceStore,
+    generation: u64,
+    error: Option<String>,
+    last_attempted: Preferences,
+}
+
+#[derive(Resource, Default)]
+struct DeveloperHud {
+    visible: bool,
+}
+
+#[derive(Resource)]
+struct UiTransition {
+    previous_screen: GameScreen,
+    previous_phase: RunPhase,
+    previous_floor: u32,
+    previous_room: GridPosition,
+    remaining: f32,
+}
+
+impl Default for UiTransition {
+    fn default() -> Self {
+        Self {
+            previous_screen: GameScreen::Title,
+            previous_phase: RunPhase::Playing,
+            previous_floor: 1,
+            previous_room: GridPosition::default(),
+            remaining: 0.0,
+        }
+    }
 }
 
 #[derive(Resource, Default)]
@@ -530,6 +612,21 @@ struct TuningReadout;
 struct CompletionReadout;
 
 #[derive(Component)]
+struct HudTopReadout;
+
+#[derive(Component)]
+struct HudItemReadout;
+
+#[derive(Component)]
+struct BossHealthReadout;
+
+#[derive(Component)]
+struct MapLegendReadout;
+
+#[derive(Component)]
+struct TransitionOverlay;
+
+#[derive(Component)]
 struct SleepReadout;
 
 #[derive(Component)]
@@ -596,6 +693,14 @@ struct MapTile {
     position: GridPosition,
 }
 
+#[derive(Component)]
+struct MapTileIcon {
+    position: GridPosition,
+}
+
+#[derive(Component)]
+struct MapVisual;
+
 #[derive(Component, Clone, Copy)]
 struct RoomObstacle {
     center: Vec2,
@@ -655,7 +760,7 @@ struct FloorEntities<'w, 's> {
     pickups: Query<'w, 's, Entity, With<ItemPickup>>,
     doors: Query<'w, 's, Entity, With<DoorVisual>>,
     obstacles: Query<'w, 's, Entity, With<RoomObstacle>>,
-    map_tiles: Query<'w, 's, Entity, With<MapTile>>,
+    map_tiles: Query<'w, 's, Entity, With<MapVisual>>,
     feedback: Query<'w, 's, Entity, With<FeedbackTransient>>,
 }
 
@@ -678,6 +783,8 @@ struct RunMenuState<'w, 's> {
     visuals: Res<'w, ItemVisualLibrary>,
     dialogue: Res<'w, GameDialogue>,
     audio: ResMut<'w, AudioCueQueue>,
+    audio_settings: ResMut<'w, AudioSettings>,
+    accessibility: ResMut<'w, AccessibilitySettings>,
     players: Query<'w, 's, (&'static mut Player, &'static mut Transform)>,
 }
 
@@ -710,8 +817,20 @@ struct ReadoutData<'w, 's> {
     screen: Res<'w, GameScreen>,
     save: Res<'w, SaveRuntime>,
     audio: Res<'w, AudioSettings>,
+    developer_hud: Res<'w, DeveloperHud>,
     players: Query<'w, 's, &'static Player>,
     enemies: Query<'w, 's, &'static TestEnemy>,
+}
+
+#[derive(SystemParam)]
+struct MenuReadoutData<'w> {
+    screen: Res<'w, GameScreen>,
+    menu: Res<'w, RunMenu>,
+    save: Res<'w, SaveRuntime>,
+    preferences: Res<'w, PreferenceRuntime>,
+    audio: Res<'w, AudioSettings>,
+    accessibility: Res<'w, AccessibilitySettings>,
+    run: Res<'w, RunWorld>,
 }
 
 fn setup(
@@ -791,23 +910,105 @@ fn setup(
 
     commands.spawn((
         Text::new(""),
-        TextColor(Color::srgb(0.9, 0.92, 1.0)),
-        Node {
-            position_type: PositionType::Absolute,
-            top: px(14.0),
-            left: px(16.0),
+        TextFont {
+            font_size: FontSize::Px(14.0),
             ..default()
         },
+        TextColor(Color::srgb(0.72, 0.78, 0.88)),
+        BackgroundColor(Color::srgba(0.02, 0.025, 0.04, 0.9)),
+        Node {
+            position_type: PositionType::Absolute,
+            bottom: px(12.0),
+            left: px(16.0),
+            padding: UiRect::all(px(10.0)),
+            ..default()
+        },
+        Visibility::Hidden,
         TuningReadout,
     ));
     commands.spawn((
         Text::new(""),
-        TextColor(Color::srgb(1.0, 0.9, 0.45)),
+        TextFont {
+            font_size: FontSize::Px(20.0),
+            ..default()
+        },
+        TextColor(Color::srgb(0.96, 0.96, 1.0)),
+        BackgroundColor(Color::srgba(0.025, 0.03, 0.05, 0.86)),
         Node {
             position_type: PositionType::Absolute,
-            top: percent(34.0),
-            left: percent(30.0),
-            width: percent(40.0),
+            top: px(14.0),
+            left: px(16.0),
+            padding: UiRect::axes(px(13.0), px(8.0)),
+            ..default()
+        },
+        HudTopReadout,
+    ));
+    commands.spawn((
+        Text::new(""),
+        TextFont {
+            font_size: FontSize::Px(16.0),
+            ..default()
+        },
+        TextColor(Color::srgb(0.88, 0.9, 0.98)),
+        BackgroundColor(Color::srgba(0.025, 0.03, 0.05, 0.8)),
+        Node {
+            position_type: PositionType::Absolute,
+            bottom: px(16.0),
+            right: px(16.0),
+            max_width: px(390.0),
+            padding: UiRect::axes(px(12.0), px(8.0)),
+            ..default()
+        },
+        HudItemReadout,
+    ));
+    commands.spawn((
+        Text::new(""),
+        TextFont {
+            font_size: FontSize::Px(18.0),
+            ..default()
+        },
+        TextColor(Color::srgb(1.0, 0.48, 0.62)),
+        BackgroundColor(Color::srgba(0.08, 0.015, 0.035, 0.9)),
+        Node {
+            position_type: PositionType::Absolute,
+            top: px(16.0),
+            left: percent(31.0),
+            width: percent(38.0),
+            padding: UiRect::axes(px(12.0), px(7.0)),
+            ..default()
+        },
+        Visibility::Hidden,
+        BossHealthReadout,
+    ));
+    commands.spawn((
+        Text::new("@ current  R reward  + respite  B boss"),
+        TextFont {
+            font_size: FontSize::Px(12.0),
+            ..default()
+        },
+        TextColor(Color::srgb(0.72, 0.75, 0.84)),
+        Node {
+            position_type: PositionType::Absolute,
+            top: px(218.0),
+            right: px(20.0),
+            ..default()
+        },
+        MapLegendReadout,
+    ));
+    commands.spawn((
+        Text::new(""),
+        TextFont {
+            font_size: FontSize::Px(24.0),
+            ..default()
+        },
+        TextColor(Color::srgb(1.0, 0.9, 0.45)),
+        BackgroundColor(Color::srgba(0.025, 0.03, 0.055, 0.96)),
+        Node {
+            position_type: PositionType::Absolute,
+            top: percent(22.0),
+            left: percent(27.0),
+            width: percent(46.0),
+            padding: UiRect::all(px(28.0)),
             ..default()
         },
         CompletionReadout,
@@ -838,6 +1039,20 @@ fn setup(
         Visibility::Hidden,
         DialogueReadout,
     ));
+    commands.spawn((
+        Node {
+            position_type: PositionType::Absolute,
+            left: px(0.0),
+            top: px(0.0),
+            width: percent(100.0),
+            height: percent(100.0),
+            ..default()
+        },
+        BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.0)),
+        GlobalZIndex(100),
+        Interaction::None,
+        TransitionOverlay,
+    ));
 }
 
 fn dialogue_not_modal(dialogue: Res<GameDialogue>) -> bool {
@@ -855,7 +1070,7 @@ fn sync_audio_soundscape(
     mut mixer: ResMut<AudioMixer>,
 ) {
     let soundscape = match (*screen, run.phase) {
-        (GameScreen::Title | GameScreen::Paused, _) => Soundscape::Menu,
+        (GameScreen::Title | GameScreen::Paused | GameScreen::Settings, _) => Soundscape::Menu,
         (GameScreen::Gameplay, RunPhase::Extracted | RunPhase::Defeated) => Soundscape::Menu,
         (GameScreen::Gameplay, RunPhase::ExtractionDecision) => Soundscape::Explore,
         (GameScreen::Gameplay, RunPhase::Playing) if run.map.current().kind == RoomKind::Boss => {
@@ -867,8 +1082,8 @@ fn sync_audio_soundscape(
     mixer.set_soundscape(soundscape);
 }
 
-fn combat_not_stopped(hit_stop: Res<HitStop>) -> bool {
-    hit_stop.remaining <= 0.0
+fn combat_not_stopped(hit_stop: Res<HitStop>, accessibility: Res<AccessibilitySettings>) -> bool {
+    accessibility.hit_stop_percent == 0 || hit_stop.remaining <= 0.0
 }
 
 fn update_hit_stop(time: Res<Time>, mut hit_stop: ResMut<HitStop>) {
@@ -950,6 +1165,18 @@ fn spawn_map_tiles(commands: &mut Commands, map: &DungeonMap) {
             Sprite::from_color(Color::srgb(0.12, 0.13, 0.16), Vec2::splat(14.0)),
             Transform::from_translation((MAP_ORIGIN + offset).extend(8.0)),
             MapTile { position },
+            MapVisual,
+        ));
+        commands.spawn((
+            Text2d::new(""),
+            TextFont {
+                font_size: FontSize::Px(12.0),
+                ..default()
+            },
+            TextColor(Color::WHITE),
+            Transform::from_translation((MAP_ORIGIN + offset).extend(9.0)),
+            MapTileIcon { position },
+            MapVisual,
         ));
     }
 }
@@ -1297,9 +1524,13 @@ fn apply_item_health(player: &mut Player, equipment: &Equipment) {
 
 fn tune_feel(
     keys: Res<ButtonInput<KeyCode>>,
+    developer_hud: Res<DeveloperHud>,
     mut tuning: ResMut<FeelTuning>,
     mut ai_debug: ResMut<AiDebug>,
 ) {
+    if !developer_hud.visible {
+        return;
+    }
     if keys.just_pressed(KeyCode::ArrowUp) {
         tuning.adjust_speed(25.0);
     }
@@ -1326,6 +1557,12 @@ fn tune_feel(
     }
 }
 
+fn toggle_developer_hud(keys: Res<ButtonInput<KeyCode>>, mut developer_hud: ResMut<DeveloperHud>) {
+    if keys.just_pressed(KeyCode::F10) {
+        developer_hud.visible = !developer_hud.visible;
+    }
+}
+
 fn update_run_menu(
     mut commands: Commands,
     time: Res<Time>,
@@ -1336,6 +1573,17 @@ fn update_run_menu(
 ) {
     state.menu.input_lock_remaining =
         (state.menu.input_lock_remaining - time.delta_secs()).max(0.0);
+    if keys.just_pressed(KeyCode::F7) {
+        state.audio_settings.muted = !state.audio_settings.muted;
+    }
+    if keys.just_pressed(KeyCode::F8) {
+        state.audio_settings.master_volume =
+            (state.audio_settings.master_volume - 0.1).clamp(0.0, 1.0);
+    }
+    if keys.just_pressed(KeyCode::F9) {
+        state.audio_settings.master_volume =
+            (state.audio_settings.master_volume + 0.1).clamp(0.0, 1.0);
+    }
     if state.dialogue.director.is_modal() {
         return;
     }
@@ -1348,6 +1596,10 @@ fn update_run_menu(
         state.menu.input_lock_remaining = 0.15;
         return;
     }
+    if *state.screen == GameScreen::Settings {
+        update_settings_menu(&keys, &mut state);
+        return;
+    }
     if *state.screen == GameScreen::Paused {
         if keys.just_pressed(KeyCode::Escape) {
             *state.screen = GameScreen::Gameplay;
@@ -1358,6 +1610,31 @@ fn update_run_menu(
             *state.screen = GameScreen::Title;
             state.audio.emit(AudioCue::MenuConfirm, 0x07171e);
             state.menu.input_lock_remaining = 0.15;
+        } else {
+            let previous_selection = state.menu.pause_selection;
+            update_ternary_selection(&keys, &mut state.menu.pause_selection);
+            if state.menu.pause_selection != previous_selection {
+                state
+                    .audio
+                    .emit(AudioCue::MenuMove, state.menu.pause_selection as u32);
+            }
+            if state.menu.input_lock_remaining <= 0.0 && keys.just_pressed(KeyCode::Enter) {
+                state
+                    .audio
+                    .emit(AudioCue::MenuConfirm, state.menu.pause_selection as u32);
+                match state.menu.pause_selection {
+                    0 => *state.screen = GameScreen::Gameplay,
+                    1 => {
+                        state.menu.settings_return = SettingsReturn::Paused;
+                        *state.screen = GameScreen::Settings;
+                    }
+                    _ => {
+                        restore_latest_checkpoint(&mut commands, &mut state, &entities);
+                        *state.screen = GameScreen::Title;
+                    }
+                }
+                state.menu.input_lock_remaining = 0.15;
+            }
         }
         return;
     }
@@ -1390,6 +1667,10 @@ fn update_run_menu(
                 if let Some(seed) = state.save.last_seed {
                     start_new_run(&mut commands, &mut state, &entities, seed);
                 }
+            }
+            TitleChoice::Settings => {
+                state.menu.settings_return = SettingsReturn::Title;
+                *state.screen = GameScreen::Settings;
             }
             TitleChoice::Quit => {
                 exits.write(AppExit::Success);
@@ -1455,10 +1736,11 @@ fn update_run_menu(
 }
 
 fn title_choice(selection: usize) -> TitleChoice {
-    match selection % 4 {
+    match selection % 5 {
         0 => TitleChoice::Continue,
         1 => TitleChoice::NewRun,
         2 => TitleChoice::RetrySeed,
+        3 => TitleChoice::Settings,
         _ => TitleChoice::Quit,
     }
 }
@@ -1473,17 +1755,116 @@ fn update_title_selection(
     if direction == 0 {
         return;
     }
-    for _ in 0..4 {
-        menu.title_selection = wrap_selection(menu.title_selection, direction, 4);
+    for _ in 0..5 {
+        menu.title_selection = wrap_selection(menu.title_selection, direction, 5);
         let enabled = match title_choice(menu.title_selection) {
             TitleChoice::Continue => has_continue,
             TitleChoice::RetrySeed => last_seed.is_some(),
-            TitleChoice::NewRun | TitleChoice::Quit => true,
+            TitleChoice::NewRun | TitleChoice::Settings | TitleChoice::Quit => true,
         };
         if enabled {
             break;
         }
     }
+}
+
+fn update_settings_menu(keys: &ButtonInput<KeyCode>, state: &mut RunMenuState) {
+    if keys.just_pressed(KeyCode::Escape) {
+        close_settings(state);
+        return;
+    }
+    let previous_selection = state.menu.settings_selection;
+    let direction = selection_direction(keys);
+    if direction != 0 {
+        state.menu.settings_selection = wrap_selection(
+            state.menu.settings_selection,
+            direction,
+            SETTINGS_OPTION_COUNT,
+        );
+    }
+    if state.menu.settings_selection != previous_selection {
+        state
+            .audio
+            .emit(AudioCue::MenuMove, state.menu.settings_selection as u32);
+    }
+    let adjustment = if keys.just_pressed(KeyCode::ArrowLeft) || keys.just_pressed(KeyCode::KeyA) {
+        -1
+    } else if keys.just_pressed(KeyCode::ArrowRight) || keys.just_pressed(KeyCode::KeyD) {
+        1
+    } else {
+        0
+    };
+    if adjustment != 0 {
+        adjust_setting(state, adjustment);
+        state
+            .audio
+            .emit(AudioCue::MenuMove, state.menu.settings_selection as u32);
+    }
+    if state.menu.input_lock_remaining > 0.0 || !keys.just_pressed(KeyCode::Enter) {
+        return;
+    }
+    match state.menu.settings_selection {
+        3 => state.audio_settings.muted = !state.audio_settings.muted,
+        6 => state.accessibility.flashes_enabled = !state.accessibility.flashes_enabled,
+        8 => {
+            close_settings(state);
+            return;
+        }
+        _ => adjust_setting(state, 1),
+    }
+    state
+        .audio
+        .emit(AudioCue::MenuConfirm, state.menu.settings_selection as u32);
+    state.menu.input_lock_remaining = 0.12;
+}
+
+const SETTINGS_OPTION_COUNT: usize = 9;
+
+fn adjust_setting(state: &mut RunMenuState, direction: i32) {
+    match state.menu.settings_selection {
+        0 => adjust_volume(&mut state.audio_settings.master_volume, direction),
+        1 => adjust_volume(&mut state.audio_settings.effects_volume, direction),
+        2 => adjust_volume(&mut state.audio_settings.music_volume, direction),
+        3 => state.audio_settings.muted = !state.audio_settings.muted,
+        4 => cycle_percentage(
+            &mut state.accessibility.screen_shake_percent,
+            direction,
+            &[0, 50, 100],
+        ),
+        5 => cycle_percentage(
+            &mut state.accessibility.hit_stop_percent,
+            direction,
+            &[0, 50, 100],
+        ),
+        6 => state.accessibility.flashes_enabled = !state.accessibility.flashes_enabled,
+        7 => cycle_percentage(
+            &mut state.accessibility.telegraph_percent,
+            direction,
+            &[50, 75, 100],
+        ),
+        _ => {}
+    }
+}
+
+fn adjust_volume(volume: &mut f32, direction: i32) {
+    *volume = (*volume + direction as f32 * 0.1).clamp(0.0, 1.0);
+}
+
+fn cycle_percentage(value: &mut u8, direction: i32, choices: &[u8]) {
+    let current = choices
+        .iter()
+        .position(|choice| choice == value)
+        .unwrap_or(0);
+    *value = choices[wrap_selection(current, direction, choices.len())];
+}
+
+fn close_settings(state: &mut RunMenuState) {
+    *state.screen = match state.menu.settings_return {
+        SettingsReturn::Title => GameScreen::Title,
+        SettingsReturn::Paused => GameScreen::Paused,
+    };
+    state.audio.emit(AudioCue::MenuConfirm, 0x5e7716);
+    state.menu.input_lock_remaining = 0.15;
 }
 
 fn update_binary_selection(keys: &ButtonInput<KeyCode>, selection: &mut usize) {
@@ -1708,6 +2089,38 @@ fn persist_requested_checkpoint(
         }
         Err(error) => save.error = Some(error.to_string()),
     }
+}
+
+fn persist_preferences(
+    audio: Res<AudioSettings>,
+    accessibility: Res<AccessibilitySettings>,
+    mut runtime: ResMut<PreferenceRuntime>,
+) {
+    let preferences = Preferences {
+        muted: audio.muted,
+        master_percent: volume_percent(audio.master_volume),
+        effects_percent: volume_percent(audio.effects_volume),
+        music_percent: volume_percent(audio.music_volume),
+        screen_shake_percent: accessibility.screen_shake_percent,
+        hit_stop_percent: accessibility.hit_stop_percent,
+        flashes_enabled: accessibility.flashes_enabled,
+        telegraph_percent: accessibility.telegraph_percent,
+    };
+    if preferences == runtime.last_attempted {
+        return;
+    }
+    runtime.last_attempted = preferences.clone();
+    match runtime.store.store(&preferences) {
+        Ok(generation) => {
+            runtime.generation = generation;
+            runtime.error = None;
+        }
+        Err(error) => runtime.error = Some(error.to_string()),
+    }
+}
+
+fn volume_percent(volume: f32) -> u8 {
+    (volume.clamp(0.0, 1.0) * 100.0).round() as u8
 }
 
 fn track_floor_time(time: Res<Time>, mut run: ResMut<RunWorld>) {
@@ -2409,23 +2822,25 @@ fn spawn_combat_feedback(
     mut hit_stop: ResMut<HitStop>,
     mut celebration: ResMut<RoomClearCelebration>,
     mut audio: ResMut<AudioCueQueue>,
+    accessibility: Res<AccessibilitySettings>,
     transients: Query<Entity, With<FeedbackTransient>>,
 ) {
     let mut budget = available_feedback_budget(transients.iter().count());
     let pending = std::mem::take(&mut queue.pending);
     for feedback in pending {
         audio.emit(audio_cue_for_feedback(feedback.kind), feedback.seed);
+        let hit_stop_factor = accessibility.hit_stop_factor();
         let (count, speed, lifetime, size, radial) = match feedback.kind {
             CombatFeedbackKind::Impact => {
-                hit_stop.request(NORMAL_HIT_STOP);
+                hit_stop.request(NORMAL_HIT_STOP * hit_stop_factor);
                 (5, 150.0, 0.16, 7.0, false)
             }
             CombatFeedbackKind::EnemyDeath => {
-                hit_stop.request(DEATH_HIT_STOP);
+                hit_stop.request(DEATH_HIT_STOP * hit_stop_factor);
                 (14, 230.0, 0.34, 10.0, true)
             }
             CombatFeedbackKind::PlayerDamaged | CombatFeedbackKind::Defeat => {
-                hit_stop.request(NORMAL_HIT_STOP);
+                hit_stop.request(NORMAL_HIT_STOP * hit_stop_factor);
                 (9, 190.0, 0.24, 8.0, true)
             }
             CombatFeedbackKind::RoomCleared { boss } => {
@@ -2450,7 +2865,7 @@ fn spawn_combat_feedback(
                 EnemyAttackPattern::Spread => (10, 165.0, 0.2, 7.0, false),
             },
             CombatFeedbackKind::BossPhaseTransition => {
-                hit_stop.request(MAX_HIT_STOP);
+                hit_stop.request(MAX_HIT_STOP * hit_stop_factor);
                 spawn_feedback_pulse(
                     &mut commands,
                     feedback.position,
@@ -2699,6 +3114,7 @@ fn feedback_seed(position: Vec2, salt: u32) -> u32 {
 fn update_attack_visuals(
     mut commands: Commands,
     time: Res<Time>,
+    accessibility: Res<AccessibilitySettings>,
     obstacles: Query<&RoomObstacle>,
     enemies: Query<
         (&TestEnemy, &Transform),
@@ -2796,14 +3212,14 @@ fn update_attack_visuals(
             *visibility = Visibility::Hidden;
             continue;
         }
-        let alpha = if warning_active {
+        let alpha = (if warning_active {
             match band.layer {
                 TelegraphLayer::Base => 0.16,
                 TelegraphLayer::Fill => 0.48 + preview.progress * 0.3,
             }
         } else {
             0.68 * (band.trail_remaining / 0.16).clamp(0.0, 1.0)
-        };
+        }) * accessibility.telegraph_factor();
         sprite.color = if warning_active {
             Color::srgba(1.0, 0.58, 0.08, alpha)
         } else {
@@ -2938,11 +3354,12 @@ fn ray_aabb_interval(
 }
 
 fn update_combat_feedback(
+    accessibility: Res<AccessibilitySettings>,
     mut players: Query<(&Player, &mut Sprite), Without<TestEnemy>>,
     mut enemies: Query<(&TestEnemy, &mut Sprite), Without<Player>>,
 ) {
     for (player, mut sprite) in &mut players {
-        sprite.color = if player.invulnerability_remaining > 0.0 {
+        sprite.color = if accessibility.flashes_enabled && player.invulnerability_remaining > 0.0 {
             if ((player.invulnerability_remaining * 18.0).floor() as u32).is_multiple_of(2) {
                 Color::WHITE
             } else {
@@ -2953,7 +3370,7 @@ fn update_combat_feedback(
         };
     }
     for (enemy, mut sprite) in &mut enemies {
-        sprite.color = if enemy.hit_flash_remaining > 0.0 {
+        sprite.color = if accessibility.flashes_enabled && enemy.hit_flash_remaining > 0.0 {
             Color::WHITE
         } else {
             enemy_color(
@@ -3016,6 +3433,7 @@ fn render_ai_debug(
 
 fn update_camera_shake(
     time: Res<Time>,
+    accessibility: Res<AccessibilitySettings>,
     mut shake: ResMut<CameraShake>,
     mut cameras: Query<&mut Transform, (With<Camera2d>, Without<Player>)>,
 ) {
@@ -3030,9 +3448,36 @@ fn update_camera_shake(
     let delta = time.delta_secs();
     shake.remaining = (shake.remaining - delta).max(0.0);
     shake.phase += delta * 90.0;
-    transform.translation.x = shake.phase.sin() * shake.intensity;
-    transform.translation.y = (shake.phase * 1.7).cos() * shake.intensity * 0.7;
+    let factor = accessibility.screen_shake_factor();
+    transform.translation.x = shake.phase.sin() * shake.intensity * factor;
+    transform.translation.y = (shake.phase * 1.7).cos() * shake.intensity * 0.7 * factor;
     shake.intensity *= (-12.0 * delta).exp();
+}
+
+fn update_ui_transition(
+    time: Res<Time>,
+    screen: Res<GameScreen>,
+    run: Res<RunWorld>,
+    mut transition: ResMut<UiTransition>,
+    mut overlays: Query<&mut BackgroundColor, With<TransitionOverlay>>,
+) {
+    let changed = transition.previous_screen != *screen
+        || transition.previous_phase != run.phase
+        || transition.previous_floor != run.floor_number
+        || transition.previous_room != run.map.current_position();
+    if changed {
+        transition.previous_screen = *screen;
+        transition.previous_phase = run.phase;
+        transition.previous_floor = run.floor_number;
+        transition.previous_room = run.map.current_position();
+        transition.remaining = 0.24;
+    } else {
+        transition.remaining = (transition.remaining - time.delta_secs()).max(0.0);
+    }
+    let alpha = (transition.remaining / 0.24).clamp(0.0, 1.0) * 0.72;
+    for mut color in &mut overlays {
+        color.0 = Color::srgba(0.01, 0.012, 0.025, alpha);
+    }
 }
 
 fn transition_rooms(
@@ -3144,6 +3589,7 @@ fn update_room_visuals(
     celebration: Res<RoomClearCelebration>,
     mut doors: Query<&mut Sprite, (With<DoorVisual>, Without<MapTile>)>,
     mut tiles: Query<(&MapTile, &mut Sprite), Without<DoorVisual>>,
+    mut icons: Query<(&MapTileIcon, &mut Text2d, &mut TextColor)>,
 ) {
     let doors_unlocked = run.map.current().cleared;
     for mut sprite in &mut doors {
@@ -3175,6 +3621,27 @@ fn update_room_visuals(
             }
         };
     }
+    for (icon, mut text, mut color) in &mut icons {
+        let Some(room) = run.map.room(icon.position) else {
+            continue;
+        };
+        if icon.position == run.map.current_position() {
+            **text = "@".to_owned();
+            color.0 = Color::srgb(0.08, 0.08, 0.1);
+        } else if !room.visited {
+            **text = String::new();
+        } else {
+            **text = match room.kind {
+                RoomKind::Reward => "R",
+                RoomKind::Respite => "+",
+                RoomKind::Boss => "B",
+                RoomKind::Start => "S",
+                RoomKind::Combat => "",
+            }
+            .to_owned();
+            color.0 = Color::WHITE;
+        }
+    }
 }
 
 fn overlaps(first: Vec2, first_size: Vec2, second: Vec2, second_size: Vec2) -> bool {
@@ -3197,11 +3664,17 @@ fn update_readout(
     let Ok((mut readout, mut visibility)) = readouts.single_mut() else {
         return;
     };
-    *visibility = if *data.screen == GameScreen::Gameplay && data.run.phase == RunPhase::Playing {
+    *visibility = if data.developer_hud.visible
+        && *data.screen == GameScreen::Gameplay
+        && data.run.phase == RunPhase::Playing
+    {
         Visibility::Visible
     } else {
         Visibility::Hidden
     };
+    if *visibility == Visibility::Hidden {
+        return;
+    }
     let (player_health, player_max_health) = data
         .players
         .single()
@@ -3288,7 +3761,7 @@ fn update_readout(
         ));
     }
     **readout = format!(
-        "FEEL SANDBOX — nothing here is canon · floor {} · tier {}\n\
+        "DEVELOPER VIEW [F10 close] · floor {} · tier {}\n\
          seed {} · score {}\n\
          WASD move · mouse aim/fire · Space dash · R reset · F3 AI debug\n\
          E take/replace · Q leave · I inspect · X drop\n\
@@ -3332,68 +3805,207 @@ fn update_readout(
     );
 }
 
-fn update_completion_readout(
+#[allow(clippy::type_complexity)]
+fn update_hud(
     screen: Res<GameScreen>,
-    menu: Res<RunMenu>,
-    save: Res<SaveRuntime>,
-    audio: Res<AudioSettings>,
     run: Res<RunWorld>,
-    mut readouts: Query<&mut Text, With<CompletionReadout>>,
+    items: Res<PlayerItems>,
+    round: Res<CombatRound>,
+    players: Query<&Player>,
+    enemies: Query<&TestEnemy>,
+    mut readouts: Query<(
+        &mut Text,
+        &mut Visibility,
+        Option<&HudTopReadout>,
+        Option<&HudItemReadout>,
+        Option<&BossHealthReadout>,
+        Option<&MapLegendReadout>,
+    )>,
 ) {
-    let Ok(mut readout) = readouts.single_mut() else {
+    let visible = *screen == GameScreen::Gameplay && run.phase == RunPhase::Playing;
+    let player = players.single().ok();
+    let boss = enemies
+        .iter()
+        .find(|enemy| enemy.brain.archetype() == EnemyArchetype::BossPlaceholder);
+    for (mut text, mut visibility, top, item, boss_bar, legend) in &mut readouts {
+        if top.is_some() {
+            *visibility = if visible {
+                Visibility::Visible
+            } else {
+                Visibility::Hidden
+            };
+            if let Some(player) = player {
+                **text = format!(
+                    "HEALTH {}  {}/{}    FLOOR {}  TIER {}    SCORE {}\nSEED {}",
+                    health_bar(
+                        player.health,
+                        player.max_health,
+                        usize::from(player.max_health)
+                    ),
+                    player.health,
+                    player.max_health,
+                    run.floor_number,
+                    run.difficulty().tier,
+                    run.score,
+                    run.root_seed,
+                );
+            }
+        } else if item.is_some() {
+            *visibility = if visible {
+                Visibility::Visible
+            } else {
+                Visibility::Hidden
+            };
+            **text = hud_item_text(&items, &run, &round);
+        } else if boss_bar.is_some() {
+            let show_boss = visible && boss.is_some();
+            *visibility = if show_boss {
+                Visibility::Visible
+            } else {
+                Visibility::Hidden
+            };
+            if let Some(boss) = boss {
+                **text = format!(
+                    "BOSS  {}  {}/{}",
+                    health_bar(boss.health, boss.max_health, 20),
+                    boss.health,
+                    boss.max_health,
+                );
+            }
+        } else if legend.is_some() {
+            *visibility = if visible {
+                Visibility::Visible
+            } else {
+                Visibility::Hidden
+            };
+        }
+    }
+}
+
+fn health_bar(current: u8, maximum: u8, width: usize) -> String {
+    let filled = if maximum == 0 {
+        0
+    } else {
+        (usize::from(current) * width).div_ceil(usize::from(maximum))
+    }
+    .min(width);
+    format!("{}{}", "■".repeat(filled), "□".repeat(width - filled))
+}
+
+fn hud_item_text(items: &PlayerItems, run: &RunWorld, round: &CombatRound) -> String {
+    let mut lines = Vec::new();
+    if round.item_prompt_visible
+        && let Some(offered) = run.map.current().item_reward.as_ref()
+    {
+        lines.push(format!(
+            "REWARD: {}  [E] take  [Q] leave",
+            offered.kind.definition().name
+        ));
+    }
+    match items.equipment.equipped() {
+        Some(item) => {
+            let condition = if item.is_infected() {
+                " · INFECTED"
+            } else {
+                ""
+            };
+            lines.push(format!(
+                "CURSED: {}{}  [I] inspect  [X] drop",
+                item.kind.definition().name,
+                condition,
+            ));
+            if items.inspect_open {
+                let definition = item.kind.definition();
+                lines.push(format!(
+                    "+ {}\n- {}",
+                    definition.benefit, definition.drawback
+                ));
+            }
+        }
+        None => lines.push("CURSED SLOT: empty".to_owned()),
+    }
+    lines.push("[Esc] pause  [F10] developer view".to_owned());
+    lines.join("\n")
+}
+
+fn update_completion_readout(
+    data: MenuReadoutData,
+    mut readouts: Query<(&mut Text, &mut Visibility), With<CompletionReadout>>,
+) {
+    let Ok((mut readout, mut visibility)) = readouts.single_mut() else {
         return;
     };
-    **readout = match *screen {
+    let rendered = match *data.screen {
         GameScreen::Title => {
             let choices = [
-                ("CONTINUE", save.has_continue),
+                ("CONTINUE", data.save.has_continue),
                 ("NEW RUN", true),
-                ("RETRY LAST SEED", save.last_seed.is_some()),
+                ("RETRY LAST SEED", data.save.last_seed.is_some()),
+                ("SETTINGS", true),
                 ("QUIT", true),
             ];
             let options = choices
                 .iter()
                 .enumerate()
                 .map(|(index, (label, enabled))| {
-                    let marker = if index == menu.title_selection { ">" } else { " " };
+                    let marker = if index == data.menu.title_selection {
+                        ">"
+                    } else {
+                        " "
+                    };
                     let suffix = if *enabled { "" } else { " (unavailable)" };
                     format!("{marker} {label}{suffix}")
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
-            let error = save
+            let error = data
+                .save
                 .error
                 .as_ref()
                 .map_or(String::new(), |error| format!("\n\nsave warning: {error}"));
             format!(
                 "ASSISTANT MAXXING\nENDLESS EXTRACTION\n\n{options}\n\nUp/Down · Enter\nF7 mute · F8/F9 volume ({}){error}",
-                audio.status()
+                data.audio.status()
             )
         }
         GameScreen::Paused => {
-            "PAUSED\n\nEscape — resume\nT — return to title\n\nCombat resumes from the latest room checkpoint."
-                .to_owned()
+            let labels = ["RESUME", "SETTINGS", "RETURN TO TITLE"];
+            let options = labels
+                .iter()
+                .enumerate()
+                .map(|(index, label)| menu_line(index, data.menu.pause_selection, label))
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!(
+                "PAUSED\n\n{options}\n\nUp/Down · Enter · Escape resumes\nReturning to title restores the latest safe checkpoint."
+            )
         }
-        GameScreen::Gameplay => match run.phase {
+        GameScreen::Settings => render_settings_menu(
+            &data.menu,
+            &data.audio,
+            &data.accessibility,
+            &data.preferences,
+        ),
+        GameScreen::Gameplay => match data.run.phase {
             RunPhase::Playing => String::new(),
             RunPhase::ExtractionDecision => {
-                let extract = if menu.extraction_selection == 0 {
+                let extract = if data.menu.extraction_selection == 0 {
                     "> EXTRACT"
                 } else {
                     "  EXTRACT"
                 };
-                let descend = if menu.extraction_selection == 1 {
+                let descend = if data.menu.extraction_selection == 1 {
                     "> DESCEND"
                 } else {
                     "  DESCEND"
                 };
                 format!(
                     "FLOOR {} CLEARED\n\nscore: {}\nhealth carried forward · descending heals 2\n\n{}\n{}\n\nUp/Down · Enter",
-                    run.floor_number, run.score, extract, descend,
+                    data.run.floor_number, data.run.score, extract, descend,
                 )
             }
             RunPhase::Extracted | RunPhase::Defeated => {
-                let title = if run.phase == RunPhase::Extracted {
+                let title = if data.run.phase == RunPhase::Extracted {
                     "EXTRACTED"
                 } else {
                     "RUN ENDED"
@@ -3403,7 +4015,7 @@ fn update_completion_readout(
                     .iter()
                     .enumerate()
                     .map(|(index, label)| {
-                        if index == menu.terminal_selection {
+                        if index == data.menu.terminal_selection {
                             format!("> {label}")
                         } else {
                             format!("  {label}")
@@ -3413,19 +4025,81 @@ fn update_completion_readout(
                     .join("\n");
                 format!(
                     "{title}\n\nseed: {}\nfloor reached: {}\nfloors cleared: {}\nrooms cleared: {}\nkills: {}\ndamage taken: {}\ntime: {:.1}s\nscore: {}\n\n{}\n\nUp/Down · Enter",
-                    run.root_seed,
-                    run.floor_number,
-                    run.stats.floors_cleared,
-                    run.stats.rooms_cleared,
-                    run.stats.enemies_defeated,
-                    run.stats.damage_taken,
-                    run.stats.elapsed_millis as f32 / 1_000.0,
-                    run.score,
+                    data.run.root_seed,
+                    data.run.floor_number,
+                    data.run.stats.floors_cleared,
+                    data.run.stats.rooms_cleared,
+                    data.run.stats.enemies_defeated,
+                    data.run.stats.damage_taken,
+                    data.run.stats.elapsed_millis as f32 / 1_000.0,
+                    data.run.score,
                     options,
                 )
             }
         },
     };
+    *visibility = if rendered.is_empty() {
+        Visibility::Hidden
+    } else {
+        Visibility::Visible
+    };
+    **readout = rendered;
+}
+
+fn menu_line(index: usize, selected: usize, label: &str) -> String {
+    if index == selected {
+        format!("> {label}")
+    } else {
+        format!("  {label}")
+    }
+}
+
+fn render_settings_menu(
+    menu: &RunMenu,
+    audio: &AudioSettings,
+    accessibility: &AccessibilitySettings,
+    runtime: &PreferenceRuntime,
+) -> String {
+    let values = [
+        format!(
+            "MASTER VOLUME       {}%",
+            volume_percent(audio.master_volume)
+        ),
+        format!(
+            "EFFECTS VOLUME      {}%",
+            volume_percent(audio.effects_volume)
+        ),
+        format!(
+            "MUSIC VOLUME        {}%",
+            volume_percent(audio.music_volume)
+        ),
+        format!("MUTE                {}", on_off(audio.muted)),
+        format!(
+            "SCREEN SHAKE        {}%",
+            accessibility.screen_shake_percent
+        ),
+        format!("HIT STOP            {}%", accessibility.hit_stop_percent),
+        format!(
+            "DAMAGE FLASHES      {}",
+            on_off(accessibility.flashes_enabled)
+        ),
+        format!("TELEGRAPH INTENSITY {}%", accessibility.telegraph_percent),
+        "BACK".to_owned(),
+    ];
+    let options = values
+        .iter()
+        .enumerate()
+        .map(|(index, label)| menu_line(index, menu.settings_selection, label))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let warning = runtime.error.as_ref().map_or(String::new(), |error| {
+        format!("\n\nsettings warning: {error}")
+    });
+    format!("SETTINGS\n\n{options}\n\nUp/Down select · Left/Right adjust · Enter · Escape{warning}")
+}
+
+const fn on_off(value: bool) -> &'static str {
+    if value { "ON" } else { "OFF" }
 }
 
 fn update_sleep_readout(
@@ -3507,6 +4181,29 @@ mod tests {
         assert_eq!(wrap_selection(0, -1, 4), 3);
         assert_eq!(wrap_selection(3, 1, 4), 0);
         assert_eq!(title_choice(2), TitleChoice::RetrySeed);
+        assert_eq!(title_choice(3), TitleChoice::Settings);
+    }
+
+    #[test]
+    fn settings_adjustments_are_discrete_and_bounded() {
+        let mut volume = 0.95;
+        adjust_volume(&mut volume, 1);
+        assert_eq!(volume, 1.0);
+        adjust_volume(&mut volume, -1);
+        assert!((volume - 0.9).abs() < f32::EPSILON);
+
+        let mut intensity = 100;
+        cycle_percentage(&mut intensity, 1, &[0, 50, 100]);
+        assert_eq!(intensity, 0);
+        cycle_percentage(&mut intensity, -1, &[0, 50, 100]);
+        assert_eq!(intensity, 100);
+    }
+
+    #[test]
+    fn health_bars_are_capped_and_handle_zero_maximum() {
+        assert_eq!(health_bar(3, 5, 5), "■■■□□");
+        assert_eq!(health_bar(20, 5, 5), "■■■■■");
+        assert_eq!(health_bar(0, 0, 5), "□□□□□");
     }
 
     #[test]
