@@ -35,7 +35,7 @@ pub(crate) enum EnemyCue {
     Recover,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum EnemyAttackPattern {
     Lunge,
     SingleShot,

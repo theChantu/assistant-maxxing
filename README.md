@@ -654,7 +654,8 @@ cargo run -p assistant-game
 Use WASD to move, the mouse to aim and fire, and Space to dash. Arrow keys tune movement speed and
 dash distance at runtime; Page Up and Page Down tune projectile speed. F3 toggles the enemy-intent
 debug overlay. F4 opens a repeatable non-canonical dialogue fixture, F5 plays its one-shot bark, and
-F6 toggles the current interactive item-hover lab. Conversations use Up/Down, Enter, and Escape.
+F6 toggles the current interactive item-hover lab. F7 mutes audio, while F8 and F9 lower and raise the
+master volume. Conversations use Up/Down, Enter, and Escape.
 The title, extraction, and terminal menus use Up/Down and Enter. Escape pauses an active run; T from
 the pause screen returns to the title and discards progress after the latest safe room checkpoint.
 The current values remain visible in the sandbox. A non-canonical test enemy uses a
@@ -671,6 +672,12 @@ fragments and a bounded 35 ms combat freeze, deaths produce deterministic radial
 completion adds a brief stamp plus door emphasis. Feedback entities are capped and cleared across
 resets and room transitions. Used Tampon infection and Spiked Drink sleep each have distinct cosmetic
 bursts without giving presentation code authority over item or combat state.
+The same authoritative outcomes feed a separate typed audio queue. Procedurally generated placeholder
+sounds distinguish shots, impacts, damage, enemy archetype telegraphs, boss transitions, room clears,
+descent, extraction, and defeat. Menu, exploration, combat, and boss ambience switch independently of
+simulation state. Deterministic pitch variation, per-class cooldowns, sixteen total effect voices,
+and cue priorities keep rapid fire bounded while protecting warnings and terminal payoffs. Audio can
+observe outcomes but cannot mutate combat, run, item, or save state.
 Enemy controllers also publish typed attack previews. Reused chunky bands show committed lunge,
 single-shot, boss-charge, and three-ray spread geometry, clip against cover and room bounds, then fade
 into short red attack trails. Broken violet recovery markers expose punish windows, while the boss's

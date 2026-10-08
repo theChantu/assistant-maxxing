@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-bevy = { version = "0.19.0", default-features = false, features = ["2d", "debug", "ui"] }
+bevy = { version = "0.19.0", default-features = false, features = ["2d", "bevy_audio", "debug", "ui", "wav"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
 sha2 = "0.10.9"

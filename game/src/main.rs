@@ -6,6 +6,7 @@ use bevy::{
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod audio;
 mod dialogue;
 mod dialogue_fixture;
 mod enemy;
@@ -16,6 +17,7 @@ mod run;
 mod save;
 mod world;
 
+use audio::{AudioCue, AudioCueQueue, AudioMixer, AudioSettings, GameAudioPlugin, Soundscape};
 use dialogue::{DialogueDirector, DialogueId, DialogueMode, DialogueNodeId};
 use dialogue_fixture::{
     bark_id as developer_bark_id, conversation_id as developer_conversation_id,
@@ -162,6 +164,7 @@ fn main() {
             ..default()
         }))
         .add_plugins(ItemVisualPlugin)
+        .add_plugins(GameAudioPlugin)
         .add_systems(Startup, setup.after(item_visual::initialize_item_visuals))
         .add_systems(Update, (update_run_menu, update_dialogue).chain())
         .add_systems(
@@ -207,6 +210,7 @@ fn main() {
                 update_completion_readout,
                 update_dialogue_readout,
                 persist_requested_checkpoint,
+                sync_audio_soundscape,
             )
                 .chain()
                 .after(transition_rooms),
@@ -400,6 +404,7 @@ enum CombatFeedbackKind {
     Impact,
     EnemyDeath,
     PlayerDamaged,
+    Defeat,
     RoomCleared { boss: bool },
     Infection,
     Sleep,
@@ -628,6 +633,7 @@ struct EnemyUpdateState<'w> {
     items: Res<'w, PlayerItems>,
     run: Res<'w, RunWorld>,
     feedback: ResMut<'w, CombatFeedbackQueue>,
+    audio: ResMut<'w, AudioCueQueue>,
 }
 
 #[derive(SystemParam)]
@@ -671,6 +677,7 @@ struct RunMenuState<'w, 's> {
     checkpoint: ResMut<'w, CheckpointRequest>,
     visuals: Res<'w, ItemVisualLibrary>,
     dialogue: Res<'w, GameDialogue>,
+    audio: ResMut<'w, AudioCueQueue>,
     players: Query<'w, 's, (&'static mut Player, &'static mut Transform)>,
 }
 
@@ -702,6 +709,7 @@ struct ReadoutData<'w, 's> {
     run: Res<'w, RunWorld>,
     screen: Res<'w, GameScreen>,
     save: Res<'w, SaveRuntime>,
+    audio: Res<'w, AudioSettings>,
     players: Query<'w, 's, &'static Player>,
     enemies: Query<'w, 's, &'static TestEnemy>,
 }
@@ -838,6 +846,25 @@ fn dialogue_not_modal(dialogue: Res<GameDialogue>) -> bool {
 
 fn gameplay_simulation_active(screen: Res<GameScreen>, run: Res<RunWorld>) -> bool {
     *screen == GameScreen::Gameplay && run.phase == RunPhase::Playing
+}
+
+fn sync_audio_soundscape(
+    screen: Res<GameScreen>,
+    run: Res<RunWorld>,
+    enemies: Query<Entity, With<TestEnemy>>,
+    mut mixer: ResMut<AudioMixer>,
+) {
+    let soundscape = match (*screen, run.phase) {
+        (GameScreen::Title | GameScreen::Paused, _) => Soundscape::Menu,
+        (GameScreen::Gameplay, RunPhase::Extracted | RunPhase::Defeated) => Soundscape::Menu,
+        (GameScreen::Gameplay, RunPhase::ExtractionDecision) => Soundscape::Explore,
+        (GameScreen::Gameplay, RunPhase::Playing) if run.map.current().kind == RoomKind::Boss => {
+            Soundscape::Boss
+        }
+        (GameScreen::Gameplay, RunPhase::Playing) if !enemies.is_empty() => Soundscape::Combat,
+        (GameScreen::Gameplay, RunPhase::Playing) => Soundscape::Explore,
+    };
+    mixer.set_soundscape(soundscape);
 }
 
 fn combat_not_stopped(hit_stop: Res<HitStop>) -> bool {
@@ -1317,30 +1344,41 @@ fn update_run_menu(
         && keys.just_pressed(KeyCode::Escape)
     {
         *state.screen = GameScreen::Paused;
+        state.audio.emit(AudioCue::MenuConfirm, 0x0a05e);
         state.menu.input_lock_remaining = 0.15;
         return;
     }
     if *state.screen == GameScreen::Paused {
         if keys.just_pressed(KeyCode::Escape) {
             *state.screen = GameScreen::Gameplay;
+            state.audio.emit(AudioCue::MenuConfirm, 0x0a05f);
             state.menu.input_lock_remaining = 0.15;
         } else if keys.just_pressed(KeyCode::KeyT) {
             restore_latest_checkpoint(&mut commands, &mut state, &entities);
             *state.screen = GameScreen::Title;
+            state.audio.emit(AudioCue::MenuConfirm, 0x07171e);
             state.menu.input_lock_remaining = 0.15;
         }
         return;
     }
     if *state.screen == GameScreen::Title {
+        let previous_selection = state.menu.title_selection;
         update_title_selection(
             &keys,
             &mut state.menu,
             state.save.has_continue,
             state.save.last_seed,
         );
+        if state.menu.title_selection != previous_selection {
+            let seed = state.menu.title_selection as u32;
+            state.audio.emit(AudioCue::MenuMove, seed);
+        }
         if state.menu.input_lock_remaining > 0.0 || !keys.just_pressed(KeyCode::Enter) {
             return;
         }
+        state
+            .audio
+            .emit(AudioCue::MenuConfirm, state.menu.title_selection as u32);
         match title_choice(state.menu.title_selection) {
             TitleChoice::Continue if state.save.has_continue => {
                 *state.screen = GameScreen::Gameplay;
@@ -1367,24 +1405,41 @@ fn update_run_menu(
     }
     match state.run.phase {
         RunPhase::ExtractionDecision => {
+            let previous_selection = state.menu.extraction_selection;
             update_binary_selection(&keys, &mut state.menu.extraction_selection);
+            if state.menu.extraction_selection != previous_selection {
+                state
+                    .audio
+                    .emit(AudioCue::MenuMove, state.menu.extraction_selection as u32);
+            }
             if !keys.just_pressed(KeyCode::Enter) {
                 return;
             }
             if state.menu.extraction_selection == 0 {
                 if state.run.extract() {
+                    state.audio.emit(AudioCue::Extract, state.run.floor_number);
                     state.checkpoint.tombstone(state.run.root_seed);
                 }
             } else {
+                state.audio.emit(AudioCue::Descend, state.run.floor_number);
                 descend_to_next_floor(&mut commands, &mut state, &entities);
             }
             state.menu.input_lock_remaining = 0.15;
         }
         RunPhase::Extracted | RunPhase::Defeated => {
+            let previous_selection = state.menu.terminal_selection;
             update_ternary_selection(&keys, &mut state.menu.terminal_selection);
+            if state.menu.terminal_selection != previous_selection {
+                state
+                    .audio
+                    .emit(AudioCue::MenuMove, state.menu.terminal_selection as u32);
+            }
             if !keys.just_pressed(KeyCode::Enter) {
                 return;
             }
+            state
+                .audio
+                .emit(AudioCue::MenuConfirm, state.menu.terminal_selection as u32);
             match state.menu.terminal_selection {
                 0 => {
                     let seed = state.run.root_seed;
@@ -1822,6 +1877,7 @@ fn fire_projectiles(
     tuning: Res<FeelTuning>,
     items: Res<PlayerItems>,
     run: Res<RunWorld>,
+    mut audio: ResMut<AudioCueQueue>,
     mut players: Query<(&mut Player, &Transform)>,
 ) {
     if run.phase != RunPhase::Playing {
@@ -1853,6 +1909,10 @@ fn fire_projectiles(
             remaining_seconds: 1.5,
         },
     ));
+    audio.emit(
+        AudioCue::PlayerShot,
+        feedback_seed(origin.truncate(), run.stats.shots_hit),
+    );
     player.attack_cooldown_remaining =
         1.0 / (tuning.shots_per_second * effects.fire_rate_multiplier);
 }
@@ -1893,6 +1953,7 @@ fn move_projectiles(
 fn move_enemy_projectiles(
     mut commands: Commands,
     time: Res<Time>,
+    mut feedback: ResMut<CombatFeedbackQueue>,
     mut projectiles: Query<(Entity, &mut EnemyProjectile, &mut Transform)>,
     obstacles: Query<&RoomObstacle>,
 ) {
@@ -1900,17 +1961,27 @@ fn move_enemy_projectiles(
     for (entity, mut projectile, mut transform) in &mut projectiles {
         transform.translation += (projectile.velocity * delta).extend(0.0);
         projectile.remaining_seconds -= delta;
+        let hit_obstacle = obstacles.iter().any(|obstacle| {
+            entity_overlaps(
+                transform.translation.truncate(),
+                ENEMY_PROJECTILE_SIZE,
+                *obstacle,
+            )
+        });
         if projectile.remaining_seconds <= 0.0
             || transform.translation.x.abs() > ROOM_HALF_SIZE.x
             || transform.translation.y.abs() > ROOM_HALF_SIZE.y
-            || obstacles.iter().any(|obstacle| {
-                entity_overlaps(
-                    transform.translation.truncate(),
-                    ENEMY_PROJECTILE_SIZE,
-                    *obstacle,
-                )
-            })
+            || hit_obstacle
         {
+            if hit_obstacle {
+                feedback.push(CombatFeedback {
+                    kind: CombatFeedbackKind::WallImpact,
+                    position: transform.translation.truncate(),
+                    direction: -projectile.velocity.normalize_or_zero(),
+                    palette: FeedbackPalette::Wall,
+                    seed: feedback_seed(transform.translation.truncate(), 0xe11e),
+                });
+            }
             commands.entity(entity).despawn();
         }
     }
@@ -1982,6 +2053,15 @@ fn update_enemy(
                 cadence_multiplier: state.run.difficulty().cadence_multiplier,
             },
         );
+        if previous_cue != EnemyCue::Telegraph
+            && enemy.intent.cue == EnemyCue::Telegraph
+            && let Some(preview) = enemy.intent.attack_preview
+        {
+            state.audio.emit(
+                AudioCue::EnemyTelegraph(preview.pattern),
+                feedback_seed(enemy_position, enemy.encounter_slot as u32),
+            );
+        }
         if previous_cue != EnemyCue::Attack
             && enemy.intent.cue == EnemyCue::Attack
             && let Some(preview) = enemy.intent.attack_preview
@@ -2286,19 +2366,24 @@ fn damage_player_once(
 ) {
     player.health = player.health.saturating_sub(1);
     run.record_damage();
+    let defeated = player.health == 0 && run.defeat();
+    if defeated {
+        checkpoint.tombstone(run.root_seed);
+    }
     player.invulnerability_remaining = 0.75;
     player.knockback = away * 420.0;
     shake.kick(0.18, 8.0);
     feedback.push(CombatFeedback {
-        kind: CombatFeedbackKind::PlayerDamaged,
+        kind: if defeated {
+            CombatFeedbackKind::Defeat
+        } else {
+            CombatFeedbackKind::PlayerDamaged
+        },
         position,
         direction: away,
         palette: FeedbackPalette::Player,
         seed: run.stats.damage_taken,
     });
-    if player.health == 0 && run.defeat() {
-        checkpoint.tombstone(run.root_seed);
-    }
 }
 
 fn cleanup_terminal_combat(
@@ -2323,11 +2408,13 @@ fn spawn_combat_feedback(
     mut queue: ResMut<CombatFeedbackQueue>,
     mut hit_stop: ResMut<HitStop>,
     mut celebration: ResMut<RoomClearCelebration>,
+    mut audio: ResMut<AudioCueQueue>,
     transients: Query<Entity, With<FeedbackTransient>>,
 ) {
     let mut budget = available_feedback_budget(transients.iter().count());
     let pending = std::mem::take(&mut queue.pending);
     for feedback in pending {
+        audio.emit(audio_cue_for_feedback(feedback.kind), feedback.seed);
         let (count, speed, lifetime, size, radial) = match feedback.kind {
             CombatFeedbackKind::Impact => {
                 hit_stop.request(NORMAL_HIT_STOP);
@@ -2337,7 +2424,7 @@ fn spawn_combat_feedback(
                 hit_stop.request(DEATH_HIT_STOP);
                 (14, 230.0, 0.34, 10.0, true)
             }
-            CombatFeedbackKind::PlayerDamaged => {
+            CombatFeedbackKind::PlayerDamaged | CombatFeedbackKind::Defeat => {
                 hit_stop.request(NORMAL_HIT_STOP);
                 (9, 190.0, 0.24, 8.0, true)
             }
@@ -2384,6 +2471,22 @@ fn spawn_combat_feedback(
             radial,
             &mut budget,
         );
+    }
+}
+
+fn audio_cue_for_feedback(kind: CombatFeedbackKind) -> AudioCue {
+    match kind {
+        CombatFeedbackKind::Impact => AudioCue::Hit,
+        CombatFeedbackKind::EnemyDeath => AudioCue::EnemyDeath,
+        CombatFeedbackKind::PlayerDamaged => AudioCue::PlayerDamaged,
+        CombatFeedbackKind::Defeat => AudioCue::Defeat,
+        CombatFeedbackKind::RoomCleared { boss: false } => AudioCue::RoomClear,
+        CombatFeedbackKind::RoomCleared { boss: true } => AudioCue::BossClear,
+        CombatFeedbackKind::Infection => AudioCue::Infection,
+        CombatFeedbackKind::Sleep => AudioCue::Sleep,
+        CombatFeedbackKind::WallImpact => AudioCue::WallImpact,
+        CombatFeedbackKind::EnemyAttack { pattern } => AudioCue::EnemyAttack(pattern),
+        CombatFeedbackKind::BossPhaseTransition => AudioCue::BossPhase,
     }
 }
 
@@ -3189,7 +3292,7 @@ fn update_readout(
          seed {} · score {}\n\
          WASD move · mouse aim/fire · Space dash · R reset · F3 AI debug\n\
          E take/replace · Q leave · I inspect · X drop\n\
-         F4 dialogue fixture · F5 one-shot bark · F6 item hover lab\n\
+         F4 dialogue fixture · F5 bark · F6 item lab · F7 mute · F8/F9 volume\n\
          ↑/↓ move speed · ←/→ dash multiplier · PgUp/PgDn projectile speed\n\n\
          move speed: {:.0}\n\
          dash multiplier: {:.2}x\n\
@@ -3199,7 +3302,7 @@ fn update_readout(
          player health: {}/{} · enemies: {} · combined health: {}/{}\n\
          {}\n\
          round: {} · kills: {} · damage taken: {}\n\
-         hits: {} · AI debug: {} · save: {}",
+         hits: {} · AI debug: {} · audio: {} · save: {}",
         data.run.floor_number,
         data.run.difficulty().tier,
         data.run.root_seed,
@@ -3220,6 +3323,7 @@ fn update_readout(
         data.run.stats.damage_taken,
         data.run.stats.shots_hit,
         if data.ai_debug.enabled { "on" } else { "off" },
+        data.audio.status(),
         if data.save.error.is_some() {
             "warning"
         } else {
@@ -3232,6 +3336,7 @@ fn update_completion_readout(
     screen: Res<GameScreen>,
     menu: Res<RunMenu>,
     save: Res<SaveRuntime>,
+    audio: Res<AudioSettings>,
     run: Res<RunWorld>,
     mut readouts: Query<&mut Text, With<CompletionReadout>>,
 ) {
@@ -3261,7 +3366,8 @@ fn update_completion_readout(
                 .as_ref()
                 .map_or(String::new(), |error| format!("\n\nsave warning: {error}"));
             format!(
-                "ASSISTANT MAXXING\nENDLESS EXTRACTION\n\n{options}\n\nUp/Down · Enter{error}"
+                "ASSISTANT MAXXING\nENDLESS EXTRACTION\n\n{options}\n\nUp/Down · Enter\nF7 mute · F8/F9 volume ({}){error}",
+                audio.status()
             )
         }
         GameScreen::Paused => {
