@@ -2592,6 +2592,15 @@ fn entity_overlaps(position: Vec2, entity_size: Vec2, obstacle: RoomObstacle) ->
     overlaps(position, entity_size, obstacle.center, obstacle.size)
 }
 
+fn room_boundary_impact_position(position: Vec2) -> Option<Vec2> {
+    (position.x.abs() > ROOM_HALF_SIZE.x || position.y.abs() > ROOM_HALF_SIZE.y).then(|| {
+        Vec2::new(
+            position.x.clamp(-ROOM_HALF_SIZE.x, ROOM_HALF_SIZE.x),
+            position.y.clamp(-ROOM_HALF_SIZE.y, ROOM_HALF_SIZE.y),
+        )
+    })
+}
+
 fn movement_direction(keys: &ButtonInput<KeyCode>) -> Vec2 {
     let horizontal = axis(keys.pressed(KeyCode::KeyA), keys.pressed(KeyCode::KeyD));
     let vertical = axis(keys.pressed(KeyCode::KeyS), keys.pressed(KeyCode::KeyW));
@@ -2712,18 +2721,18 @@ fn move_projectiles(
         let hit_obstacle = obstacles.iter().any(|obstacle| {
             entity_overlaps(transform.translation.truncate(), PROJECTILE_SIZE, *obstacle)
         });
-        if projectile.remaining_seconds <= 0.0
-            || transform.translation.x.abs() > ROOM_HALF_SIZE.x
-            || transform.translation.y.abs() > ROOM_HALF_SIZE.y
-            || hit_obstacle
-        {
-            if hit_obstacle {
+        let boundary_impact = room_boundary_impact_position(transform.translation.truncate());
+        if projectile.remaining_seconds <= 0.0 || boundary_impact.is_some() || hit_obstacle {
+            if let Some(position) = hit_obstacle
+                .then_some(transform.translation.truncate())
+                .or(boundary_impact)
+            {
                 feedback.push(CombatFeedback {
                     kind: CombatFeedbackKind::WallImpact,
-                    position: transform.translation.truncate(),
+                    position,
                     direction: -projectile.velocity.normalize_or_zero(),
                     palette: FeedbackPalette::Wall,
-                    seed: feedback_seed(transform.translation.truncate(), 0x51a7),
+                    seed: feedback_seed(position, 0x51a7),
                 });
             }
             commands.entity(entity).despawn();
@@ -2749,18 +2758,18 @@ fn move_enemy_projectiles(
                 *obstacle,
             )
         });
-        if projectile.remaining_seconds <= 0.0
-            || transform.translation.x.abs() > ROOM_HALF_SIZE.x
-            || transform.translation.y.abs() > ROOM_HALF_SIZE.y
-            || hit_obstacle
-        {
-            if hit_obstacle {
+        let boundary_impact = room_boundary_impact_position(transform.translation.truncate());
+        if projectile.remaining_seconds <= 0.0 || boundary_impact.is_some() || hit_obstacle {
+            if let Some(position) = hit_obstacle
+                .then_some(transform.translation.truncate())
+                .or(boundary_impact)
+            {
                 feedback.push(CombatFeedback {
                     kind: CombatFeedbackKind::WallImpact,
-                    position: transform.translation.truncate(),
+                    position,
                     direction: -projectile.velocity.normalize_or_zero(),
                     palette: FeedbackPalette::Wall,
-                    seed: feedback_seed(transform.translation.truncate(), 0xe11e),
+                    seed: feedback_seed(position, 0xe11e),
                 });
             }
             commands.entity(entity).despawn();
@@ -5024,6 +5033,22 @@ mod tests {
             Vec2::new(10.1, 0.0),
             Vec2::splat(10.0),
         ));
+    }
+
+    #[test]
+    fn projectile_border_impacts_are_detected_and_clamped_to_the_visible_wall() {
+        assert_eq!(room_boundary_impact_position(Vec2::ZERO), None);
+        assert_eq!(
+            room_boundary_impact_position(Vec2::new(ROOM_HALF_SIZE.x + 12.0, 40.0)),
+            Some(Vec2::new(ROOM_HALF_SIZE.x, 40.0))
+        );
+        assert_eq!(
+            room_boundary_impact_position(Vec2::new(
+                -ROOM_HALF_SIZE.x - 8.0,
+                ROOM_HALF_SIZE.y + 9.0,
+            )),
+            Some(Vec2::new(-ROOM_HALF_SIZE.x, ROOM_HALF_SIZE.y))
+        );
     }
 
     #[test]
