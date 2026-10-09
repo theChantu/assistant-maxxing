@@ -1,19 +1,20 @@
 use bevy::prelude::Vec2;
 
-const LUNGER_ATTACK_RANGE: f32 = 235.0;
+const LUNGER_ATTACK_RANGE: f32 = 275.0;
 const LUNGER_PANIC_RANGE: f32 = 145.0;
-const LUNGER_CHASE_SPEED: f32 = 190.0;
+const LUNGER_CHASE_SPEED: f32 = 220.0;
 const LUNGER_RETREAT_SPEED: f32 = 170.0;
-const LUNGER_ATTACK_SPEED: f32 = 680.0;
+const LUNGER_ATTACK_SPEED: f32 = 760.0;
 const COWARD_MINIMUM_DISTANCE: f32 = 250.0;
 const COWARD_REPELLED_DISTANCE: f32 = 340.0;
 const COWARD_MAXIMUM_DISTANCE: f32 = 430.0;
 const COWARD_APPROACH_SPEED: f32 = 150.0;
 const COWARD_RETREAT_SPEED: f32 = 220.0;
-const BOSS_APPROACH_SPEED: f32 = 125.0;
-const BOSS_PHASE_TWO_APPROACH_SPEED: f32 = 165.0;
-const BOSS_CHARGE_SPEED: f32 = 640.0;
-const BOSS_PHASE_TWO_CHARGE_SPEED: f32 = 780.0;
+const BOSS_APPROACH_SPEED: f32 = 165.0;
+const BOSS_PHASE_TWO_APPROACH_SPEED: f32 = 215.0;
+const BOSS_CHARGE_SPEED: f32 = 700.0;
+const BOSS_PHASE_TWO_CHARGE_SPEED: f32 = 860.0;
+const MAX_CADENCE_MULTIPLIER: f32 = 1.5;
 const BOSS_SPREAD_RADIANS: f32 = 0.24;
 const LUNGER_TELEGRAPH_DURATION: f32 = 0.55;
 const LUNGER_ATTACK_DURATION: f32 = 0.18;
@@ -109,14 +110,14 @@ impl EnemyBrain {
     pub(crate) const fn lunger() -> Self {
         Self {
             archetype: EnemyArchetype::Lunger,
-            behavior: EnemyBehavior::Lunger(LungerPhase::Chasing { attack_in: 1.0 }),
+            behavior: EnemyBehavior::Lunger(LungerPhase::Chasing { attack_in: 0.75 }),
         }
     }
 
     pub(crate) const fn ranged_coward() -> Self {
         Self {
             archetype: EnemyArchetype::RangedCoward,
-            behavior: EnemyBehavior::RangedCoward(CowardPhase::Repositioning { shot_in: 0.8 }),
+            behavior: EnemyBehavior::RangedCoward(CowardPhase::Repositioning { shot_in: 0.65 }),
         }
     }
 
@@ -124,7 +125,7 @@ impl EnemyBrain {
         Self {
             archetype: EnemyArchetype::GoonKing,
             behavior: EnemyBehavior::Boss(BossPhase::Pursuing {
-                attack_in: 1.2,
+                attack_in: 1.0,
                 next_attack: BossAttack::Charge,
             }),
         }
@@ -134,7 +135,7 @@ impl EnemyBrain {
         Self {
             archetype: EnemyArchetype::DinkTank,
             behavior: EnemyBehavior::Boss(BossPhase::Pursuing {
-                attack_in: 1.2,
+                attack_in: 1.0,
                 next_attack: BossAttack::Charge,
             }),
         }
@@ -478,7 +479,10 @@ enum LungerPhase {
 
 impl LungerPhase {
     fn advance(self, delta: f32, observation: EnemyObservation) -> Self {
-        let paced_delta = delta * observation.cadence_multiplier.clamp(1.0, 1.2);
+        let paced_delta = delta
+            * observation
+                .cadence_multiplier
+                .clamp(1.0, MAX_CADENCE_MULTIPLIER);
         let can_attack = observation.distance_to_player <= LUNGER_ATTACK_RANGE
             && observation.attacks_allowed
             && (!observation.repelled || observation.distance_to_player <= LUNGER_PANIC_RANGE);
@@ -513,8 +517,8 @@ impl LungerPhase {
                 direction,
             },
             Self::Lunging { remaining, .. } if remaining <= delta => Self::Recovering {
-                remaining: 0.65,
-                duration: 0.65,
+                remaining: 0.45,
+                duration: 0.45,
             },
             Self::Lunging {
                 remaining,
@@ -526,7 +530,7 @@ impl LungerPhase {
                 direction,
             },
             Self::Recovering { remaining, .. } if remaining <= paced_delta => {
-                Self::Chasing { attack_in: 0.8 }
+                Self::Chasing { attack_in: 0.55 }
             }
             Self::Recovering {
                 remaining,
@@ -560,7 +564,10 @@ enum CowardPhase {
 
 impl CowardPhase {
     fn advance(self, delta: f32, observation: EnemyObservation) -> Self {
-        let paced_delta = delta * observation.cadence_multiplier.clamp(1.0, 1.2);
+        let paced_delta = delta
+            * observation
+                .cadence_multiplier
+                .clamp(1.0, MAX_CADENCE_MULTIPLIER);
         let can_shoot = observation.attacks_allowed
             && observation.has_line_of_sight
             && observation.distance_to_player >= COWARD_MINIMUM_DISTANCE
@@ -592,11 +599,11 @@ impl CowardPhase {
                 direction,
             },
             Self::Firing { .. } => Self::Recovering {
-                remaining: 0.45,
-                duration: 0.45,
+                remaining: 0.3,
+                duration: 0.3,
             },
             Self::Recovering { remaining, .. } if remaining <= paced_delta => {
-                Self::Repositioning { shot_in: 1.0 }
+                Self::Repositioning { shot_in: 0.65 }
             }
             Self::Recovering {
                 remaining,
@@ -649,7 +656,10 @@ enum BossPhase {
 impl BossPhase {
     fn advance(self, delta: f32, observation: EnemyObservation) -> Self {
         let phase_two = observation.health_fraction <= 0.5;
-        let paced_delta = delta * observation.cadence_multiplier.clamp(1.0, 1.2);
+        let paced_delta = delta
+            * observation
+                .cadence_multiplier
+                .clamp(1.0, MAX_CADENCE_MULTIPLIER);
         match self {
             Self::Pursuing {
                 attack_in,
@@ -739,7 +749,7 @@ impl BossPhase {
                 duration: _,
                 next_attack,
             } if remaining <= paced_delta => Self::Pursuing {
-                attack_in: if phase_two { 0.6 } else { 0.9 },
+                attack_in: if phase_two { 0.4 } else { 0.65 },
                 next_attack,
             },
             Self::Recovering {
@@ -772,7 +782,7 @@ fn boss_charge_duration(phase_two: bool) -> f32 {
 }
 
 fn boss_recovery_duration(phase_two: bool) -> f32 {
-    if phase_two { 0.5 } else { 0.7 }
+    if phase_two { 0.4 } else { 0.55 }
 }
 
 #[cfg(test)]
@@ -932,7 +942,7 @@ mod tests {
         assert_eq!(
             brain
                 .tick(
-                    0.99,
+                    0.74,
                     EnemyObservation {
                         distance_to_player: 200.0,
                         ..observation()

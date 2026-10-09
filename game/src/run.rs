@@ -31,7 +31,7 @@ impl DifficultyProfile {
             health_bonus: u8::try_from((tier / 2).min(4)).expect("bounded health fits u8"),
             boss_health_bonus: u8::try_from((tier * 2).min(16))
                 .expect("bounded boss health fits u8"),
-            cadence_multiplier: 1.0 + tier as f32 * 0.025,
+            cadence_multiplier: 1.15 + tier as f32 * 0.04,
         }
     }
 
@@ -311,7 +311,8 @@ mod tests {
         assert!(capped.threat_budget > first.threat_budget);
         assert_eq!(capped, later);
         assert!(capped.max_enemies <= 4);
-        assert!(capped.cadence_multiplier <= 1.2);
+        assert_eq!(first.cadence_multiplier, 1.15);
+        assert!(capped.cadence_multiplier <= 1.5);
     }
 
     #[test]

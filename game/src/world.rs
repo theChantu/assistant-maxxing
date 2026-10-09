@@ -237,18 +237,9 @@ impl DungeonMap {
         respite_room.kind = RoomKind::Respite;
         respite_room.cleared = true;
         respite_room.respite_available = true;
-        let distances = room_distances(&rooms, start);
-        let boss_depth = distances.get(&boss).copied().unwrap_or(1).max(1);
         let mut encounter_random = DeterministicRandom::new(seed ^ 0xd1ff_1c01);
-        for (position, room) in &mut rooms {
-            let depth = distances.get(position).copied().unwrap_or(boss_depth);
-            let mut room_spec = spec;
-            room_spec.threat_budget =
-                encounter_threat_budget(spec.threat_budget, room.kind, depth, boss_depth);
-            room_spec.max_enemies =
-                encounter_enemy_limit(spec.max_enemies, room.kind, depth, boss_depth);
-            room.encounter =
-                encounter_for(room.kind, room.template, room_spec, &mut encounter_random);
+        for room in rooms.values_mut() {
+            room.encounter = encounter_for(room.kind, room.template, spec, &mut encounter_random);
         }
         Self {
             rooms,
@@ -443,39 +434,6 @@ fn encounter_for(
     encounter
 }
 
-fn encounter_threat_budget(floor_budget: u8, kind: RoomKind, depth: u32, boss_depth: u32) -> u8 {
-    if matches!(kind, RoomKind::Start | RoomKind::Respite | RoomKind::Boss) {
-        return floor_budget;
-    }
-    let depth_relief = if depth <= 1 {
-        2
-    } else if depth.saturating_mul(2) <= boss_depth {
-        1
-    } else {
-        0
-    };
-    let reward_relief = if matches!(kind, RoomKind::Reward) {
-        1
-    } else {
-        0
-    };
-    floor_budget
-        .saturating_sub(depth_relief)
-        .saturating_sub(reward_relief)
-        .max(2)
-}
-
-fn encounter_enemy_limit(floor_limit: usize, kind: RoomKind, depth: u32, boss_depth: u32) -> usize {
-    if matches!(kind, RoomKind::Start | RoomKind::Respite | RoomKind::Boss) {
-        return floor_limit;
-    }
-    if depth <= 1 || depth.saturating_mul(2) <= boss_depth || matches!(kind, RoomKind::Reward) {
-        floor_limit.saturating_sub(1).max(1)
-    } else {
-        floor_limit.max(1)
-    }
-}
-
 const fn threat_cost(kind: EncounterEnemyKind) -> u8 {
     match kind {
         EncounterEnemyKind::Lunger => 2,
@@ -601,17 +559,6 @@ impl DeterministicRandom {
 }
 
 fn farthest_room(rooms: &BTreeMap<GridPosition, RoomState>, start: GridPosition) -> GridPosition {
-    room_distances(rooms, start)
-        .into_iter()
-        .max_by_key(|(position, distance)| (*distance, *position))
-        .map(|(position, _)| position)
-        .expect("generated dungeon contains the start room")
-}
-
-fn room_distances(
-    rooms: &BTreeMap<GridPosition, RoomState>,
-    start: GridPosition,
-) -> BTreeMap<GridPosition, u32> {
     let mut queue = VecDeque::from([(start, 0_u32)]);
     let mut distances = BTreeMap::from([(start, 0_u32)]);
     while let Some((position, distance)) = queue.pop_front() {
@@ -624,6 +571,10 @@ fn room_distances(
         }
     }
     distances
+        .into_iter()
+        .max_by_key(|(position, distance)| (*distance, *position))
+        .map(|(position, _)| position)
+        .expect("generated dungeon contains the start room")
 }
 
 #[cfg(test)]
@@ -810,19 +761,6 @@ mod tests {
                 .iter()
                 .any(|enemy| enemy.kind == EncounterEnemyKind::RangedCoward)
         }));
-    }
-
-    #[test]
-    fn encounters_ramp_with_room_depth_and_reward_rooms_get_relief() {
-        assert_eq!(encounter_threat_budget(6, RoomKind::Combat, 1, 4), 4);
-        assert_eq!(encounter_threat_budget(6, RoomKind::Combat, 2, 4), 5);
-        assert_eq!(encounter_threat_budget(6, RoomKind::Combat, 3, 4), 6);
-        assert_eq!(encounter_threat_budget(6, RoomKind::Reward, 3, 4), 5);
-
-        assert_eq!(encounter_enemy_limit(3, RoomKind::Combat, 1, 4), 2);
-        assert_eq!(encounter_enemy_limit(3, RoomKind::Combat, 2, 4), 2);
-        assert_eq!(encounter_enemy_limit(3, RoomKind::Combat, 3, 4), 3);
-        assert_eq!(encounter_enemy_limit(3, RoomKind::Reward, 3, 4), 2);
     }
 
     #[test]
