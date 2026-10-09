@@ -6,6 +6,7 @@ use crate::{
 };
 
 pub(crate) const MAX_DIFFICULTY_TIER: u32 = 8;
+pub(crate) const MAX_REFLECTION_METER: u8 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct DifficultyProfile {
@@ -49,9 +50,22 @@ impl DifficultyProfile {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum RunPhase {
     Playing,
+    BossReflection,
     ExtractionDecision,
     Extracted,
     Defeated,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BossReflectionChoice {
+    HideBehindHobby,
+    AdmitNeed,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ReflectionMeters {
+    pub(crate) avoidance: u8,
+    pub(crate) vulnerability: u8,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,6 +86,7 @@ pub(crate) struct RunSession {
     pub(crate) phase: RunPhase,
     pub(crate) stats: RunStats,
     pub(crate) score: u64,
+    pub(crate) reflection: ReflectionMeters,
 }
 
 impl RunSession {
@@ -84,6 +99,7 @@ impl RunSession {
             phase: RunPhase::Playing,
             stats: RunStats::default(),
             score: 0,
+            reflection: ReflectionMeters::default(),
         }
     }
 
@@ -141,10 +157,34 @@ impl RunSession {
                 self.score = self
                     .score
                     .saturating_add(u64::from(self.floor_number).saturating_mul(1_000));
-                self.phase = RunPhase::ExtractionDecision;
+                self.phase = RunPhase::BossReflection;
             }
         }
         outcome
+    }
+
+    pub(crate) fn resolve_boss_reflection(&mut self, choice: BossReflectionChoice) -> bool {
+        if self.phase != RunPhase::BossReflection {
+            return false;
+        }
+        match choice {
+            BossReflectionChoice::HideBehindHobby => {
+                self.reflection.avoidance = self
+                    .reflection
+                    .avoidance
+                    .saturating_add(1)
+                    .min(MAX_REFLECTION_METER);
+            }
+            BossReflectionChoice::AdmitNeed => {
+                self.reflection.vulnerability = self
+                    .reflection
+                    .vulnerability
+                    .saturating_add(1)
+                    .min(MAX_REFLECTION_METER);
+            }
+        }
+        self.phase = RunPhase::ExtractionDecision;
+        true
     }
 
     pub(crate) fn descend(&mut self, equipped: Option<ItemKind>) -> bool {
@@ -178,12 +218,16 @@ impl RunSession {
             RunPhase::Playing => {
                 self.map.current().kind != RoomKind::Boss || !self.map.current().cleared
             }
-            RunPhase::ExtractionDecision => {
+            RunPhase::BossReflection | RunPhase::ExtractionDecision => {
                 self.map.current().kind == RoomKind::Boss && self.map.current().cleared
             }
             RunPhase::Extracted | RunPhase::Defeated => false,
         };
-        self.floor_number > 0 && phase_matches_room && self.map.is_valid()
+        self.floor_number > 0
+            && self.reflection.avoidance <= MAX_REFLECTION_METER
+            && self.reflection.vulnerability <= MAX_REFLECTION_METER
+            && phase_matches_room
+            && self.map.is_valid()
     }
 }
 
@@ -314,6 +358,28 @@ mod tests {
         assert_eq!(run.phase, RunPhase::Defeated);
         assert!(!run.defeat());
         assert!(!run.descend(None));
+    }
+
+    #[test]
+    fn boss_reflection_is_required_once_and_both_meters_are_capped() {
+        let mut run = RunSession::new(7, None);
+        run.phase = RunPhase::BossReflection;
+        assert!(!run.extract());
+        assert!(run.resolve_boss_reflection(BossReflectionChoice::HideBehindHobby));
+        assert_eq!(run.reflection.avoidance, 1);
+        assert_eq!(run.phase, RunPhase::ExtractionDecision);
+        assert!(!run.resolve_boss_reflection(BossReflectionChoice::AdmitNeed));
+
+        for _ in 0..20 {
+            run.phase = RunPhase::BossReflection;
+            assert!(run.resolve_boss_reflection(BossReflectionChoice::AdmitNeed));
+        }
+        assert_eq!(run.reflection.vulnerability, MAX_REFLECTION_METER);
+        assert!(run.reflection.avoidance <= MAX_REFLECTION_METER);
+
+        run.phase = RunPhase::Playing;
+        run.reflection.avoidance = MAX_REFLECTION_METER + 1;
+        assert!(!run.is_valid_checkpoint());
     }
 
     #[test]

@@ -7,6 +7,7 @@ use bevy::{
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod audio;
+mod boss_narrative;
 mod character_visual;
 mod dialogue;
 mod dialogue_fixture;
@@ -20,6 +21,7 @@ mod settings;
 mod world;
 
 use audio::{AudioCue, AudioCueQueue, AudioMixer, AudioSettings, GameAudioPlugin, Soundscape};
+use boss_narrative::reflection_script;
 use character_visual::{CharacterVisualLibrary, CharacterVisualPlugin, GoonKingArt};
 use dialogue::{DialogueDirector, DialogueId, DialogueMode, DialogueNodeId};
 use dialogue_fixture::{
@@ -35,7 +37,7 @@ use item_visual::{
     SpikedDrinkVisualLayer, UsedTamponVisualLayer,
 };
 use navigation::{NavigationObstacle, has_line_of_sight, next_navigation_direction};
-use run::{RunPhase, RunSession};
+use run::{BossReflectionChoice, MAX_REFLECTION_METER, RunPhase, RunSession};
 use save::{RunCheckpoint, SaveJournal, SaveRecord};
 use settings::{AccessibilitySettings, PreferenceStore, Preferences};
 use world::{
@@ -364,6 +366,7 @@ struct RunMenu {
     title_selection: usize,
     pause_selection: usize,
     extraction_selection: usize,
+    reflection_selection: usize,
     terminal_selection: usize,
     settings_selection: usize,
     settings_return: SettingsReturn,
@@ -376,6 +379,7 @@ impl RunMenu {
             title_selection: if has_continue { 0 } else { 1 },
             pause_selection: 0,
             extraction_selection: 0,
+            reflection_selection: 0,
             terminal_selection: 0,
             settings_selection: 0,
             settings_return: SettingsReturn::Title,
@@ -1095,7 +1099,9 @@ fn sync_audio_soundscape(
     let soundscape = match (*screen, run.phase) {
         (GameScreen::Title | GameScreen::Paused | GameScreen::Settings, _) => Soundscape::Menu,
         (GameScreen::Gameplay, RunPhase::Extracted | RunPhase::Defeated) => Soundscape::Menu,
-        (GameScreen::Gameplay, RunPhase::ExtractionDecision) => Soundscape::Explore,
+        (GameScreen::Gameplay, RunPhase::BossReflection | RunPhase::ExtractionDecision) => {
+            Soundscape::Explore
+        }
         (GameScreen::Gameplay, RunPhase::Playing) if run.map.current().kind == RoomKind::Boss => {
             Soundscape::Boss
         }
@@ -1759,6 +1765,31 @@ fn update_run_menu(
         return;
     }
     match state.run.phase {
+        RunPhase::BossReflection => {
+            let previous_selection = state.menu.reflection_selection;
+            update_binary_selection(&keys, &mut state.menu.reflection_selection);
+            if state.menu.reflection_selection != previous_selection {
+                state
+                    .audio
+                    .emit(AudioCue::MenuMove, state.menu.reflection_selection as u32);
+            }
+            if !keys.just_pressed(KeyCode::Enter) {
+                return;
+            }
+            let choice = if state.menu.reflection_selection == 0 {
+                BossReflectionChoice::HideBehindHobby
+            } else {
+                BossReflectionChoice::AdmitNeed
+            };
+            if state.run.resolve_boss_reflection(choice) {
+                state.audio.emit(
+                    AudioCue::MenuConfirm,
+                    state.menu.reflection_selection as u32,
+                );
+                state.checkpoint.active();
+            }
+            state.menu.input_lock_remaining = 0.15;
+        }
         RunPhase::ExtractionDecision => {
             let previous_selection = state.menu.extraction_selection;
             update_binary_selection(&keys, &mut state.menu.extraction_selection);
@@ -1987,6 +2018,7 @@ fn start_new_run(
         false,
     );
     *state.round = CombatRound::default();
+    state.menu.reflection_selection = 0;
     state.feedback.pending.clear();
     spawn_current_floor(
         commands,
@@ -2024,6 +2056,7 @@ fn descend_to_next_floor(
         room_event.fell_asleep,
     );
     *state.round = CombatRound::default();
+    state.menu.reflection_selection = 0;
     state.feedback.pending.clear();
     spawn_current_floor(
         commands,
@@ -3926,7 +3959,9 @@ fn update_readout(
             )
         },
     );
-    let round_status = if data.run.phase == RunPhase::ExtractionDecision {
+    let round_status = if data.run.phase == RunPhase::BossReflection {
+        "boss defeated · choose the lie or the admission".to_owned()
+    } else if data.run.phase == RunPhase::ExtractionDecision {
         "floor complete".to_owned()
     } else if data.round.item_prompt_visible {
         data.run.map.current().item_reward.as_ref().map_or_else(
@@ -4242,6 +4277,47 @@ fn update_completion_readout(
         ),
         GameScreen::Gameplay => match data.run.phase {
             RunPhase::Playing => String::new(),
+            RunPhase::BossReflection => {
+                let boss_kind = data
+                    .run
+                    .map
+                    .current()
+                    .encounter
+                    .first()
+                    .map_or(EncounterEnemyKind::DinkTank, |enemy| enemy.kind);
+                let script = reflection_script(boss_kind);
+                let avoidance = if data.menu.reflection_selection == 0 {
+                    format!("> {}", script.avoidance_choice)
+                } else {
+                    format!("  {}", script.avoidance_choice)
+                };
+                let vulnerability = if data.menu.reflection_selection == 1 {
+                    format!("> {}", script.vulnerability_choice)
+                } else {
+                    format!("  {}", script.vulnerability_choice)
+                };
+                format!(
+                    "{}\n\n\"{}\"\n\n{}\n{}\n\nPERSONAL GROWTH™\nAVOIDANCE     {}  {}/{}\nVULNERABILITY {}  {}/{}\n\nUp/Down · Enter",
+                    script.speaker,
+                    script.doctrine,
+                    avoidance,
+                    vulnerability,
+                    health_bar(
+                        data.run.reflection.avoidance,
+                        MAX_REFLECTION_METER,
+                        usize::from(MAX_REFLECTION_METER),
+                    ),
+                    data.run.reflection.avoidance,
+                    MAX_REFLECTION_METER,
+                    health_bar(
+                        data.run.reflection.vulnerability,
+                        MAX_REFLECTION_METER,
+                        usize::from(MAX_REFLECTION_METER),
+                    ),
+                    data.run.reflection.vulnerability,
+                    MAX_REFLECTION_METER,
+                )
+            }
             RunPhase::ExtractionDecision => {
                 let extract = if data.menu.extraction_selection == 0 {
                     "> REACH OUT  [EXTRACT]"
@@ -4278,7 +4354,7 @@ fn update_completion_readout(
                     .collect::<Vec<_>>()
                     .join("\n");
                 format!(
-                    "{title}\n\nseed: {}\nfloor reached: {}\nfloors cleared: {}\nrooms cleared: {}\nkills: {}\ndamage taken: {}\ntime: {:.1}s\nscore: {}\n\n{}\n\nUp/Down · Enter",
+                    "{title}\n\nseed: {}\nfloor reached: {}\nfloors cleared: {}\nrooms cleared: {}\nkills: {}\ndamage taken: {}\ntime: {:.1}s\nscore: {}\navoidance: {}\nvulnerability: {}\n\n{}\n\nUp/Down · Enter",
                     data.run.root_seed,
                     data.run.floor_number,
                     data.run.stats.floors_cleared,
@@ -4287,6 +4363,8 @@ fn update_completion_readout(
                     data.run.stats.damage_taken,
                     data.run.stats.elapsed_millis as f32 / 1_000.0,
                     data.run.score,
+                    data.run.reflection.avoidance,
+                    data.run.reflection.vulnerability,
                     options,
                 )
             }

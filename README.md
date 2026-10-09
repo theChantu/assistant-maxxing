@@ -699,9 +699,12 @@ volleys because Jeremy has somehow converted an inherently social hobby into sol
 Later floors currently culminate in the Goon King, a tissue-crowned flesh blob fused to a filthy
 office chair. Authored idle, charge, volley, and recovery sprites observe existing combat intent
 without changing it. Below half health, the blanket comes off, a pixel-censored phase-two sprite
-appears, and movement and attack cadence accelerate. Defeating a boss freezes combat and opens an
-explicit extraction decision: cash out into a run
-summary or descend while retaining cursed-item state and recovering two health. Death is terminal;
+appears, and movement and attack cadence accelerate. Defeating a boss freezes combat and opens a
+typed reflection choice. Each boss offers Jeremy a hobby-shaped lie and a direct admission of the
+need beneath it. The lie fills a bounded Avoidance meter; the admission fills a bounded Vulnerability
+meter. The run model applies this transition atomically and checkpoints the safe boundary instead of
+letting dialogue presentation mutate arbitrary game state. The extraction decision follows: cash out
+into a run summary or descend while retaining cursed-item state and recovering two health. Death is terminal;
 room clears, kills, damage, elapsed time, deepest floor, seed, and non-farmable score accumulate until
 extraction or defeat.
 Items use typed definitions and stateful instances stored by either a persistent room reward or the
