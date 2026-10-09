@@ -643,15 +643,18 @@ arguments without coupling itself to every optional field emitted by a model.
 
 ## Development
 
-An intentionally non-canonical Bevy movement and combat sandbox lives in the isolated `game`
-workspace crate. It uses plain shapes so mechanics can be evaluated before art, lore, or content is
-committed:
+The isolated `game` workspace crate contains a deterministic endless-extraction roguelite about
+Jeremy, an adult man trapped in a psychological dungeon built from hobbies he has turned into
+substitutes for human connection. Defeating a hobby offers a choice between reaching out to another
+person (extracting) or finding another distraction (descending). The grotesque comedy sits over a
+sincere rule: hobbies are not the enemy; Jeremy's obsessive avoidance is.
 
 ```powershell
 cargo run -p assistant-game
 ```
 
-Use WASD to move, the mouse to aim and fire, and Space to dash. Arrow keys tune movement speed and
+Use WASD to move, the mouse to aim and fire, and Space to dash. F2 toggles the character-art lab.
+Arrow keys tune movement speed and
 dash distance at runtime; Page Up and Page Down tune projectile speed. F3 toggles the enemy-intent
 debug overlay. F4 opens a repeatable non-canonical dialogue fixture, F5 plays its one-shot bark, and
 F6 toggles the current interactive item-hover lab. F7 mutes audio, while F8 and F9 lower and raise the
@@ -690,11 +693,14 @@ The gameplay HUD shows bounded health blocks, floor, difficulty tier, score, see
 item state, nearby reward controls, a dedicated boss-health bar, and role icons for discovered reward,
 respite, and boss rooms. Short dark fades mark room, floor, menu, extraction, and defeat transitions
 without changing simulation timing.
-The farthest room contains the Goon King, a tissue-crowned flesh blob fused to a filthy office chair,
-with alternating committed chair charges and telegraphed three-tissue spreads. Authored idle, charge,
-volley, and recovery sprites observe the existing combat intent without changing it. Below half
-health, the blanket comes off, a pixel-censored phase-two sprite appears, and movement and attack
-cadence accelerate. Defeating him freezes combat and opens an explicit extraction decision: cash out into a run
+Floor one's farthest room contains the Dink Tank, a possessed solo pickleball machine Jeremy bought
+to practice before attending open play. It attacks with committed wheeled charges and three-ball
+volleys because Jeremy has somehow converted an inherently social hobby into solitary preparation.
+Later floors currently culminate in the Goon King, a tissue-crowned flesh blob fused to a filthy
+office chair. Authored idle, charge, volley, and recovery sprites observe existing combat intent
+without changing it. Below half health, the blanket comes off, a pixel-censored phase-two sprite
+appears, and movement and attack cadence accelerate. Defeating a boss freezes combat and opens an
+explicit extraction decision: cash out into a run
 summary or descend while retaining cursed-item state and recovering two health. Death is terminal;
 room clears, kills, damage, elapsed time, deepest floor, seed, and non-farmable score accumulate until
 extraction or defeat.
@@ -732,8 +738,8 @@ failure cannot make rewards invisible or uncollectable. Adding another item requ
 data rather than another rendering system.
 
 F2 toggles a character-art lab with non-canonical 16×20 player, lunger, and adult flasher-coward
-silhouette fixtures plus the approved 32×32 Goon King, all displayed at exact 3× nearest-neighbor
-scale. Their stepped four-frame motion
+silhouette fixtures plus the approved 32×32 Dink Tank and Goon King, all displayed at exact 3×
+nearest-neighbor scale. Their stepped four-frame motion
 only moves, leans, or squashes each complete sprite; it does not animate detached details or affect
 gameplay entities. Editable SVG sources and deterministic ImageMagick render scripts live under
 `game/art/characters/` and `game/art/items/`.

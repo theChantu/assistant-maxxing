@@ -33,13 +33,14 @@ impl DifficultyProfile {
         }
     }
 
-    fn floor_spec(self, reward_kind: ItemKind) -> FloorSpec {
+    fn floor_spec(self, reward_kind: ItemKind, boss_kind: EncounterEnemyKind) -> FloorSpec {
         FloorSpec {
             room_count: self.room_count,
             threat_budget: self.threat_budget,
             max_enemies: self.max_enemies,
             health_bonus: self.health_bonus,
             boss_health_bonus: self.boss_health_bonus,
+            boss_kind,
             reward_kind,
         }
     }
@@ -206,7 +207,10 @@ fn generate_floor(root_seed: u64, floor_number: u32, equipped: Option<ItemKind>)
     let profile = DifficultyProfile::for_floor(floor_number);
     DungeonMap::generate(
         floor_seed(root_seed, floor_number),
-        profile.floor_spec(reward_for_floor(floor_number, equipped)),
+        profile.floor_spec(
+            reward_for_floor(floor_number, equipped),
+            boss_for_floor(floor_number),
+        ),
     )
 }
 
@@ -223,7 +227,15 @@ const fn enemy_threat(kind: EncounterEnemyKind) -> u8 {
     match kind {
         EncounterEnemyKind::Lunger => 2,
         EncounterEnemyKind::RangedCoward => 3,
-        EncounterEnemyKind::GoonKing => 10,
+        EncounterEnemyKind::DinkTank | EncounterEnemyKind::GoonKing => 10,
+    }
+}
+
+pub(crate) const fn boss_for_floor(floor_number: u32) -> EncounterEnemyKind {
+    if floor_number <= 1 {
+        EncounterEnemyKind::DinkTank
+    } else {
+        EncounterEnemyKind::GoonKing
     }
 }
 
@@ -256,6 +268,28 @@ mod tests {
             reward_for_floor(3, Some(ItemKind::FoundInMomsDrawer)),
             ItemKind::UsedTampon
         );
+    }
+
+    #[test]
+    fn approved_boss_roster_starts_with_dink_tank_then_uses_goon_king() {
+        assert_eq!(boss_for_floor(1), EncounterEnemyKind::DinkTank);
+        assert_eq!(boss_for_floor(2), EncounterEnemyKind::GoonKing);
+        assert_eq!(boss_for_floor(u32::MAX), EncounterEnemyKind::GoonKing);
+
+        let mut run = RunSession::new(42, None);
+        let first_boss = run
+            .map
+            .iter()
+            .find_map(|(_, room)| (room.kind == RoomKind::Boss).then(|| room.encounter[0].kind));
+        assert_eq!(first_boss, Some(EncounterEnemyKind::DinkTank));
+
+        run.phase = RunPhase::ExtractionDecision;
+        assert!(run.descend(None));
+        let second_boss = run
+            .map
+            .iter()
+            .find_map(|(_, room)| (room.kind == RoomKind::Boss).then(|| room.encounter[0].kind));
+        assert_eq!(second_boss, Some(EncounterEnemyKind::GoonKing));
     }
 
     #[test]

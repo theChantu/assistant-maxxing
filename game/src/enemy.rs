@@ -24,7 +24,14 @@ const ENEMY_PROJECTILE_RANGE: f32 = 860.0;
 pub(crate) enum EnemyArchetype {
     Lunger,
     RangedCoward,
+    DinkTank,
     GoonKing,
+}
+
+impl EnemyArchetype {
+    pub(crate) const fn is_boss(self) -> bool {
+        matches!(self, Self::DinkTank | Self::GoonKing)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,24 +101,38 @@ pub(crate) struct EnemyObservation {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct EnemyBrain {
+    archetype: EnemyArchetype,
     behavior: EnemyBehavior,
 }
 
 impl EnemyBrain {
     pub(crate) const fn lunger() -> Self {
         Self {
+            archetype: EnemyArchetype::Lunger,
             behavior: EnemyBehavior::Lunger(LungerPhase::Chasing { attack_in: 1.0 }),
         }
     }
 
     pub(crate) const fn ranged_coward() -> Self {
         Self {
+            archetype: EnemyArchetype::RangedCoward,
             behavior: EnemyBehavior::RangedCoward(CowardPhase::Repositioning { shot_in: 0.8 }),
         }
     }
 
     pub(crate) const fn goon_king() -> Self {
         Self {
+            archetype: EnemyArchetype::GoonKing,
+            behavior: EnemyBehavior::Boss(BossPhase::Pursuing {
+                attack_in: 1.2,
+                next_attack: BossAttack::Charge,
+            }),
+        }
+    }
+
+    pub(crate) const fn dink_tank() -> Self {
+        Self {
+            archetype: EnemyArchetype::DinkTank,
             behavior: EnemyBehavior::Boss(BossPhase::Pursuing {
                 attack_in: 1.2,
                 next_attack: BossAttack::Charge,
@@ -120,11 +141,7 @@ impl EnemyBrain {
     }
 
     pub(crate) const fn archetype(self) -> EnemyArchetype {
-        match self.behavior {
-            EnemyBehavior::Lunger(_) => EnemyArchetype::Lunger,
-            EnemyBehavior::RangedCoward(_) => EnemyArchetype::RangedCoward,
-            EnemyBehavior::Boss(_) => EnemyArchetype::GoonKing,
-        }
+        self.archetype
     }
 
     pub(crate) fn tick(&mut self, delta: f32, observation: EnemyObservation) -> EnemyIntent {
@@ -958,6 +975,20 @@ mod tests {
         );
 
         assert!(second_phase.speed > first_phase.speed);
+    }
+
+    #[test]
+    fn approved_bosses_share_controller_without_losing_identity() {
+        assert_eq!(
+            EnemyBrain::dink_tank().archetype(),
+            EnemyArchetype::DinkTank
+        );
+        assert_eq!(
+            EnemyBrain::goon_king().archetype(),
+            EnemyArchetype::GoonKing
+        );
+        assert!(EnemyBrain::dink_tank().archetype().is_boss());
+        assert!(EnemyBrain::goon_king().archetype().is_boss());
     }
 
     #[test]

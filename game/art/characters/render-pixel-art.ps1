@@ -25,3 +25,11 @@ foreach ($name in "goon_king_a", "goon_king_charge_a", "goon_king_volley_a", "go
         throw "ImageMagick failed while rendering $source"
     }
 }
+
+$dinkTankSource = Join-Path $artRoot "dink_tank_a.svg"
+$dinkTankDestination = Join-Path $outputRoot "dink_tank_a.png"
+& $magick.Source -background none $dinkTankSource -filter point -resize "32x32!" -strip `
+    +set date:create +set date:modify "PNG32:$dinkTankDestination"
+if ($LASTEXITCODE -ne 0) {
+    throw "ImageMagick failed while rendering $dinkTankSource"
+}

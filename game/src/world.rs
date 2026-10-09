@@ -75,7 +75,14 @@ pub(crate) enum RoomTemplate {
 pub(crate) enum EncounterEnemyKind {
     Lunger,
     RangedCoward,
+    DinkTank,
     GoonKing,
+}
+
+impl EncounterEnemyKind {
+    pub(crate) const fn is_boss(self) -> bool {
+        matches!(self, Self::DinkTank | Self::GoonKing)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,6 +137,7 @@ pub(crate) struct FloorSpec {
     pub(crate) max_enemies: usize,
     pub(crate) health_bonus: u8,
     pub(crate) boss_health_bonus: u8,
+    pub(crate) boss_kind: EncounterEnemyKind,
     pub(crate) reward_kind: ItemKind,
 }
 
@@ -331,15 +339,12 @@ impl DungeonMap {
                 RoomKind::Start | RoomKind::Respite => !room.cleared || !room.encounter.is_empty(),
                 RoomKind::Combat | RoomKind::Reward => {
                     room.encounter.is_empty()
-                        || room
-                            .encounter
-                            .iter()
-                            .any(|enemy| enemy.kind == EncounterEnemyKind::GoonKing)
+                        || room.encounter.iter().any(|enemy| enemy.kind.is_boss())
                         || room.cleared != room.encounter.iter().all(|enemy| enemy.defeated)
                 }
                 RoomKind::Boss => {
                     room.encounter.len() != 1
-                        || room.encounter[0].kind != EncounterEnemyKind::GoonKing
+                        || !room.encounter[0].kind.is_boss()
                         || room.cleared != room.encounter[0].defeated
                 }
             }
@@ -377,11 +382,11 @@ fn encounter_for(
     spec: FloorSpec,
     random: &mut DeterministicRandom,
 ) -> Vec<EncounterEnemy> {
-    use EncounterEnemyKind::{GoonKing, Lunger, RangedCoward};
+    use EncounterEnemyKind::{Lunger, RangedCoward};
 
     if kind == RoomKind::Boss {
         return vec![EncounterEnemy {
-            kind: GoonKing,
+            kind: spec.boss_kind,
             health_bonus: spec.boss_health_bonus,
             defeated: false,
         }];
@@ -432,7 +437,7 @@ const fn threat_cost(kind: EncounterEnemyKind) -> u8 {
     match kind {
         EncounterEnemyKind::Lunger => 2,
         EncounterEnemyKind::RangedCoward => 3,
-        EncounterEnemyKind::GoonKing => 0,
+        EncounterEnemyKind::DinkTank | EncounterEnemyKind::GoonKing => 0,
     }
 }
 
@@ -582,6 +587,7 @@ mod tests {
             max_enemies: 3,
             health_bonus: 1,
             boss_health_bonus: 4,
+            boss_kind: EncounterEnemyKind::DinkTank,
             reward_kind: ItemKind::UsedTampon,
         }
     }

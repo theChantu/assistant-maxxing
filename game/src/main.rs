@@ -244,7 +244,7 @@ fn main() {
                 animate_combat_feedback,
                 update_attack_visuals,
                 update_combat_feedback,
-                update_goon_king_visuals,
+                update_boss_visuals,
                 update_camera_shake,
                 toggle_item_shader_preview,
                 update_room_visuals,
@@ -655,9 +655,9 @@ struct ItemPickup {
 struct ItemShaderPreview;
 
 #[derive(Component)]
-struct GoonKingVisual {
+struct BossVisual {
     owner: Entity,
-    art: GoonKingArt,
+    goon_king_art: Option<GoonKingArt>,
 }
 
 #[derive(Component)]
@@ -1260,6 +1260,12 @@ fn spawn_enemy(
             ENEMY_SIZE,
             Color::srgb(0.2, 0.75, 0.72),
         ),
+        EncounterEnemyKind::DinkTank => (
+            EnemyBrain::dink_tank(),
+            BOSS_MAX_HEALTH,
+            BOSS_SIZE,
+            Color::srgb(0.2, 0.75, 0.72),
+        ),
         EncounterEnemyKind::GoonKing => (
             EnemyBrain::goon_king(),
             BOSS_MAX_HEALTH,
@@ -1283,18 +1289,28 @@ fn spawn_enemy(
             infected: false,
         },
     ));
-    if kind != EncounterEnemyKind::GoonKing {
+    if !kind.is_boss() {
         owner_commands.insert(Sprite::from_color(color, size));
     }
     let owner = owner_commands.id();
-    if kind == EncounterEnemyKind::GoonKing {
+    if kind.is_boss() {
         commands.entity(owner).with_children(|parent| {
+            let (sprite, goon_king_art) = match kind {
+                EncounterEnemyKind::DinkTank => (character_visuals.dink_tank_sprite(), None),
+                EncounterEnemyKind::GoonKing => (
+                    character_visuals.goon_king_sprite(GoonKingArt::Idle),
+                    Some(GoonKingArt::Idle),
+                ),
+                EncounterEnemyKind::Lunger | EncounterEnemyKind::RangedCoward => {
+                    unreachable!("only boss kinds receive boss visuals")
+                }
+            };
             parent.spawn((
-                character_visuals.goon_king_sprite(GoonKingArt::Idle),
+                sprite,
                 Transform::default(),
-                GoonKingVisual {
+                BossVisual {
                     owner,
-                    art: GoonKingArt::Idle,
+                    goon_king_art,
                 },
             ));
         });
@@ -2579,6 +2595,7 @@ fn update_enemy(
                 (enemy.intent.movement_direction + separation * 0.8).normalize_or_zero();
         }
         if let Some(shot_direction) = enemy.intent.projectile_direction {
+            let projectile_visual = enemy_projectile_visual(enemy.brain.archetype());
             let spread = enemy.intent.projectile_spread_radians.unwrap_or(0.0);
             let angles: &[f32] = if spread > 0.0 {
                 &[-spread, 0.0, spread]
@@ -2588,7 +2605,7 @@ fn update_enemy(
             for angle in angles {
                 let projectile_direction = rotate_direction(shot_direction, *angle);
                 commands.spawn((
-                    Sprite::from_color(Color::srgb(1.0, 0.38, 0.12), ENEMY_PROJECTILE_SIZE),
+                    Sprite::from_color(projectile_visual.color, projectile_visual.size),
                     Transform::from_translation(
                         (enemy_position + projectile_direction * (enemy.size.x / 2.0 + 12.0))
                             .extend(0.7),
@@ -2622,6 +2639,29 @@ fn update_enemy(
         }
         enemy.knockback *= (-8.0 * delta).exp();
         enemy.hit_flash_remaining = (enemy.hit_flash_remaining - delta).max(0.0);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct EnemyProjectileVisual {
+    color: Color,
+    size: Vec2,
+}
+
+fn enemy_projectile_visual(archetype: EnemyArchetype) -> EnemyProjectileVisual {
+    match archetype {
+        EnemyArchetype::DinkTank => EnemyProjectileVisual {
+            color: Color::srgb(0.95, 0.82, 0.22),
+            size: Vec2::splat(12.0),
+        },
+        EnemyArchetype::GoonKing => EnemyProjectileVisual {
+            color: Color::srgb(0.9, 0.86, 0.74),
+            size: Vec2::new(14.0, 8.0),
+        },
+        EnemyArchetype::Lunger | EnemyArchetype::RangedCoward => EnemyProjectileVisual {
+            color: Color::srgb(1.0, 0.38, 0.12),
+            size: ENEMY_PROJECTILE_SIZE,
+        },
     }
 }
 
@@ -2700,7 +2740,7 @@ fn resolve_projectile_hits(
                     palette,
                     seed: state.run.stats.shots_hit,
                 });
-                if archetype == EnemyArchetype::GoonKing
+                if archetype.is_boss()
                     && crossed_half_health(previous_health, enemy.health, enemy.max_health)
                 {
                     enemy.hit_flash_remaining = 0.2;
@@ -2728,7 +2768,7 @@ fn resolve_projectile_hits(
                     if outcome.room_cleared {
                         state.feedback.push(CombatFeedback {
                             kind: CombatFeedbackKind::RoomCleared {
-                                boss: archetype == EnemyArchetype::GoonKing,
+                                boss: archetype.is_boss(),
                             },
                             position: enemy_transform.translation.truncate(),
                             direction: Vec2::Y,
@@ -3156,7 +3196,7 @@ fn feedback_palette_for_enemy(archetype: EnemyArchetype) -> FeedbackPalette {
     match archetype {
         EnemyArchetype::Lunger => FeedbackPalette::Lunger,
         EnemyArchetype::RangedCoward => FeedbackPalette::Coward,
-        EnemyArchetype::GoonKing => FeedbackPalette::Boss,
+        EnemyArchetype::DinkTank | EnemyArchetype::GoonKing => FeedbackPalette::Boss,
     }
 }
 
@@ -3466,12 +3506,12 @@ fn update_combat_feedback(
     }
 }
 
-fn update_goon_king_visuals(
+fn update_boss_visuals(
     time: Res<Time>,
     accessibility: Res<AccessibilitySettings>,
     library: Res<CharacterVisualLibrary>,
     bosses: Query<&TestEnemy>,
-    mut visuals: Query<(&mut GoonKingVisual, &mut Sprite, &mut Transform)>,
+    mut visuals: Query<(&mut BossVisual, &mut Sprite, &mut Transform)>,
 ) {
     let tick = (time.elapsed_secs() * 8.0).floor() as u32;
     for (mut visual, mut sprite, mut transform) in &mut visuals {
@@ -3480,10 +3520,12 @@ fn update_goon_king_visuals(
         };
         let phase_two = boss.health.saturating_mul(2) <= boss.max_health;
         let pattern = boss.intent.attack_preview.map(|preview| preview.pattern);
-        let art = goon_king_art_for(boss.intent.cue, pattern, phase_two);
-        if visual.art != art {
-            visual.art = art;
-            sprite.image = library.goon_king_texture(art);
+        if let Some(current_art) = visual.goon_king_art {
+            let art = goon_king_art_for(boss.intent.cue, pattern, phase_two);
+            if current_art != art {
+                visual.goon_king_art = Some(art);
+                sprite.image = library.goon_king_texture(art);
+            }
         }
 
         let pose = goon_king_pose(
@@ -3588,10 +3630,13 @@ fn enemy_color(archetype: EnemyArchetype, cue: EnemyCue, infected: bool, phase_t
         (EnemyArchetype::RangedCoward, EnemyCue::Recover, false, _) => {
             Color::srgb(0.16, 0.45, 0.43)
         }
+        (EnemyArchetype::DinkTank, EnemyCue::Recover, false, _) => Color::srgb(0.18, 0.5, 0.5),
         (EnemyArchetype::GoonKing, EnemyCue::Recover, false, _) => Color::srgb(0.5, 0.12, 0.28),
         (_, EnemyCue::Chase, true, _) => Color::srgb(0.25, 0.75, 0.35),
         (EnemyArchetype::Lunger, EnemyCue::Chase, false, _) => Color::srgb(0.72, 0.3, 0.9),
         (EnemyArchetype::RangedCoward, EnemyCue::Chase, false, _) => Color::srgb(0.2, 0.75, 0.72),
+        (EnemyArchetype::DinkTank, EnemyCue::Chase, false, false) => Color::srgb(0.2, 0.75, 0.72),
+        (EnemyArchetype::DinkTank, EnemyCue::Chase, false, true) => Color::srgb(0.3, 0.9, 0.82),
         (EnemyArchetype::GoonKing, EnemyCue::Chase, false, false) => Color::srgb(0.85, 0.18, 0.48),
         (EnemyArchetype::GoonKing, EnemyCue::Chase, false, true) => Color::srgb(1.0, 0.08, 0.32),
     }
@@ -4024,7 +4069,7 @@ fn update_hud(
     let player = players.single().ok();
     let boss = enemies
         .iter()
-        .find(|enemy| enemy.brain.archetype() == EnemyArchetype::GoonKing);
+        .find(|enemy| enemy.brain.archetype().is_boss());
     for (mut text, mut visibility, top, item, boss_bar, legend) in &mut readouts {
         if top.is_some() {
             *visibility = if visible {
@@ -4034,7 +4079,7 @@ fn update_hud(
             };
             if let Some(player) = player {
                 **text = format!(
-                    "HEALTH {}  {}/{}    FLOOR {}  TIER {}    SCORE {}\nSEED {}",
+                    "JEREMY  {}  {}/{}    FLOOR {}  TIER {}    SCORE {}\nSEED {}",
                     health_bar(
                         player.health,
                         player.max_health,
@@ -4064,7 +4109,8 @@ fn update_hud(
             };
             if let Some(boss) = boss {
                 **text = format!(
-                    "THE GOON KING  {}  {}/{}",
+                    "{}  {}  {}/{}",
+                    boss_name(boss.brain.archetype()),
                     health_bar(boss.health, boss.max_health, 20),
                     boss.health,
                     boss.max_health,
@@ -4088,6 +4134,14 @@ fn health_bar(current: u8, maximum: u8, width: usize) -> String {
     }
     .min(width);
     format!("{}{}", "■".repeat(filled), "□".repeat(width - filled))
+}
+
+const fn boss_name(archetype: EnemyArchetype) -> &'static str {
+    match archetype {
+        EnemyArchetype::DinkTank => "THE DINK TANK",
+        EnemyArchetype::GoonKing => "THE GOON KING",
+        EnemyArchetype::Lunger | EnemyArchetype::RangedCoward => "BOSS",
+    }
 }
 
 fn hud_item_text(items: &PlayerItems, run: &RunWorld, round: &CombatRound) -> String {
@@ -4164,7 +4218,7 @@ fn update_completion_readout(
                 .as_ref()
                 .map_or(String::new(), |error| format!("\n\nsave warning: {error}"));
             format!(
-                "ASSISTANT MAXXING\nENDLESS EXTRACTION\n\n{options}\n\nUp/Down · Enter\nF7 mute · F8/F9 volume ({}){error}",
+                "ASSISTANT MAXXING\nJEREMY HAS A LOT OF HOBBIES.\nJEREMY DOES NOT HAVE PLANS TONIGHT.\n\n{options}\n\nUp/Down · Enter\nF7 mute · F8/F9 volume ({}){error}",
                 data.audio.status()
             )
         }
@@ -4190,14 +4244,14 @@ fn update_completion_readout(
             RunPhase::Playing => String::new(),
             RunPhase::ExtractionDecision => {
                 let extract = if data.menu.extraction_selection == 0 {
-                    "> EXTRACT"
+                    "> REACH OUT  [EXTRACT]"
                 } else {
-                    "  EXTRACT"
+                    "  REACH OUT  [EXTRACT]"
                 };
                 let descend = if data.menu.extraction_selection == 1 {
-                    "> DESCEND"
+                    "> FIND ANOTHER HOBBY  [DESCEND]"
                 } else {
-                    "  DESCEND"
+                    "  FIND ANOTHER HOBBY  [DESCEND]"
                 };
                 format!(
                     "FLOOR {} CLEARED\n\nscore: {}\nhealth carried forward · descending heals 2\n\n{}\n{}\n\nUp/Down · Enter",
@@ -4206,7 +4260,7 @@ fn update_completion_readout(
             }
             RunPhase::Extracted | RunPhase::Defeated => {
                 let title = if data.run.phase == RunPhase::Extracted {
-                    "EXTRACTED"
+                    "JEREMY TEXTED SOMEONE BACK"
                 } else {
                     "RUN ENDED"
                 };
@@ -4542,6 +4596,17 @@ mod tests {
                 assert!(pose.scale.max_element() <= 1.1);
             }
         }
+    }
+
+    #[test]
+    fn boss_projectile_art_changes_without_changing_collision_size() {
+        let pickleball = enemy_projectile_visual(EnemyArchetype::DinkTank);
+        let tissue = enemy_projectile_visual(EnemyArchetype::GoonKing);
+
+        assert_eq!(pickleball.size, Vec2::splat(12.0));
+        assert_eq!(tissue.size, Vec2::new(14.0, 8.0));
+        assert_ne!(pickleball.color, tissue.color);
+        assert_eq!(ENEMY_PROJECTILE_SIZE, Vec2::splat(12.0));
     }
 
     #[test]

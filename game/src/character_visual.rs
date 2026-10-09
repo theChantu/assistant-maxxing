@@ -18,6 +18,7 @@ impl Plugin for CharacterVisualPlugin {
         embedded_asset!(app, "src", "character_art/player_a.png");
         embedded_asset!(app, "src", "character_art/lunger_a.png");
         embedded_asset!(app, "src", "character_art/coward_a.png");
+        embedded_asset!(app, "src", "character_art/dink_tank_a.png");
         embedded_asset!(app, "src", "character_art/goon_king_a.png");
         embedded_asset!(app, "src", "character_art/goon_king_charge_a.png");
         embedded_asset!(app, "src", "character_art/goon_king_volley_a.png");
@@ -36,18 +37,26 @@ enum CharacterFixtureKind {
     Player,
     Lunger,
     Coward,
+    DinkTank,
     GoonKing,
 }
 
 impl CharacterFixtureKind {
-    const ALL: [Self; 4] = [Self::Player, Self::Lunger, Self::Coward, Self::GoonKing];
+    const ALL: [Self; 5] = [
+        Self::Player,
+        Self::Lunger,
+        Self::Coward,
+        Self::DinkTank,
+        Self::GoonKing,
+    ];
 
     const fn index(self) -> usize {
         match self {
             Self::Player => 0,
             Self::Lunger => 1,
             Self::Coward => 2,
-            Self::GoonKing => 3,
+            Self::DinkTank => 3,
+            Self::GoonKing => 4,
         }
     }
 
@@ -56,6 +65,7 @@ impl CharacterFixtureKind {
             Self::Player => "PLAYER A",
             Self::Lunger => "LUNGER A",
             Self::Coward => "COWARD A · FLASHER",
+            Self::DinkTank => "THE DINK TANK",
             Self::GoonKing => "THE GOON KING · POSE CYCLE",
         }
     }
@@ -65,14 +75,15 @@ impl CharacterFixtureKind {
             Self::Player => Vec2::new(-150.0, 90.0),
             Self::Lunger => Vec2::new(0.0, 90.0),
             Self::Coward => Vec2::new(150.0, 90.0),
-            Self::GoonKing => Vec2::new(0.0, -70.0),
+            Self::DinkTank => Vec2::new(-100.0, -70.0),
+            Self::GoonKing => Vec2::new(100.0, -70.0),
         }
     }
 
     const fn display_size(self) -> Vec2 {
         match self {
             Self::Player | Self::Lunger | Self::Coward => DISPLAY_SIZE,
-            Self::GoonKing => Vec2::new(
+            Self::DinkTank | Self::GoonKing => Vec2::new(
                 BOSS_PIXEL_CANVAS_SIZE.x * DISPLAY_SCALE,
                 BOSS_PIXEL_CANVAS_SIZE.y * DISPLAY_SCALE,
             ),
@@ -82,7 +93,7 @@ impl CharacterFixtureKind {
     const fn label_offset(self) -> f32 {
         match self {
             Self::Player | Self::Lunger | Self::Coward => -42.0,
-            Self::GoonKing => -62.0,
+            Self::DinkTank | Self::GoonKing => -62.0,
         }
     }
 }
@@ -111,6 +122,7 @@ impl GoonKingArt {
 #[derive(Resource)]
 pub(crate) struct CharacterVisualLibrary {
     fixture_textures: Vec<Handle<Image>>,
+    dink_tank_texture: Handle<Image>,
     goon_king_textures: Vec<Handle<Image>>,
 }
 
@@ -124,6 +136,7 @@ impl CharacterVisualLibrary {
                 .get(kind.index())
                 .expect("every character fixture has a texture")
                 .clone(),
+            CharacterFixtureKind::DinkTank => self.dink_tank_texture.clone(),
             CharacterFixtureKind::GoonKing => self
                 .goon_king_textures
                 .get(GoonKingArt::Idle.index())
@@ -142,6 +155,12 @@ impl CharacterVisualLibrary {
             .expect("every Goon King pose has authored art")
             .clone();
         let mut sprite = Sprite::from_image(image);
+        sprite.custom_size = Some(BOSS_PIXEL_CANVAS_SIZE * DISPLAY_SCALE);
+        sprite
+    }
+
+    pub(crate) fn dink_tank_sprite(&self) -> Sprite {
+        let mut sprite = Sprite::from_image(self.dink_tank_texture.clone());
         sprite.custom_size = Some(BOSS_PIXEL_CANVAS_SIZE * DISPLAY_SCALE);
         sprite
     }
@@ -167,6 +186,10 @@ pub(crate) fn initialize_character_visuals(mut commands: Commands, asset_server:
             load_embedded_asset!(asset_server.as_ref(), "character_art/lunger_a.png"),
             load_embedded_asset!(asset_server.as_ref(), "character_art/coward_a.png"),
         ],
+        dink_tank_texture: load_embedded_asset!(
+            asset_server.as_ref(),
+            "character_art/dink_tank_a.png"
+        ),
         goon_king_textures: vec![
             load_embedded_asset!(asset_server.as_ref(), "character_art/goon_king_a.png"),
             load_embedded_asset!(
@@ -271,6 +294,8 @@ fn fixture_pose(kind: CharacterFixtureKind, tick: u32) -> FixturePose {
         (CharacterFixtureKind::Lunger, 2) => 0.045,
         (CharacterFixtureKind::Coward, 1) => 0.025,
         (CharacterFixtureKind::Coward, 2) => -0.025,
+        (CharacterFixtureKind::DinkTank, 1) => -0.018,
+        (CharacterFixtureKind::DinkTank, 2) => 0.018,
         (CharacterFixtureKind::GoonKing, 1) => -0.02,
         (CharacterFixtureKind::GoonKing, 2) => 0.02,
         _ => 0.0,
