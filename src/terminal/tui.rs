@@ -34,6 +34,7 @@ const LIVE_REFRESH: Duration = Duration::from_secs(2);
 const TODAY_REFRESH: Duration = Duration::from_secs(30);
 const ATTACHMENT_HEARTBEAT: Duration = Duration::from_secs(2);
 const MAX_COMMAND_HINTS: usize = 6;
+const MAX_INPUT_HISTORY: usize = 100;
 const GAME_ENV_ALLOWLIST: &[&str] = &[
     "APPDATA",
     "DBUS_SESSION_BUS_ADDRESS",
@@ -191,8 +192,12 @@ async fn handle_key(
             refresh_current(client, state).await;
         }
         KeyCode::F(5) => refresh_current(client, state).await,
+        KeyCode::Up if state.history_navigation_active() => state.recall_previous_input(),
+        KeyCode::Down if state.history_navigation_active() => state.recall_next_input(),
         KeyCode::Up if state.command_hints_active() => state.select_previous_command_hint(),
         KeyCode::Down if state.command_hints_active() => state.select_next_command_hint(),
+        KeyCode::Up if state.tab == Tab::Chat => state.recall_previous_input(),
+        KeyCode::Down if state.tab == Tab::Chat => state.recall_next_input(),
         KeyCode::F(6) if state.tab == Tab::Actions => {
             start_action_decision(client, state, true);
         }
@@ -231,6 +236,7 @@ async fn handle_key(
             state.input.pop();
             state.retry_operation_id = None;
             state.command_hint_index = 0;
+            state.reset_history_navigation();
         }
         KeyCode::Enter => {
             if state.input.trim().is_empty() && state.tab == Tab::Routines {
@@ -242,6 +248,7 @@ async fn handle_key(
             } else if state.pending.is_none() {
                 let input = std::mem::take(&mut state.input);
                 state.command_hint_index = 0;
+                state.record_input(&input);
                 let operation_id = state
                     .retry_operation_id
                     .take()
@@ -257,6 +264,7 @@ async fn handle_key(
             state.input.push(character);
             state.retry_operation_id = None;
             state.command_hint_index = 0;
+            state.reset_history_navigation();
         }
         _ => {}
     }
@@ -1279,8 +1287,12 @@ fn draw(frame: &mut ratatui::Frame<'_>, state: &WorkspaceState) {
             .block(Block::default().borders(Borders::ALL).title(input_title)),
         chunks[3],
     );
-    let help = if command_hints.is_some() {
+    let help = if state.history_navigation_active() {
+        "↑/↓: history  Tab: complete command  Enter: run  PgUp/PgDn: scroll"
+    } else if command_hints.is_some() {
         "↑/↓: select  Tab: complete  Enter: run  Esc: detach"
+    } else if state.tab == Tab::Chat {
+        "↑/↓: history  PgUp/PgDn: scroll  Tab: navigate  F9: play  Esc: detach  Ctrl+C: shutdown"
     } else if state.tab == Tab::Actions {
         "↑/↓: select  F6: approve  F7: reject  F5: refresh  F9: play  Tab: navigate"
     } else if state.tab == Tab::Today {
@@ -1558,6 +1570,9 @@ struct WorkspaceState {
     pending: Option<tokio::task::JoinHandle<PendingCommandResult>>,
     retry_operation_id: Option<String>,
     command_hint_index: usize,
+    input_history: Vec<String>,
+    history_index: Option<usize>,
+    history_draft: String,
 }
 
 type PendingCommandResult = (
@@ -1596,11 +1611,66 @@ impl Default for WorkspaceState {
             pending: None,
             retry_operation_id: None,
             command_hint_index: 0,
+            input_history: Vec::new(),
+            history_index: None,
+            history_draft: String::new(),
         }
     }
 }
 
 impl WorkspaceState {
+    const fn history_navigation_active(&self) -> bool {
+        self.history_index.is_some()
+    }
+
+    fn record_input(&mut self, input: &str) {
+        if self.input_history.last().is_none_or(|last| last != input) {
+            if self.input_history.len() == MAX_INPUT_HISTORY {
+                self.input_history.remove(0);
+            }
+            self.input_history.push(input.to_owned());
+        }
+        self.reset_history_navigation();
+    }
+
+    fn recall_previous_input(&mut self) {
+        if self.input_history.is_empty() {
+            return;
+        }
+        let index = match self.history_index {
+            Some(index) => index.saturating_sub(1),
+            None => {
+                self.history_draft.clone_from(&self.input);
+                self.input_history.len() - 1
+            }
+        };
+        self.history_index = Some(index);
+        self.input.clone_from(&self.input_history[index]);
+        self.retry_operation_id = None;
+        self.command_hint_index = 0;
+    }
+
+    fn recall_next_input(&mut self) {
+        let Some(index) = self.history_index else {
+            return;
+        };
+        if index + 1 < self.input_history.len() {
+            let next = index + 1;
+            self.history_index = Some(next);
+            self.input.clone_from(&self.input_history[next]);
+        } else {
+            self.history_index = None;
+            self.input = std::mem::take(&mut self.history_draft);
+        }
+        self.retry_operation_id = None;
+        self.command_hint_index = 0;
+    }
+
+    fn reset_history_navigation(&mut self) {
+        self.history_index = None;
+        self.history_draft.clear();
+    }
+
     fn command_hints_active(&self) -> bool {
         command_hints(&self.input).is_some()
     }
@@ -1641,6 +1711,7 @@ impl WorkspaceState {
         }
         self.retry_operation_id = None;
         self.command_hint_index = 0;
+        self.reset_history_navigation();
         true
     }
 
@@ -1984,6 +2055,45 @@ mod tests {
         state.command_hint_index = 0;
         assert!(state.complete_command_hint());
         assert_eq!(state.input, "/models");
+    }
+
+    #[test]
+    fn input_history_walks_commands_and_restores_the_unfinished_draft() {
+        let mut state = WorkspaceState::default();
+        state.record_input("first message");
+        state.record_input("/models");
+        state.record_input("third message");
+        state.input = "unfinished draft".to_owned();
+
+        state.recall_previous_input();
+        assert_eq!(state.input, "third message");
+        state.recall_previous_input();
+        assert_eq!(state.input, "/models");
+        assert!(state.history_navigation_active());
+        state.recall_previous_input();
+        state.recall_previous_input();
+        assert_eq!(state.input, "first message");
+
+        state.recall_next_input();
+        assert_eq!(state.input, "/models");
+        state.recall_next_input();
+        assert_eq!(state.input, "third message");
+        state.recall_next_input();
+        assert_eq!(state.input, "unfinished draft");
+        assert!(!state.history_navigation_active());
+    }
+
+    #[test]
+    fn input_history_is_bounded_and_deduplicates_adjacent_submissions() {
+        let mut state = WorkspaceState::default();
+        for index in 0..super::MAX_INPUT_HISTORY + 2 {
+            state.record_input(&format!("input {index}"));
+        }
+        state.record_input("input 101");
+
+        assert_eq!(state.input_history.len(), super::MAX_INPUT_HISTORY);
+        assert_eq!(state.input_history.first().unwrap(), "input 2");
+        assert_eq!(state.input_history.last().unwrap(), "input 101");
     }
 
     #[test]

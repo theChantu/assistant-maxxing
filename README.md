@@ -66,6 +66,8 @@ existing files.
 Typing `/` in the command box shows bounded command suggestions sourced from the shared command
 catalog, including each command's argument usage. Use Up/Down to select a suggestion and Tab to
 complete it; after completion, the exact usage remains visible while arguments are entered.
+In the Chat tab, Up/Down otherwise walks through the last 100 submitted messages and commands;
+moving forward past the newest entry restores the unfinished draft. Page Up/Down scrolls the chat.
 
 The runtime prints a random attach code at startup. A later default invocation detects the local
 runtime automatically, while `--attach` requires one; both prompt for that code before opening the
