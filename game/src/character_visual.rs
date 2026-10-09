@@ -47,7 +47,7 @@ impl CharacterFixtureKind {
         match self {
             Self::Player => "PLAYER A",
             Self::Lunger => "LUNGER A",
-            Self::Coward => "COWARD A",
+            Self::Coward => "COWARD A · FLASHER",
         }
     }
 

@@ -724,7 +724,7 @@ bubbles, or liquid physics. Authored sprites remain visible beneath the optional
 failure cannot make rewards invisible or uncollectable. Adding another item requires profile and layer
 data rather than another rendering system.
 
-F2 toggles a non-canonical character-art lab with 16×20 player, lunger, and ranged-coward
+F2 toggles a non-canonical character-art lab with 16×20 player, lunger, and adult flasher-coward
 silhouette fixtures displayed at exact 3× nearest-neighbor scale. Their stepped four-frame motion
 only moves, leans, or squashes each complete sprite; it does not animate detached details or affect
 gameplay entities. Editable SVG sources and deterministic ImageMagick render scripts live under
