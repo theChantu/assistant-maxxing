@@ -63,6 +63,10 @@ notifications as read, `Esc` detaches without stopping workers, and `Ctrl+C` req
 runtime shutdown. Returned artifacts are saved under sanitized filenames and never overwrite
 existing files.
 
+Typing `/` in the command box shows bounded command suggestions sourced from the shared command
+catalog, including each command's argument usage. Use Up/Down to select a suggestion and Tab to
+complete it; after completion, the exact usage remains visible while arguments are entered.
+
 The runtime prints a random attach code at startup. A later default invocation detects the local
 runtime automatically, while `--attach` requires one; both prompt for that code before opening the
 workspace. Only one TUI may be attached at a time. The authenticated control endpoint listens on

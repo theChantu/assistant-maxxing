@@ -22,6 +22,8 @@ use ratatui::{
 };
 use thiserror::Error;
 
+use crate::command::catalog::{COMMANDS, CommandSpec};
+
 use super::control::{
     GameSessionLaunch, InboxControlItem, LocalControlClient, LocalControlError,
     RoutineActionControlItem, RoutineDashboardControlItem, RoutineRunControlItem, TodayControlItem,
@@ -31,6 +33,7 @@ const EVENT_POLL: Duration = Duration::from_millis(100);
 const LIVE_REFRESH: Duration = Duration::from_secs(2);
 const TODAY_REFRESH: Duration = Duration::from_secs(30);
 const ATTACHMENT_HEARTBEAT: Duration = Duration::from_secs(2);
+const MAX_COMMAND_HINTS: usize = 6;
 const GAME_ENV_ALLOWLIST: &[&str] = &[
     "APPDATA",
     "DBUS_SESSION_BUS_ADDRESS",
@@ -173,6 +176,10 @@ async fn handle_key(
             state.cancel_pending();
             return Ok(Some(Exit::Detach));
         }
+        KeyCode::Tab if state.complete_command_hint() => {}
+        KeyCode::BackTab if state.command_hints_active() => {
+            state.select_previous_command_hint();
+        }
         KeyCode::Tab => {
             state.tab = state.tab.next();
             state.scroll = 0;
@@ -184,6 +191,8 @@ async fn handle_key(
             refresh_current(client, state).await;
         }
         KeyCode::F(5) => refresh_current(client, state).await,
+        KeyCode::Up if state.command_hints_active() => state.select_previous_command_hint(),
+        KeyCode::Down if state.command_hints_active() => state.select_next_command_hint(),
         KeyCode::F(6) if state.tab == Tab::Actions => {
             start_action_decision(client, state, true);
         }
@@ -221,6 +230,7 @@ async fn handle_key(
         KeyCode::Backspace => {
             state.input.pop();
             state.retry_operation_id = None;
+            state.command_hint_index = 0;
         }
         KeyCode::Enter => {
             if state.input.trim().is_empty() && state.tab == Tab::Routines {
@@ -231,6 +241,7 @@ async fn handle_key(
                 refresh_current(client, state).await;
             } else if state.pending.is_none() {
                 let input = std::mem::take(&mut state.input);
+                state.command_hint_index = 0;
                 let operation_id = state
                     .retry_operation_id
                     .take()
@@ -245,6 +256,7 @@ async fn handle_key(
         {
             state.input.push(character);
             state.retry_operation_id = None;
+            state.command_hint_index = 0;
         }
         _ => {}
     }
@@ -1144,13 +1156,79 @@ impl MarkdownRenderer {
     }
 }
 
+struct CommandHints {
+    specs: Vec<&'static CommandSpec>,
+    argument_mode: bool,
+}
+
+fn command_hints(input: &str) -> Option<CommandHints> {
+    let command = input.strip_prefix('/')?;
+    let argument_mode = command.chars().any(char::is_whitespace);
+    let name = command.split_whitespace().next().unwrap_or_default();
+    let specs: Vec<&'static CommandSpec> = if argument_mode {
+        COMMANDS
+            .iter()
+            .filter(|spec| spec.name == name)
+            .take(1)
+            .collect()
+    } else {
+        COMMANDS
+            .iter()
+            .filter(|spec| spec.name.starts_with(name))
+            .take(MAX_COMMAND_HINTS)
+            .collect()
+    };
+    (!specs.is_empty()).then_some(CommandHints {
+        specs,
+        argument_mode,
+    })
+}
+
+fn command_hint_lines(hints: &CommandHints, selected: usize) -> Vec<Line<'static>> {
+    if hints.argument_mode {
+        return vec![Line::from(vec![
+            Span::styled("Usage: ", Style::default().fg(Color::DarkGray)),
+            Span::styled(hints.specs[0].usage, Style::default().fg(Color::Cyan)),
+        ])];
+    }
+    hints
+        .specs
+        .iter()
+        .enumerate()
+        .map(|(index, spec)| {
+            let is_selected = index == selected.min(hints.specs.len().saturating_sub(1));
+            Line::from(vec![
+                Span::styled(
+                    if is_selected { "> " } else { "  " },
+                    Style::default().fg(Color::Cyan),
+                ),
+                Span::styled(
+                    spec.usage,
+                    if is_selected {
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(Color::Gray)
+                    },
+                ),
+            ])
+        })
+        .collect()
+}
+
 fn draw(frame: &mut ratatui::Frame<'_>, state: &WorkspaceState) {
     let area = frame.area();
+    let command_hints = command_hints(&state.input);
+    let hint_height = command_hints
+        .as_ref()
+        .map_or(0, |hints| u16::try_from(hints.specs.len()).unwrap_or(6) + 2);
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3),
             Constraint::Min(4),
+            Constraint::Length(hint_height),
             Constraint::Length(3),
             Constraint::Length(1),
         ])
@@ -1185,13 +1263,25 @@ fn draw(frame: &mut ratatui::Frame<'_>, state: &WorkspaceState) {
             .scroll((state.scroll, 0)),
         chunks[1],
     );
+    if let Some(hints) = command_hints.as_ref() {
+        frame.render_widget(
+            Paragraph::new(command_hint_lines(hints, state.command_hint_index)).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title("Command hints"),
+            ),
+            chunks[2],
+        );
+    }
     let input_title = if state.busy { "Working..." } else { "Command" };
     frame.render_widget(
         Paragraph::new(state.input.as_str())
             .block(Block::default().borders(Borders::ALL).title(input_title)),
-        chunks[2],
+        chunks[3],
     );
-    let help = if state.tab == Tab::Actions {
+    let help = if command_hints.is_some() {
+        "↑/↓: select  Tab: complete  Enter: run  Esc: detach"
+    } else if state.tab == Tab::Actions {
         "↑/↓: select  F6: approve  F7: reject  F5: refresh  F9: play  Tab: navigate"
     } else if state.tab == Tab::Today {
         today_help(state)
@@ -1200,16 +1290,16 @@ fn draw(frame: &mut ratatui::Frame<'_>, state: &WorkspaceState) {
     } else {
         "Tab: navigate  F5: refresh  F9: play  Ctrl+R: read inbox  Esc: detach  Ctrl+C: shutdown"
     };
-    frame.render_widget(Paragraph::new(help), chunks[3]);
+    frame.render_widget(Paragraph::new(help), chunks[4]);
     if !state.busy {
-        let input_width = chunks[2].width.saturating_sub(2);
+        let input_width = chunks[3].width.saturating_sub(2);
         frame.set_cursor_position((
-            chunks[2].x
+            chunks[3].x
                 + 1
                 + u16::try_from(state.input.chars().count())
                     .unwrap_or(u16::MAX)
                     .min(input_width.saturating_sub(1)),
-            chunks[2].y + 1,
+            chunks[3].y + 1,
         ));
     }
 }
@@ -1467,6 +1557,7 @@ struct WorkspaceState {
     busy: bool,
     pending: Option<tokio::task::JoinHandle<PendingCommandResult>>,
     retry_operation_id: Option<String>,
+    command_hint_index: usize,
 }
 
 type PendingCommandResult = (
@@ -1504,11 +1595,55 @@ impl Default for WorkspaceState {
             busy: false,
             pending: None,
             retry_operation_id: None,
+            command_hint_index: 0,
         }
     }
 }
 
 impl WorkspaceState {
+    fn command_hints_active(&self) -> bool {
+        command_hints(&self.input).is_some()
+    }
+
+    fn select_previous_command_hint(&mut self) {
+        let Some(hints) = command_hints(&self.input) else {
+            self.command_hint_index = 0;
+            return;
+        };
+        self.command_hint_index = if self.command_hint_index == 0 {
+            hints.specs.len().saturating_sub(1)
+        } else {
+            self.command_hint_index - 1
+        };
+    }
+
+    fn select_next_command_hint(&mut self) {
+        let Some(hints) = command_hints(&self.input) else {
+            self.command_hint_index = 0;
+            return;
+        };
+        self.command_hint_index = (self.command_hint_index + 1) % hints.specs.len();
+    }
+
+    fn complete_command_hint(&mut self) -> bool {
+        let Some(hints) = command_hints(&self.input) else {
+            return false;
+        };
+        if hints.argument_mode {
+            return true;
+        }
+        let spec = hints.specs[self
+            .command_hint_index
+            .min(hints.specs.len().saturating_sub(1))];
+        self.input = format!("/{}", spec.name);
+        if spec.usage.contains(' ') {
+            self.input.push(' ');
+        }
+        self.retry_operation_id = None;
+        self.command_hint_index = 0;
+        true
+    }
+
     fn content(&self) -> String {
         if self.tab == Tab::Chat {
             if self.chat.is_empty() {
@@ -1738,10 +1873,10 @@ mod tests {
     use super::{
         ChatEntry, RoutineActionControlItem, RoutineDashboardControlItem, RoutineOperation,
         RoutineRunControlItem, Tab, TodayControlItem, TodayOperation, WorkspaceState,
-        action_decision_command, configured_game_command, format_actions, format_response,
-        format_routine_dashboard_item, format_routine_run, format_routines, format_today,
-        game_executable_path, render_chat, render_markdown, routine_operation_command,
-        today_delivery_toggle_command, today_operation_command,
+        action_decision_command, command_hint_lines, command_hints, configured_game_command,
+        format_actions, format_response, format_routine_dashboard_item, format_routine_run,
+        format_routines, format_today, game_executable_path, render_chat, render_markdown,
+        routine_operation_command, today_delivery_toggle_command, today_operation_command,
     };
     use crate::terminal::control::GameSessionLaunch;
     use ratatui::style::{Color, Modifier};
@@ -1808,6 +1943,66 @@ mod tests {
             WorkspaceState::default()
                 .content()
                 .contains("Type a message")
+        );
+    }
+
+    #[test]
+    fn command_hints_use_catalog_usage_and_are_bounded() {
+        let all = command_hints("/").expect("slash should show commands");
+        assert_eq!(all.specs.len(), super::MAX_COMMAND_HINTS);
+        assert!(!all.argument_mode);
+
+        let matching = command_hints("/model_d").expect("prefix should match commands");
+        assert_eq!(
+            matching
+                .specs
+                .iter()
+                .map(|spec| spec.usage)
+                .collect::<Vec<_>>(),
+            vec!["/model_default <alias>", "/model_disable <alias>"]
+        );
+        let arguments = command_hints("/model_default ").expect("arguments should show usage");
+        assert!(arguments.argument_mode);
+        assert_eq!(arguments.specs[0].usage, "/model_default <alias>");
+        assert!(command_hints("ordinary text").is_none());
+        assert!(command_hints("/not_a_command").is_none());
+    }
+
+    #[test]
+    fn command_hint_selection_wraps_and_tab_completes_names() {
+        let mut state = WorkspaceState::default();
+        state.input = "/model_d".to_owned();
+        state.select_previous_command_hint();
+        assert_eq!(state.command_hint_index, 1);
+        state.select_next_command_hint();
+        assert_eq!(state.command_hint_index, 0);
+        state.select_next_command_hint();
+        assert!(state.complete_command_hint());
+        assert_eq!(state.input, "/model_disable ");
+
+        state.input = "/models".to_owned();
+        state.command_hint_index = 0;
+        assert!(state.complete_command_hint());
+        assert_eq!(state.input, "/models");
+    }
+
+    #[test]
+    fn selected_command_hint_is_visually_distinct() {
+        let hints = command_hints("/model_d").unwrap();
+        let lines = command_hint_lines(&hints, 1);
+
+        assert_eq!(lines[1].spans[0].content, "> ");
+        assert!(
+            lines[1].spans[1]
+                .style
+                .add_modifier
+                .contains(Modifier::BOLD)
+        );
+        assert!(
+            !lines[0].spans[1]
+                .style
+                .add_modifier
+                .contains(Modifier::BOLD)
         );
     }
 
