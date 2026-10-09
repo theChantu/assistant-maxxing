@@ -144,6 +144,19 @@ impl EnemyBrain {
         self.archetype
     }
 
+    pub(crate) fn with_opening_delay(mut self, delay: f32) -> Self {
+        let delay = delay.clamp(0.0, 0.75);
+        match &mut self.behavior {
+            EnemyBehavior::Lunger(LungerPhase::Chasing { attack_in }) => *attack_in += delay,
+            EnemyBehavior::RangedCoward(CowardPhase::Repositioning { shot_in }) => {
+                *shot_in += delay;
+            }
+            EnemyBehavior::Boss(BossPhase::Pursuing { attack_in, .. }) => *attack_in += delay,
+            _ => {}
+        }
+        self
+    }
+
     pub(crate) fn tick(&mut self, delta: f32, observation: EnemyObservation) -> EnemyIntent {
         match self.behavior {
             EnemyBehavior::Lunger(mut phase) => {
@@ -816,6 +829,28 @@ mod tests {
         let recovery = brain.tick(0.18, observation());
         assert_eq!(recovery.cue, EnemyCue::Recover);
         assert!(!recovery.can_damage);
+    }
+
+    #[test]
+    fn opening_delay_staggers_an_enemies_first_attack() {
+        let mut brain = EnemyBrain::lunger().with_opening_delay(0.5);
+        let delayed = brain.tick(
+            1.0,
+            EnemyObservation {
+                distance_to_player: 200.0,
+                ..observation()
+            },
+        );
+        assert_eq!(delayed.cue, EnemyCue::Chase);
+
+        let telegraph = brain.tick(
+            0.5,
+            EnemyObservation {
+                distance_to_player: 200.0,
+                ..observation()
+            },
+        );
+        assert_eq!(telegraph.cue, EnemyCue::Telegraph);
     }
 
     #[test]

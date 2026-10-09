@@ -1467,6 +1467,7 @@ fn spawn_enemy(
             Color::srgb(0.85, 0.18, 0.48),
         ),
     };
+    let brain = brain.with_opening_delay(encounter_slot as f32 * 0.22);
     let health = health.saturating_add(health_bonus);
     let mut owner_commands = commands.spawn((
         Transform::from_translation(position.extend(0.5)),
