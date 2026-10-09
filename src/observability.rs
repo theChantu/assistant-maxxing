@@ -2,14 +2,32 @@ use chrono::{DateTime, TimeDelta, Utc};
 #[cfg(test)]
 use sea_orm::SqlxSqliteConnector;
 use sea_orm::{
-    ColumnTrait, DatabaseConnection, DbBackend, EntityTrait, FromQueryResult, QueryFilter,
-    Statement,
+    ActiveValue::Set, ColumnTrait, DatabaseConnection, DbBackend, EntityTrait, FromQueryResult,
+    QueryFilter, Statement,
 };
 #[cfg(test)]
 use sqlx::SqlitePool;
 use thiserror::Error;
 
-use crate::{entity::user, identity::UserId};
+use crate::{
+    entity::{game_advice_invocation, user},
+    identity::UserId,
+};
+
+pub(crate) struct GameAdviceTelemetry<'a> {
+    pub(crate) user_id: UserId,
+    pub(crate) status: &'a str,
+    pub(crate) selected_model_alias: Option<&'a str>,
+    pub(crate) actual_provider_model_id: Option<&'a str>,
+    pub(crate) failure_kind: Option<&'a str>,
+    pub(crate) prompt_tokens: Option<u64>,
+    pub(crate) completion_tokens: Option<u64>,
+    pub(crate) total_tokens: Option<u64>,
+    pub(crate) provider_cost: Option<f64>,
+    pub(crate) latency_ms: u64,
+    pub(crate) started_at: DateTime<Utc>,
+    pub(crate) completed_at: DateTime<Utc>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum UsageWindow {
@@ -95,6 +113,31 @@ impl ObservabilityStore {
         Self {
             db: SqlxSqliteConnector::from_sqlx_sqlite_pool(pool),
         }
+    }
+
+    pub(crate) async fn record_game_advice(
+        &self,
+        telemetry: GameAdviceTelemetry<'_>,
+    ) -> Result<(), ObservabilityError> {
+        game_advice_invocation::Entity::insert(game_advice_invocation::ActiveModel {
+            id: Set(uuid::Uuid::new_v4().to_string()),
+            user_id: Set(telemetry.user_id.as_i64()),
+            status: Set(telemetry.status.to_owned()),
+            selected_model_alias: Set(telemetry.selected_model_alias.map(str::to_owned)),
+            actual_provider_model_id: Set(telemetry.actual_provider_model_id.map(str::to_owned)),
+            failure_kind: Set(telemetry.failure_kind.map(str::to_owned)),
+            prompt_tokens: Set(optional_i64(telemetry.prompt_tokens)?),
+            completion_tokens: Set(optional_i64(telemetry.completion_tokens)?),
+            total_tokens: Set(optional_i64(telemetry.total_tokens)?),
+            provider_cost: Set(telemetry.provider_cost),
+            latency_ms: Set(i64::try_from(telemetry.latency_ms)
+                .map_err(|_| ObservabilityError::InvalidStoredValue)?),
+            started_at_unix: Set(telemetry.started_at.timestamp()),
+            completed_at_unix: Set(telemetry.completed_at.timestamp()),
+        })
+        .exec_without_returning(&self.db)
+        .await?;
+        Ok(())
     }
 
     pub(crate) async fn report(
@@ -309,6 +352,12 @@ fn nonnegative_u64(value: i64) -> Result<u64, ObservabilityError> {
     value
         .try_into()
         .map_err(|_| ObservabilityError::InvalidStoredValue)
+}
+
+fn optional_i64(value: Option<u64>) -> Result<Option<i64>, ObservabilityError> {
+    value
+        .map(|value| i64::try_from(value).map_err(|_| ObservabilityError::InvalidStoredValue))
+        .transpose()
 }
 
 #[derive(Debug, Error)]

@@ -6,7 +6,10 @@ use crate::{
     identity::UserId,
     model::{
         gateway::{ModelError, ModelFailureKind, ModelGateway, PreparedModel},
-        types::{FinishReason, ModelMessage, ModelRequest, ModelUsage, ToolCall, ToolDefinition},
+        types::{
+            FinishReason, ModelMessage, ModelRequest, ModelUsage, StructuredOutput, ToolCall,
+            ToolDefinition,
+        },
     },
 };
 
@@ -70,6 +73,10 @@ impl PreparedAssistantTurn {
         self.model.supports_parallel_tools()
     }
 
+    pub(crate) const fn supports_structured_output(&self) -> bool {
+        self.model.supports_structured_output()
+    }
+
     pub(crate) async fn respond(
         &self,
         messages: Vec<ModelMessage>,
@@ -79,6 +86,29 @@ impl PreparedAssistantTurn {
         let mut request = ModelRequest::text(messages);
         request.tools = tools;
         request.max_output_tokens = Some(max_output_tokens);
+        let response = self.model.complete(request).await?;
+
+        Ok(AssistantStep {
+            text: response.text,
+            tool_calls: response.tool_calls,
+            finish_reason: response.finish_reason,
+            usage: response.usage,
+            provider_request_id: response.provider_request_id,
+            provider_model_id: response.provider_model_id,
+        })
+    }
+
+    pub(crate) async fn respond_structured(
+        &self,
+        messages: Vec<ModelMessage>,
+        structured_output: StructuredOutput,
+        max_output_tokens: u32,
+        temperature: f32,
+    ) -> Result<AssistantStep, AssistantError> {
+        let mut request = ModelRequest::text(messages);
+        request.structured_output = Some(structured_output);
+        request.max_output_tokens = Some(max_output_tokens);
+        request.temperature = Some(temperature);
         let response = self.model.complete(request).await?;
 
         Ok(AssistantStep {

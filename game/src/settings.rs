@@ -9,7 +9,7 @@ use bevy::prelude::Resource;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-const SETTINGS_SCHEMA_VERSION: u32 = 1;
+const SETTINGS_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -22,6 +22,7 @@ pub(crate) struct Preferences {
     pub(crate) hit_stop_percent: u8,
     pub(crate) flashes_enabled: bool,
     pub(crate) telegraph_percent: u8,
+    pub(crate) companion_enabled: bool,
 }
 
 impl Default for Preferences {
@@ -35,6 +36,7 @@ impl Default for Preferences {
             hit_stop_percent: 100,
             flashes_enabled: true,
             telegraph_percent: 100,
+            companion_enabled: false,
         }
     }
 }
@@ -302,6 +304,21 @@ mod tests {
         assert_eq!(settings.screen_shake_factor(), 0.5);
         assert_eq!(settings.hit_stop_factor(), 0.0);
         assert_eq!(settings.telegraph_factor(), 0.75);
+    }
+
+    #[test]
+    fn llm_companion_defaults_off_and_round_trips_without_credentials() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = PreferenceStore::at(directory.path());
+        let mut preferences = Preferences::default();
+        assert!(!preferences.companion_enabled);
+        preferences.companion_enabled = true;
+        store.store(&preferences).expect("store preferences");
+        let (_, loaded) = store.load().expect("load preferences").expect("record");
+        assert!(loaded.companion_enabled);
+        let encoded = serde_json::to_string(&loaded).expect("serialize preferences");
+        assert!(!encoded.contains("token"));
+        assert!(!encoded.contains("url"));
     }
 
     #[test]

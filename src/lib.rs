@@ -12,6 +12,7 @@ mod conversation;
 mod delivery;
 mod entity;
 pub mod evaluation;
+mod game_advisor;
 pub mod http;
 mod identity;
 mod memory;

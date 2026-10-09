@@ -23,6 +23,7 @@ use crate::{
         service::{ApprovalRequest, ConversationService},
     },
     delivery::DeliveryOperationLocks,
+    game_advisor::{self, GameAdvisorError, ReflectionAdvice, ReflectionAdviceInput},
     identity::{ExecutionClaim, IdentityError, IdentityStore, InviteCode, User},
     memory::{
         CreateMemoryOutcome, EditMemoryOutcome, MemoryError, MemoryExport, MemoryFilter, MemoryId,
@@ -310,6 +311,23 @@ impl ApplicationServices {
         self.observability
             .report(user.id, all_users, window, now)
             .await
+    }
+
+    pub(crate) async fn game_reflection_advice(
+        &self,
+        user: &User,
+        input: &ReflectionAdviceInput,
+        now: DateTime<Utc>,
+    ) -> Result<ReflectionAdvice, GameAdvisorError> {
+        game_advisor::advise(
+            &self.model_catalog,
+            &self.behaviors,
+            &self.observability,
+            user.id,
+            input,
+            now,
+        )
+        .await
     }
 
     pub(crate) async fn claim_execution(

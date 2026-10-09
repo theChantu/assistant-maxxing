@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 mod audio;
 mod boss_narrative;
 mod character_visual;
+mod companion;
 mod dialogue;
 mod dialogue_fixture;
 mod enemy;
@@ -26,6 +27,9 @@ use boss_narrative::{
     BossBarkKind, BossBarkQueue, BossBarkRequest, boss_bark_text_with_reflection, reflection_script,
 };
 use character_visual::{CharacterVisualLibrary, CharacterVisualPlugin, GoonKingArt};
+use companion::{
+    CompanionChoice, CompanionDisplay, CompanionIntent, CompanionRequest, CompanionRuntime,
+};
 use dialogue::{DialogueDirector, DialogueId, DialogueMode, DialogueNodeId};
 use dialogue_fixture::{
     bark_id as developer_bark_id, conversation_id as developer_conversation_id,
@@ -87,6 +91,7 @@ fn main() {
         music_volume: f32::from(preferences.music_percent) / 100.0,
     };
     let accessibility_settings = AccessibilitySettings::from_preferences(&preferences);
+    let companion_enabled = preferences.companion_enabled;
     let journal = SaveJournal::local();
     let loaded = journal.load();
     let (
@@ -162,6 +167,7 @@ fn main() {
         .init_resource::<RoomClearCelebration>()
         .insert_resource(audio_settings)
         .insert_resource(accessibility_settings)
+        .insert_resource(CompanionRuntime::new(companion_enabled))
         .insert_resource(PreferenceRuntime {
             store: preference_store,
             generation: preference_generation,
@@ -212,7 +218,10 @@ fn main() {
                 .after(item_visual::initialize_item_visuals)
                 .after(character_visual::initialize_character_visuals),
         )
-        .add_systems(Update, (update_run_menu, update_dialogue).chain())
+        .add_systems(
+            Update,
+            (poll_companion, update_run_menu, update_dialogue).chain(),
+        )
         .add_systems(
             Update,
             (
@@ -846,6 +855,7 @@ struct RunMenuState<'w, 's> {
     audio: ResMut<'w, AudioCueQueue>,
     audio_settings: ResMut<'w, AudioSettings>,
     accessibility: ResMut<'w, AccessibilitySettings>,
+    companion: ResMut<'w, CompanionRuntime>,
     players: Query<'w, 's, (&'static mut Player, &'static mut Transform)>,
 }
 
@@ -893,6 +903,7 @@ struct MenuReadoutData<'w> {
     audio: Res<'w, AudioSettings>,
     accessibility: Res<'w, AccessibilitySettings>,
     run: Res<'w, RunWorld>,
+    companion: Res<'w, CompanionRuntime>,
 }
 
 fn setup(
@@ -1125,6 +1136,70 @@ fn dialogue_not_modal(dialogue: Res<GameDialogue>) -> bool {
 
 fn gameplay_simulation_active(screen: Res<GameScreen>, run: Res<RunWorld>) -> bool {
     *screen == GameScreen::Gameplay && run.phase == RunPhase::Playing
+}
+
+fn poll_companion(
+    mut companion: ResMut<CompanionRuntime>,
+    screen: Res<GameScreen>,
+    mut run: ResMut<RunWorld>,
+    mut checkpoint: ResMut<CheckpointRequest>,
+    mut audio: ResMut<AudioCueQueue>,
+) {
+    if !companion.enabled {
+        companion.cancel_pending();
+        let _ = companion.poll();
+        return;
+    }
+    if *screen != GameScreen::Gameplay {
+        return;
+    }
+    let Some((intent, result)) = companion.poll() else {
+        return;
+    };
+    let Ok(advice) = result else {
+        return;
+    };
+    if run.phase != RunPhase::BossReflection {
+        companion.reset();
+        return;
+    }
+    if intent == CompanionIntent::Advise {
+        companion.show_advice(advice);
+        return;
+    }
+    let choice = companion_run_choice(advice.choice);
+    if run.resolve_boss_reflection(choice) {
+        checkpoint.active();
+        audio.emit(AudioCue::MenuConfirm, run.floor_number ^ 0xc0de);
+        companion.show_applied(advice);
+    } else {
+        companion.reset();
+    }
+}
+
+const fn companion_run_choice(choice: CompanionChoice) -> BossReflectionChoice {
+    match choice {
+        CompanionChoice::HideBehindHobby => BossReflectionChoice::HideBehindHobby,
+        CompanionChoice::AdmitNeed => BossReflectionChoice::AdmitNeed,
+    }
+}
+
+fn reflection_companion_request(run: &RunSession) -> Option<CompanionRequest> {
+    let boss = run.map.current().encounter.first()?.kind;
+    let script = reflection_script(boss);
+    let boss = match boss {
+        EncounterEnemyKind::DinkTank => "dink_tank",
+        EncounterEnemyKind::GoonKing => "goon_king",
+        EncounterEnemyKind::Lunger | EncounterEnemyKind::RangedCoward => return None,
+    };
+    Some(CompanionRequest {
+        boss,
+        floor_number: run.floor_number,
+        avoidance: run.reflection.avoidance,
+        vulnerability: run.reflection.vulnerability,
+        avoidance_label: script.avoidance_choice,
+        vulnerability_label: script.vulnerability_choice,
+    })
 }
 
 fn sync_audio_soundscape(
@@ -1886,9 +1961,40 @@ fn update_run_menu(
                     .audio
                     .emit(AudioCue::MenuMove, state.menu.reflection_selection as u32);
             }
+            if state.companion.enabled && keys.just_pressed(KeyCode::KeyG) {
+                if let Some(request) = reflection_companion_request(&state.run) {
+                    let key = (state.run.root_seed, state.run.floor_number);
+                    if state.companion.begin(key, CompanionIntent::Advise, request) {
+                        state.audio.emit(AudioCue::MenuConfirm, 0xad11ce);
+                    }
+                }
+                return;
+            }
+            if state.companion.enabled && keys.just_pressed(KeyCode::KeyC) {
+                if let Some(advice) = state.companion.available_advice().cloned() {
+                    if state
+                        .run
+                        .resolve_boss_reflection(companion_run_choice(advice.choice))
+                    {
+                        state.checkpoint.active();
+                        state.audio.emit(AudioCue::MenuConfirm, 0xc0de);
+                        state.companion.show_applied(advice);
+                    }
+                } else if let Some(request) = reflection_companion_request(&state.run) {
+                    let key = (state.run.root_seed, state.run.floor_number);
+                    if state
+                        .companion
+                        .begin(key, CompanionIntent::Delegate, request)
+                    {
+                        state.audio.emit(AudioCue::MenuConfirm, 0xde1e6a7e);
+                    }
+                }
+                return;
+            }
             if !keys.just_pressed(KeyCode::Enter) {
                 return;
             }
+            state.companion.cancel_pending();
             let choice = if state.menu.reflection_selection == 0 {
                 BossReflectionChoice::HideBehindHobby
             } else {
@@ -2024,7 +2130,8 @@ fn update_settings_menu(keys: &ButtonInput<KeyCode>, state: &mut RunMenuState) {
     match state.menu.settings_selection {
         3 => state.audio_settings.muted = !state.audio_settings.muted,
         6 => state.accessibility.flashes_enabled = !state.accessibility.flashes_enabled,
-        8 => {
+        8 => toggle_companion(&mut state.companion),
+        9 => {
             close_settings(state);
             return;
         }
@@ -2036,7 +2143,7 @@ fn update_settings_menu(keys: &ButtonInput<KeyCode>, state: &mut RunMenuState) {
     state.menu.input_lock_remaining = 0.12;
 }
 
-const SETTINGS_OPTION_COUNT: usize = 9;
+const SETTINGS_OPTION_COUNT: usize = 10;
 
 fn adjust_setting(state: &mut RunMenuState, direction: i32) {
     match state.menu.settings_selection {
@@ -2060,7 +2167,15 @@ fn adjust_setting(state: &mut RunMenuState, direction: i32) {
             direction,
             &[50, 75, 100],
         ),
+        8 => toggle_companion(&mut state.companion),
         _ => {}
+    }
+}
+
+fn toggle_companion(companion: &mut CompanionRuntime) {
+    companion.enabled = !companion.enabled;
+    if !companion.enabled {
+        companion.reset();
     }
 }
 
@@ -2133,6 +2248,7 @@ fn start_new_run(
     *state.round = CombatRound::default();
     state.menu.reflection_selection = 0;
     state.feedback.pending.clear();
+    state.companion.reset();
     spawn_current_floor(
         commands,
         &state.run,
@@ -2171,6 +2287,7 @@ fn descend_to_next_floor(
     *state.round = CombatRound::default();
     state.menu.reflection_selection = 0;
     state.feedback.pending.clear();
+    state.companion.reset();
     spawn_current_floor(
         commands,
         &state.run,
@@ -2215,6 +2332,7 @@ fn restore_latest_checkpoint(
                         && state.run.map.current().item_reward.is_some(),
                 };
                 state.feedback.pending.clear();
+                state.companion.reset();
                 spawn_current_floor(
                     commands,
                     &state.run,
@@ -2337,6 +2455,7 @@ fn persist_requested_checkpoint(
 fn persist_preferences(
     audio: Res<AudioSettings>,
     accessibility: Res<AccessibilitySettings>,
+    companion: Res<CompanionRuntime>,
     mut runtime: ResMut<PreferenceRuntime>,
 ) {
     let preferences = Preferences {
@@ -2348,6 +2467,7 @@ fn persist_preferences(
         hit_stop_percent: accessibility.hit_stop_percent,
         flashes_enabled: accessibility.flashes_enabled,
         telegraph_percent: accessibility.telegraph_percent,
+        companion_enabled: companion.enabled,
     };
     if preferences == runtime.last_attempted {
         return;
@@ -4530,6 +4650,7 @@ fn update_completion_readout(
             &data.audio,
             &data.accessibility,
             &data.preferences,
+            &data.companion,
         ),
         GameScreen::Gameplay => match data.run.phase {
             RunPhase::Playing => String::new(),
@@ -4552,8 +4673,9 @@ fn update_completion_readout(
                 } else {
                     format!("  {}", script.vulnerability_choice)
                 };
+                let companion = render_companion_reflection(&data.companion);
                 format!(
-                    "{}\n\n\"{}\"\n\n{}\n{}\n\nPERSONAL GROWTH™\nAVOIDANCE     {}  {}/{}\nVULNERABILITY {}  {}/{}\n\nUp/Down · Enter",
+                    "{}\n\n\"{}\"\n\n{}\n{}\n\nPERSONAL GROWTH™\nAVOIDANCE     {}  {}/{}\nVULNERABILITY {}  {}/{}{}\n\nUp/Down · Enter",
                     script.speaker,
                     script.doctrine,
                     avoidance,
@@ -4572,6 +4694,7 @@ fn update_completion_readout(
                     ),
                     data.run.reflection.vulnerability,
                     MAX_REFLECTION_METER,
+                    companion,
                 )
             }
             RunPhase::ExtractionDecision => {
@@ -4585,9 +4708,17 @@ fn update_completion_readout(
                 } else {
                     "  FIND ANOTHER HOBBY  [DESCEND]"
                 };
+                let companion = match data.companion.display() {
+                    CompanionDisplay::Applied(advice) => format!(
+                        "\n\nYOUR ASSISTANT CHOSE {}\n\"{}\"",
+                        companion_choice_label(advice.choice),
+                        advice.reason,
+                    ),
+                    _ => String::new(),
+                };
                 format!(
-                    "FLOOR {} CLEARED\n\nscore: {}\nhealth carried forward · descending heals 2\n\n{}\n{}\n\nUp/Down · Enter",
-                    data.run.floor_number, data.run.score, extract, descend,
+                    "FLOOR {} CLEARED\n\nscore: {}\nhealth carried forward · descending heals 2{}\n\n{}\n{}\n\nUp/Down · Enter",
+                    data.run.floor_number, data.run.score, companion, extract, descend,
                 )
             }
             RunPhase::Extracted | RunPhase::Defeated => {
@@ -4673,11 +4804,45 @@ fn menu_line(index: usize, selected: usize, label: &str) -> String {
     }
 }
 
+fn render_companion_reflection(companion: &CompanionRuntime) -> String {
+    if !companion.enabled {
+        return String::new();
+    }
+    match companion.display() {
+        CompanionDisplay::Idle => {
+            "\n\nG ask your assistant · C outsource PERSONAL GROWTH™".to_owned()
+        }
+        CompanionDisplay::Waiting(CompanionIntent::Advise) => {
+            "\n\nYOUR ASSISTANT IS THINKING...\nManual choices remain available.".to_owned()
+        }
+        CompanionDisplay::Waiting(CompanionIntent::Delegate) => {
+            "\n\nYOU OUTSOURCED THIS DECISION...\nManual choices remain available.".to_owned()
+        }
+        CompanionDisplay::Advice(advice) => format!(
+            "\n\nASSISTANT RECOMMENDS {}\n\"{}\"\nC accept · Enter choose manually",
+            companion_choice_label(advice.choice),
+            advice.reason,
+        ),
+        CompanionDisplay::Applied(_) => String::new(),
+        CompanionDisplay::Failed(message) => {
+            format!("\n\n{message}\nG or C retry · manual choices remain available")
+        }
+    }
+}
+
+const fn companion_choice_label(choice: CompanionChoice) -> &'static str {
+    match choice {
+        CompanionChoice::HideBehindHobby => "THE LIE",
+        CompanionChoice::AdmitNeed => "THE ADMISSION",
+    }
+}
+
 fn render_settings_menu(
     menu: &RunMenu,
     audio: &AudioSettings,
     accessibility: &AccessibilitySettings,
     runtime: &PreferenceRuntime,
+    companion: &CompanionRuntime,
 ) -> String {
     let values = [
         format!(
@@ -4703,6 +4868,15 @@ fn render_settings_menu(
             on_off(accessibility.flashes_enabled)
         ),
         format!("TELEGRAPH INTENSITY {}%", accessibility.telegraph_percent),
+        format!(
+            "LLM COMPANION       {}{}",
+            on_off(companion.enabled),
+            if companion.configured() {
+                ""
+            } else {
+                " (UNAVAILABLE)"
+            },
+        ),
         "BACK".to_owned(),
     ];
     let options = values
@@ -5028,6 +5202,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn companion_context_is_canonical_and_choice_mapping_is_typed() {
+        let mut run = RunSession::new(42, None);
+        let boss = run
+            .map
+            .iter()
+            .find_map(|(position, room)| (room.kind == RoomKind::Boss).then_some(position))
+            .expect("boss room");
+        run.map.set_current_for_test(boss);
+        let request = reflection_companion_request(&run).expect("approved boss context");
+        assert_eq!(request.boss, "dink_tank");
+        assert_eq!(request.floor_number, 1);
+        assert_eq!(request.avoidance_label, "I'M JUST HERE FOR PICKLEBALL.");
+        assert_eq!(
+            companion_run_choice(CompanionChoice::HideBehindHobby),
+            BossReflectionChoice::HideBehindHobby
+        );
+        assert_eq!(
+            companion_run_choice(CompanionChoice::AdmitNeed),
+            BossReflectionChoice::AdmitNeed
+        );
     }
 
     #[test]

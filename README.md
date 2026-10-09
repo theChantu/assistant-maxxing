@@ -554,6 +554,12 @@ statuses; authentication failures deliberately do not distinguish malformed, exp
 disabled credentials. The built-in listener does not terminate TLS. Keep it on loopback or place it
 behind a correctly configured HTTPS reverse proxy before exposing it to a network.
 
+`POST /api/v1/game/reflection-advice` is a bearer-authenticated, tool-free companion endpoint for
+the optional game integration. It accepts only a bounded boss identity, floor number, reflection
+meters, and the two displayed choice labels. It uses the authenticated user's selected model and
+Balanced/Warm/Direct behavior profile, but never loads memories, conversation history, calendar
+data, or application tools. The exact response contains one typed choice and one short rationale.
+
 ## CLI
 
 Set `ASSISTANT_API_TOKEN` to a token created with `/api_token_create`. `ASSISTANT_API_URL` defaults to
@@ -662,6 +668,12 @@ master volume. F10 toggles the developer tuning dashboard; normal play uses a co
 Conversations use Up/Down, Enter, and Escape.
 The title, extraction, and terminal menus use Up/Down and Enter. Escape pauses an active run; T from
 the pause screen returns to the title and discards progress after the latest safe room checkpoint.
+The LLM companion is disabled by default and can be enabled in Settings when `ASSISTANT_API_TOKEN`
+and, optionally, `ASSISTANT_API_URL` are present. On a boss reflection screen, G requests guidance
+without changing the selection and C delegates that one choice. Delegated output must validate to a
+typed Lie or Admission before it can enter the existing atomic transition; failures and stale
+responses leave both manual choices available. Credentials never enter settings or run saves, HTTP
+is restricted to loopback, remote endpoints require HTTPS, and redirects are refused.
 Title and pause menus expose persistent settings for master, effects, and music volume plus screen
 shake, hit-stop, damage flashes, and telegraph intensity. Settings use their own exact-schema,
 checksummed two-slot journal, so a torn write falls back without touching run checkpoints.

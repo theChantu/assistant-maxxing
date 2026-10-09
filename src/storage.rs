@@ -119,6 +119,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0025_schedule_calendar_refresh",
         include_str!("../migrations/0025_schedule_calendar_refresh.sql"),
     ),
+    (
+        "0026_create_game_advice_invocations",
+        include_str!("../migrations/0026_create_game_advice_invocations.sql"),
+    ),
 ];
 
 pub(crate) async fn connect(

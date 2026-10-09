@@ -111,6 +111,10 @@ impl PreparedModel {
         self.profile.capabilities.parallel_tools
     }
 
+    pub(crate) const fn supports_structured_output(&self) -> bool {
+        self.profile.capabilities.structured_output
+    }
+
     pub(crate) async fn complete(
         &self,
         request: ModelRequest,

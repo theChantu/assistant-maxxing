@@ -25,6 +25,50 @@ pub struct Identity {
     pub timezone: String,
 }
 
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GameReflectionAdviceRequest {
+    pub boss: String,
+    pub floor_number: u32,
+    pub avoidance: u8,
+    pub vulnerability: u8,
+    pub avoidance_label: String,
+    pub vulnerability_label: String,
+}
+
+impl fmt::Debug for GameReflectionAdviceRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("GameReflectionAdviceRequest")
+            .field("boss", &self.boss)
+            .field("floor_number", &self.floor_number)
+            .field("avoidance", &self.avoidance)
+            .field("vulnerability", &self.vulnerability)
+            .field("choice_labels", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GameReflectionAdviceResponse {
+    pub api_version: String,
+    pub request_id: String,
+    pub choice: String,
+    pub reason: String,
+}
+
+impl fmt::Debug for GameReflectionAdviceResponse {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("GameReflectionAdviceResponse")
+            .field("api_version", &self.api_version)
+            .field("request_id", &self.request_id)
+            .field("choice", &self.choice)
+            .field("reason", &"[REDACTED]")
+            .finish()
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UserDataRestoreResponse {
     pub api_version: String,

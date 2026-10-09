@@ -28,6 +28,7 @@ use crate::{
         CommandClass, CommandContext, CommandOutcome, ParsedInput, catalog::COMMANDS, execute,
         outcome::CommandStatus, parse,
     },
+    game_advisor::{GameAdvisorError, ReflectionAdviceChoice, ReflectionAdviceInput},
     identity::{ExecutionClaim, User, UserRole},
     transport::{ExternalId, OperationId, SourceEvent, Transport},
     user_data::{MAX_ARCHIVE_BYTES, UserDataArchive, UserDataError},
@@ -35,7 +36,8 @@ use crate::{
 
 use self::v1::{
     API_VERSION, Approval, Artifact, Command, CommandsResponse, DeleteAccountRequest,
-    Error as ErrorBody, ErrorResponse, ExecuteRequest, ExecuteResponse, HealthResponse, Identity,
+    Error as ErrorBody, ErrorResponse, ExecuteRequest, ExecuteResponse,
+    GameReflectionAdviceRequest, GameReflectionAdviceResponse, HealthResponse, Identity,
     MeResponse, UserDataRestoreResponse,
 };
 
@@ -81,6 +83,10 @@ pub(crate) fn router(services: ApplicationServices) -> Router {
         .route("/api/v1/me", get(me))
         .route("/api/v1/commands", get(commands))
         .route("/api/v1/execute", post(execute_command))
+        .route(
+            "/api/v1/game/reflection-advice",
+            post(game_reflection_advice),
+        )
         .route(
             "/api/v1/user-data",
             get(export_user_data).put(restore_user_data),
@@ -151,6 +157,63 @@ async fn commands() -> axum::Json<CommandsResponse> {
             })
             .collect(),
     })
+}
+
+async fn game_reflection_advice(
+    State(services): State<ApplicationServices>,
+    Extension(user): Extension<User>,
+    headers: HeaderMap,
+    request: Request<Body>,
+) -> Response {
+    let request_id = request_id();
+    if !is_json(&headers) {
+        return ApiError::unsupported_media_type()
+            .with_request_id(request_id)
+            .into_response();
+    }
+    let body = match to_bytes(request.into_body(), MAX_BODY_BYTES).await {
+        Ok(body) => body,
+        Err(_) => {
+            return ApiError::body_too_large()
+                .with_request_id(request_id)
+                .into_response();
+        }
+    };
+    let request = match serde_json::from_slice::<GameReflectionAdviceRequest>(&body) {
+        Ok(request) => request,
+        Err(_) => {
+            return ApiError::malformed_request()
+                .with_request_id(request_id)
+                .into_response();
+        }
+    };
+    let input = ReflectionAdviceInput {
+        boss: request.boss,
+        floor_number: request.floor_number,
+        avoidance: request.avoidance,
+        vulnerability: request.vulnerability,
+        avoidance_label: request.avoidance_label,
+        vulnerability_label: request.vulnerability_label,
+    };
+    match services
+        .game_reflection_advice(&user, &input, Utc::now())
+        .await
+    {
+        Ok(advice) => axum::Json(GameReflectionAdviceResponse {
+            api_version: API_VERSION.to_owned(),
+            request_id,
+            choice: match advice.choice {
+                ReflectionAdviceChoice::HideBehindHobby => "hide_behind_hobby",
+                ReflectionAdviceChoice::AdmitNeed => "admit_need",
+            }
+            .to_owned(),
+            reason: advice.reason,
+        })
+        .into_response(),
+        Err(error) => ApiError::from_game_advisor(error)
+            .with_request_id(request_id)
+            .into_response(),
+    }
 }
 
 async fn export_user_data(
@@ -823,6 +886,28 @@ impl ApiError {
         }
     }
 
+    fn from_game_advisor(error: GameAdvisorError) -> Self {
+        match error {
+            GameAdvisorError::InvalidInput => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_game_context",
+                "validation",
+                "The game reflection context is invalid.",
+            ),
+            GameAdvisorError::InvalidModelResponse => Self::new(
+                StatusCode::BAD_GATEWAY,
+                "invalid_model_response",
+                "dependency",
+                "The configured model returned invalid game advice.",
+            ),
+            GameAdvisorError::Behavior(_)
+            | GameAdvisorError::Assistant(_)
+            | GameAdvisorError::Observability(_) => {
+                Self::unavailable("Game advice is temporarily unavailable.")
+            }
+        }
+    }
+
     fn from_outcome(outcome: CommandOutcome) -> Self {
         let message = outcome.display.render();
         match outcome.status {
@@ -924,7 +1009,10 @@ mod tests {
     };
 
     use super::{ApiError, outcome_response, router};
-    use crate::http::v1::{Artifact, ErrorResponse, ExecuteResponse, UserDataRestoreResponse};
+    use crate::http::v1::{
+        Artifact, ErrorResponse, ExecuteResponse, GameReflectionAdviceResponse,
+        UserDataRestoreResponse,
+    };
 
     #[tokio::test]
     async fn health_endpoints_are_public_and_cors_free() {
@@ -973,6 +1061,166 @@ mod tests {
             messages.push(error.error.message);
         }
         assert!(messages.windows(2).all(|pair| pair[0] == pair[1]));
+    }
+
+    #[tokio::test]
+    async fn game_advice_is_authenticated_tool_free_structured_and_bounded() {
+        let fixture = fixture(true).await;
+        sqlx::query("UPDATE user_settings SET companion_profile = 'direct' WHERE user_id = ?")
+            .bind(fixture.user_id)
+            .execute(&fixture.pool)
+            .await
+            .unwrap();
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "game-advice-provider-request",
+                "model": "actual-test-model",
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {
+                        "content": "{\"choice\":\"admit_need\",\"reason\":\"The extra paddle cannot text you first.\"}"
+                    }
+                }],
+                "usage": {
+                    "prompt_tokens": 20,
+                    "completion_tokens": 12,
+                    "total_tokens": 32
+                }
+            })))
+            .mount(&fixture.model_server)
+            .await;
+
+        let response = fixture
+            .game_advice(json!({
+                "boss": "dink_tank",
+                "floor_number": 1,
+                "avoidance": 0,
+                "vulnerability": 0,
+                "avoidance_label": "I'M JUST HERE FOR PICKLEBALL.",
+                "vulnerability_label": "I CAME HERE BECAUSE I'M LONELY."
+            }))
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let response: GameReflectionAdviceResponse = json_from_response(response).await;
+        assert_eq!(response.choice, "admit_need");
+        assert_eq!(response.reason, "The extra paddle cannot text you first.");
+        assert!(!format!("{response:?}").contains("extra paddle"));
+
+        let requests = fixture.model_server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let request: Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert!(request.get("tools").is_none());
+        assert_eq!(request["max_tokens"], 128);
+        assert_eq!(request["temperature"], 0.2);
+        assert_eq!(request["response_format"]["type"], "json_schema");
+        let messages = request["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert!(
+            messages[0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("helpful personal assistant")
+        );
+        assert!(
+            messages[0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("Be direct and compact")
+        );
+        assert!(
+            messages[0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("Hobbies are not bad")
+        );
+        let telemetry = sqlx::query_as::<_, (String, String, i64, i64)>(
+            "SELECT status, selected_model_alias, prompt_tokens, total_tokens FROM game_advice_invocations WHERE user_id = ?",
+        )
+        .bind(fixture.user_id)
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            telemetry,
+            ("succeeded".to_owned(), "default".to_owned(), 20, 32)
+        );
+        let columns = sqlx::query_scalar::<_, String>(
+            "SELECT group_concat(name, ',') FROM pragma_table_info('game_advice_invocations')",
+        )
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+        let columns = columns.split(',').collect::<Vec<_>>();
+        for forbidden in ["reason", "prompt", "response", "choice", "boss", "seed"] {
+            assert!(!columns.contains(&forbidden));
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_game_advice_context_fails_before_model_invocation() {
+        let fixture = fixture(true).await;
+        let response = fixture
+            .game_advice(json!({
+                "boss": "calendar",
+                "floor_number": 1,
+                "avoidance": 0,
+                "vulnerability": 0,
+                "avoidance_label": "I'M JUST HERE FOR PICKLEBALL.",
+                "vulnerability_label": "I CAME HERE BECAUSE I'M LONELY."
+            }))
+            .await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let error: ErrorResponse = json_from_response(response).await;
+        assert_eq!(error.error.code, "invalid_game_context");
+        assert!(
+            fixture
+                .model_server
+                .received_requests()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_game_advice_output_fails_closed_and_records_only_metadata() {
+        let fixture = fixture(true).await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {"content": "I refuse your schema."}
+                }]
+            })))
+            .mount(&fixture.model_server)
+            .await;
+        let response = fixture
+            .game_advice(json!({
+                "boss": "dink_tank",
+                "floor_number": 1,
+                "avoidance": 0,
+                "vulnerability": 0,
+                "avoidance_label": "I'M JUST HERE FOR PICKLEBALL.",
+                "vulnerability_label": "I CAME HERE BECAUSE I'M LONELY."
+            }))
+            .await;
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let error: ErrorResponse = json_from_response(response).await;
+        assert_eq!(error.error.code, "invalid_model_response");
+        let telemetry = sqlx::query_as::<_, (String, String)>(
+            "SELECT status, failure_kind FROM game_advice_invocations WHERE user_id = ?",
+        )
+        .bind(fixture.user_id)
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            telemetry,
+            ("failed".to_owned(), "invalid_response".to_owned())
+        );
     }
 
     #[tokio::test]
@@ -2027,6 +2275,19 @@ mod tests {
                     Some(key),
                     serde_json::to_vec(&body).unwrap(),
                 ))
+                .await
+                .unwrap()
+        }
+
+        async fn game_advice(&self, body: Value) -> axum::response::Response {
+            self.router()
+                .oneshot(
+                    Request::post("/api/v1/game/reflection-advice")
+                        .header(header::AUTHORIZATION, format!("Bearer {}", self.token))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                        .unwrap(),
+                )
                 .await
                 .unwrap()
         }
