@@ -15,3 +15,11 @@ foreach ($name in "player_a", "lunger_a", "coward_a") {
         throw "ImageMagick failed while rendering $source"
     }
 }
+
+$bossSource = Join-Path $artRoot "goon_king_a.svg"
+$bossDestination = Join-Path $outputRoot "goon_king_a.png"
+& $magick.Source -background none $bossSource -filter point -resize "32x32!" -strip `
+    +set date:create +set date:modify "PNG32:$bossDestination"
+if ($LASTEXITCODE -ne 0) {
+    throw "ImageMagick failed while rendering $bossSource"
+}

@@ -4,6 +4,7 @@ use bevy::{
 };
 
 const PIXEL_CANVAS_SIZE: Vec2 = Vec2::new(16.0, 20.0);
+const BOSS_PIXEL_CANVAS_SIZE: Vec2 = Vec2::new(32.0, 32.0);
 const DISPLAY_SCALE: f32 = 3.0;
 const DISPLAY_SIZE: Vec2 = Vec2::new(
     PIXEL_CANVAS_SIZE.x * DISPLAY_SCALE,
@@ -17,6 +18,7 @@ impl Plugin for CharacterVisualPlugin {
         embedded_asset!(app, "src", "character_art/player_a.png");
         embedded_asset!(app, "src", "character_art/lunger_a.png");
         embedded_asset!(app, "src", "character_art/coward_a.png");
+        embedded_asset!(app, "src", "character_art/goon_king_a.png");
         app.add_systems(Startup, initialize_character_fixtures)
             .add_systems(
                 Update,
@@ -30,16 +32,18 @@ enum CharacterFixtureKind {
     Player,
     Lunger,
     Coward,
+    GoonKing,
 }
 
 impl CharacterFixtureKind {
-    const ALL: [Self; 3] = [Self::Player, Self::Lunger, Self::Coward];
+    const ALL: [Self; 4] = [Self::Player, Self::Lunger, Self::Coward, Self::GoonKing];
 
     const fn index(self) -> usize {
         match self {
             Self::Player => 0,
             Self::Lunger => 1,
             Self::Coward => 2,
+            Self::GoonKing => 3,
         }
     }
 
@@ -48,6 +52,7 @@ impl CharacterFixtureKind {
             Self::Player => "PLAYER A",
             Self::Lunger => "LUNGER A",
             Self::Coward => "COWARD A · FLASHER",
+            Self::GoonKing => "THE GOON KING A",
         }
     }
 
@@ -56,6 +61,24 @@ impl CharacterFixtureKind {
             Self::Player => Vec2::new(-150.0, 90.0),
             Self::Lunger => Vec2::new(0.0, 90.0),
             Self::Coward => Vec2::new(150.0, 90.0),
+            Self::GoonKing => Vec2::new(0.0, -70.0),
+        }
+    }
+
+    const fn display_size(self) -> Vec2 {
+        match self {
+            Self::Player | Self::Lunger | Self::Coward => DISPLAY_SIZE,
+            Self::GoonKing => Vec2::new(
+                BOSS_PIXEL_CANVAS_SIZE.x * DISPLAY_SCALE,
+                BOSS_PIXEL_CANVAS_SIZE.y * DISPLAY_SCALE,
+            ),
+        }
+    }
+
+    const fn label_offset(self) -> f32 {
+        match self {
+            Self::Player | Self::Lunger | Self::Coward => -42.0,
+            Self::GoonKing => -62.0,
         }
     }
 }
@@ -77,6 +100,7 @@ fn initialize_character_fixtures(mut commands: Commands, asset_server: Res<Asset
             load_embedded_asset!(asset_server.as_ref(), "character_art/player_a.png"),
             load_embedded_asset!(asset_server.as_ref(), "character_art/lunger_a.png"),
             load_embedded_asset!(asset_server.as_ref(), "character_art/coward_a.png"),
+            load_embedded_asset!(asset_server.as_ref(), "character_art/goon_king_a.png"),
         ],
     });
 }
@@ -101,7 +125,7 @@ fn toggle_character_fixtures(
                     .expect("every character fixture has a texture")
                     .clone(),
             );
-            sprite.custom_size = Some(DISPLAY_SIZE);
+            sprite.custom_size = Some(kind.display_size());
             commands
                 .spawn((
                     sprite,
@@ -115,7 +139,8 @@ fn toggle_character_fixtures(
                     parent.spawn((
                         Text2d::new(kind.label()),
                         TextColor(Color::WHITE),
-                        Transform::from_xyz(0.0, -42.0, 0.5).with_scale(Vec3::splat(0.55)),
+                        Transform::from_xyz(0.0, kind.label_offset(), 0.5)
+                            .with_scale(Vec3::splat(0.55)),
                     ));
                 });
         }
@@ -155,6 +180,8 @@ fn fixture_pose(kind: CharacterFixtureKind, tick: u32) -> FixturePose {
         (CharacterFixtureKind::Lunger, 2) => 0.045,
         (CharacterFixtureKind::Coward, 1) => 0.025,
         (CharacterFixtureKind::Coward, 2) => -0.025,
+        (CharacterFixtureKind::GoonKing, 1) => -0.02,
+        (CharacterFixtureKind::GoonKing, 2) => 0.02,
         _ => 0.0,
     };
     let squash = if frame == 2 { 0.04 } else { 0.0 };
@@ -172,6 +199,10 @@ mod tests {
     #[test]
     fn character_canvas_uses_exact_integer_scaling() {
         assert_eq!(DISPLAY_SIZE, PIXEL_CANVAS_SIZE * DISPLAY_SCALE);
+        assert_eq!(
+            CharacterFixtureKind::GoonKing.display_size(),
+            BOSS_PIXEL_CANVAS_SIZE * DISPLAY_SCALE
+        );
         assert_eq!(DISPLAY_SCALE.fract(), 0.0);
     }
 
