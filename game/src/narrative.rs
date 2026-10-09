@@ -142,6 +142,46 @@ pub(crate) const fn landmark_observation(kind: FloorLandmark) -> &'static str {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExtractionEnding {
+    Admission,
+    HobbyShapedInvitation,
+    UnfinishedDraft,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ExtractionEpilogue {
+    pub(crate) ending: ExtractionEnding,
+    pub(crate) title: &'static str,
+    pub(crate) message: &'static str,
+    pub(crate) epilogue: &'static str,
+}
+
+pub(crate) const fn extraction_epilogue(avoidance: u8, vulnerability: u8) -> ExtractionEpilogue {
+    if vulnerability > avoidance {
+        ExtractionEpilogue {
+            ending: ExtractionEnding::Admission,
+            title: "THE ADMISSION",
+            message: "Hey. Sorry I disappeared. Want to do something Tuesday?",
+            epilogue: "Jeremy sends it before he can turn honesty into another training plan.",
+        }
+    } else if avoidance > vulnerability {
+        ExtractionEpilogue {
+            ending: ExtractionEnding::HobbyShapedInvitation,
+            title: "THE HOBBY-SHAPED INVITATION",
+            message: "You still play pickleball? I have an extra paddle.",
+            epilogue: "It is still an invitation. Jeremy does not workshop it for six weeks.",
+        }
+    } else {
+        ExtractionEpilogue {
+            ending: ExtractionEnding::UnfinishedDraft,
+            title: "THE UNFINISHED DRAFT",
+            message: "Hey.",
+            epilogue: "Jeremy sends the unfinished draft. It is one word. It is also a reply.",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PixelCluster {
     pub(crate) offset: [i8; 2],
     pub(crate) size: [u8; 2],
@@ -348,6 +388,36 @@ mod tests {
             assert_eq!(definition.mode, DialogueMode::Bark);
             assert!(definition.nodes[0].text.chars().count() <= 68);
             definition.validate().expect("valid landmark dialogue");
+        }
+    }
+
+    #[test]
+    fn extraction_epilogue_is_selected_only_by_the_meter_comparison() {
+        assert_eq!(
+            extraction_epilogue(1, 2).ending,
+            ExtractionEnding::Admission
+        );
+        assert_eq!(
+            extraction_epilogue(2, 1).ending,
+            ExtractionEnding::HobbyShapedInvitation
+        );
+        assert_eq!(
+            extraction_epilogue(2, 2).ending,
+            ExtractionEnding::UnfinishedDraft
+        );
+    }
+
+    #[test]
+    fn every_extraction_route_sends_a_short_nonempty_reply() {
+        for epilogue in [
+            extraction_epilogue(0, 1),
+            extraction_epilogue(1, 0),
+            extraction_epilogue(0, 0),
+        ] {
+            assert!(!epilogue.title.is_empty());
+            assert!(!epilogue.message.is_empty());
+            assert!(epilogue.message.chars().count() <= 64);
+            assert!(!epilogue.epilogue.is_empty());
         }
     }
 }

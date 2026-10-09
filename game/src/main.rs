@@ -39,7 +39,9 @@ use item_visual::{
     ItemVisualLayer, ItemVisualLibrary, ItemVisualMotion, ItemVisualPlugin, MomsDrawerVisualLayer,
     SpikedDrinkVisualLayer, UsedTamponVisualLayer,
 };
-use narrative::{FloorLandmark, floor_landmarks, landmark_art, landmark_dialogue_id};
+use narrative::{
+    FloorLandmark, extraction_epilogue, floor_landmarks, landmark_art, landmark_dialogue_id,
+};
 use navigation::{NavigationObstacle, has_line_of_sight, next_navigation_direction};
 use run::{BossReflectionChoice, MAX_REFLECTION_METER, RunPhase, RunSession};
 use save::{RunCheckpoint, SaveJournal, SaveRecord};
@@ -4589,11 +4591,6 @@ fn update_completion_readout(
                 )
             }
             RunPhase::Extracted | RunPhase::Defeated => {
-                let title = if data.run.phase == RunPhase::Extracted {
-                    "JEREMY TEXTED SOMEONE BACK"
-                } else {
-                    "RUN ENDED"
-                };
                 let labels = ["RETRY SEED", "NEW RUN", "TITLE"];
                 let options = labels
                     .iter()
@@ -4607,20 +4604,56 @@ fn update_completion_readout(
                     })
                     .collect::<Vec<_>>()
                     .join("\n");
-                format!(
-                    "{title}\n\nseed: {}\nfloor reached: {}\nfloors cleared: {}\nrooms cleared: {}\nkills: {}\ndamage taken: {}\ntime: {:.1}s\nscore: {}\navoidance: {}\nvulnerability: {}\n\n{}\n\nUp/Down · Enter",
-                    data.run.root_seed,
-                    data.run.floor_number,
-                    data.run.stats.floors_cleared,
-                    data.run.stats.rooms_cleared,
-                    data.run.stats.enemies_defeated,
-                    data.run.stats.damage_taken,
-                    data.run.stats.elapsed_millis as f32 / 1_000.0,
-                    data.run.score,
-                    data.run.reflection.avoidance,
-                    data.run.reflection.vulnerability,
-                    options,
-                )
+                if data.run.phase == RunPhase::Extracted {
+                    let epilogue = extraction_epilogue(
+                        data.run.reflection.avoidance,
+                        data.run.reflection.vulnerability,
+                    );
+                    format!(
+                        "JEREMY TEXTED SOMEONE BACK\n{}\n\nOUTGOING MESSAGE\n\"{}\"\n\n{}\n\nPERSONAL GROWTH™\nAVOIDANCE     {}  {}/{}\nVULNERABILITY {}  {}/{}\n\nfloor reached: {} · floors cleared: {} · rooms: {}\nkills: {} · damage: {} · time: {:.1}s · score: {}\nseed: {}\n\n{}\n\nUp/Down · Enter",
+                        epilogue.title,
+                        epilogue.message,
+                        epilogue.epilogue,
+                        health_bar(
+                            data.run.reflection.avoidance,
+                            MAX_REFLECTION_METER,
+                            usize::from(MAX_REFLECTION_METER),
+                        ),
+                        data.run.reflection.avoidance,
+                        MAX_REFLECTION_METER,
+                        health_bar(
+                            data.run.reflection.vulnerability,
+                            MAX_REFLECTION_METER,
+                            usize::from(MAX_REFLECTION_METER),
+                        ),
+                        data.run.reflection.vulnerability,
+                        MAX_REFLECTION_METER,
+                        data.run.floor_number,
+                        data.run.stats.floors_cleared,
+                        data.run.stats.rooms_cleared,
+                        data.run.stats.enemies_defeated,
+                        data.run.stats.damage_taken,
+                        data.run.stats.elapsed_millis as f32 / 1_000.0,
+                        data.run.score,
+                        data.run.root_seed,
+                        options,
+                    )
+                } else {
+                    format!(
+                        "RUN ENDED\n\nseed: {}\nfloor reached: {}\nfloors cleared: {}\nrooms cleared: {}\nkills: {}\ndamage taken: {}\ntime: {:.1}s\nscore: {}\navoidance: {}\nvulnerability: {}\n\n{}\n\nUp/Down · Enter",
+                        data.run.root_seed,
+                        data.run.floor_number,
+                        data.run.stats.floors_cleared,
+                        data.run.stats.rooms_cleared,
+                        data.run.stats.enemies_defeated,
+                        data.run.stats.damage_taken,
+                        data.run.stats.elapsed_millis as f32 / 1_000.0,
+                        data.run.score,
+                        data.run.reflection.avoidance,
+                        data.run.reflection.vulnerability,
+                        options,
+                    )
+                }
             }
         },
     };
