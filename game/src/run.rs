@@ -187,12 +187,19 @@ impl RunSession {
 }
 
 pub(crate) fn reward_for_floor(floor_number: u32, equipped: Option<ItemKind>) -> ItemKind {
-    match equipped {
-        Some(ItemKind::UsedTampon) => ItemKind::SpikedDrink,
-        Some(ItemKind::SpikedDrink) => ItemKind::UsedTampon,
-        None if floor_number.is_multiple_of(2) => ItemKind::SpikedDrink,
-        None => ItemKind::UsedTampon,
+    let kinds = [
+        ItemKind::UsedTampon,
+        ItemKind::SpikedDrink,
+        ItemKind::FoundInMomsDrawer,
+    ];
+    let start = floor_number.saturating_sub(1) as usize % kinds.len();
+    for offset in 0..kinds.len() {
+        let candidate = kinds[(start + offset) % kinds.len()];
+        if Some(candidate) != equipped {
+            return candidate;
+        }
     }
+    unreachable!("the reward pool contains more than one item kind")
 }
 
 fn generate_floor(root_seed: u64, floor_number: u32, equipped: Option<ItemKind>) -> DungeonMap {
@@ -243,6 +250,10 @@ mod tests {
         );
         assert_eq!(
             reward_for_floor(2, Some(ItemKind::SpikedDrink)),
+            ItemKind::FoundInMomsDrawer
+        );
+        assert_eq!(
+            reward_for_floor(3, Some(ItemKind::FoundInMomsDrawer)),
             ItemKind::UsedTampon
         );
     }

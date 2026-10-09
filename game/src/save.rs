@@ -40,6 +40,7 @@ impl SaveRecord {
                 let max_health =
                     5_u8.saturating_sub(checkpoint.equipment.effects().max_health_penalty);
                 checkpoint.run.is_valid_checkpoint()
+                    && checkpoint.equipment.is_valid()
                     && checkpoint.player_health > 0
                     && checkpoint.player_health <= max_health
                     && checkpoint.player_position[0].unsigned_abs() <= 560

@@ -706,7 +706,11 @@ to enemies on contact. Guarded reward rooms can offer the second approved passiv
 it increases fire rate and projectile speed, adds compensable aim sway while firing, and has a
 deterministic 10% chance to put the player to sleep on a new room's first visit. Sleeping
 blocks input for 1.25 seconds while enemies reposition, but new enemy attack telegraphs remain gated
-until wake-up is imminent. Reward generation never duplicates the currently equipped item.
+until wake-up is imminent. The third approved passive, `Found in Mom's Drawer`, is a residue-crusted
+"personal massager" whose capped vibration rises with fired shots. Higher settings grant up to 50%
+more fire rate while adding proportionally stronger aim sway; vibration cools through fixed,
+deterministic ticks after firing stops. Reward generation cycles all three items without duplicating
+the currently equipped kind.
 Combat systems consume a derived item-effects snapshot rather than checking specific item identities. When
 `assistant-game` is built beside
 `assistant-maxxing`, F9 in the terminal UI suspends the terminal, runs the game, keeps the local
@@ -717,7 +721,8 @@ launcher behavior.
 World-item rendering uses genuinely pixel-authored 24×32 sprite layers, nearest-neighbor 2× display,
 small shared palettes, per-kind visual profiles, and a deterministic per-instance motion phase. Used
 Tampon keeps separate cotton, stain, mold, and string layers; Spiked Drink keeps glass, liquid, and
-foreground layers. Every layer remains locked to the same pixel canvas while cursor proximity drives
+foreground layers; Found in Mom's Drawer keeps body, residue, and detail layers. Every layer remains
+locked to the same pixel canvas while cursor proximity drives
 Balatro-like whole-item tilt, lift, and squash. Shared `Material2d` overlays are deliberately limited
 to stepped glints, palette tint, and coarse dithering instead of simulated glass optics, gradients,
 bubbles, or liquid physics. Authored sprites remain visible beneath the optional overlays, so shader

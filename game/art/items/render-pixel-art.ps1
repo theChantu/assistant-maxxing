@@ -12,6 +12,9 @@ $layers = @{
     "used_tampon\stain.svg" = "used_tampon_stain.png"
     "used_tampon\mold.svg" = "used_tampon_mold.png"
     "used_tampon\string.svg" = "used_tampon_string.png"
+    "found_in_moms_drawer\body.svg" = "found_in_moms_drawer_body.png"
+    "found_in_moms_drawer\residue.svg" = "found_in_moms_drawer_residue.png"
+    "found_in_moms_drawer\detail.svg" = "found_in_moms_drawer_detail.png"
 }
 
 foreach ($layer in $layers.GetEnumerator()) {

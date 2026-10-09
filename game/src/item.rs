@@ -1,11 +1,15 @@
 use serde::{Deserialize, Serialize};
 
 const SPIKED_DRINK_SLEEP_CHANCE_PERCENT: u8 = 10;
+const MASSAGER_MAX_VIBRATION: u8 = 5;
+const MASSAGER_SHOT_DECAY_DELAY_TICKS: u16 = 90;
+const MASSAGER_DECAY_INTERVAL_TICKS: u16 = 30;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(crate) enum ItemKind {
     UsedTampon,
     SpikedDrink,
+    FoundInMomsDrawer,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,6 +20,7 @@ pub(crate) enum ItemSlot {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ItemDefinition {
     pub(crate) name: &'static str,
+    pub(crate) description: &'static str,
     pub(crate) slot: ItemSlot,
     pub(crate) benefit: &'static str,
     pub(crate) drawback: &'static str,
@@ -26,15 +31,24 @@ impl ItemKind {
         match self {
             Self::UsedTampon => ItemDefinition {
                 name: "USED TAMPON",
+                description: "It is exactly what it looks like. You should not be holding it.",
                 slot: ItemSlot::CursedPassive,
                 benefit: "Enemies strongly prefer not to approach you.",
                 drawback: "Room transitions risk an unnamed infection.",
             },
             Self::SpikedDrink => ItemDefinition {
                 name: "SPIKED DRINK",
+                description: "An unattended cocktail with a chemical aftertaste and no paper trail.",
                 slot: ItemSlot::CursedPassive,
                 benefit: "Fire faster and launch substantially faster projectiles.",
                 drawback: "Aim sways while firing; new rooms may cause sudden sleep.",
+            },
+            Self::FoundInMomsDrawer => ItemDefinition {
+                name: "FOUND IN MOM'S DRAWER",
+                description: "A humming 'personal massager' with sticky residue dried around the base. It's probably lotion. Please let it be lotion.",
+                slot: ItemSlot::CursedPassive,
+                benefit: "Sustained firing winds it up, increasing fire rate by up to 50%.",
+                drawback: "Higher settings cause increasingly violent aim wobble.",
             },
         }
     }
@@ -54,6 +68,10 @@ impl ItemInstance {
                 infected: false,
             },
             ItemKind::SpikedDrink => ItemState::SpikedDrink { rooms_sampled: 0 },
+            ItemKind::FoundInMomsDrawer => ItemState::FoundInMomsDrawer {
+                vibration: 0,
+                decay_ticks_remaining: 0,
+            },
         };
         Self { kind, state }
     }
@@ -62,6 +80,7 @@ impl ItemInstance {
         match self.state {
             ItemState::UsedTampon { rooms_worn, .. } => Some(infection_risk_percent(rooms_worn)),
             ItemState::SpikedDrink { .. } => None,
+            ItemState::FoundInMomsDrawer { .. } => None,
         }
     }
 
@@ -69,7 +88,33 @@ impl ItemInstance {
         match self.state {
             ItemState::UsedTampon { infected, .. } => infected,
             ItemState::SpikedDrink { .. } => false,
+            ItemState::FoundInMomsDrawer { .. } => false,
         }
+    }
+
+    pub(crate) fn vibration_percent(&self) -> Option<u8> {
+        match self.state {
+            ItemState::FoundInMomsDrawer { vibration, .. } => {
+                let bounded = vibration.min(MASSAGER_MAX_VIBRATION);
+                Some((u16::from(bounded) * 100 / u16::from(MASSAGER_MAX_VIBRATION)) as u8)
+            }
+            ItemState::UsedTampon { .. } | ItemState::SpikedDrink { .. } => None,
+        }
+    }
+
+    const fn is_valid(&self) -> bool {
+        matches!(
+            (self.kind, &self.state),
+            (ItemKind::UsedTampon, ItemState::UsedTampon { .. })
+                | (ItemKind::SpikedDrink, ItemState::SpikedDrink { .. })
+                | (
+                    ItemKind::FoundInMomsDrawer,
+                    ItemState::FoundInMomsDrawer {
+                        vibration: 0..=MASSAGER_MAX_VIBRATION,
+                        decay_ticks_remaining: 0..=MASSAGER_SHOT_DECAY_DELAY_TICKS,
+                    }
+                )
+        )
     }
 
     fn on_room_entered(&mut self, first_visit: bool) -> ItemRoomEvent {
@@ -93,6 +138,38 @@ impl ItemInstance {
                     fell_asleep: sleep_occurs(*rooms_sampled),
                 }
             }
+            ItemState::FoundInMomsDrawer { .. } => ItemRoomEvent::default(),
+        }
+    }
+
+    fn on_shot_fired(&mut self) {
+        if let ItemState::FoundInMomsDrawer {
+            vibration,
+            decay_ticks_remaining,
+        } = &mut self.state
+        {
+            *vibration = vibration.saturating_add(1).min(MASSAGER_MAX_VIBRATION);
+            *decay_ticks_remaining = MASSAGER_SHOT_DECAY_DELAY_TICKS;
+        }
+    }
+
+    fn on_fixed_tick(&mut self) {
+        let ItemState::FoundInMomsDrawer {
+            vibration,
+            decay_ticks_remaining,
+        } = &mut self.state
+        else {
+            return;
+        };
+        if *decay_ticks_remaining > 0 {
+            *decay_ticks_remaining -= 1;
+        } else if *vibration > 0 {
+            *vibration -= 1;
+            *decay_ticks_remaining = if *vibration > 0 {
+                MASSAGER_DECAY_INTERVAL_TICKS
+            } else {
+                0
+            };
         }
     }
 
@@ -114,14 +191,28 @@ impl ItemInstance {
                 sleep_chance_percent: SPIKED_DRINK_SLEEP_CHANCE_PERCENT,
                 ..ItemEffects::default()
             },
+            ItemState::FoundInMomsDrawer { vibration, .. } => ItemEffects {
+                fire_rate_multiplier: 1.0 + f32::from(vibration.min(MASSAGER_MAX_VIBRATION)) * 0.1,
+                maximum_aim_sway_radians: f32::from(vibration.min(MASSAGER_MAX_VIBRATION)) * 0.025,
+                ..ItemEffects::default()
+            },
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum ItemState {
-    UsedTampon { rooms_worn: u32, infected: bool },
-    SpikedDrink { rooms_sampled: u32 },
+    UsedTampon {
+        rooms_worn: u32,
+        infected: bool,
+    },
+    SpikedDrink {
+        rooms_sampled: u32,
+    },
+    FoundInMomsDrawer {
+        vibration: u8,
+        decay_ticks_remaining: u16,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -160,6 +251,12 @@ pub(crate) struct Equipment {
 }
 
 impl Equipment {
+    pub(crate) fn is_valid(&self) -> bool {
+        self.cursed_passive
+            .as_ref()
+            .is_none_or(ItemInstance::is_valid)
+    }
+
     pub(crate) fn equipped(&self) -> Option<&ItemInstance> {
         self.cursed_passive.as_ref()
     }
@@ -195,6 +292,18 @@ impl Equipment {
             return item.on_room_entered(first_visit);
         }
         ItemRoomEvent::default()
+    }
+
+    pub(crate) fn on_shot_fired(&mut self) {
+        if let Some(item) = &mut self.cursed_passive {
+            item.on_shot_fired();
+        }
+    }
+
+    pub(crate) fn on_fixed_tick(&mut self) {
+        if let Some(item) = &mut self.cursed_passive {
+            item.on_fixed_tick();
+        }
     }
 
     pub(crate) fn effects(&self) -> ItemEffects {
@@ -297,5 +406,100 @@ mod tests {
     fn spiked_drink_sleep_rate_is_ten_percent_over_a_full_roll_cycle() {
         let sleep_count = (1..=100).filter(|sample| sleep_occurs(*sample)).count();
         assert_eq!(sleep_count, usize::from(SPIKED_DRINK_SLEEP_CHANCE_PERCENT));
+    }
+
+    #[test]
+    fn massager_vibration_ramps_caps_and_changes_derived_effects() {
+        let mut equipment = Equipment::default();
+        equipment.equip(ItemInstance::new(ItemKind::FoundInMomsDrawer));
+
+        for _ in 0..10 {
+            equipment.on_shot_fired();
+        }
+
+        assert_eq!(
+            equipment
+                .equipped()
+                .and_then(ItemInstance::vibration_percent),
+            Some(100)
+        );
+        let effects = equipment.effects();
+        assert_eq!(effects.fire_rate_multiplier, 1.5);
+        assert_eq!(effects.maximum_aim_sway_radians, 0.125);
+    }
+
+    #[test]
+    fn massager_vibration_decay_is_delayed_deterministic_and_bounded() {
+        let mut equipment = Equipment::default();
+        equipment.equip(ItemInstance::new(ItemKind::FoundInMomsDrawer));
+        equipment.on_shot_fired();
+        equipment.on_shot_fired();
+
+        for _ in 0..MASSAGER_SHOT_DECAY_DELAY_TICKS {
+            equipment.on_fixed_tick();
+        }
+        assert_eq!(
+            equipment
+                .equipped()
+                .and_then(ItemInstance::vibration_percent),
+            Some(40)
+        );
+        equipment.on_fixed_tick();
+        assert_eq!(
+            equipment
+                .equipped()
+                .and_then(ItemInstance::vibration_percent),
+            Some(20)
+        );
+        for _ in 0..=MASSAGER_DECAY_INTERVAL_TICKS {
+            equipment.on_fixed_tick();
+        }
+        assert_eq!(
+            equipment
+                .equipped()
+                .and_then(ItemInstance::vibration_percent),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn massager_state_round_trips_without_losing_vibration() {
+        let mut equipment = Equipment::default();
+        equipment.equip(ItemInstance::new(ItemKind::FoundInMomsDrawer));
+        for _ in 0..3 {
+            equipment.on_shot_fired();
+        }
+        for _ in 0..17 {
+            equipment.on_fixed_tick();
+        }
+
+        let encoded = serde_json::to_string(&equipment).expect("equipment serializes");
+        let decoded: Equipment = serde_json::from_str(&encoded).expect("equipment deserializes");
+
+        assert_eq!(decoded, equipment);
+        assert_eq!(
+            decoded.equipped().and_then(ItemInstance::vibration_percent),
+            Some(60)
+        );
+    }
+
+    #[test]
+    fn malformed_item_state_is_rejected_and_derived_effects_remain_capped() {
+        let invalid = ItemInstance {
+            kind: ItemKind::FoundInMomsDrawer,
+            state: ItemState::FoundInMomsDrawer {
+                vibration: u8::MAX,
+                decay_ticks_remaining: u16::MAX,
+            },
+        };
+        assert!(!invalid.is_valid());
+        assert_eq!(invalid.effects().fire_rate_multiplier, 1.5);
+        assert_eq!(invalid.vibration_percent(), Some(100));
+
+        let mismatched = ItemInstance {
+            kind: ItemKind::UsedTampon,
+            state: ItemState::SpikedDrink { rooms_sampled: 0 },
+        };
+        assert!(!mismatched.is_valid());
     }
 }

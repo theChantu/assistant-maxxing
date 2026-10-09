@@ -31,8 +31,8 @@ use enemy::{
 };
 use item::{Equipment, ItemKind};
 use item_visual::{
-    ItemVisualLayer, ItemVisualLibrary, ItemVisualMotion, ItemVisualPlugin, SpikedDrinkVisualLayer,
-    UsedTamponVisualLayer,
+    ItemVisualLayer, ItemVisualLibrary, ItemVisualMotion, ItemVisualPlugin, MomsDrawerVisualLayer,
+    SpikedDrinkVisualLayer, UsedTamponVisualLayer,
 };
 use navigation::{NavigationObstacle, has_line_of_sight, next_navigation_direction};
 use run::{RunPhase, RunSession};
@@ -258,7 +258,8 @@ fn main() {
         )
         .add_systems(
             FixedUpdate,
-            update_enemy
+            (tick_item_state, update_enemy)
+                .chain()
                 .run_if(dialogue_not_modal)
                 .run_if(gameplay_simulation_active)
                 .run_if(combat_not_stopped),
@@ -1387,6 +1388,16 @@ fn spawn_item_visual_scaled(
                     ));
                 }
             }
+            ItemKind::FoundInMomsDrawer => {
+                for layer in MomsDrawerVisualLayer::ALL {
+                    parent.spawn((
+                        visuals.moms_drawer_sprite(layer),
+                        Transform::default(),
+                        Visibility::Visible,
+                        ItemVisualLayer::FoundInMomsDrawer(layer),
+                    ));
+                }
+            }
         })
         .id()
 }
@@ -1405,12 +1416,17 @@ fn toggle_item_shader_preview(
             (
                 ItemKind::UsedTampon,
                 "USED TAMPON",
-                Vec2::new(-90.0, -105.0),
+                Vec2::new(-165.0, -105.0),
             ),
             (
                 ItemKind::SpikedDrink,
                 "SPIKED DRINK",
-                Vec2::new(90.0, -105.0),
+                Vec2::new(0.0, -105.0),
+            ),
+            (
+                ItemKind::FoundInMomsDrawer,
+                "FOUND IN MOM'S DRAWER",
+                Vec2::new(165.0, -105.0),
             ),
         ] {
             let entity = spawn_item_visual_scaled(&mut commands, &visuals, kind, position, 2.0);
@@ -2295,7 +2311,7 @@ fn fire_projectiles(
     mut commands: Commands,
     buttons: Res<ButtonInput<MouseButton>>,
     tuning: Res<FeelTuning>,
-    items: Res<PlayerItems>,
+    mut items: ResMut<PlayerItems>,
     run: Res<RunWorld>,
     mut audio: ResMut<AudioCueQueue>,
     mut players: Query<(&mut Player, &Transform)>,
@@ -2335,6 +2351,11 @@ fn fire_projectiles(
     );
     player.attack_cooldown_remaining =
         1.0 / (tuning.shots_per_second * effects.fire_rate_multiplier);
+    items.equipment.on_shot_fired();
+}
+
+fn tick_item_state(mut items: ResMut<PlayerItems>) {
+    items.equipment.on_fixed_tick();
 }
 
 fn move_projectiles(
@@ -3723,13 +3744,14 @@ fn update_readout(
         Some(item) if data.items.inspect_open => {
             let definition = item.kind.definition();
             format!(
-                "{} [{}]\n  benefit: {}\n  drawback: {}\n  I close inspect · X drop",
+                "{} [{}]\n  {}\n  benefit: {}\n  drawback: {}\n  I close inspect · X drop",
                 definition.name,
                 if item.is_infected() {
                     "UNNAMED INFECTION"
                 } else {
                     "equipped"
                 },
+                definition.description,
                 definition.benefit,
                 definition.drawback,
             )
@@ -3747,6 +3769,12 @@ fn update_readout(
                     condition,
                     risk,
                 )
+            } else if let Some(vibration) = item.vibration_percent() {
+                format!(
+                    "{} equipped · vibration {}% · I inspect · X drop",
+                    item.kind.definition().name,
+                    vibration,
+                )
             } else {
                 format!(
                     "{} equipped · room-sleep chance {}% · I inspect · X drop",
@@ -3763,8 +3791,8 @@ fn update_readout(
     {
         let definition = offered.kind.definition();
         item_status.push_str(&format!(
-            "\n  nearby {}\n  benefit: {}\n  drawback: {}",
-            definition.name, definition.benefit, definition.drawback,
+            "\n  nearby {}\n  {}\n  benefit: {}\n  drawback: {}",
+            definition.name, definition.description, definition.benefit, definition.drawback,
         ));
     }
     **readout = format!(
@@ -3913,9 +3941,11 @@ fn hud_item_text(items: &PlayerItems, run: &RunWorld, round: &CombatRound) -> St
     match items.equipment.equipped() {
         Some(item) => {
             let condition = if item.is_infected() {
-                " · INFECTED"
+                " · INFECTED".to_owned()
+            } else if let Some(vibration) = item.vibration_percent() {
+                format!(" · VIBRATION {vibration}%")
             } else {
-                ""
+                String::new()
             };
             lines.push(format!(
                 "CURSED: {}{}  [I] inspect  [X] drop",
@@ -3925,8 +3955,8 @@ fn hud_item_text(items: &PlayerItems, run: &RunWorld, round: &CombatRound) -> St
             if items.inspect_open {
                 let definition = item.kind.definition();
                 lines.push(format!(
-                    "+ {}\n- {}",
-                    definition.benefit, definition.drawback
+                    "{}\n+ {}\n- {}",
+                    definition.description, definition.benefit, definition.drawback
                 ));
             }
         }

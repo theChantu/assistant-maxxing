@@ -32,6 +32,9 @@ impl Plugin for ItemVisualPlugin {
         embedded_asset!(app, "src", "item_art/used_tampon_stain.png");
         embedded_asset!(app, "src", "item_art/used_tampon_mold.png");
         embedded_asset!(app, "src", "item_art/used_tampon_string.png");
+        embedded_asset!(app, "src", "item_art/found_in_moms_drawer_body.png");
+        embedded_asset!(app, "src", "item_art/found_in_moms_drawer_residue.png");
+        embedded_asset!(app, "src", "item_art/found_in_moms_drawer_detail.png");
         app.add_plugins(Material2dPlugin::<ItemEffectMaterial>::default())
             .add_systems(Startup, initialize_item_visuals)
             .add_systems(Update, animate_item_visuals);
@@ -93,6 +96,14 @@ impl ItemVisualProfile {
                 tilt_radians: 0.085,
                 interaction_size: Vec2::new(52.0, 70.0),
             },
+            ItemKind::FoundInMomsDrawer => Self {
+                fallback_color: Color::srgb(0.88, 0.3, 0.62),
+                fallback_size: Vec2::new(18.0, 38.0),
+                bob_height: 3.2,
+                bob_speed: 2.45,
+                tilt_radians: 0.075,
+                interaction_size: Vec2::new(48.0, 68.0),
+            },
         }
     }
 }
@@ -116,6 +127,7 @@ pub(crate) struct ItemVisualLibrary {
     spiked_drink_textures: Vec<Handle<Image>>,
     spiked_drink_materials: Vec<Handle<ItemEffectMaterial>>,
     used_tampon_textures: Vec<Handle<Image>>,
+    moms_drawer_textures: Vec<Handle<Image>>,
 }
 
 impl ItemVisualLibrary {
@@ -156,6 +168,17 @@ impl ItemVisualLibrary {
         sprite.custom_size = Some(AUTHORED_ITEM_SIZE);
         sprite
     }
+
+    pub(crate) fn moms_drawer_sprite(&self, layer: MomsDrawerVisualLayer) -> Sprite {
+        let image = self
+            .moms_drawer_textures
+            .get(layer.index())
+            .expect("every Found in Mom's Drawer layer has a texture")
+            .clone();
+        let mut sprite = Sprite::from_image(image);
+        sprite.custom_size = Some(AUTHORED_ITEM_SIZE);
+        sprite
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,6 +194,25 @@ pub(crate) enum UsedTamponVisualLayer {
     Body,
     Stain,
     Mold,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MomsDrawerVisualLayer {
+    Body,
+    Residue,
+    Detail,
+}
+
+impl MomsDrawerVisualLayer {
+    pub(crate) const ALL: [Self; 3] = [Self::Body, Self::Residue, Self::Detail];
+
+    const fn index(self) -> usize {
+        match self {
+            Self::Body => 0,
+            Self::Residue => 1,
+            Self::Detail => 2,
+        }
+    }
 }
 
 impl UsedTamponVisualLayer {
@@ -190,6 +232,7 @@ impl UsedTamponVisualLayer {
 pub(crate) enum ItemVisualLayer {
     SpikedDrink(SpikedDrinkVisualLayer),
     UsedTampon(UsedTamponVisualLayer),
+    FoundInMomsDrawer(MomsDrawerVisualLayer),
 }
 
 impl SpikedDrinkVisualLayer {
@@ -273,11 +316,26 @@ pub(crate) fn initialize_item_visuals(
         load_embedded_asset!(asset_server.as_ref(), "item_art/used_tampon_stain.png"),
         load_embedded_asset!(asset_server.as_ref(), "item_art/used_tampon_mold.png"),
     ];
+    let moms_drawer_textures = vec![
+        load_embedded_asset!(
+            asset_server.as_ref(),
+            "item_art/found_in_moms_drawer_body.png"
+        ),
+        load_embedded_asset!(
+            asset_server.as_ref(),
+            "item_art/found_in_moms_drawer_residue.png"
+        ),
+        load_embedded_asset!(
+            asset_server.as_ref(),
+            "item_art/found_in_moms_drawer_detail.png"
+        ),
+    ];
     commands.insert_resource(ItemVisualLibrary {
         mesh,
         spiked_drink_textures,
         spiked_drink_materials,
         used_tampon_textures,
+        moms_drawer_textures,
     });
 }
 
@@ -353,6 +411,9 @@ fn position_item_layer(layer: ItemVisualLayer, transform: &mut Transform) {
         ItemVisualLayer::UsedTampon(layer) => {
             position_used_tampon_layer(layer, transform);
         }
+        ItemVisualLayer::FoundInMomsDrawer(layer) => {
+            position_moms_drawer_layer(layer, transform);
+        }
     }
 }
 
@@ -385,10 +446,25 @@ fn position_used_tampon_layer(layer: UsedTamponVisualLayer, transform: &mut Tran
     );
 }
 
+fn position_moms_drawer_layer(layer: MomsDrawerVisualLayer, transform: &mut Transform) {
+    transform.rotation = Quat::IDENTITY;
+    transform.scale = Vec3::ONE;
+    transform.translation = Vec3::new(
+        0.0,
+        0.0,
+        match layer {
+            MomsDrawerVisualLayer::Body => 0.1,
+            MomsDrawerVisualLayer::Residue => 0.15,
+            MomsDrawerVisualLayer::Detail => 0.2,
+        },
+    );
+}
+
 fn deterministic_visual_phase(kind: ItemKind, position: Vec2) -> f32 {
     let kind_seed = match kind {
         ItemKind::UsedTampon => 0.37,
         ItemKind::SpikedDrink => 2.11,
+        ItemKind::FoundInMomsDrawer => 4.73,
     };
     let position_seed = position.x.mul_add(0.017, position.y * 0.031);
     (kind_seed + position_seed).rem_euclid(std::f32::consts::TAU)
@@ -402,9 +478,11 @@ mod tests {
     fn every_item_has_a_distinct_bounded_visual_profile() {
         let tampon = ItemVisualProfile::for_kind(ItemKind::UsedTampon);
         let drink = ItemVisualProfile::for_kind(ItemKind::SpikedDrink);
+        let massager = ItemVisualProfile::for_kind(ItemKind::FoundInMomsDrawer);
 
         assert_ne!(tampon.bob_speed, drink.bob_speed);
-        for profile in [tampon, drink] {
+        assert_ne!(drink.bob_speed, massager.bob_speed);
+        for profile in [tampon, drink, massager] {
             assert!(profile.fallback_size.min_element() > 0.0);
             assert!(profile.bob_height > 0.0 && profile.bob_height <= 8.0);
             assert!(profile.bob_speed > 0.0 && profile.bob_speed <= 4.0);
@@ -465,5 +543,18 @@ mod tests {
         assert_eq!(stain.translation.truncate(), Vec2::ZERO);
         assert!(stain.translation.z > body.translation.z);
         assert_eq!(body.scale, stain.scale);
+    }
+
+    #[test]
+    fn moms_drawer_residue_remains_attached_above_the_authored_body() {
+        let mut body = Transform::default();
+        let mut residue = Transform::default();
+        position_moms_drawer_layer(MomsDrawerVisualLayer::Body, &mut body);
+        position_moms_drawer_layer(MomsDrawerVisualLayer::Residue, &mut residue);
+
+        assert_eq!(body.translation.truncate(), Vec2::ZERO);
+        assert_eq!(residue.translation.truncate(), Vec2::ZERO);
+        assert!(residue.translation.z > body.translation.z);
+        assert_eq!(body.scale, residue.scale);
     }
 }
