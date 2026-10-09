@@ -45,15 +45,31 @@ pub(crate) enum BossBarkKind {
     PhaseTwo,
 }
 
+#[cfg(test)]
 pub(crate) const fn boss_bark_text(
     archetype: EnemyArchetype,
     kind: BossBarkKind,
+) -> Option<&'static str> {
+    boss_bark_text_with_reflection(archetype, kind, 0, 0)
+}
+
+pub(crate) const fn boss_bark_text_with_reflection(
+    archetype: EnemyArchetype,
+    kind: BossBarkKind,
+    avoidance: u8,
+    vulnerability: u8,
 ) -> Option<&'static str> {
     match (archetype, kind) {
         (EnemyArchetype::DinkTank, BossBarkKind::Entrance) => Some("WHO NEEDS FRIENDS?"),
         (EnemyArchetype::DinkTank, BossBarkKind::Charge) => Some("DINK ALONE. DIE ALONE."),
         (EnemyArchetype::DinkTank, BossBarkKind::Volley) => Some("YOUR PARTNER CANCELED."),
         (EnemyArchetype::DinkTank, BossBarkKind::PhaseTwo) => Some("LEARN TO LOVE YOURSELF."),
+        (EnemyArchetype::GoonKing, BossBarkKind::Entrance) if avoidance > vulnerability => {
+            Some("NEW HOBBY. SAME LOCKED DOOR.")
+        }
+        (EnemyArchetype::GoonKing, BossBarkKind::Entrance) if vulnerability > avoidance => {
+            Some("HONESTY? PUT THAT FILTH AWAY.")
+        }
         (EnemyArchetype::GoonKing, BossBarkKind::Entrance) => {
             Some("YOU ALREADY KNOW WHY I'M HERE.")
         }
@@ -192,6 +208,18 @@ mod tests {
                 archetype: EnemyArchetype::DinkTank,
                 kind: BossBarkKind::PhaseTwo,
             }]
+        );
+    }
+
+    #[test]
+    fn later_boss_entrances_acknowledge_the_leading_reflection_meter() {
+        assert_eq!(
+            boss_bark_text_with_reflection(EnemyArchetype::GoonKing, BossBarkKind::Entrance, 2, 0,),
+            Some("NEW HOBBY. SAME LOCKED DOOR.")
+        );
+        assert_eq!(
+            boss_bark_text_with_reflection(EnemyArchetype::GoonKing, BossBarkKind::Entrance, 0, 2,),
+            Some("HONESTY? PUT THAT FILTH AWAY.")
         );
     }
 }

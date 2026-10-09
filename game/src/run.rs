@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     item::ItemKind,
+    narrative::FloorLandmark,
     world::{DungeonMap, EncounterEnemyKind, EncounterOutcome, FloorSpec, RoomKind},
 };
 
@@ -87,6 +88,7 @@ pub(crate) struct RunSession {
     pub(crate) stats: RunStats,
     pub(crate) score: u64,
     pub(crate) reflection: ReflectionMeters,
+    observed_landmarks: u8,
 }
 
 impl RunSession {
@@ -100,6 +102,7 @@ impl RunSession {
             stats: RunStats::default(),
             score: 0,
             reflection: ReflectionMeters::default(),
+            observed_landmarks: 0,
         }
     }
 
@@ -187,6 +190,18 @@ impl RunSession {
         true
     }
 
+    pub(crate) const fn has_observed_landmark(&self, landmark: FloorLandmark) -> bool {
+        self.observed_landmarks & landmark.mask() != 0
+    }
+
+    pub(crate) fn observe_landmark(&mut self, landmark: FloorLandmark) -> bool {
+        if self.floor_number != 1 || self.has_observed_landmark(landmark) {
+            return false;
+        }
+        self.observed_landmarks |= landmark.mask();
+        true
+    }
+
     pub(crate) fn descend(&mut self, equipped: Option<ItemKind>) -> bool {
         if self.phase != RunPhase::ExtractionDecision {
             return false;
@@ -226,6 +241,7 @@ impl RunSession {
         self.floor_number > 0
             && self.reflection.avoidance <= MAX_REFLECTION_METER
             && self.reflection.vulnerability <= MAX_REFLECTION_METER
+            && self.observed_landmarks & !FloorLandmark::ALL_MASK == 0
             && phase_matches_room
             && self.map.is_valid()
     }
@@ -379,6 +395,21 @@ mod tests {
 
         run.phase = RunPhase::Playing;
         run.reflection.avoidance = MAX_REFLECTION_METER + 1;
+        assert!(!run.is_valid_checkpoint());
+    }
+
+    #[test]
+    fn floor_one_landmark_observations_are_idempotent_and_checkpoint_safe() {
+        let mut run = RunSession::new(7, None);
+        for landmark in FloorLandmark::ALL {
+            assert!(!run.has_observed_landmark(landmark));
+            assert!(run.observe_landmark(landmark));
+            assert!(run.has_observed_landmark(landmark));
+            assert!(!run.observe_landmark(landmark));
+        }
+        assert!(run.is_valid_checkpoint());
+
+        run.observed_landmarks = FloorLandmark::ALL_MASK | (1 << 7);
         assert!(!run.is_valid_checkpoint());
     }
 

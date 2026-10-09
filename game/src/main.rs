@@ -14,6 +14,7 @@ mod dialogue_fixture;
 mod enemy;
 mod item;
 mod item_visual;
+mod narrative;
 mod navigation;
 mod run;
 mod save;
@@ -22,7 +23,7 @@ mod world;
 
 use audio::{AudioCue, AudioCueQueue, AudioMixer, AudioSettings, GameAudioPlugin, Soundscape};
 use boss_narrative::{
-    BossBarkKind, BossBarkQueue, BossBarkRequest, boss_bark_text, reflection_script,
+    BossBarkKind, BossBarkQueue, BossBarkRequest, boss_bark_text_with_reflection, reflection_script,
 };
 use character_visual::{CharacterVisualLibrary, CharacterVisualPlugin, GoonKingArt};
 use dialogue::{DialogueDirector, DialogueId, DialogueMode, DialogueNodeId};
@@ -38,6 +39,7 @@ use item_visual::{
     ItemVisualLayer, ItemVisualLibrary, ItemVisualMotion, ItemVisualPlugin, MomsDrawerVisualLayer,
     SpikedDrinkVisualLayer, UsedTamponVisualLayer,
 };
+use narrative::{FloorLandmark, floor_landmarks, landmark_art, landmark_dialogue_id};
 use navigation::{NavigationObstacle, has_line_of_sight, next_navigation_direction};
 use run::{BossReflectionChoice, MAX_REFLECTION_METER, RunPhase, RunSession};
 use save::{RunCheckpoint, SaveJournal, SaveRecord};
@@ -234,6 +236,7 @@ fn main() {
                 damage_player,
                 cleanup_terminal_combat,
                 transition_rooms,
+                trigger_landmark_observations,
             )
                 .chain()
                 .run_if(dialogue_not_modal)
@@ -558,9 +561,13 @@ struct GameDialogue {
 
 impl Default for GameDialogue {
     fn default() -> Self {
+        let mut definitions = dialogue_fixture::definitions()
+            .into_iter()
+            .collect::<Vec<_>>();
+        definitions.extend(narrative::dialogue_definitions());
         Self {
-            director: DialogueDirector::new(dialogue_fixture::definitions())
-                .expect("developer dialogue definitions are valid"),
+            director: DialogueDirector::new(definitions)
+                .expect("developer and narrative dialogue definitions are valid"),
             bark_remaining: 0.0,
             displayed_node: None,
         }
@@ -743,6 +750,11 @@ struct MapTileIcon {
 #[derive(Component)]
 struct MapVisual;
 
+#[derive(Component)]
+struct NarrativeLandmark {
+    kind: FloorLandmark,
+}
+
 #[derive(Component, Clone, Copy)]
 struct RoomObstacle {
     center: Vec2,
@@ -794,6 +806,7 @@ struct DynamicRoomEntities<'w, 's> {
     doors: Query<'w, 's, Entity, With<DoorVisual>>,
     obstacles: Query<'w, 's, Entity, With<RoomObstacle>>,
     feedback: Query<'w, 's, Entity, With<FeedbackTransient>>,
+    landmarks: Query<'w, 's, Entity, With<NarrativeLandmark>>,
 }
 
 #[derive(SystemParam)]
@@ -806,6 +819,7 @@ struct FloorEntities<'w, 's> {
     obstacles: Query<'w, 's, Entity, With<RoomObstacle>>,
     map_tiles: Query<'w, 's, Entity, With<MapVisual>>,
     feedback: Query<'w, 's, Entity, With<FeedbackTransient>>,
+    landmarks: Query<'w, 's, Entity, With<NarrativeLandmark>>,
 }
 
 #[derive(SystemParam)]
@@ -954,6 +968,7 @@ fn setup(
     spawn_map_tiles(&mut commands, &run.map);
     spawn_doors(&mut commands, &run.map);
     spawn_room_obstacles(&mut commands, run.map.current().template);
+    spawn_room_landmark(&mut commands, &run);
 
     commands.spawn((
         Text::new(""),
@@ -1180,6 +1195,82 @@ fn spawn_room_obstacles(commands: &mut Commands, template: RoomTemplate) {
             Transform::from_translation(center.extend(0.2)),
             RoomObstacle { center, size },
         ));
+    }
+}
+
+fn spawn_room_landmark(commands: &mut Commands, run: &RunSession) {
+    let Some(placement) = floor_landmarks(&run.map, run.root_seed, run.floor_number)
+        .into_iter()
+        .find(|placement| placement.room == run.map.current_position())
+    else {
+        return;
+    };
+    let position = Vec2::new(
+        f32::from(placement.position[0]),
+        f32::from(placement.position[1]),
+    );
+    commands
+        .spawn((
+            Transform::from_translation(position.extend(0.3)),
+            Visibility::Visible,
+            NarrativeLandmark {
+                kind: placement.kind,
+            },
+        ))
+        .with_children(|parent| {
+            for cluster in landmark_art(placement.kind) {
+                parent.spawn((
+                    Sprite::from_color(
+                        landmark_cluster_color(cluster.color),
+                        Vec2::new(f32::from(cluster.size[0]), f32::from(cluster.size[1])) * 4.0,
+                    ),
+                    Transform::from_xyz(
+                        f32::from(cluster.offset[0]) * 4.0,
+                        f32::from(cluster.offset[1]) * 4.0,
+                        f32::from(cluster.color) * 0.01,
+                    ),
+                ));
+            }
+        });
+}
+
+fn landmark_cluster_color(index: u8) -> Color {
+    match index {
+        0 => Color::srgb(0.12, 0.14, 0.18),
+        1 => Color::srgb(0.88, 0.84, 0.7),
+        2 => Color::srgb(0.36, 0.48, 0.58),
+        3 => Color::srgb(0.22, 0.72, 0.66),
+        _ => Color::srgb(0.94, 0.78, 0.18),
+    }
+}
+
+fn trigger_landmark_observations(
+    mut run: ResMut<RunWorld>,
+    mut dialogue: ResMut<GameDialogue>,
+    mut checkpoint: ResMut<CheckpointRequest>,
+    players: Query<&Transform, With<Player>>,
+    landmarks: Query<(&NarrativeLandmark, &Transform), Without<Player>>,
+) {
+    let Ok(player) = players.single() else {
+        return;
+    };
+    for (landmark, transform) in &landmarks {
+        if run.has_observed_landmark(landmark.kind)
+            || player
+                .translation
+                .truncate()
+                .distance_squared(transform.translation.truncate())
+                > 110.0_f32.powi(2)
+        {
+            continue;
+        }
+        let queued = dialogue
+            .director
+            .queue(landmark_dialogue_id(landmark.kind))
+            .unwrap_or(false);
+        if queued && run.observe_landmark(landmark.kind) {
+            checkpoint.active();
+        }
     }
 }
 
@@ -2042,7 +2133,7 @@ fn start_new_run(
     state.feedback.pending.clear();
     spawn_current_floor(
         commands,
-        &state.run.map,
+        &state.run,
         &state.visuals,
         &state.character_visuals,
     );
@@ -2080,7 +2171,7 @@ fn descend_to_next_floor(
     state.feedback.pending.clear();
     spawn_current_floor(
         commands,
-        &state.run.map,
+        &state.run,
         &state.visuals,
         &state.character_visuals,
     );
@@ -2124,7 +2215,7 @@ fn restore_latest_checkpoint(
                 state.feedback.pending.clear();
                 spawn_current_floor(
                     commands,
-                    &state.run.map,
+                    &state.run,
                     &state.visuals,
                     &state.character_visuals,
                 );
@@ -2170,6 +2261,7 @@ fn despawn_floor_entities(commands: &mut Commands, entities: &FloorEntities) {
         .chain(entities.obstacles.iter())
         .chain(entities.map_tiles.iter())
         .chain(entities.feedback.iter())
+        .chain(entities.landmarks.iter())
     {
         commands.entity(entity).despawn();
     }
@@ -2177,13 +2269,15 @@ fn despawn_floor_entities(commands: &mut Commands, entities: &FloorEntities) {
 
 fn spawn_current_floor(
     commands: &mut Commands,
-    map: &DungeonMap,
+    run: &RunSession,
     visuals: &ItemVisualLibrary,
     character_visuals: &CharacterVisualLibrary,
 ) {
+    let map = &run.map;
     spawn_map_tiles(commands, map);
     spawn_doors(commands, map);
     spawn_room_obstacles(commands, map.current().template);
+    spawn_room_landmark(commands, run);
     if !map.current().cleared {
         spawn_room_encounter(commands, map.current(), character_visuals);
     } else if let Some(item) = map.current().item_reward.as_ref() {
@@ -3640,11 +3734,17 @@ fn queue_boss_entrance_barks(
 fn spawn_boss_barks(
     mut commands: Commands,
     mut queue: ResMut<BossBarkQueue>,
+    run: Res<RunWorld>,
     bosses: Query<&Transform, With<TestEnemy>>,
     active_barks: Query<(Entity, &BossBark)>,
 ) {
     for request in queue.take_all() {
-        let Some(text) = boss_bark_text(request.archetype, request.kind) else {
+        let Some(text) = boss_bark_text_with_reflection(
+            request.archetype,
+            request.kind,
+            run.reflection.avoidance,
+            run.reflection.vulnerability,
+        ) else {
             continue;
         };
         let Ok(owner_transform) = bosses.get(request.owner) else {
@@ -3952,6 +4052,7 @@ fn transition_rooms(
         .chain(entities.doors.iter())
         .chain(entities.obstacles.iter())
         .chain(entities.feedback.iter())
+        .chain(entities.landmarks.iter())
     {
         commands.entity(entity).despawn();
     }
@@ -3985,6 +4086,7 @@ fn transition_rooms(
     spawn_doors(&mut commands, &state.run.map);
     let room = state.run.map.current();
     spawn_room_obstacles(&mut commands, room.template);
+    spawn_room_landmark(&mut commands, &state.run);
     if !room.cleared {
         spawn_room_encounter(&mut commands, room, &state.character_visuals);
     } else if let Some(item) = room.item_reward.as_ref() {
@@ -4872,6 +4974,25 @@ mod tests {
                         .iter()
                         .all(|(center, size)| !overlaps(position, ENEMY_SIZE, *center, *size))
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn floor_one_landmarks_stay_inside_rooms_and_clear_of_authored_obstacles() {
+        for seed in 0..64 {
+            let run = RunSession::new(seed, None);
+            for placement in floor_landmarks(&run.map, seed, 1) {
+                let position = Vec2::new(
+                    f32::from(placement.position[0]),
+                    f32::from(placement.position[1]),
+                );
+                let room = run.map.room(placement.room).expect("landmark room exists");
+                assert!(position.x.abs() + 48.0 <= ROOM_HALF_SIZE.x);
+                assert!(position.y.abs() + 48.0 <= ROOM_HALF_SIZE.y);
+                for (center, size) in room_obstacle_layout(room.template) {
+                    assert!(!overlaps(position, Vec2::splat(96.0), center, size));
+                }
             }
         }
     }

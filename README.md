@@ -696,6 +696,12 @@ without changing simulation timing.
 Floor one's farthest room contains the Dink Tank, a possessed solo pickleball machine Jeremy bought
 to practice before attending open play. It attacks with committed wheeled charges and three-ball
 volleys because Jeremy has somehow converted an inherently social hobby into solitary preparation.
+Four seed-stable Floor 1 landmarks carry that premise through the rooms: an abandoned open-play
+signup sheet, an unused second paddle, an excessive solo trainer, and a laminated isolation-as-
+discipline poster. Each is assembled from at most eight clusters on a fixed 24×24 pixel canvas and
+can trigger one short, non-modal Jeremy observation. Observations are idempotent, checkpointed as a
+bounded bitset, and have no route back into combat state. Later boss entrances may acknowledge which
+reflection meter leads, changing only their presentation text.
 Later floors currently culminate in the Goon King, a tissue-crowned flesh blob fused to a filthy
 office chair. Authored idle, charge, volley, and recovery sprites observe existing combat intent
 without changing it. Below half health, the blanket comes off, a pixel-censored phase-two sprite
