@@ -22,14 +22,36 @@ use ratatui::{
 use thiserror::Error;
 
 use super::control::{
-    InboxControlItem, LocalControlClient, LocalControlError, RoutineActionControlItem,
-    RoutineDashboardControlItem, RoutineRunControlItem, TodayControlItem,
+    GameSessionLaunch, InboxControlItem, LocalControlClient, LocalControlError,
+    RoutineActionControlItem, RoutineDashboardControlItem, RoutineRunControlItem, TodayControlItem,
 };
 
 const EVENT_POLL: Duration = Duration::from_millis(100);
 const LIVE_REFRESH: Duration = Duration::from_secs(2);
 const TODAY_REFRESH: Duration = Duration::from_secs(30);
 const ATTACHMENT_HEARTBEAT: Duration = Duration::from_secs(2);
+const GAME_ENV_ALLOWLIST: &[&str] = &[
+    "APPDATA",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "DISPLAY",
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "LOCALAPPDATA",
+    "PATH",
+    "PULSE_SERVER",
+    "SystemRoot",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    "USERPROFILE",
+    "WAYLAND_DISPLAY",
+    "WINDIR",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_RUNTIME_DIR",
+];
 const TABS: &[&str] = &[
     "Chat",
     "Today",
@@ -894,19 +916,63 @@ async fn launch_game(client: &LocalControlClient) -> Result<ExitStatus, GameLaun
     if !executable.is_file() {
         return Err(GameLaunchError::NotInstalled);
     }
-    let mut command = tokio::process::Command::new(&executable);
+    let game_session = client
+        .create_game_session()
+        .await
+        .map_err(GameLaunchError::Control)?;
+    let mut command = configured_game_command(&executable, &game_session);
+    let result = match command.spawn() {
+        Ok(mut child) => {
+            let mut heartbeat = tokio::time::interval(ATTACHMENT_HEARTBEAT);
+            loop {
+                tokio::select! {
+                    status = child.wait() => break status.map_err(GameLaunchError::Wait),
+                    _ = heartbeat.tick() => {
+                        if let Err(error) = client.heartbeat().await {
+                            break Err(GameLaunchError::Control(error));
+                        }
+                        if let Err(error) = client
+                            .refresh_game_session(&game_session.session_id)
+                            .await
+                        {
+                            break Err(GameLaunchError::Control(error));
+                        }
+                    },
+                }
+            }
+        }
+        Err(error) => Err(GameLaunchError::Start(error)),
+    };
+    let revoke_result = client
+        .revoke_game_session(&game_session.session_id)
+        .await
+        .map_err(GameLaunchError::Control);
+    match (result, revoke_result) {
+        (Err(error), _) => Err(error),
+        (Ok(_), Err(error)) => Err(error),
+        (Ok(status), Ok(())) => Ok(status),
+    }
+}
+
+fn configured_game_command(
+    executable: &Path,
+    game_session: &GameSessionLaunch,
+) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(executable);
+    command.env_clear();
+    for key in GAME_ENV_ALLOWLIST {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
     if let Some(directory) = executable.parent() {
         command.current_dir(directory);
     }
-    command.kill_on_drop(true);
-    let mut child = command.spawn().map_err(GameLaunchError::Start)?;
-    let mut heartbeat = tokio::time::interval(ATTACHMENT_HEARTBEAT);
-    loop {
-        tokio::select! {
-            status = child.wait() => return status.map_err(GameLaunchError::Wait),
-            _ = heartbeat.tick() => client.heartbeat().await.map_err(GameLaunchError::Control)?,
-        }
-    }
+    command
+        .env("ASSISTANT_API_URL", &game_session.api_url)
+        .env("ASSISTANT_API_TOKEN", &game_session.credential)
+        .kill_on_drop(true);
+    command
 }
 
 fn game_executable_path(
@@ -1354,10 +1420,12 @@ mod tests {
     use super::{
         RoutineActionControlItem, RoutineDashboardControlItem, RoutineOperation,
         RoutineRunControlItem, Tab, TodayControlItem, TodayOperation, WorkspaceState,
-        action_decision_command, format_actions, format_response, format_routine_dashboard_item,
-        format_routine_run, format_routines, format_today, game_executable_path,
-        routine_operation_command, today_delivery_toggle_command, today_operation_command,
+        action_decision_command, configured_game_command, format_actions, format_response,
+        format_routine_dashboard_item, format_routine_run, format_routines, format_today,
+        game_executable_path, routine_operation_command, today_delivery_toggle_command,
+        today_operation_command,
     };
+    use crate::terminal::control::GameSessionLaunch;
 
     #[test]
     fn tabs_cycle_in_both_directions() {
@@ -1383,6 +1451,36 @@ mod tests {
             .join(format!("assistant-game{}", std::env::consts::EXE_SUFFIX));
         assert_eq!(game_executable_path(assistant, None).unwrap(), expected);
         assert!(game_executable_path(assistant, Some("relative-game".into())).is_err());
+    }
+
+    #[test]
+    fn game_command_receives_only_the_ephemeral_api_handoff() {
+        let session = GameSessionLaunch {
+            session_id: "session-id".to_owned(),
+            api_url: "http://127.0.0.1:3000".to_owned(),
+            credential: "temporary-game-credential".to_owned(),
+        };
+        let command = configured_game_command(std::path::Path::new("assistant-game"), &session);
+        let environment = command
+            .as_std()
+            .get_envs()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.map(|value| value.to_string_lossy().into_owned()),
+                )
+            })
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(
+            environment.get("ASSISTANT_API_URL"),
+            Some(&Some("http://127.0.0.1:3000".to_owned()))
+        );
+        assert_eq!(
+            environment.get("ASSISTANT_API_TOKEN"),
+            Some(&Some("temporary-game-credential".to_owned()))
+        );
+        assert!(!environment.contains_key("OPENAI_API_KEY"));
+        assert!(!environment.contains_key("OPENROUTER_API_KEY"));
     }
 
     #[test]

@@ -1,4 +1,11 @@
-use std::{fmt, future::Future, io, time::Duration};
+use std::{
+    fmt,
+    future::Future,
+    io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 
 use sea_orm::DatabaseConnection;
 use thiserror::Error;
@@ -243,11 +250,13 @@ impl App {
             delivery_operation_locks,
         );
         let http_server = HttpServer::bind(services.clone(), config.http.bind_address).await?;
+        let game_api_url: Arc<str> = local_game_api_url(http_server.local_addr()?).into();
         let (shutdown_request_tx, shutdown_request_rx) = mpsc::channel(1);
         let (local_control_server, local_control_client) = LocalControlServer::bind(
             services.clone(),
             admin,
             config.local_ui.bind_address,
+            game_api_url,
             shutdown_request_tx.clone(),
         )
         .await?;
@@ -482,6 +491,15 @@ impl App {
         db.close().await.map_err(StorageError::from)?;
         runtime_result.and(tui_result)
     }
+}
+
+fn local_game_api_url(address: SocketAddr) -> String {
+    let ip = match address.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ip => ip,
+    };
+    format!("http://{}", SocketAddr::new(ip, address.port()))
 }
 
 async fn bootstrap_owner(
@@ -912,6 +930,22 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn automatic_game_api_url_uses_loopback_for_unspecified_listeners() {
+        assert_eq!(
+            local_game_api_url("0.0.0.0:4321".parse().unwrap()),
+            "http://127.0.0.1:4321"
+        );
+        assert_eq!(
+            local_game_api_url("127.0.0.1:4321".parse().unwrap()),
+            "http://127.0.0.1:4321"
+        );
+        assert_eq!(
+            local_game_api_url("[::]:4321".parse().unwrap()),
+            "http://[::1]:4321"
+        );
+    }
 
     #[tokio::test]
     async fn terminal_only_bootstrap_links_a_later_telegram_principal() {

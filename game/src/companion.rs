@@ -64,6 +64,8 @@ impl CompanionConfig {
         let host = base.host_str()?;
         let loopback = host.eq_ignore_ascii_case("localhost")
             || host
+                .trim_start_matches('[')
+                .trim_end_matches(']')
                 .parse::<std::net::IpAddr>()
                 .is_ok_and(|ip| ip.is_loopback());
         if base.scheme() != "https" && !(base.scheme() == "http" && loopback) {
@@ -397,6 +399,7 @@ mod tests {
         assert!(
             CompanionConfig::from_values("http://127.0.0.1:3000", "has space".to_owned()).is_none()
         );
+        assert!(CompanionConfig::from_values("http://[::1]:3000", "secret".to_owned()).is_some());
     }
 
     #[test]

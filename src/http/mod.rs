@@ -1,6 +1,6 @@
 pub mod v1;
 
-use std::{future::Future, net::SocketAddr};
+use std::{future::Future, net::SocketAddr, time::Instant};
 
 use axum::{
     Router,
@@ -58,6 +58,10 @@ impl HttpServer {
         Ok(Self { services, listener })
     }
 
+    pub(crate) fn local_addr(&self) -> Result<SocketAddr, HttpServerError> {
+        self.listener.local_addr().map_err(HttpServerError::Bind)
+    }
+
     pub async fn run<F>(self, shutdown: F) -> Result<(), HttpServerError>
     where
         F: Future<Output = ()> + Send + 'static,
@@ -84,10 +88,6 @@ pub(crate) fn router(services: ApplicationServices) -> Router {
         .route("/api/v1/commands", get(commands))
         .route("/api/v1/execute", post(execute_command))
         .route(
-            "/api/v1/game/reflection-advice",
-            post(game_reflection_advice),
-        )
-        .route(
             "/api/v1/user-data",
             get(export_user_data).put(restore_user_data),
         )
@@ -97,11 +97,22 @@ pub(crate) fn router(services: ApplicationServices) -> Router {
             authenticate,
         ))
         .layer(middleware::from_fn(no_store));
+    let game_protected = Router::new()
+        .route(
+            "/api/v1/game/reflection-advice",
+            post(game_reflection_advice),
+        )
+        .route_layer(middleware::from_fn_with_state(
+            services.clone(),
+            authenticate_game,
+        ))
+        .layer(middleware::from_fn(no_store));
 
     Router::new()
         .route("/health/live", get(live))
         .route("/health/ready", get(ready))
         .merge(protected)
+        .merge(game_protected)
         .fallback(not_found)
         .with_state(services)
 }
@@ -636,6 +647,45 @@ async fn authenticate(
     }
 }
 
+async fn authenticate_game(
+    State(services): State<ApplicationServices>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let credential = bearer_credential(request.headers());
+    let Some(credential) = credential else {
+        return ApiError::unauthorized().into_response();
+    };
+    let game_user = services
+        .authenticate_game_session(credential, Instant::now())
+        .await
+        .ok()
+        .flatten();
+    let user = if let Some(user) = game_user {
+        Some(user)
+    } else {
+        services
+            .authenticate_api_token(credential, Utc::now())
+            .await
+            .ok()
+    };
+    match user {
+        Some(user) => {
+            request.extensions_mut().insert(user);
+            next.run(request).await
+        }
+        None => ApiError::unauthorized().into_response(),
+    }
+}
+
+fn bearer_credential(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .filter(|value| !value.is_empty() && !value.bytes().any(|byte| byte.is_ascii_whitespace()))
+}
+
 async fn no_store(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
     response
@@ -963,7 +1013,10 @@ impl IntoResponse for ApiError {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Instant,
+    };
 
     use axum::{
         body::{Body, to_bytes},
@@ -1221,6 +1274,63 @@ mod tests {
             telemetry,
             ("failed".to_owned(), "invalid_response".to_owned())
         );
+    }
+
+    #[tokio::test]
+    async fn temporary_game_credentials_are_owner_bound_endpoint_scoped_and_revocable() {
+        let fixture = fixture(true).await;
+        let issued = fixture
+            .services
+            .issue_game_session(&fixture.telegram_user, Instant::now())
+            .unwrap();
+        let credential = issued.credential.expose().to_owned();
+
+        let response = fixture
+            .game_advice_with_token(
+                &credential,
+                json!({
+                    "boss": "calendar",
+                    "floor_number": 1,
+                    "avoidance": 0,
+                    "vulnerability": 0,
+                    "avoidance_label": "not a game choice",
+                    "vulnerability_label": "not a game choice"
+                }),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        let response = fixture
+            .router()
+            .oneshot(
+                Request::get("/api/v1/me")
+                    .header(header::AUTHORIZATION, format!("Bearer {credential}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        assert!(
+            fixture
+                .services
+                .revoke_game_session(&fixture.telegram_user, issued.id)
+        );
+        let response = fixture
+            .game_advice_with_token(
+                &credential,
+                json!({
+                    "boss": "calendar",
+                    "floor_number": 1,
+                    "avoidance": 0,
+                    "vulnerability": 0,
+                    "avoidance_label": "not a game choice",
+                    "vulnerability_label": "not a game choice"
+                }),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
@@ -2280,10 +2390,18 @@ mod tests {
         }
 
         async fn game_advice(&self, body: Value) -> axum::response::Response {
+            self.game_advice_with_token(&self.token, body).await
+        }
+
+        async fn game_advice_with_token(
+            &self,
+            token: &str,
+            body: Value,
+        ) -> axum::response::Response {
             self.router()
                 .oneshot(
                     Request::post("/api/v1/game/reflection-advice")
-                        .header(header::AUTHORIZATION, format!("Bearer {}", self.token))
+                        .header(header::AUTHORIZATION, format!("Bearer {token}"))
                         .header(header::CONTENT_TYPE, "application/json")
                         .body(Body::from(serde_json::to_vec(&body).unwrap()))
                         .unwrap(),

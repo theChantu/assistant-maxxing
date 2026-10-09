@@ -31,6 +31,7 @@ use crate::{
         parse, presentation,
     },
     conversation::InvocationOrigin,
+    game_session::GameSessionId,
     identity::{ExecutionClaim, User},
     today::TodayAttention,
     transport::{DeliveryTarget, ExternalId, OperationId, SourceEvent, Transport},
@@ -49,6 +50,7 @@ struct ControlState {
     token: Arc<str>,
     shutdown: mpsc::Sender<()>,
     tui_attachment: AttachmentLease,
+    game_api_url: Arc<str>,
 }
 
 #[derive(Clone, Default)]
@@ -115,6 +117,7 @@ impl LocalControlServer {
         services: ApplicationServices,
         user: User,
         address: SocketAddr,
+        game_api_url: Arc<str>,
         shutdown: mpsc::Sender<()>,
     ) -> Result<(Self, LocalControlClient), LocalControlError> {
         if !address.ip().is_loopback() {
@@ -130,6 +133,7 @@ impl LocalControlServer {
             token: Arc::clone(&token),
             shutdown,
             tui_attachment: AttachmentLease::default(),
+            game_api_url,
         };
         let client = LocalControlClient::new(address, token)?;
         Ok((Self { listener, state }, client))
@@ -145,6 +149,11 @@ impl LocalControlServer {
             .route("/today", get(today))
             .route("/routine-actions", get(routine_actions))
             .route("/routine-dashboard", get(routine_dashboard))
+            .route("/game-session", post(create_game_session))
+            .route(
+                "/game-session/{id}",
+                post(refresh_game_session).delete(revoke_game_session),
+            )
             .route("/inbox/{id}/read", post(mark_inbox_read))
             .route("/shutdown", post(request_shutdown))
             .route_layer(middleware::from_fn_with_state(
@@ -779,6 +788,63 @@ async fn request_shutdown(State(state): State<ControlState>) -> StatusCode {
     }
 }
 
+async fn create_game_session(
+    State(state): State<ControlState>,
+) -> Result<Json<GameSessionControlResponse>, StatusCode> {
+    let user = state
+        .services
+        .resolve_principal(&state.principal)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let issued = state
+        .services
+        .issue_game_session(&user, Instant::now())
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(Json(GameSessionControlResponse {
+        session_id: issued.id.to_string(),
+        api_url: state.game_api_url.to_string(),
+        credential: issued.credential.expose().to_owned(),
+    }))
+}
+
+async fn refresh_game_session(
+    State(state): State<ControlState>,
+    Path(id): Path<String>,
+) -> StatusCode {
+    let Ok(id) = GameSessionId::try_from(id.as_str()) else {
+        return StatusCode::NOT_FOUND;
+    };
+    let Ok(Some(user)) = state.services.resolve_principal(&state.principal).await else {
+        return StatusCode::UNAUTHORIZED;
+    };
+    if state
+        .services
+        .refresh_game_session(&user, id, Instant::now())
+    {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::NOT_FOUND
+    }
+}
+
+async fn revoke_game_session(
+    State(state): State<ControlState>,
+    Path(id): Path<String>,
+) -> StatusCode {
+    let Ok(id) = GameSessionId::try_from(id.as_str()) else {
+        return StatusCode::NOT_FOUND;
+    };
+    let Ok(Some(user)) = state.services.resolve_principal(&state.principal).await else {
+        return StatusCode::UNAUTHORIZED;
+    };
+    if state.services.revoke_game_session(&user, id) {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::NOT_FOUND
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct LocalControlClient {
     client: reqwest::Client,
@@ -937,6 +1003,43 @@ impl LocalControlClient {
         decode(response).await
     }
 
+    pub(crate) async fn create_game_session(&self) -> Result<GameSessionLaunch, LocalControlError> {
+        let response: GameSessionControlResponse = self.post_json("game-session", &()).await?;
+        Ok(GameSessionLaunch {
+            session_id: response.session_id,
+            api_url: response.api_url,
+            credential: response.credential,
+        })
+    }
+
+    pub(crate) async fn refresh_game_session(
+        &self,
+        session_id: &str,
+    ) -> Result<(), LocalControlError> {
+        let response = self
+            .authenticated(
+                self.client
+                    .post(self.url(&format!("game-session/{session_id}"))?),
+            )?
+            .send()
+            .await?;
+        require_success(response).map(|_| ())
+    }
+
+    pub(crate) async fn revoke_game_session(
+        &self,
+        session_id: &str,
+    ) -> Result<(), LocalControlError> {
+        let response = self
+            .authenticated(
+                self.client
+                    .delete(self.url(&format!("game-session/{session_id}"))?),
+            )?
+            .send()
+            .await?;
+        require_success(response).map(|_| ())
+    }
+
     pub(crate) async fn mark_inbox_read(&self, id: &str) -> Result<(), LocalControlError> {
         let response = self
             .authenticated(self.client.post(self.url(&format!("inbox/{id}/read"))?))?
@@ -1008,6 +1111,30 @@ fn require_success(response: reqwest::Response) -> Result<reqwest::Response, Loc
 #[derive(Deserialize, Serialize)]
 struct SessionControlResponse {
     session_id: String,
+}
+
+#[derive(Deserialize, Serialize)]
+struct GameSessionControlResponse {
+    session_id: String,
+    api_url: String,
+    credential: String,
+}
+
+pub(crate) struct GameSessionLaunch {
+    pub(crate) session_id: String,
+    pub(crate) api_url: String,
+    pub(crate) credential: String,
+}
+
+impl fmt::Debug for GameSessionLaunch {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("GameSessionLaunch")
+            .field("session_id", &self.session_id)
+            .field("api_url", &self.api_url)
+            .field("credential", &"[REDACTED]")
+            .finish()
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -1454,9 +1581,10 @@ mod tests {
         let (_directory, services, user, reminders) = test_services().await;
         let (shutdown_request_tx, _shutdown_request_rx) = tokio::sync::mpsc::channel(1);
         let (server, client) = LocalControlServer::bind(
-            services,
+            services.clone(),
             user.clone(),
             "127.0.0.1:0".parse().unwrap(),
+            "http://127.0.0.1:3000".into(),
             shutdown_request_tx,
         )
         .await
@@ -1466,6 +1594,33 @@ mod tests {
             let _ = stop_rx.await;
         }));
         client.attach().await.unwrap();
+
+        let game_session = client.create_game_session().await.unwrap();
+        assert_eq!(game_session.api_url, "http://127.0.0.1:3000");
+        assert!(game_session.credential.starts_with("amx_game_v1."));
+        assert!(!format!("{game_session:?}").contains(&game_session.credential));
+        assert!(
+            services
+                .authenticate_game_session(&game_session.credential, Instant::now())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        client
+            .refresh_game_session(&game_session.session_id)
+            .await
+            .unwrap();
+        client
+            .revoke_game_session(&game_session.session_id)
+            .await
+            .unwrap();
+        assert!(
+            services
+                .authenticate_game_session(&game_session.credential, Instant::now())
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         let initial = client.today().await.unwrap();
         assert_eq!(initial.delivery_status, "off");

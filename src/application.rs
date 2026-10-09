@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use uuid::Uuid;
@@ -24,6 +26,7 @@ use crate::{
     },
     delivery::DeliveryOperationLocks,
     game_advisor::{self, GameAdvisorError, ReflectionAdvice, ReflectionAdviceInput},
+    game_session::{GameSessionError, GameSessionId, GameSessionStore, IssuedGameSession},
     identity::{ExecutionClaim, IdentityError, IdentityStore, InviteCode, User},
     memory::{
         CreateMemoryOutcome, EditMemoryOutcome, MemoryError, MemoryExport, MemoryFilter, MemoryId,
@@ -73,6 +76,7 @@ pub(crate) struct ApplicationServices {
     projects: ProjectStore,
     calendars: CalendarService,
     user_data: UserDataStore,
+    game_sessions: GameSessionStore,
 }
 
 pub(crate) struct ApplicationMemory {
@@ -176,6 +180,7 @@ impl ApplicationServices {
             projects: productivity.projects,
             calendars: productivity.calendars,
             user_data: users.user_data,
+            game_sessions: GameSessionStore::default(),
         }
     }
 
@@ -221,6 +226,38 @@ impl ApplicationServices {
         principal: &Principal,
     ) -> Result<Option<User>, IdentityError> {
         self.identities.resolve_principal(principal).await
+    }
+
+    pub(crate) fn issue_game_session(
+        &self,
+        user: &User,
+        now: Instant,
+    ) -> Result<IssuedGameSession, GameSessionError> {
+        self.game_sessions.issue(user.principal.clone(), now)
+    }
+
+    pub(crate) async fn authenticate_game_session(
+        &self,
+        credential: &str,
+        now: Instant,
+    ) -> Result<Option<User>, IdentityError> {
+        let Some(principal) = self.game_sessions.authenticate(credential, now) else {
+            return Ok(None);
+        };
+        self.identities.resolve_principal(&principal).await
+    }
+
+    pub(crate) fn refresh_game_session(
+        &self,
+        user: &User,
+        id: GameSessionId,
+        now: Instant,
+    ) -> bool {
+        self.game_sessions.refresh(id, &user.principal, now)
+    }
+
+    pub(crate) fn revoke_game_session(&self, user: &User, id: GameSessionId) -> bool {
+        self.game_sessions.revoke(id, &user.principal)
     }
 
     pub(crate) async fn resolve_delivery_target(

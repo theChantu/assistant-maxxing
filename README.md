@@ -668,12 +668,15 @@ master volume. F10 toggles the developer tuning dashboard; normal play uses a co
 Conversations use Up/Down, Enter, and Escape.
 The title, extraction, and terminal menus use Up/Down and Enter. Escape pauses an active run; T from
 the pause screen returns to the title and discards progress after the latest safe room checkpoint.
-The LLM companion is disabled by default and can be enabled in Settings when `ASSISTANT_API_TOKEN`
-and, optionally, `ASSISTANT_API_URL` are present. On a boss reflection screen, G requests guidance
-without changing the selection and C delegates that one choice. Delegated output must validate to a
-typed Lie or Admission before it can enter the existing atomic transition; failures and stale
-responses leave both manual choices available. Credentials never enter settings or run saves, HTTP
-is restricted to loopback, remote endpoints require HTTPS, and redirects are refused.
+The LLM companion is disabled by default and can be enabled in Settings. Launching the game with F9
+from the attached assistant UI automatically supplies a short-lived, reflection-only credential,
+refreshes it while the child process runs, and revokes it when the game closes. Standalone
+`cargo run -p assistant-game` launches may instead provide `ASSISTANT_API_TOKEN` and, optionally,
+`ASSISTANT_API_URL`. On a boss reflection screen, G requests guidance without changing the selection
+and C delegates that one choice. Delegated output must validate to a typed Lie or Admission before it
+can enter the existing atomic transition; failures and stale responses leave both manual choices
+available. Credentials never enter settings or run saves, HTTP is restricted to loopback, remote
+endpoints require HTTPS, and redirects are refused.
 Title and pause menus expose persistent settings for master, effects, and music volume plus screen
 shake, hit-stop, damage flashes, and telegraph intensity. Settings use their own exact-schema,
 checksummed two-slot journal, so a torn write falls back without touching run checkpoints.
