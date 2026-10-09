@@ -11,12 +11,13 @@ use crossterm::{
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
+use pulldown_cmark::{Event as MarkdownEvent, HeadingLevel, Options, Parser, Tag, TagEnd};
 use ratatui::{
     Terminal,
     backend::CrosstermBackend,
     layout::{Constraint, Direction, Layout},
     style::{Color, Modifier, Style},
-    text::{Line, Span},
+    text::{Line, Span, Text},
     widgets::{Block, Borders, Paragraph, Tabs, Wrap},
 };
 use thiserror::Error;
@@ -124,7 +125,9 @@ async fn run_attached(client: &LocalControlClient) -> Result<Exit, TuiError> {
             if state.pending.is_some() {
                 state.chat.insert(
                     0,
-                    "Finish or cancel the current operation before launching the game.".to_owned(),
+                    ChatEntry::notice(
+                        "Finish or cancel the current operation before launching the game.",
+                    ),
                 );
                 state.tab = Tab::Chat;
                 continue;
@@ -262,15 +265,25 @@ async fn finish_pending(
     let (input, operation_id, destination, response) =
         state.pending.take().expect("pending task exists").await?;
     state.busy = false;
-    let text = match response {
-        Ok(response) => format_response(response),
+    let (text, render_markdown) = match response {
+        Ok(response) => {
+            let render_markdown =
+                destination == Tab::Chat && response.ok && !input.trim_start().starts_with('/');
+            (format_response(response), render_markdown)
+        }
         Err(error) => {
             if destination == Tab::Chat {
                 state.input.clone_from(&input);
                 state.retry_operation_id = Some(operation_id);
-                format!("Error: {error}\nPress Enter to retry this exact operation.")
+                (
+                    format!("Error: {error}\nPress Enter to retry this exact operation."),
+                    false,
+                )
             } else {
-                format!("Error: {error}\nRefresh this view before retrying.")
+                (
+                    format!("Error: {error}\nRefresh this view before retrying."),
+                    false,
+                )
             }
         }
     };
@@ -284,7 +297,9 @@ async fn finish_pending(
         state.today_notice = Some(text);
         refresh_today(client, state).await;
     } else {
-        state.chat.insert(0, format!("> {input}\n\n{text}"));
+        state
+            .chat
+            .insert(0, ChatEntry::response(input, text, render_markdown));
         state.tab = Tab::Chat;
     }
     state.scroll = 0;
@@ -838,6 +853,297 @@ fn format_action(action: &RoutineActionControlItem, selected: bool) -> String {
     )
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ChatEntry {
+    input: Option<String>,
+    response: String,
+    render_markdown: bool,
+}
+
+impl ChatEntry {
+    fn response(input: String, response: String, render_markdown: bool) -> Self {
+        Self {
+            input: Some(input),
+            response,
+            render_markdown,
+        }
+    }
+
+    fn notice(message: impl Into<String>) -> Self {
+        Self {
+            input: None,
+            response: message.into(),
+            render_markdown: false,
+        }
+    }
+
+    fn plain_text(&self) -> String {
+        self.input.as_ref().map_or_else(
+            || self.response.clone(),
+            |input| format!("> {input}\n\n{}", self.response),
+        )
+    }
+}
+
+fn render_chat(entries: &[ChatEntry]) -> Text<'static> {
+    if entries.is_empty() {
+        return Text::raw("Type a message or slash command below.");
+    }
+    let mut lines = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        if let Some(input) = entry.input.as_deref() {
+            lines.push(Line::from(vec![
+                Span::styled("> ", Style::default().fg(Color::Cyan)),
+                Span::raw(input.to_owned()),
+            ]));
+            lines.push(Line::default());
+        }
+        if entry.render_markdown {
+            lines.extend(render_markdown(&entry.response));
+        } else {
+            lines.extend(plain_lines(&entry.response));
+        }
+        if index + 1 < entries.len() {
+            lines.push(Line::default());
+        }
+    }
+    Text::from(lines)
+}
+
+fn plain_lines(text: &str) -> Vec<Line<'static>> {
+    text.split('\n')
+        .map(|line| Line::from(line.to_owned()))
+        .collect()
+}
+
+fn render_markdown(markdown: &str) -> Vec<Line<'static>> {
+    MarkdownRenderer::default().render(markdown)
+}
+
+#[derive(Default)]
+struct MarkdownRenderer {
+    lines: Vec<Line<'static>>,
+    spans: Vec<Span<'static>>,
+    heading: Option<HeadingLevel>,
+    strong_depth: usize,
+    emphasis_depth: usize,
+    strikethrough_depth: usize,
+    quote_depth: usize,
+    lists: Vec<Option<u64>>,
+    links: Vec<String>,
+    code_block: bool,
+}
+
+impl MarkdownRenderer {
+    fn render(mut self, markdown: &str) -> Vec<Line<'static>> {
+        let options =
+            Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
+        for event in Parser::new_ext(markdown, options) {
+            self.event(event);
+        }
+        self.flush_line();
+        while self.lines.last().is_some_and(|line| line.spans.is_empty()) {
+            self.lines.pop();
+        }
+        self.lines
+    }
+
+    fn event(&mut self, event: MarkdownEvent<'_>) {
+        match event {
+            MarkdownEvent::Start(tag) => self.start(tag),
+            MarkdownEvent::End(tag) => self.end(tag),
+            MarkdownEvent::Text(text) => self.push_text(&text, self.text_style()),
+            MarkdownEvent::Code(code) => self.push_text(
+                &code,
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::DIM),
+            ),
+            MarkdownEvent::SoftBreak => self.push_text(" ", self.text_style()),
+            MarkdownEvent::HardBreak => self.flush_line(),
+            MarkdownEvent::Rule => {
+                self.flush_line();
+                self.spans.push(Span::styled(
+                    "────────────────────────",
+                    Style::default().fg(Color::DarkGray),
+                ));
+                self.flush_line();
+            }
+            MarkdownEvent::TaskListMarker(checked) => self.push_text(
+                if checked { "[x] " } else { "[ ] " },
+                Style::default().fg(Color::Cyan),
+            ),
+            MarkdownEvent::FootnoteReference(reference) => {
+                self.push_text(&format!("[{reference}]"), Style::default().fg(Color::Blue))
+            }
+            MarkdownEvent::Html(html) | MarkdownEvent::InlineHtml(html) => self.push_text(
+                &html,
+                Style::default()
+                    .fg(Color::DarkGray)
+                    .add_modifier(Modifier::DIM),
+            ),
+            _ => {}
+        }
+    }
+
+    fn start(&mut self, tag: Tag<'_>) {
+        match tag {
+            Tag::Heading { level, .. } => {
+                self.flush_line();
+                self.heading = Some(level);
+            }
+            Tag::BlockQuote(_) => {
+                self.flush_line();
+                self.quote_depth += 1;
+            }
+            Tag::CodeBlock(_) => {
+                self.flush_line();
+                self.code_block = true;
+            }
+            Tag::List(start) => {
+                self.flush_line();
+                self.lists.push(start);
+            }
+            Tag::Item => {
+                self.flush_line();
+                self.add_container_prefix();
+                for _ in 1..self.lists.len() {
+                    self.spans.push(Span::raw("  "));
+                }
+                let marker = match self.lists.last_mut() {
+                    Some(Some(next)) => {
+                        let marker = format!("{next}. ");
+                        *next = next.saturating_add(1);
+                        marker
+                    }
+                    _ => "• ".to_owned(),
+                };
+                self.spans
+                    .push(Span::styled(marker, Style::default().fg(Color::Cyan)));
+            }
+            Tag::Strong => self.strong_depth += 1,
+            Tag::Emphasis => self.emphasis_depth += 1,
+            Tag::Strikethrough => self.strikethrough_depth += 1,
+            Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. } => {
+                self.links.push(dest_url.into_string());
+            }
+            Tag::TableCell if !self.spans.is_empty() => {
+                self.spans
+                    .push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
+            }
+            _ => {}
+        }
+    }
+
+    fn end(&mut self, tag: TagEnd) {
+        match tag {
+            TagEnd::Paragraph => {
+                self.flush_line();
+                if self.lists.is_empty() {
+                    self.blank_line();
+                }
+            }
+            TagEnd::Heading(_) => {
+                self.flush_line();
+                self.blank_line();
+                self.heading = None;
+            }
+            TagEnd::BlockQuote(_) => {
+                self.flush_line();
+                self.quote_depth = self.quote_depth.saturating_sub(1);
+                self.blank_line();
+            }
+            TagEnd::CodeBlock => {
+                self.flush_line();
+                self.code_block = false;
+                self.blank_line();
+            }
+            TagEnd::List(_) => {
+                self.flush_line();
+                self.lists.pop();
+                if self.lists.is_empty() {
+                    self.blank_line();
+                }
+            }
+            TagEnd::Item | TagEnd::TableRow => self.flush_line(),
+            TagEnd::Strong => self.strong_depth = self.strong_depth.saturating_sub(1),
+            TagEnd::Emphasis => self.emphasis_depth = self.emphasis_depth.saturating_sub(1),
+            TagEnd::Strikethrough => {
+                self.strikethrough_depth = self.strikethrough_depth.saturating_sub(1);
+            }
+            TagEnd::Link | TagEnd::Image => {
+                if let Some(destination) = self.links.pop()
+                    && !destination.is_empty()
+                {
+                    self.push_text(
+                        &format!(" ({destination})"),
+                        Style::default().fg(Color::Blue).add_modifier(Modifier::DIM),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn text_style(&self) -> Style {
+        let mut style = match self.heading {
+            Some(HeadingLevel::H1) => Style::default().fg(Color::Cyan),
+            Some(HeadingLevel::H2) => Style::default().fg(Color::Blue),
+            Some(_) => Style::default().fg(Color::Magenta),
+            None if self.code_block => Style::default().fg(Color::Yellow),
+            None if !self.links.is_empty() => Style::default().fg(Color::Blue),
+            None => Style::default(),
+        };
+        if self.heading.is_some() || self.strong_depth > 0 {
+            style = style.add_modifier(Modifier::BOLD);
+        }
+        if self.emphasis_depth > 0 {
+            style = style.add_modifier(Modifier::ITALIC);
+        }
+        if self.strikethrough_depth > 0 {
+            style = style.add_modifier(Modifier::CROSSED_OUT);
+        }
+        if !self.links.is_empty() {
+            style = style.add_modifier(Modifier::UNDERLINED);
+        }
+        style
+    }
+
+    fn push_text(&mut self, text: &str, style: Style) {
+        for (index, part) in text.split('\n').enumerate() {
+            if index > 0 {
+                self.flush_line();
+            }
+            if !part.is_empty() {
+                self.add_container_prefix();
+                self.spans.push(Span::styled(part.to_owned(), style));
+            }
+        }
+    }
+
+    fn add_container_prefix(&mut self) {
+        if self.spans.is_empty() && self.quote_depth > 0 {
+            self.spans.push(Span::styled(
+                "│ ".repeat(self.quote_depth),
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+    }
+
+    fn flush_line(&mut self) {
+        if !self.spans.is_empty() {
+            self.lines.push(Line::from(std::mem::take(&mut self.spans)));
+        }
+    }
+
+    fn blank_line(&mut self) {
+        self.flush_line();
+        if self.lines.last().is_some_and(|line| !line.spans.is_empty()) {
+            self.lines.push(Line::default());
+        }
+    }
+}
+
 fn draw(frame: &mut ratatui::Frame<'_>, state: &WorkspaceState) {
     let area = frame.area();
     let chunks = Layout::default()
@@ -869,7 +1175,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, state: &WorkspaceState) {
         chunks[0],
     );
     frame.render_widget(
-        Paragraph::new(state.content())
+        Paragraph::new(state.rendered_content())
             .block(
                 Block::default()
                     .borders(Borders::ALL)
@@ -1003,7 +1309,7 @@ fn record_game_result(state: &mut WorkspaceState, result: Result<ExitStatus, Gam
         ),
         Err(error) => format!("Game launch failed: {error}"),
     };
-    state.chat.insert(0, message);
+    state.chat.insert(0, ChatEntry::notice(message));
     state.tab = Tab::Chat;
     state.scroll = 0;
 }
@@ -1138,7 +1444,7 @@ impl Tab {
 struct WorkspaceState {
     tab: Tab,
     input: String,
-    chat: Vec<String>,
+    chat: Vec<ChatEntry>,
     today_items: Vec<TodayControlItem>,
     selected_today: usize,
     today_date: String,
@@ -1208,7 +1514,11 @@ impl WorkspaceState {
             if self.chat.is_empty() {
                 "Type a message or slash command below.".to_owned()
             } else {
-                self.chat.join("\n\n")
+                self.chat
+                    .iter()
+                    .map(ChatEntry::plain_text)
+                    .collect::<Vec<_>>()
+                    .join("\n\n")
             }
         } else if self.tab == Tab::Actions {
             format_actions(self)
@@ -1218,6 +1528,14 @@ impl WorkspaceState {
             format_routines(self)
         } else {
             self.panels[self.tab.index()].clone()
+        }
+    }
+
+    fn rendered_content(&self) -> Text<'static> {
+        if self.tab == Tab::Chat {
+            render_chat(&self.chat)
+        } else {
+            Text::raw(self.content())
         }
     }
 
@@ -1418,14 +1736,15 @@ impl TuiError {
 #[cfg(test)]
 mod tests {
     use super::{
-        RoutineActionControlItem, RoutineDashboardControlItem, RoutineOperation,
+        ChatEntry, RoutineActionControlItem, RoutineDashboardControlItem, RoutineOperation,
         RoutineRunControlItem, Tab, TodayControlItem, TodayOperation, WorkspaceState,
         action_decision_command, configured_game_command, format_actions, format_response,
         format_routine_dashboard_item, format_routine_run, format_routines, format_today,
-        game_executable_path, routine_operation_command, today_delivery_toggle_command,
-        today_operation_command,
+        game_executable_path, render_chat, render_markdown, routine_operation_command,
+        today_delivery_toggle_command, today_operation_command,
     };
     use crate::terminal::control::GameSessionLaunch;
+    use ratatui::style::{Color, Modifier};
 
     #[test]
     fn tabs_cycle_in_both_directions() {
@@ -1490,6 +1809,79 @@ mod tests {
                 .content()
                 .contains("Type a message")
         );
+    }
+
+    #[test]
+    fn markdown_renderer_styles_common_chat_blocks() {
+        let lines = render_markdown(
+            "# Heading\n\nUse **bold**, *care*, and `code`.\n\n- first\n- second\n\n[site](https://example.com)",
+        );
+        let spans = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .collect::<Vec<_>>();
+
+        assert!(spans.iter().any(|span| {
+            span.content == "Heading"
+                && span.style.fg == Some(Color::Cyan)
+                && span.style.add_modifier.contains(Modifier::BOLD)
+        }));
+        assert!(spans.iter().any(|span| {
+            span.content == "bold" && span.style.add_modifier.contains(Modifier::BOLD)
+        }));
+        assert!(spans.iter().any(|span| {
+            span.content == "care" && span.style.add_modifier.contains(Modifier::ITALIC)
+        }));
+        assert!(
+            spans
+                .iter()
+                .any(|span| { span.content == "code" && span.style.fg == Some(Color::Yellow) })
+        );
+        assert_eq!(
+            spans
+                .iter()
+                .filter(|span| span.content.as_ref() == "• ")
+                .count(),
+            2
+        );
+        assert!(spans.iter().any(|span| {
+            span.content == "site" && span.style.add_modifier.contains(Modifier::UNDERLINED)
+        }));
+        assert!(
+            spans
+                .iter()
+                .any(|span| span.content.contains("https://example.com"))
+        );
+    }
+
+    #[test]
+    fn chat_renders_markdown_only_for_assistant_responses() {
+        let text = render_chat(&[
+            ChatEntry::response(
+                "show **literally**".to_owned(),
+                "This is **styled**.".to_owned(),
+                true,
+            ),
+            ChatEntry::response(
+                "/command".to_owned(),
+                "Keep **plain** markers.".to_owned(),
+                false,
+            ),
+        ]);
+
+        assert!(
+            text.lines[0]
+                .spans
+                .iter()
+                .any(|span| span.content.contains("**literally**")
+                    && !span.style.add_modifier.contains(Modifier::BOLD))
+        );
+        assert!(text.lines.iter().flat_map(|line| &line.spans).any(|span| {
+            span.content == "styled" && span.style.add_modifier.contains(Modifier::BOLD)
+        }));
+        assert!(text.lines.iter().flat_map(|line| &line.spans).any(|span| {
+            span.content.contains("**plain**") && !span.style.add_modifier.contains(Modifier::BOLD)
+        }));
     }
 
     #[test]
