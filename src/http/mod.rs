@@ -1165,7 +1165,7 @@ mod tests {
         assert_eq!(requests.len(), 1);
         let request: Value = serde_json::from_slice(&requests[0].body).unwrap();
         assert!(request.get("tools").is_none());
-        assert_eq!(request["max_tokens"], 128);
+        assert_eq!(request["max_tokens"], 512);
         assert_eq!(request["temperature"], 0.2);
         assert_eq!(request["response_format"]["type"], "json_schema");
         let messages = request["messages"].as_array().unwrap();
