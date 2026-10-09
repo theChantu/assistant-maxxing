@@ -724,6 +724,12 @@ bubbles, or liquid physics. Authored sprites remain visible beneath the optional
 failure cannot make rewards invisible or uncollectable. Adding another item requires profile and layer
 data rather than another rendering system.
 
+F2 toggles a non-canonical character-art lab with 16×20 player, lunger, and ranged-coward
+silhouette fixtures displayed at exact 3× nearest-neighbor scale. Their stepped four-frame motion
+only moves, leans, or squashes each complete sprite; it does not animate detached details or affect
+gameplay entities. Editable SVG sources and deterministic ImageMagick render scripts live under
+`game/art/characters/` and `game/art/items/`.
+
 Dialogue uses a renderer-independent validated graph model with typed dialogue, node, speaker, and
 flag IDs. It supports queued non-blocking barks, combat-pausing conversations, conditional choices,
 one-shot requests, and persistent flags. Conversations may only set or clear dialogue flags; they

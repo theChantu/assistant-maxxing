@@ -7,6 +7,7 @@ use bevy::{
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod audio;
+mod character_visual;
 mod dialogue;
 mod dialogue_fixture;
 mod enemy;
@@ -19,6 +20,7 @@ mod settings;
 mod world;
 
 use audio::{AudioCue, AudioCueQueue, AudioMixer, AudioSettings, GameAudioPlugin, Soundscape};
+use character_visual::CharacterVisualPlugin;
 use dialogue::{DialogueDirector, DialogueId, DialogueMode, DialogueNodeId};
 use dialogue_fixture::{
     bark_id as developer_bark_id, conversation_id as developer_conversation_id,
@@ -192,6 +194,7 @@ fn main() {
                     ..default()
                 }),
         )
+        .add_plugins(CharacterVisualPlugin)
         .add_plugins(ItemVisualPlugin)
         .add_plugins(GameAudioPlugin)
         .add_systems(Startup, setup.after(item_visual::initialize_item_visuals))
@@ -3769,7 +3772,8 @@ fn update_readout(
          seed {} · score {}\n\
          WASD move · mouse aim/fire · Space dash · R reset · F3 AI debug\n\
          E take/replace · Q leave · I inspect · X drop\n\
-         F4 dialogue fixture · F5 bark · F6 item lab · F7 mute · F8/F9 volume\n\
+         F2 character lab · F4 dialogue fixture · F5 bark · F6 item lab\n\
+         F7 mute · F8/F9 volume\n\
          ↑/↓ move speed · ←/→ dash multiplier · PgUp/PgDn projectile speed\n\n\
          move speed: {:.0}\n\
          dash multiplier: {:.2}x\n\
