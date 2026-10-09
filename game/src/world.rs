@@ -75,7 +75,7 @@ pub(crate) enum RoomTemplate {
 pub(crate) enum EncounterEnemyKind {
     Lunger,
     RangedCoward,
-    BossPlaceholder,
+    GoonKing,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -334,12 +334,12 @@ impl DungeonMap {
                         || room
                             .encounter
                             .iter()
-                            .any(|enemy| enemy.kind == EncounterEnemyKind::BossPlaceholder)
+                            .any(|enemy| enemy.kind == EncounterEnemyKind::GoonKing)
                         || room.cleared != room.encounter.iter().all(|enemy| enemy.defeated)
                 }
                 RoomKind::Boss => {
                     room.encounter.len() != 1
-                        || room.encounter[0].kind != EncounterEnemyKind::BossPlaceholder
+                        || room.encounter[0].kind != EncounterEnemyKind::GoonKing
                         || room.cleared != room.encounter[0].defeated
                 }
             }
@@ -377,11 +377,11 @@ fn encounter_for(
     spec: FloorSpec,
     random: &mut DeterministicRandom,
 ) -> Vec<EncounterEnemy> {
-    use EncounterEnemyKind::{BossPlaceholder, Lunger, RangedCoward};
+    use EncounterEnemyKind::{GoonKing, Lunger, RangedCoward};
 
     if kind == RoomKind::Boss {
         return vec![EncounterEnemy {
-            kind: BossPlaceholder,
+            kind: GoonKing,
             health_bonus: spec.boss_health_bonus,
             defeated: false,
         }];
@@ -432,7 +432,7 @@ const fn threat_cost(kind: EncounterEnemyKind) -> u8 {
     match kind {
         EncounterEnemyKind::Lunger => 2,
         EncounterEnemyKind::RangedCoward => 3,
-        EncounterEnemyKind::BossPlaceholder => 0,
+        EncounterEnemyKind::GoonKing => 0,
     }
 }
 

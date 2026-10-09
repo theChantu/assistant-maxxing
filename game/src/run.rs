@@ -223,7 +223,7 @@ const fn enemy_threat(kind: EncounterEnemyKind) -> u8 {
     match kind {
         EncounterEnemyKind::Lunger => 2,
         EncounterEnemyKind::RangedCoward => 3,
-        EncounterEnemyKind::BossPlaceholder => 10,
+        EncounterEnemyKind::GoonKing => 10,
     }
 }
 

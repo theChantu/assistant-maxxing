@@ -690,9 +690,11 @@ The gameplay HUD shows bounded health blocks, floor, difficulty tier, score, see
 item state, nearby reward controls, a dedicated boss-health bar, and role icons for discovered reward,
 respite, and boss rooms. Short dark fades mark room, floor, menu, extraction, and defeat transitions
 without changing simulation timing.
-The farthest room contains a deliberately non-canonical graybox boss with alternating committed
-charges and telegraphed three-shot spreads. Its movement and attack cadence accelerate below half
-health. Defeating it freezes combat and opens an explicit extraction decision: cash out into a run
+The farthest room contains the Goon King, a tissue-crowned flesh blob fused to a filthy office chair,
+with alternating committed chair charges and telegraphed three-tissue spreads. Authored idle, charge,
+volley, and recovery sprites observe the existing combat intent without changing it. Below half
+health, the blanket comes off, a pixel-censored phase-two sprite appears, and movement and attack
+cadence accelerate. Defeating him freezes combat and opens an explicit extraction decision: cash out into a run
 summary or descend while retaining cursed-item state and recovering two health. Death is terminal;
 room clears, kills, damage, elapsed time, deepest floor, seed, and non-farmable score accumulate until
 extraction or defeat.
@@ -729,8 +731,8 @@ bubbles, or liquid physics. Authored sprites remain visible beneath the optional
 failure cannot make rewards invisible or uncollectable. Adding another item requires profile and layer
 data rather than another rendering system.
 
-F2 toggles a non-canonical character-art lab with 16×20 player, lunger, and adult flasher-coward
-silhouette fixtures plus a 32×32 Goon King boss concept, all displayed at exact 3× nearest-neighbor
+F2 toggles a character-art lab with non-canonical 16×20 player, lunger, and adult flasher-coward
+silhouette fixtures plus the approved 32×32 Goon King, all displayed at exact 3× nearest-neighbor
 scale. Their stepped four-frame motion
 only moves, leans, or squashes each complete sprite; it does not animate detached details or affect
 gameplay entities. Editable SVG sources and deterministic ImageMagick render scripts live under

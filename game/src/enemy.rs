@@ -24,7 +24,7 @@ const ENEMY_PROJECTILE_RANGE: f32 = 860.0;
 pub(crate) enum EnemyArchetype {
     Lunger,
     RangedCoward,
-    BossPlaceholder,
+    GoonKing,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,7 +110,7 @@ impl EnemyBrain {
         }
     }
 
-    pub(crate) const fn boss_placeholder() -> Self {
+    pub(crate) const fn goon_king() -> Self {
         Self {
             behavior: EnemyBehavior::Boss(BossPhase::Pursuing {
                 attack_in: 1.2,
@@ -123,7 +123,7 @@ impl EnemyBrain {
         match self.behavior {
             EnemyBehavior::Lunger(_) => EnemyArchetype::Lunger,
             EnemyBehavior::RangedCoward(_) => EnemyArchetype::RangedCoward,
-            EnemyBehavior::Boss(_) => EnemyArchetype::BossPlaceholder,
+            EnemyBehavior::Boss(_) => EnemyArchetype::GoonKing,
         }
     }
 
@@ -905,7 +905,7 @@ mod tests {
 
     #[test]
     fn boss_alternates_committed_charge_and_spread_attacks() {
-        let mut brain = EnemyBrain::boss_placeholder();
+        let mut brain = EnemyBrain::goon_king();
         let charge_warning = brain.tick(1.2, observation());
         assert_eq!(charge_warning.cue, EnemyCue::Telegraph);
         assert_eq!(
@@ -937,11 +937,11 @@ mod tests {
 
     #[test]
     fn boss_second_phase_increases_charge_speed() {
-        let mut full_health = EnemyBrain::boss_placeholder();
+        let mut full_health = EnemyBrain::goon_king();
         full_health.tick(1.2, observation());
         let first_phase = full_health.tick(0.7, observation());
 
-        let mut half_health = EnemyBrain::boss_placeholder();
+        let mut half_health = EnemyBrain::goon_king();
         half_health.tick(
             1.2,
             EnemyObservation {
@@ -977,7 +977,7 @@ mod tests {
             EnemyCue::Chase
         );
         assert_eq!(
-            EnemyBrain::boss_placeholder().tick(10.0, sleeping).cue,
+            EnemyBrain::goon_king().tick(10.0, sleeping).cue,
             EnemyCue::Chase
         );
     }
@@ -1009,7 +1009,7 @@ mod tests {
 
     #[test]
     fn spread_preview_matches_projectile_spread() {
-        let mut brain = EnemyBrain::boss_placeholder();
+        let mut brain = EnemyBrain::goon_king();
         brain.tick(1.2, observation());
         brain.tick(0.7, observation());
         brain.tick(0.28, observation());

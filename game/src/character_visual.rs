@@ -19,7 +19,11 @@ impl Plugin for CharacterVisualPlugin {
         embedded_asset!(app, "src", "character_art/lunger_a.png");
         embedded_asset!(app, "src", "character_art/coward_a.png");
         embedded_asset!(app, "src", "character_art/goon_king_a.png");
-        app.add_systems(Startup, initialize_character_fixtures)
+        embedded_asset!(app, "src", "character_art/goon_king_charge_a.png");
+        embedded_asset!(app, "src", "character_art/goon_king_volley_a.png");
+        embedded_asset!(app, "src", "character_art/goon_king_recover_a.png");
+        embedded_asset!(app, "src", "character_art/goon_king_phase_two_a.png");
+        app.add_systems(Startup, initialize_character_visuals)
             .add_systems(
                 Update,
                 (toggle_character_fixtures, animate_character_fixtures),
@@ -52,7 +56,7 @@ impl CharacterFixtureKind {
             Self::Player => "PLAYER A",
             Self::Lunger => "LUNGER A",
             Self::Coward => "COWARD A · FLASHER",
-            Self::GoonKing => "THE GOON KING A",
+            Self::GoonKing => "THE GOON KING · POSE CYCLE",
         }
     }
 
@@ -83,9 +87,71 @@ impl CharacterFixtureKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GoonKingArt {
+    Idle,
+    Charge,
+    Volley,
+    Recover,
+    PhaseTwo,
+}
+
+impl GoonKingArt {
+    const fn index(self) -> usize {
+        match self {
+            Self::Idle => 0,
+            Self::Charge => 1,
+            Self::Volley => 2,
+            Self::Recover => 3,
+            Self::PhaseTwo => 4,
+        }
+    }
+}
+
 #[derive(Resource)]
-struct CharacterFixtureLibrary {
-    textures: Vec<Handle<Image>>,
+pub(crate) struct CharacterVisualLibrary {
+    fixture_textures: Vec<Handle<Image>>,
+    goon_king_textures: Vec<Handle<Image>>,
+}
+
+impl CharacterVisualLibrary {
+    fn fixture_sprite(&self, kind: CharacterFixtureKind) -> Sprite {
+        let image = match kind {
+            CharacterFixtureKind::Player
+            | CharacterFixtureKind::Lunger
+            | CharacterFixtureKind::Coward => self
+                .fixture_textures
+                .get(kind.index())
+                .expect("every character fixture has a texture")
+                .clone(),
+            CharacterFixtureKind::GoonKing => self
+                .goon_king_textures
+                .get(GoonKingArt::Idle.index())
+                .expect("the Goon King has idle art")
+                .clone(),
+        };
+        let mut sprite = Sprite::from_image(image);
+        sprite.custom_size = Some(kind.display_size());
+        sprite
+    }
+
+    pub(crate) fn goon_king_sprite(&self, art: GoonKingArt) -> Sprite {
+        let image = self
+            .goon_king_textures
+            .get(art.index())
+            .expect("every Goon King pose has authored art")
+            .clone();
+        let mut sprite = Sprite::from_image(image);
+        sprite.custom_size = Some(BOSS_PIXEL_CANVAS_SIZE * DISPLAY_SCALE);
+        sprite
+    }
+
+    pub(crate) fn goon_king_texture(&self, art: GoonKingArt) -> Handle<Image> {
+        self.goon_king_textures
+            .get(art.index())
+            .expect("every Goon King pose has authored art")
+            .clone()
+    }
 }
 
 #[derive(Component)]
@@ -94,13 +160,31 @@ struct CharacterFixture {
     base_position: Vec2,
 }
 
-fn initialize_character_fixtures(mut commands: Commands, asset_server: Res<AssetServer>) {
-    commands.insert_resource(CharacterFixtureLibrary {
-        textures: vec![
+pub(crate) fn initialize_character_visuals(mut commands: Commands, asset_server: Res<AssetServer>) {
+    commands.insert_resource(CharacterVisualLibrary {
+        fixture_textures: vec![
             load_embedded_asset!(asset_server.as_ref(), "character_art/player_a.png"),
             load_embedded_asset!(asset_server.as_ref(), "character_art/lunger_a.png"),
             load_embedded_asset!(asset_server.as_ref(), "character_art/coward_a.png"),
+        ],
+        goon_king_textures: vec![
             load_embedded_asset!(asset_server.as_ref(), "character_art/goon_king_a.png"),
+            load_embedded_asset!(
+                asset_server.as_ref(),
+                "character_art/goon_king_charge_a.png"
+            ),
+            load_embedded_asset!(
+                asset_server.as_ref(),
+                "character_art/goon_king_volley_a.png"
+            ),
+            load_embedded_asset!(
+                asset_server.as_ref(),
+                "character_art/goon_king_recover_a.png"
+            ),
+            load_embedded_asset!(
+                asset_server.as_ref(),
+                "character_art/goon_king_phase_two_a.png"
+            ),
         ],
     });
 }
@@ -108,7 +192,7 @@ fn initialize_character_fixtures(mut commands: Commands, asset_server: Res<Asset
 fn toggle_character_fixtures(
     mut commands: Commands,
     keys: Res<ButtonInput<KeyCode>>,
-    library: Res<CharacterFixtureLibrary>,
+    library: Res<CharacterVisualLibrary>,
     fixtures: Query<Entity, With<CharacterFixture>>,
 ) {
     if !keys.just_pressed(KeyCode::F2) {
@@ -118,14 +202,7 @@ fn toggle_character_fixtures(
     if fixtures.is_empty() {
         for kind in CharacterFixtureKind::ALL {
             let position = kind.position();
-            let mut sprite = Sprite::from_image(
-                library
-                    .textures
-                    .get(kind.index())
-                    .expect("every character fixture has a texture")
-                    .clone(),
-            );
-            sprite.custom_size = Some(kind.display_size());
+            let sprite = library.fixture_sprite(kind);
             commands
                 .spawn((
                     sprite,
@@ -153,15 +230,29 @@ fn toggle_character_fixtures(
 
 fn animate_character_fixtures(
     time: Res<Time>,
-    mut fixtures: Query<(&CharacterFixture, &mut Transform)>,
+    library: Res<CharacterVisualLibrary>,
+    mut fixtures: Query<(&CharacterFixture, &mut Sprite, &mut Transform)>,
 ) {
     let tick = (time.elapsed_secs() * 4.0).floor() as u32;
-    for (fixture, mut transform) in &mut fixtures {
+    for (fixture, mut sprite, mut transform) in &mut fixtures {
+        if fixture.kind == CharacterFixtureKind::GoonKing {
+            sprite.image = library.goon_king_texture(fixture_goon_king_art(tick));
+        }
         let pose = fixture_pose(fixture.kind, tick);
         transform.translation.x = fixture.base_position.x + pose.offset.x;
         transform.translation.y = fixture.base_position.y + pose.offset.y;
         transform.rotation = Quat::from_rotation_z(pose.rotation);
         transform.scale = pose.scale.extend(1.0);
+    }
+}
+
+fn fixture_goon_king_art(tick: u32) -> GoonKingArt {
+    match (tick / 4) % 5 {
+        0 => GoonKingArt::Idle,
+        1 => GoonKingArt::Charge,
+        2 => GoonKingArt::Volley,
+        3 => GoonKingArt::Recover,
+        _ => GoonKingArt::PhaseTwo,
     }
 }
 
@@ -218,5 +309,15 @@ mod tests {
                 assert!(pose.scale.max_element() <= 1.05);
             }
         }
+    }
+
+    #[test]
+    fn goon_king_fixture_cycles_every_authored_pose() {
+        assert_eq!(fixture_goon_king_art(0), GoonKingArt::Idle);
+        assert_eq!(fixture_goon_king_art(4), GoonKingArt::Charge);
+        assert_eq!(fixture_goon_king_art(8), GoonKingArt::Volley);
+        assert_eq!(fixture_goon_king_art(12), GoonKingArt::Recover);
+        assert_eq!(fixture_goon_king_art(16), GoonKingArt::PhaseTwo);
+        assert_eq!(fixture_goon_king_art(20), GoonKingArt::Idle);
     }
 }

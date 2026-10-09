@@ -20,7 +20,7 @@ mod settings;
 mod world;
 
 use audio::{AudioCue, AudioCueQueue, AudioMixer, AudioSettings, GameAudioPlugin, Soundscape};
-use character_visual::CharacterVisualPlugin;
+use character_visual::{CharacterVisualLibrary, CharacterVisualPlugin, GoonKingArt};
 use dialogue::{DialogueDirector, DialogueId, DialogueMode, DialogueNodeId};
 use dialogue_fixture::{
     bark_id as developer_bark_id, conversation_id as developer_conversation_id,
@@ -197,7 +197,12 @@ fn main() {
         .add_plugins(CharacterVisualPlugin)
         .add_plugins(ItemVisualPlugin)
         .add_plugins(GameAudioPlugin)
-        .add_systems(Startup, setup.after(item_visual::initialize_item_visuals))
+        .add_systems(
+            Startup,
+            setup
+                .after(item_visual::initialize_item_visuals)
+                .after(character_visual::initialize_character_visuals),
+        )
         .add_systems(Update, (update_run_menu, update_dialogue).chain())
         .add_systems(
             Update,
@@ -239,6 +244,7 @@ fn main() {
                 animate_combat_feedback,
                 update_attack_visuals,
                 update_combat_feedback,
+                update_goon_king_visuals,
                 update_camera_shake,
                 toggle_item_shader_preview,
                 update_room_visuals,
@@ -649,6 +655,12 @@ struct ItemPickup {
 struct ItemShaderPreview;
 
 #[derive(Component)]
+struct GoonKingVisual {
+    owner: Entity,
+    art: GoonKingArt,
+}
+
+#[derive(Component)]
 struct FeedbackTransient;
 
 #[derive(Component)]
@@ -789,6 +801,7 @@ struct RunMenuState<'w, 's> {
     feedback: ResMut<'w, CombatFeedbackQueue>,
     checkpoint: ResMut<'w, CheckpointRequest>,
     visuals: Res<'w, ItemVisualLibrary>,
+    character_visuals: Res<'w, CharacterVisualLibrary>,
     dialogue: Res<'w, GameDialogue>,
     audio: ResMut<'w, AudioCueQueue>,
     audio_settings: ResMut<'w, AudioSettings>,
@@ -811,6 +824,7 @@ struct RoomTransitionState<'w> {
     items: ResMut<'w, PlayerItems>,
     round: ResMut<'w, CombatRound>,
     visuals: Res<'w, ItemVisualLibrary>,
+    character_visuals: Res<'w, CharacterVisualLibrary>,
     feedback: ResMut<'w, CombatFeedbackQueue>,
     checkpoint: ResMut<'w, CheckpointRequest>,
 }
@@ -848,6 +862,7 @@ fn setup(
     initial_health: Res<InitialPlayerHealth>,
     initial_position: Res<InitialPlayerPosition>,
     visuals: Res<ItemVisualLibrary>,
+    character_visuals: Res<CharacterVisualLibrary>,
 ) {
     commands.spawn(Camera2d);
 
@@ -908,7 +923,7 @@ fn setup(
         });
 
     if !run.map.current().cleared {
-        spawn_room_encounter(&mut commands, run.map.current());
+        spawn_room_encounter(&mut commands, run.map.current(), &character_visuals);
     } else if let Some(item) = run.map.current().item_reward.as_ref() {
         spawn_item_pickup(&mut commands, &visuals, item.kind, Vec2::ZERO);
     }
@@ -1205,7 +1220,11 @@ fn spawn_doors(commands: &mut Commands, map: &DungeonMap) {
     }
 }
 
-fn spawn_room_encounter(commands: &mut Commands, room: &RoomState) {
+fn spawn_room_encounter(
+    commands: &mut Commands,
+    room: &RoomState,
+    character_visuals: &CharacterVisualLibrary,
+) {
     for (slot, enemy) in room.encounter.iter().enumerate() {
         if !enemy.defeated {
             spawn_enemy(
@@ -1214,6 +1233,7 @@ fn spawn_room_encounter(commands: &mut Commands, room: &RoomState) {
                 enemy.kind,
                 enemy.health_bonus,
                 encounter_spawn_position(room.template, slot),
+                character_visuals,
             );
         }
     }
@@ -1225,6 +1245,7 @@ fn spawn_enemy(
     kind: EncounterEnemyKind,
     health_bonus: u8,
     position: Vec2,
+    character_visuals: &CharacterVisualLibrary,
 ) {
     let (brain, health, size, color) = match kind {
         EncounterEnemyKind::Lunger => (
@@ -1239,31 +1260,45 @@ fn spawn_enemy(
             ENEMY_SIZE,
             Color::srgb(0.2, 0.75, 0.72),
         ),
-        EncounterEnemyKind::BossPlaceholder => (
-            EnemyBrain::boss_placeholder(),
+        EncounterEnemyKind::GoonKing => (
+            EnemyBrain::goon_king(),
             BOSS_MAX_HEALTH,
             BOSS_SIZE,
             Color::srgb(0.85, 0.18, 0.48),
         ),
     };
     let health = health.saturating_add(health_bonus);
-    let owner = commands
-        .spawn((
-            Sprite::from_color(color, size),
-            Transform::from_translation(position.extend(0.5)),
-            TestEnemy {
-                encounter_slot,
-                health,
-                max_health: health,
-                size,
-                brain,
-                intent: EnemyIntent::IDLE,
-                hit_flash_remaining: 0.0,
-                knockback: Vec2::ZERO,
-                infected: false,
-            },
-        ))
-        .id();
+    let mut owner_commands = commands.spawn((
+        Transform::from_translation(position.extend(0.5)),
+        Visibility::Visible,
+        TestEnemy {
+            encounter_slot,
+            health,
+            max_health: health,
+            size,
+            brain,
+            intent: EnemyIntent::IDLE,
+            hit_flash_remaining: 0.0,
+            knockback: Vec2::ZERO,
+            infected: false,
+        },
+    ));
+    if kind != EncounterEnemyKind::GoonKing {
+        owner_commands.insert(Sprite::from_color(color, size));
+    }
+    let owner = owner_commands.id();
+    if kind == EncounterEnemyKind::GoonKing {
+        commands.entity(owner).with_children(|parent| {
+            parent.spawn((
+                character_visuals.goon_king_sprite(GoonKingArt::Idle),
+                Transform::default(),
+                GoonKingVisual {
+                    owner,
+                    art: GoonKingArt::Idle,
+                },
+            ));
+        });
+    }
     spawn_attack_visual_rig(commands, owner);
 }
 
@@ -1937,7 +1972,12 @@ fn start_new_run(
     );
     *state.round = CombatRound::default();
     state.feedback.pending.clear();
-    spawn_current_floor(commands, &state.run.map, &state.visuals);
+    spawn_current_floor(
+        commands,
+        &state.run.map,
+        &state.visuals,
+        &state.character_visuals,
+    );
     state.save.last_seed = Some(seed);
     state.save.has_continue = true;
     state.checkpoint.active();
@@ -1969,7 +2009,12 @@ fn descend_to_next_floor(
     );
     *state.round = CombatRound::default();
     state.feedback.pending.clear();
-    spawn_current_floor(commands, &state.run.map, &state.visuals);
+    spawn_current_floor(
+        commands,
+        &state.run.map,
+        &state.visuals,
+        &state.character_visuals,
+    );
     state.checkpoint.active();
 }
 
@@ -2008,7 +2053,12 @@ fn restore_latest_checkpoint(
                         && state.run.map.current().item_reward.is_some(),
                 };
                 state.feedback.pending.clear();
-                spawn_current_floor(commands, &state.run.map, &state.visuals);
+                spawn_current_floor(
+                    commands,
+                    &state.run.map,
+                    &state.visuals,
+                    &state.character_visuals,
+                );
                 state.save.has_continue = true;
             }
         }
@@ -2056,12 +2106,17 @@ fn despawn_floor_entities(commands: &mut Commands, entities: &FloorEntities) {
     }
 }
 
-fn spawn_current_floor(commands: &mut Commands, map: &DungeonMap, visuals: &ItemVisualLibrary) {
+fn spawn_current_floor(
+    commands: &mut Commands,
+    map: &DungeonMap,
+    visuals: &ItemVisualLibrary,
+    character_visuals: &CharacterVisualLibrary,
+) {
     spawn_map_tiles(commands, map);
     spawn_doors(commands, map);
     spawn_room_obstacles(commands, map.current().template);
     if !map.current().cleared {
-        spawn_room_encounter(commands, map.current());
+        spawn_room_encounter(commands, map.current(), character_visuals);
     } else if let Some(item) = map.current().item_reward.as_ref() {
         spawn_item_pickup(commands, visuals, item.kind, Vec2::ZERO);
     }
@@ -2645,7 +2700,7 @@ fn resolve_projectile_hits(
                     palette,
                     seed: state.run.stats.shots_hit,
                 });
-                if archetype == EnemyArchetype::BossPlaceholder
+                if archetype == EnemyArchetype::GoonKing
                     && crossed_half_health(previous_health, enemy.health, enemy.max_health)
                 {
                     enemy.hit_flash_remaining = 0.2;
@@ -2673,7 +2728,7 @@ fn resolve_projectile_hits(
                     if outcome.room_cleared {
                         state.feedback.push(CombatFeedback {
                             kind: CombatFeedbackKind::RoomCleared {
-                                boss: archetype == EnemyArchetype::BossPlaceholder,
+                                boss: archetype == EnemyArchetype::GoonKing,
                             },
                             position: enemy_transform.translation.truncate(),
                             direction: Vec2::Y,
@@ -3101,7 +3156,7 @@ fn feedback_palette_for_enemy(archetype: EnemyArchetype) -> FeedbackPalette {
     match archetype {
         EnemyArchetype::Lunger => FeedbackPalette::Lunger,
         EnemyArchetype::RangedCoward => FeedbackPalette::Coward,
-        EnemyArchetype::BossPlaceholder => FeedbackPalette::Boss,
+        EnemyArchetype::GoonKing => FeedbackPalette::Boss,
     }
 }
 
@@ -3411,6 +3466,119 @@ fn update_combat_feedback(
     }
 }
 
+fn update_goon_king_visuals(
+    time: Res<Time>,
+    accessibility: Res<AccessibilitySettings>,
+    library: Res<CharacterVisualLibrary>,
+    bosses: Query<&TestEnemy>,
+    mut visuals: Query<(&mut GoonKingVisual, &mut Sprite, &mut Transform)>,
+) {
+    let tick = (time.elapsed_secs() * 8.0).floor() as u32;
+    for (mut visual, mut sprite, mut transform) in &mut visuals {
+        let Ok(boss) = bosses.get(visual.owner) else {
+            continue;
+        };
+        let phase_two = boss.health.saturating_mul(2) <= boss.max_health;
+        let pattern = boss.intent.attack_preview.map(|preview| preview.pattern);
+        let art = goon_king_art_for(boss.intent.cue, pattern, phase_two);
+        if visual.art != art {
+            visual.art = art;
+            sprite.image = library.goon_king_texture(art);
+        }
+
+        let pose = goon_king_pose(
+            boss.intent.cue,
+            pattern,
+            boss.intent.aim_direction.unwrap_or(Vec2::X),
+            phase_two,
+            tick,
+        );
+        transform.translation = pose.offset.extend(0.1);
+        transform.rotation = Quat::from_rotation_z(pose.rotation);
+        transform.scale = pose.scale.extend(1.0);
+        sprite.color = if accessibility.flashes_enabled && boss.hit_flash_remaining > 0.0 {
+            Color::srgb(1.0, 0.42, 0.5)
+        } else if boss.infected {
+            Color::srgb(0.62, 0.95, 0.6)
+        } else {
+            Color::WHITE
+        };
+    }
+}
+
+fn goon_king_art_for(
+    cue: EnemyCue,
+    pattern: Option<EnemyAttackPattern>,
+    phase_two: bool,
+) -> GoonKingArt {
+    if phase_two {
+        return GoonKingArt::PhaseTwo;
+    }
+    match (cue, pattern) {
+        (EnemyCue::Recover, _) => GoonKingArt::Recover,
+        (EnemyCue::Telegraph | EnemyCue::Attack, Some(EnemyAttackPattern::Charge)) => {
+            GoonKingArt::Charge
+        }
+        (EnemyCue::Telegraph | EnemyCue::Attack, Some(EnemyAttackPattern::Spread)) => {
+            GoonKingArt::Volley
+        }
+        _ => GoonKingArt::Idle,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GoonKingPose {
+    offset: Vec2,
+    rotation: f32,
+    scale: Vec2,
+}
+
+fn goon_king_pose(
+    cue: EnemyCue,
+    pattern: Option<EnemyAttackPattern>,
+    aim_direction: Vec2,
+    phase_two: bool,
+    tick: u32,
+) -> GoonKingPose {
+    let facing = if aim_direction.x < 0.0 { -1.0 } else { 1.0 };
+    let phase_jitter = if phase_two {
+        if tick.is_multiple_of(2) { -1.0 } else { 1.0 }
+    } else {
+        0.0
+    };
+    let mut pose = match (cue, pattern) {
+        (EnemyCue::Attack, Some(EnemyAttackPattern::Charge)) => GoonKingPose {
+            offset: Vec2::new(3.0 * facing, -1.0),
+            rotation: -0.07 * facing,
+            scale: Vec2::new(1.08, 0.92),
+        },
+        (EnemyCue::Telegraph, Some(EnemyAttackPattern::Charge)) => GoonKingPose {
+            offset: Vec2::new(-2.0 * facing, 0.0),
+            rotation: 0.035 * facing,
+            scale: Vec2::new(0.96, 1.04),
+        },
+        (EnemyCue::Telegraph | EnemyCue::Attack, Some(EnemyAttackPattern::Spread)) => {
+            GoonKingPose {
+                offset: Vec2::new(0.0, 1.0),
+                rotation: 0.0,
+                scale: Vec2::new(0.95, 1.05),
+            }
+        }
+        (EnemyCue::Recover, _) => GoonKingPose {
+            offset: Vec2::new(0.0, -2.0),
+            rotation: -0.025 * facing,
+            scale: Vec2::new(1.04, 0.96),
+        },
+        _ => GoonKingPose {
+            offset: Vec2::new(0.0, if tick % 4 == 1 { 1.0 } else { 0.0 }),
+            rotation: 0.0,
+            scale: Vec2::ONE,
+        },
+    };
+    pose.offset.x += phase_jitter;
+    pose
+}
+
 fn enemy_color(archetype: EnemyArchetype, cue: EnemyCue, infected: bool, phase_two: bool) -> Color {
     match (archetype, cue, infected, phase_two) {
         (_, EnemyCue::Telegraph, _, _) => Color::srgb(1.0, 0.65, 0.15),
@@ -3420,18 +3588,12 @@ fn enemy_color(archetype: EnemyArchetype, cue: EnemyCue, infected: bool, phase_t
         (EnemyArchetype::RangedCoward, EnemyCue::Recover, false, _) => {
             Color::srgb(0.16, 0.45, 0.43)
         }
-        (EnemyArchetype::BossPlaceholder, EnemyCue::Recover, false, _) => {
-            Color::srgb(0.5, 0.12, 0.28)
-        }
+        (EnemyArchetype::GoonKing, EnemyCue::Recover, false, _) => Color::srgb(0.5, 0.12, 0.28),
         (_, EnemyCue::Chase, true, _) => Color::srgb(0.25, 0.75, 0.35),
         (EnemyArchetype::Lunger, EnemyCue::Chase, false, _) => Color::srgb(0.72, 0.3, 0.9),
         (EnemyArchetype::RangedCoward, EnemyCue::Chase, false, _) => Color::srgb(0.2, 0.75, 0.72),
-        (EnemyArchetype::BossPlaceholder, EnemyCue::Chase, false, false) => {
-            Color::srgb(0.85, 0.18, 0.48)
-        }
-        (EnemyArchetype::BossPlaceholder, EnemyCue::Chase, false, true) => {
-            Color::srgb(1.0, 0.08, 0.32)
-        }
+        (EnemyArchetype::GoonKing, EnemyCue::Chase, false, false) => Color::srgb(0.85, 0.18, 0.48),
+        (EnemyArchetype::GoonKing, EnemyCue::Chase, false, true) => Color::srgb(1.0, 0.08, 0.32),
     }
 }
 
@@ -3594,7 +3756,7 @@ fn transition_rooms(
     let room = state.run.map.current();
     spawn_room_obstacles(&mut commands, room.template);
     if !room.cleared {
-        spawn_room_encounter(&mut commands, room);
+        spawn_room_encounter(&mut commands, room, &state.character_visuals);
     } else if let Some(item) = room.item_reward.as_ref() {
         spawn_item_pickup(&mut commands, &state.visuals, item.kind, Vec2::ZERO);
         state.round.item_prompt_visible = true;
@@ -3862,7 +4024,7 @@ fn update_hud(
     let player = players.single().ok();
     let boss = enemies
         .iter()
-        .find(|enemy| enemy.brain.archetype() == EnemyArchetype::BossPlaceholder);
+        .find(|enemy| enemy.brain.archetype() == EnemyArchetype::GoonKing);
     for (mut text, mut visibility, top, item, boss_bar, legend) in &mut readouts {
         if top.is_some() {
             *visibility = if visible {
@@ -3902,7 +4064,7 @@ fn update_hud(
             };
             if let Some(boss) = boss {
                 **text = format!(
-                    "BOSS  {}  {}/{}",
+                    "THE GOON KING  {}  {}/{}",
                     health_bar(boss.health, boss.max_health, 20),
                     boss.health,
                     boss.max_health,
@@ -4337,6 +4499,49 @@ mod tests {
         assert!(crossed_half_health(19, 18, 36));
         assert!(!crossed_half_health(18, 17, 36));
         assert!(!crossed_half_health(1, 0, 36));
+    }
+
+    #[test]
+    fn goon_king_art_tracks_authoritative_attack_and_health_state() {
+        assert_eq!(
+            goon_king_art_for(EnemyCue::Chase, None, false),
+            GoonKingArt::Idle
+        );
+        assert_eq!(
+            goon_king_art_for(EnemyCue::Telegraph, Some(EnemyAttackPattern::Charge), false,),
+            GoonKingArt::Charge
+        );
+        assert_eq!(
+            goon_king_art_for(EnemyCue::Attack, Some(EnemyAttackPattern::Spread), false,),
+            GoonKingArt::Volley
+        );
+        assert_eq!(
+            goon_king_art_for(EnemyCue::Recover, None, false),
+            GoonKingArt::Recover
+        );
+        assert_eq!(
+            goon_king_art_for(EnemyCue::Attack, Some(EnemyAttackPattern::Charge), true,),
+            GoonKingArt::PhaseTwo
+        );
+    }
+
+    #[test]
+    fn goon_king_whole_sprite_poses_are_bounded() {
+        for phase_two in [false, true] {
+            for (cue, pattern) in [
+                (EnemyCue::Chase, None),
+                (EnemyCue::Telegraph, Some(EnemyAttackPattern::Charge)),
+                (EnemyCue::Attack, Some(EnemyAttackPattern::Charge)),
+                (EnemyCue::Attack, Some(EnemyAttackPattern::Spread)),
+                (EnemyCue::Recover, None),
+            ] {
+                let pose = goon_king_pose(cue, pattern, -Vec2::X, phase_two, 1);
+                assert!(pose.offset.abs().max_element() <= 4.0);
+                assert!(pose.rotation.abs() <= 0.08);
+                assert!(pose.scale.min_element() >= 0.9);
+                assert!(pose.scale.max_element() <= 1.1);
+            }
+        }
     }
 
     #[test]
