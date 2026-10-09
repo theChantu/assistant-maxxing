@@ -699,8 +699,12 @@ volleys because Jeremy has somehow converted an inherently social hobby into sol
 Later floors currently culminate in the Goon King, a tissue-crowned flesh blob fused to a filthy
 office chair. Authored idle, charge, volley, and recovery sprites observe existing combat intent
 without changing it. Below half health, the blanket comes off, a pixel-censored phase-two sprite
-appears, and movement and attack cadence accelerate. Defeating a boss freezes combat and opens a
-typed reflection choice. Each boss offers Jeremy a hobby-shaped lie and a direct admission of the
+appears, and movement and attack cadence accelerate. Approved bosses deliver short combat barks from
+a bounded presentation-only queue. The text remains upright, pixel-snapped, anchored above its boss,
+clamped to the readable playfield, and subject to replacement cooldowns; attack intent and confirmed
+phase changes may request a bark but the bark system cannot alter combat state. Defeating a boss
+freezes combat and opens a typed reflection choice. Each boss offers Jeremy a hobby-shaped lie and a
+direct admission of the
 need beneath it. The lie fills a bounded Avoidance meter; the admission fills a bounded Vulnerability
 meter. The run model applies this transition atomically and checkpoints the safe boundary instead of
 letting dialogue presentation mutate arbitrary game state. The extraction decision follows: cash out

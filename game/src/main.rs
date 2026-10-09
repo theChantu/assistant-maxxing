@@ -21,7 +21,9 @@ mod settings;
 mod world;
 
 use audio::{AudioCue, AudioCueQueue, AudioMixer, AudioSettings, GameAudioPlugin, Soundscape};
-use boss_narrative::reflection_script;
+use boss_narrative::{
+    BossBarkKind, BossBarkQueue, BossBarkRequest, boss_bark_text, reflection_script,
+};
 use character_visual::{CharacterVisualLibrary, CharacterVisualPlugin, GoonKingArt};
 use dialogue::{DialogueDirector, DialogueId, DialogueMode, DialogueNodeId};
 use dialogue_fixture::{
@@ -152,6 +154,7 @@ fn main() {
         .init_resource::<CameraShake>()
         .init_resource::<HitStop>()
         .init_resource::<CombatFeedbackQueue>()
+        .init_resource::<BossBarkQueue>()
         .init_resource::<RoomClearCelebration>()
         .insert_resource(audio_settings)
         .insert_resource(accessibility_settings)
@@ -247,6 +250,12 @@ fn main() {
                 update_attack_visuals,
                 update_combat_feedback,
                 update_boss_visuals,
+                (
+                    queue_boss_entrance_barks,
+                    spawn_boss_barks,
+                    update_boss_barks,
+                )
+                    .chain(),
                 update_camera_shake,
                 toggle_item_shader_preview,
                 update_room_visuals,
@@ -665,6 +674,15 @@ struct BossVisual {
 }
 
 #[derive(Component)]
+struct BossBark {
+    owner: Entity,
+    remaining: f32,
+}
+
+const BOSS_BARK_DURATION: f32 = 1.6;
+const BOSS_BARK_REPLACEMENT_WINDOW: f32 = 0.35;
+
+#[derive(Component)]
 struct FeedbackTransient;
 
 #[derive(Component)]
@@ -746,6 +764,7 @@ struct ProjectileHitState<'w> {
     run: ResMut<'w, RunWorld>,
     visuals: Res<'w, ItemVisualLibrary>,
     checkpoint: ResMut<'w, CheckpointRequest>,
+    boss_barks: ResMut<'w, BossBarkQueue>,
 }
 
 #[derive(SystemParam)]
@@ -763,6 +782,7 @@ struct EnemyUpdateState<'w> {
     run: Res<'w, RunWorld>,
     feedback: ResMut<'w, CombatFeedbackQueue>,
     audio: ResMut<'w, AudioCueQueue>,
+    boss_barks: ResMut<'w, BossBarkQueue>,
 }
 
 #[derive(SystemParam)]
@@ -2537,7 +2557,7 @@ fn update_enemy(
     time: Res<Time<Fixed>>,
     mut state: EnemyUpdateState,
     players: Query<(&Player, &Transform), Without<TestEnemy>>,
-    mut enemies: Query<(&mut TestEnemy, &mut Transform), Without<Player>>,
+    mut enemies: Query<(Entity, &mut TestEnemy, &mut Transform), Without<Player>>,
     obstacles: Query<&RoomObstacle>,
 ) {
     let Ok((player, player_transform)) = players.single() else {
@@ -2554,9 +2574,9 @@ fn update_enemy(
         .collect::<Vec<_>>();
     let enemy_positions = enemies
         .iter()
-        .map(|(enemy, transform)| (enemy.encounter_slot, transform.translation.truncate()))
+        .map(|(_, enemy, transform)| (enemy.encounter_slot, transform.translation.truncate()))
         .collect::<Vec<_>>();
-    for (mut enemy, mut transform) in &mut enemies {
+    for (enemy_entity, mut enemy, mut transform) in &mut enemies {
         let enemy_position = transform.translation.truncate();
         let player_position = player_transform.translation.truncate();
         let to_player = player_position - enemy_position;
@@ -2602,10 +2622,25 @@ fn update_enemy(
             && enemy.intent.cue == EnemyCue::Telegraph
             && let Some(preview) = enemy.intent.attack_preview
         {
+            let archetype = enemy.brain.archetype();
             state.audio.emit(
                 AudioCue::EnemyTelegraph(preview.pattern),
                 feedback_seed(enemy_position, enemy.encounter_slot as u32),
             );
+            let bark_kind = match preview.pattern {
+                EnemyAttackPattern::Charge => Some(BossBarkKind::Charge),
+                EnemyAttackPattern::Spread => Some(BossBarkKind::Volley),
+                EnemyAttackPattern::Lunge | EnemyAttackPattern::SingleShot => None,
+            };
+            if archetype.is_boss()
+                && let Some(kind) = bark_kind
+            {
+                state.boss_barks.push(BossBarkRequest {
+                    owner: enemy_entity,
+                    archetype,
+                    kind,
+                });
+            }
         }
         if previous_cue != EnemyCue::Attack
             && enemy.intent.cue == EnemyCue::Attack
@@ -2777,6 +2812,11 @@ fn resolve_projectile_hits(
                     && crossed_half_health(previous_health, enemy.health, enemy.max_health)
                 {
                     enemy.hit_flash_remaining = 0.2;
+                    state.boss_barks.push(BossBarkRequest {
+                        owner: enemy_entity,
+                        archetype,
+                        kind: BossBarkKind::PhaseTwo,
+                    });
                     state.feedback.push(CombatFeedback {
                         kind: CombatFeedbackKind::BossPhaseTransition,
                         position: enemy_transform.translation.truncate(),
@@ -3579,6 +3619,118 @@ fn update_boss_visuals(
             Color::WHITE
         };
     }
+}
+
+fn queue_boss_entrance_barks(
+    mut queue: ResMut<BossBarkQueue>,
+    bosses: Query<(Entity, &TestEnemy), Added<TestEnemy>>,
+) {
+    for (entity, boss) in &bosses {
+        let archetype = boss.brain.archetype();
+        if archetype.is_boss() {
+            queue.push(BossBarkRequest {
+                owner: entity,
+                archetype,
+                kind: BossBarkKind::Entrance,
+            });
+        }
+    }
+}
+
+fn spawn_boss_barks(
+    mut commands: Commands,
+    mut queue: ResMut<BossBarkQueue>,
+    bosses: Query<&Transform, With<TestEnemy>>,
+    active_barks: Query<(Entity, &BossBark)>,
+) {
+    for request in queue.take_all() {
+        let Some(text) = boss_bark_text(request.archetype, request.kind) else {
+            continue;
+        };
+        let Ok(owner_transform) = bosses.get(request.owner) else {
+            continue;
+        };
+        let mut blocked_by_cooldown = false;
+        for (entity, active) in &active_barks {
+            if active.owner == request.owner {
+                if active.remaining > BOSS_BARK_REPLACEMENT_WINDOW
+                    && request.kind != BossBarkKind::PhaseTwo
+                {
+                    blocked_by_cooldown = true;
+                    continue;
+                }
+                commands.entity(entity).despawn();
+            }
+        }
+        if blocked_by_cooldown {
+            continue;
+        }
+        let width = (text.chars().count() as f32 * 8.5 + 26.0).clamp(170.0, 390.0);
+        let accent = match request.archetype {
+            EnemyArchetype::DinkTank => Color::srgb(0.72, 1.0, 0.88),
+            EnemyArchetype::GoonKing => Color::srgb(1.0, 0.7, 0.86),
+            EnemyArchetype::Lunger | EnemyArchetype::RangedCoward => Color::WHITE,
+        };
+        let position = boss_bark_position(owner_transform.translation.truncate());
+        commands
+            .spawn((
+                Transform::from_translation(position.extend(9.0)),
+                Visibility::Visible,
+                BossBark {
+                    owner: request.owner,
+                    remaining: BOSS_BARK_DURATION,
+                },
+            ))
+            .with_children(|parent| {
+                parent.spawn((
+                    Sprite::from_color(
+                        Color::srgba(0.025, 0.03, 0.05, 0.9),
+                        Vec2::new(width, 32.0),
+                    ),
+                    Transform::from_xyz(0.0, 0.0, 0.0),
+                ));
+                parent.spawn((
+                    Text2d::new(text),
+                    TextFont {
+                        font_size: FontSize::Px(16.0),
+                        ..default()
+                    },
+                    TextColor(accent),
+                    Transform::from_xyz(0.0, -1.0, 0.1),
+                ));
+            });
+    }
+}
+
+fn update_boss_barks(
+    mut commands: Commands,
+    time: Res<Time>,
+    bosses: Query<&Transform, With<TestEnemy>>,
+    mut barks: Query<(Entity, &mut BossBark, &mut Transform), Without<TestEnemy>>,
+) {
+    let delta = time.delta_secs();
+    for (entity, mut bark, mut transform) in &mut barks {
+        bark.remaining = (bark.remaining - delta).max(0.0);
+        let Ok(owner_transform) = bosses.get(bark.owner) else {
+            commands.entity(entity).despawn();
+            continue;
+        };
+        if bark.remaining <= 0.0 {
+            commands.entity(entity).despawn();
+            continue;
+        }
+        transform.translation =
+            boss_bark_position(owner_transform.translation.truncate()).extend(9.0);
+    }
+}
+
+fn boss_bark_position(owner_position: Vec2) -> Vec2 {
+    let desired = owner_position + Vec2::new(0.0, 78.0);
+    Vec2::new(
+        desired.x.clamp(-370.0, 370.0),
+        desired.y.clamp(-250.0, 235.0),
+    )
+    .round()
 }
 
 fn goon_king_art_for(
@@ -4685,6 +4837,22 @@ mod tests {
         assert_eq!(tissue.size, Vec2::new(14.0, 8.0));
         assert_ne!(pickleball.color, tissue.color);
         assert_eq!(ENEMY_PROJECTILE_SIZE, Vec2::splat(12.0));
+    }
+
+    #[test]
+    fn boss_barks_remain_pixel_snapped_and_inside_the_readable_lane() {
+        assert_eq!(
+            boss_bark_position(Vec2::new(12.4, -20.6)),
+            Vec2::new(12.0, 57.0)
+        );
+        assert_eq!(
+            boss_bark_position(Vec2::splat(10_000.0)),
+            Vec2::new(370.0, 235.0)
+        );
+        assert_eq!(
+            boss_bark_position(Vec2::splat(-10_000.0)),
+            Vec2::new(-370.0, -250.0)
+        );
     }
 
     #[test]
