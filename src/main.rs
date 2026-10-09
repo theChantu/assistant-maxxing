@@ -68,7 +68,9 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    tracing_subscriber::fmt::init();
+    if args.headless {
+        tracing_subscriber::fmt::init();
+    }
 
     let control_address = Config::local_ui_bind_address_from_env()
         .context("failed to load local UI configuration")?;
