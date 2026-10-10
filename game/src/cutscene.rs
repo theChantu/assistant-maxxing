@@ -174,31 +174,31 @@ const PREMIUM_PADDLE: CutscenePropStyle = CutscenePropStyle {
 
 const OPENING_PHONE_BEATS: [CutsceneBeat; 10] = [
     CutsceneBeat {
-        duration: 1.7,
+        duration: 2.8,
         text: CutsceneText::Replace("THEM\nhey stranger. you alive?"),
         backdrop: PHONE_BACKDROP,
         prop: CutscenePropCue::Hidden,
     },
     CutsceneBeat {
-        duration: 1.5,
+        duration: 2.6,
         text: CutsceneText::Append("JEREMY\nyeah lol. been busy"),
         backdrop: PHONE_BACKDROP,
         prop: CutscenePropCue::Hidden,
     },
     CutsceneBeat {
-        duration: 1.2,
+        duration: 2.0,
         text: CutsceneText::Append("THEM\nwith what"),
         backdrop: PHONE_BACKDROP,
         prop: CutscenePropCue::Hidden,
     },
     CutsceneBeat {
-        duration: 1.8,
+        duration: 3.0,
         text: CutsceneText::Append("JEREMY\npickleball mostly. getting kind of serious"),
         backdrop: PHONE_BACKDROP,
         prop: CutscenePropCue::Hidden,
     },
     CutsceneBeat {
-        duration: 2.2,
+        duration: 4.0,
         text: CutsceneText::Append(
             "THEM\nokay professional athlete. do you want to hang out tuesday?",
         ),
@@ -206,19 +206,19 @@ const OPENING_PHONE_BEATS: [CutsceneBeat; 10] = [
         prop: CutscenePropCue::Hidden,
     },
     CutsceneBeat {
-        duration: 1.5,
+        duration: 3.2,
         text: CutsceneText::Append("JEREMY IS TYPING…\nyeah, actually. i've just been—"),
         backdrop: PHONE_BACKDROP,
         prop: CutscenePropCue::Hidden,
     },
     CutsceneBeat {
-        duration: 1.1,
+        duration: 2.0,
         text: CutsceneText::Append("OH FUCK.\nHE'S ABOUT TO SAY SOMETHING REAL."),
         backdrop: PHONE_BACKDROP,
         prop: CutscenePropCue::Hidden,
     },
     CutsceneBeat {
-        duration: 2.6,
+        duration: 4.0,
         text: CutsceneText::Replace(
             "JEREMY IS TYPING…\nyeah, actually. i've just been—\n\nOH FUCK.\nHE'S ABOUT TO SAY SOMETHING REAL.\n\nPERSONAL GROWTH™\nGET THE $190 PADDLE.\nLOCK HIM IN THE HOBBY HOLE.\nWE CAN STILL TURN THIS INTO A PERSONALITY.",
         ),
@@ -226,13 +226,13 @@ const OPENING_PHONE_BEATS: [CutsceneBeat; 10] = [
         prop: CutscenePropCue::Hidden,
     },
     CutsceneBeat {
-        duration: 0.75,
+        duration: 1.2,
         text: CutsceneText::Append("[ A $190 PADDLE HAS ENTERED THE CHAT ]"),
         backdrop: IMPACT_BACKDROP,
         prop: CutscenePropCue::Animate(&PREMIUM_PADDLE),
     },
     CutsceneBeat {
-        duration: 0.9,
+        duration: 1.5,
         text: CutsceneText::Append("[ PHONE SCREEN INTEGRITY: FUCKED ]"),
         backdrop: IMPACT_BACKDROP,
         prop: CutscenePropCue::Hold(&PREMIUM_PADDLE),
@@ -279,6 +279,15 @@ mod tests {
                 CutsceneText::Append(text) | CutsceneText::Replace(text) => text.len() <= 512,
             }));
         }
+    }
+
+    #[test]
+    fn opening_gives_the_conversation_and_interruption_room_to_land() {
+        let total_duration: f32 = OPENING_PHONE_BEATS.iter().map(|beat| beat.duration).sum();
+        assert!(total_duration >= 25.0);
+        assert!(OPENING_PHONE_BEATS[4].duration >= 4.0);
+        assert!(OPENING_PHONE_BEATS[5].duration >= 3.0);
+        assert!(OPENING_PHONE_BEATS[7].duration >= 4.0);
     }
 
     #[test]
