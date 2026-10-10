@@ -107,28 +107,33 @@ pub(crate) fn dialogue_definitions() -> Vec<DialogueDefinition> {
     let mut definitions = vec![DialogueDefinition {
         id: intro_dialogue_id(),
         mode: DialogueMode::Conversation,
-        entry: DialogueNodeId::new("loneliness"),
+        entry: DialogueNodeId::new("unread"),
         nodes: vec![
             DialogueNode {
-                id: DialogueNodeId::new("loneliness"),
-                speaker: SpeakerId::new("NARRATOR"),
-                text: "Jeremy wanted company. He told everyone he wanted hobbies. The hobbies believed him."
-                    .to_owned(),
+                id: DialogueNodeId::new("unread"),
+                speaker: SpeakerId::new("1 UNREAD MESSAGE"),
+                text: "hey. haven't heard from you in a while. you good?".to_owned(),
                 choices: vec![],
-                next: Some(DialogueNodeId::new("dungeon")),
+                next: Some(DialogueNodeId::new("typing")),
             },
             DialogueNode {
-                id: DialogueNodeId::new("dungeon"),
-                speaker: SpeakerId::new("PERSONAL GROWTH™"),
-                text: "This dungeon is made from every hobby Jeremy used to avoid admitting he was lonely. Fight through the excuses."
-                    .to_owned(),
+                id: DialogueNodeId::new("typing"),
+                speaker: SpeakerId::new("JEREMY IS TYPING…"),
+                text: "yeah, i've just been—".to_owned(),
                 choices: vec![],
-                next: Some(DialogueNodeId::new("choice")),
+                next: Some(DialogueNodeId::new("panic")),
             },
             DialogueNode {
-                id: DialogueNodeId::new("choice"),
+                id: DialogueNodeId::new("panic"),
+                speaker: SpeakerId::new("OH FUCK."),
+                text: "HE'S ABOUT TO SAY SOMETHING REAL.".to_owned(),
+                choices: vec![],
+                next: Some(DialogueNodeId::new("deployment")),
+            },
+            DialogueNode {
+                id: DialogueNodeId::new("deployment"),
                 speaker: SpeakerId::new("PERSONAL GROWTH™"),
-                text: "After each boss, choose THE LIE to hide behind the hobby or THE ADMISSION to say what Jeremy actually wants. Extraction sends the reply."
+                text: "GET THE $190 PADDLE.\nLOCK HIM IN THE HOBBY HOLE.\nWE CAN STILL TURN THIS INTO A PERSONALITY."
                     .to_owned(),
                 choices: vec![],
                 next: None,
@@ -170,16 +175,14 @@ pub(crate) fn landmark_dialogue_id(kind: FloorLandmark) -> DialogueId {
 pub(crate) const fn landmark_observation(kind: FloorLandmark) -> &'static str {
     match kind {
         FloorLandmark::OpenPlaySignup => {
-            "I saved Tuesday for open play. I never went. I wanted an invitation."
+            "Tuesday open play is in my calendar. Tuesday was six weeks ago."
         }
-        FloorLandmark::SparePaddle => {
-            "The bundle had two paddles. I pretended the spare was for nobody."
-        }
+        FloorLandmark::SparePaddle => "The second paddle came in a bundle. Obviously.",
         FloorLandmark::SoloTrainer => {
             "One more drill before I introduced myself. There was always another."
         }
         FloorLandmark::DisciplinePoster => {
-            "I called it discipline because loneliness sounded too needy."
+            "Apparently isolation becomes discipline if you laminate it."
         }
     }
 }
@@ -435,7 +438,7 @@ mod tests {
     }
 
     #[test]
-    fn introduction_establishes_the_premise_and_reflection_stakes() {
+    fn introduction_establishes_avoidance_through_an_unhinged_interruption() {
         let definitions = dialogue_definitions();
         let introduction = definitions
             .iter()
@@ -449,12 +452,11 @@ mod tests {
             .collect::<Vec<_>>()
             .join(" ");
         for required in [
-            "company",
-            "dungeon",
-            "lonely",
-            "THE LIE",
-            "THE ADMISSION",
-            "Extraction",
+            "heard from you",
+            "SOMETHING REAL",
+            "$190 PADDLE",
+            "HOBBY HOLE",
+            "PERSONALITY",
         ] {
             assert!(text.contains(required), "missing premise term: {required}");
         }

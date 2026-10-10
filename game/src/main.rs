@@ -4646,7 +4646,7 @@ fn update_completion_readout(
                 .as_ref()
                 .map_or(String::new(), |error| format!("\n\nsave warning: {error}"));
             format!(
-                "ASSISTANT MAXXING\nJEREMY WANTS COMPANY.\nJEREMY SAYS HE WANTS MORE HOBBIES.\nTHE HOBBIES KNOW HE IS LYING.\n\n{options}\n\nUp/Down · Enter\nF7 mute · F8/F9 volume ({}){error}",
+                "ASSISTANT MAXXING\nJEREMY HAS A LOT OF HOBBIES.\nJEREMY DOES NOT HAVE PLANS TONIGHT.\n\n{options}\n\nUp/Down · Enter\nF7 mute · F8/F9 volume ({}){error}",
                 data.audio.status()
             )
         }
@@ -4694,7 +4694,7 @@ fn update_completion_readout(
                 );
                 let companion = render_companion_reflection(&data.companion);
                 format!(
-                    "{}\n\n\"{}\"\n\nCHOOSE WHAT JEREMY TELLS HIMSELF.\n{}\n\n{}\n\nThe Lie hides behind the hobby. The Admission says what he actually wants.\nExtraction sends a reply shaped by these choices.\n\nPERSONAL GROWTH™\nAVOIDANCE     {}  {}/{}\nVULNERABILITY {}  {}/{}{}\n\nUp/Down · Enter",
+                    "{}\n\n\"{}\"\n\nSELECT COPING MECHANISM.\n{}\n\n{}\n\nTHIS WILL BE USED AGAINST HIM AT EXTRACTION.\n\nPERSONAL GROWTH™\nAVOIDANCE     {}  {}/{}\nVULNERABILITY {}  {}/{}{}\n\nUp/Down · Enter",
                     script.speaker,
                     script.doctrine,
                     avoidance,
