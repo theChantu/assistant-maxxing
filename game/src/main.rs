@@ -12,6 +12,7 @@ mod audio;
 mod boss_narrative;
 mod character_visual;
 mod companion;
+mod cutscene;
 mod dialogue;
 mod dialogue_fixture;
 mod enemy;
@@ -19,7 +20,6 @@ mod item;
 mod item_visual;
 mod narrative;
 mod navigation;
-mod opening;
 mod run;
 mod save;
 mod settings;
@@ -33,6 +33,7 @@ use character_visual::{CharacterVisualLibrary, CharacterVisualPlugin, GoonKingAr
 use companion::{
     CompanionChoice, CompanionDisplay, CompanionIntent, CompanionRequest, CompanionRuntime,
 };
+use cutscene::{CutsceneCompletion, CutsceneDirector, CutsceneId, CutscenePropCue};
 use dialogue::{DialogueDirector, DialogueId, DialogueMode, DialogueNodeId};
 use dialogue_fixture::{
     bark_id as developer_bark_id, conversation_id as developer_conversation_id,
@@ -50,7 +51,6 @@ use narrative::{
     FloorLandmark, extraction_epilogue, floor_landmarks, landmark_art, landmark_dialogue_id,
 };
 use navigation::{NavigationObstacle, has_line_of_sight, next_navigation_direction};
-use opening::OpeningCutscene;
 use run::{BossReflectionChoice, MAX_REFLECTION_METER, RunPhase, RunSession};
 use save::{RunCheckpoint, SaveJournal, SaveRecord};
 use settings::{AccessibilitySettings, PreferenceStore, Preferences};
@@ -180,7 +180,7 @@ fn main() {
         })
         .init_resource::<DeveloperHud>()
         .init_resource::<UiTransition>()
-        .init_resource::<OpeningCutscene>()
+        .init_resource::<CutsceneDirector>()
         .insert_resource(PlayerItems {
             equipment,
             inspect_open: false,
@@ -228,7 +228,7 @@ fn main() {
             (
                 poll_companion,
                 update_run_menu,
-                update_opening_cutscene,
+                update_cutscene,
                 update_dialogue,
             )
                 .chain(),
@@ -288,7 +288,7 @@ fn main() {
                 render_ai_debug,
                 update_readout,
                 update_sleep_readout,
-                (render_opening_cutscene, update_completion_readout).chain(),
+                (render_cutscene, update_completion_readout).chain(),
                 update_dialogue_readout,
                 persist_requested_checkpoint,
                 persist_preferences,
@@ -375,7 +375,7 @@ struct InitialPlayerPosition(Vec2);
 #[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
 enum GameScreen {
     Title,
-    Opening,
+    Cutscene,
     Gameplay,
     Paused,
     Settings,
@@ -684,13 +684,19 @@ struct MapLegendReadout;
 struct TransitionOverlay;
 
 #[derive(Component)]
-struct OpeningCutsceneBackdrop;
+struct CutsceneBackdropVisual;
 
 #[derive(Component)]
-struct OpeningCutsceneReadout;
+struct CutsceneReadout;
 
 #[derive(Component)]
-struct OpeningCutscenePaddle;
+struct CutsceneProp;
+
+#[derive(Component)]
+struct CutscenePropHandle;
+
+#[derive(Component)]
+struct CutscenePropLabel;
 
 #[derive(Component)]
 struct SleepReadout;
@@ -877,7 +883,7 @@ struct RunMenuState<'w, 's> {
     audio_settings: ResMut<'w, AudioSettings>,
     accessibility: ResMut<'w, AccessibilitySettings>,
     companion: ResMut<'w, CompanionRuntime>,
-    opening: ResMut<'w, OpeningCutscene>,
+    cutscenes: ResMut<'w, CutsceneDirector>,
     players: Query<'w, 's, (&'static mut Player, &'static mut Transform)>,
 }
 
@@ -926,6 +932,68 @@ struct MenuReadoutData<'w> {
     accessibility: Res<'w, AccessibilitySettings>,
     run: Res<'w, RunWorld>,
     companion: Res<'w, CompanionRuntime>,
+}
+
+type CutsceneBackdropQuery<'w, 's> = Query<
+    'w,
+    's,
+    (&'static mut BackgroundColor, &'static mut Visibility),
+    (
+        With<CutsceneBackdropVisual>,
+        Without<CutsceneReadout>,
+        Without<CutsceneProp>,
+        Without<CutscenePropHandle>,
+        Without<CutscenePropLabel>,
+    ),
+>;
+type CutsceneReadoutQuery<'w, 's> = Query<
+    'w,
+    's,
+    (&'static mut Text, &'static mut Visibility),
+    (
+        With<CutsceneReadout>,
+        Without<CutsceneBackdropVisual>,
+        Without<CutsceneProp>,
+        Without<CutscenePropHandle>,
+        Without<CutscenePropLabel>,
+    ),
+>;
+type CutscenePropQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static mut UiTransform,
+        &'static mut Visibility,
+        &'static mut BackgroundColor,
+    ),
+    (
+        With<CutsceneProp>,
+        Without<CutsceneBackdropVisual>,
+        Without<CutsceneReadout>,
+        Without<CutscenePropHandle>,
+        Without<CutscenePropLabel>,
+    ),
+>;
+type CutsceneHandleQuery<'w, 's> = Query<
+    'w,
+    's,
+    &'static mut BackgroundColor,
+    (
+        With<CutscenePropHandle>,
+        Without<CutsceneBackdropVisual>,
+        Without<CutsceneProp>,
+    ),
+>;
+type CutsceneLabelQuery<'w, 's> =
+    Query<'w, 's, &'static mut Text, (With<CutscenePropLabel>, Without<CutsceneReadout>)>;
+
+#[derive(SystemParam)]
+struct CutsceneVisuals<'w, 's> {
+    backdrops: CutsceneBackdropQuery<'w, 's>,
+    readouts: CutsceneReadoutQuery<'w, 's>,
+    props: CutscenePropQuery<'w, 's>,
+    handles: CutsceneHandleQuery<'w, 's>,
+    labels: CutsceneLabelQuery<'w, 's>,
 }
 
 fn setup(
@@ -1148,7 +1216,7 @@ fn setup(
         BackgroundColor(Color::srgb(0.015, 0.018, 0.03)),
         Visibility::Hidden,
         GlobalZIndex(70),
-        OpeningCutsceneBackdrop,
+        CutsceneBackdropVisual,
     ));
     commands.spawn((
         Text::new(""),
@@ -1168,7 +1236,7 @@ fn setup(
         },
         Visibility::Hidden,
         GlobalZIndex(80),
-        OpeningCutsceneReadout,
+        CutsceneReadout,
     ));
     commands
         .spawn((
@@ -1184,7 +1252,7 @@ fn setup(
             UiTransform::from_rotation(Rot2::radians(-0.55)),
             Visibility::Hidden,
             GlobalZIndex(90),
-            OpeningCutscenePaddle,
+            CutsceneProp,
         ))
         .with_children(|parent| {
             parent.spawn((
@@ -1197,6 +1265,7 @@ fn setup(
                     ..default()
                 },
                 BackgroundColor(Color::srgb(0.55, 0.31, 0.15)),
+                CutscenePropHandle,
             ));
             parent.spawn((
                 Text::new("$190\nPRO"),
@@ -1211,6 +1280,7 @@ fn setup(
                     top: px(24.0),
                     ..default()
                 },
+                CutscenePropLabel,
             ));
         });
     commands.spawn((
@@ -1237,22 +1307,25 @@ fn gameplay_simulation_active(screen: Res<GameScreen>, run: Res<RunWorld>) -> bo
     *screen == GameScreen::Gameplay && run.phase == RunPhase::Playing
 }
 
-fn update_opening_cutscene(
+fn update_cutscene(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
     mut screen: ResMut<GameScreen>,
-    mut opening: ResMut<OpeningCutscene>,
+    mut cutscenes: ResMut<CutsceneDirector>,
 ) {
-    if *screen != GameScreen::Opening {
+    if *screen != GameScreen::Cutscene {
         return;
     }
     let advance = keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::Space);
-    if opening.tick(
+    let completion = cutscenes.tick(
         time.delta_secs(),
         advance,
         keys.just_pressed(KeyCode::Escape),
-    ) {
-        *screen = GameScreen::Gameplay;
+    );
+    if let Some(completion) = completion {
+        match completion {
+            CutsceneCompletion::EnterGameplay => *screen = GameScreen::Gameplay,
+        }
     }
 }
 
@@ -1328,7 +1401,7 @@ fn sync_audio_soundscape(
 ) {
     let soundscape = match (*screen, run.phase) {
         (
-            GameScreen::Title | GameScreen::Opening | GameScreen::Paused | GameScreen::Settings,
+            GameScreen::Title | GameScreen::Cutscene | GameScreen::Paused | GameScreen::Settings,
             _,
         ) => Soundscape::Menu,
         (GameScreen::Gameplay, RunPhase::Extracted | RunPhase::Defeated) => Soundscape::Menu,
@@ -1977,7 +2050,7 @@ fn update_run_menu(
     if state.dialogue.director.is_modal() {
         return;
     }
-    if *state.screen == GameScreen::Opening {
+    if *state.screen == GameScreen::Cutscene {
         return;
     }
     if *state.screen == GameScreen::Gameplay
@@ -2375,7 +2448,7 @@ fn start_new_run(
     state.feedback.pending.clear();
     state.companion.reset();
     state.dialogue.director.reset_runtime();
-    state.opening.begin();
+    state.cutscenes.play(CutsceneId::OpeningPhone);
     spawn_current_floor(
         commands,
         &state.run,
@@ -2385,7 +2458,7 @@ fn start_new_run(
     state.save.last_seed = Some(seed);
     state.save.has_continue = true;
     state.checkpoint.active();
-    *state.screen = GameScreen::Opening;
+    *state.screen = GameScreen::Cutscene;
 }
 
 fn descend_to_next_floor(
@@ -4737,7 +4810,7 @@ fn update_completion_readout(
         return;
     };
     let rendered = match *data.screen {
-        GameScreen::Opening => String::new(),
+        GameScreen::Cutscene => String::new(),
         GameScreen::Title => {
             let choices = [
                 ("CONTINUE", data.save.has_continue),
@@ -5053,81 +5126,90 @@ fn update_sleep_readout(
     };
 }
 
-#[allow(clippy::type_complexity)]
-fn render_opening_cutscene(
+fn render_cutscene(
     screen: Res<GameScreen>,
-    opening: Res<OpeningCutscene>,
+    cutscenes: Res<CutsceneDirector>,
     accessibility: Res<AccessibilitySettings>,
-    mut backdrops: Query<
-        (&mut BackgroundColor, &mut Visibility),
-        (
-            With<OpeningCutsceneBackdrop>,
-            Without<OpeningCutsceneReadout>,
-            Without<OpeningCutscenePaddle>,
-        ),
-    >,
-    mut readouts: Query<
-        (&mut Text, &mut Visibility),
-        (
-            With<OpeningCutsceneReadout>,
-            Without<OpeningCutsceneBackdrop>,
-            Without<OpeningCutscenePaddle>,
-        ),
-    >,
-    mut paddles: Query<
-        (&mut UiTransform, &mut Visibility),
-        (
-            With<OpeningCutscenePaddle>,
-            Without<OpeningCutsceneBackdrop>,
-            Without<OpeningCutsceneReadout>,
-        ),
-    >,
+    mut visuals: CutsceneVisuals,
 ) {
-    let visible = *screen == GameScreen::Opening;
-    let Ok((mut backdrop, mut backdrop_visibility)) = backdrops.single_mut() else {
+    let Ok((mut backdrop, mut backdrop_visibility)) = visuals.backdrops.single_mut() else {
         return;
     };
-    let Ok((mut readout, mut readout_visibility)) = readouts.single_mut() else {
+    let Ok((mut readout, mut readout_visibility)) = visuals.readouts.single_mut() else {
         return;
     };
-    let Ok((mut paddle_transform, mut paddle_visibility)) = paddles.single_mut() else {
+    let Ok((mut prop_transform, mut prop_visibility, mut prop_color)) = visuals.props.single_mut()
+    else {
         return;
     };
-    if !visible {
+    let Ok(mut handle_color) = visuals.handles.single_mut() else {
+        return;
+    };
+    let Ok(mut prop_label) = visuals.labels.single_mut() else {
+        return;
+    };
+    let Some(presentation) = cutscenes.presentation() else {
         *backdrop_visibility = Visibility::Hidden;
         *readout_visibility = Visibility::Hidden;
-        *paddle_visibility = Visibility::Hidden;
+        *prop_visibility = Visibility::Hidden;
+        return;
+    };
+    if *screen != GameScreen::Cutscene {
+        *backdrop_visibility = Visibility::Hidden;
+        *readout_visibility = Visibility::Hidden;
+        *prop_visibility = Visibility::Hidden;
         return;
     }
 
     *backdrop_visibility = Visibility::Visible;
     *readout_visibility = Visibility::Visible;
     **readout = format!(
-        "PHONE // 11:47 PM\n\n{}\n\nEnter/Space: hurry up · Esc: skip",
-        opening.rendered_text()
+        "{}\n\n{}\n\nEnter/Space: hurry up · Esc: skip",
+        presentation.heading, presentation.text
     );
-    let impact = opening.beat() >= 8;
-    *backdrop = BackgroundColor(if impact && accessibility.flashes_enabled {
-        Color::srgb(0.14, 0.015, 0.025)
+    let backdrop_color = if accessibility.flashes_enabled {
+        presentation
+            .backdrop
+            .flash_color
+            .unwrap_or(presentation.backdrop.color)
     } else {
-        Color::srgb(0.015, 0.018, 0.03)
-    });
-
-    *paddle_visibility = if opening.paddle_visible() {
-        Visibility::Visible
-    } else {
-        Visibility::Hidden
+        presentation.backdrop.color
     };
-    if opening.paddle_visible() {
-        let progress = if opening.beat() > 8 {
-            1.0
-        } else {
-            opening.beat_progress()
-        };
-        let eased = progress * progress;
-        paddle_transform.translation = Val2::px(700.0 - eased * 930.0, -180.0 + eased * 240.0);
-        paddle_transform.rotation = Rot2::radians(-0.55 + eased * 1.1);
-    }
+    *backdrop = BackgroundColor(Color::srgb(
+        backdrop_color[0],
+        backdrop_color[1],
+        backdrop_color[2],
+    ));
+
+    let (style, progress) = match presentation.prop {
+        CutscenePropCue::Hidden => {
+            *prop_visibility = Visibility::Hidden;
+            return;
+        }
+        CutscenePropCue::Animate(style) => (style, presentation.beat_progress.powi(2)),
+        CutscenePropCue::Hold(style) => (style, 1.0),
+    };
+    *prop_visibility = Visibility::Visible;
+    **prop_label = style.label.to_owned();
+    *prop_color = BackgroundColor(Color::srgb(
+        style.face_color[0],
+        style.face_color[1],
+        style.face_color[2],
+    ));
+    *handle_color = BackgroundColor(Color::srgb(
+        style.handle_color[0],
+        style.handle_color[1],
+        style.handle_color[2],
+    ));
+    prop_transform.translation = Val2::px(
+        style.start_translation[0]
+            + (style.end_translation[0] - style.start_translation[0]) * progress,
+        style.start_translation[1]
+            + (style.end_translation[1] - style.start_translation[1]) * progress,
+    );
+    prop_transform.rotation = Rot2::radians(
+        style.start_rotation + (style.end_rotation - style.start_rotation) * progress,
+    );
 }
 
 fn update_dialogue_readout(

@@ -1,0 +1,335 @@
+use bevy::prelude::Resource;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CutsceneId {
+    OpeningPhone,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CutsceneCompletion {
+    EnterGameplay,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct CutsceneBackdrop {
+    pub(crate) color: [f32; 3],
+    pub(crate) flash_color: Option<[f32; 3]>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct CutscenePropStyle {
+    pub(crate) label: &'static str,
+    pub(crate) face_color: [f32; 3],
+    pub(crate) handle_color: [f32; 3],
+    pub(crate) start_translation: [f32; 2],
+    pub(crate) end_translation: [f32; 2],
+    pub(crate) start_rotation: f32,
+    pub(crate) end_rotation: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum CutscenePropCue {
+    Hidden,
+    Animate(&'static CutscenePropStyle),
+    Hold(&'static CutscenePropStyle),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CutsceneText {
+    Append(&'static str),
+    Replace(&'static str),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CutsceneBeat {
+    duration: f32,
+    text: CutsceneText,
+    backdrop: CutsceneBackdrop,
+    prop: CutscenePropCue,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CutsceneScript {
+    id: CutsceneId,
+    heading: &'static str,
+    beats: &'static [CutsceneBeat],
+    completion: CutsceneCompletion,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CutscenePresentation<'a> {
+    pub(crate) heading: &'static str,
+    pub(crate) text: &'a str,
+    pub(crate) backdrop: CutsceneBackdrop,
+    pub(crate) prop: CutscenePropCue,
+    pub(crate) beat_progress: f32,
+}
+
+#[derive(Clone, Debug)]
+struct ActiveCutscene {
+    script: CutsceneId,
+    beat: usize,
+    elapsed: f32,
+    input_lock_remaining: f32,
+    rendered_text: String,
+}
+
+#[derive(Resource, Clone, Debug, Default)]
+pub(crate) struct CutsceneDirector {
+    active: Option<ActiveCutscene>,
+}
+
+impl CutsceneDirector {
+    pub(crate) fn play(&mut self, id: CutsceneId) {
+        let script = script(id);
+        let mut active = ActiveCutscene {
+            script: id,
+            beat: 0,
+            elapsed: 0.0,
+            input_lock_remaining: 0.2,
+            rendered_text: String::new(),
+        };
+        apply_text(&mut active.rendered_text, script.beats[0].text);
+        self.active = Some(active);
+    }
+
+    pub(crate) fn tick(
+        &mut self,
+        delta: f32,
+        advance: bool,
+        skip: bool,
+    ) -> Option<CutsceneCompletion> {
+        let active = self.active.as_mut()?;
+        let script = script(active.script);
+        if skip {
+            self.active = None;
+            return Some(script.completion);
+        }
+        active.input_lock_remaining = (active.input_lock_remaining - delta).max(0.0);
+        active.elapsed += delta.max(0.0);
+        let duration = script.beats[active.beat].duration;
+        if active.elapsed < duration && !(advance && active.input_lock_remaining <= 0.0) {
+            return None;
+        }
+        active.beat += 1;
+        if active.beat >= script.beats.len() {
+            self.active = None;
+            return Some(script.completion);
+        }
+        active.elapsed = 0.0;
+        active.input_lock_remaining = 0.08;
+        apply_text(&mut active.rendered_text, script.beats[active.beat].text);
+        None
+    }
+
+    pub(crate) fn presentation(&self) -> Option<CutscenePresentation<'_>> {
+        let active = self.active.as_ref()?;
+        let script = script(active.script);
+        let beat = script.beats[active.beat];
+        Some(CutscenePresentation {
+            heading: script.heading,
+            text: &active.rendered_text,
+            backdrop: beat.backdrop,
+            prop: beat.prop,
+            beat_progress: (active.elapsed / beat.duration).clamp(0.0, 1.0),
+        })
+    }
+
+    #[cfg(test)]
+    const fn is_active(&self) -> bool {
+        self.active.is_some()
+    }
+}
+
+fn apply_text(rendered: &mut String, text: CutsceneText) {
+    let (section, append) = match text {
+        CutsceneText::Append(section) => (section, true),
+        CutsceneText::Replace(section) => (section, false),
+    };
+    if !append {
+        rendered.clear();
+    } else if !rendered.is_empty() {
+        rendered.push_str("\n\n");
+    }
+    rendered.push_str(section);
+}
+
+const PHONE_BACKDROP: CutsceneBackdrop = CutsceneBackdrop {
+    color: [0.015, 0.018, 0.03],
+    flash_color: None,
+};
+const IMPACT_BACKDROP: CutsceneBackdrop = CutsceneBackdrop {
+    color: [0.015, 0.018, 0.03],
+    flash_color: Some([0.14, 0.015, 0.025]),
+};
+const PREMIUM_PADDLE: CutscenePropStyle = CutscenePropStyle {
+    label: "$190\nPRO",
+    face_color: [0.82, 0.12, 0.22],
+    handle_color: [0.55, 0.31, 0.15],
+    start_translation: [700.0, -180.0],
+    end_translation: [-230.0, 60.0],
+    start_rotation: -0.55,
+    end_rotation: 0.55,
+};
+
+const OPENING_PHONE_BEATS: [CutsceneBeat; 10] = [
+    CutsceneBeat {
+        duration: 1.7,
+        text: CutsceneText::Replace("THEM\nhey stranger. you alive?"),
+        backdrop: PHONE_BACKDROP,
+        prop: CutscenePropCue::Hidden,
+    },
+    CutsceneBeat {
+        duration: 1.5,
+        text: CutsceneText::Append("JEREMY\nyeah lol. been busy"),
+        backdrop: PHONE_BACKDROP,
+        prop: CutscenePropCue::Hidden,
+    },
+    CutsceneBeat {
+        duration: 1.2,
+        text: CutsceneText::Append("THEM\nwith what"),
+        backdrop: PHONE_BACKDROP,
+        prop: CutscenePropCue::Hidden,
+    },
+    CutsceneBeat {
+        duration: 1.8,
+        text: CutsceneText::Append("JEREMY\npickleball mostly. getting kind of serious"),
+        backdrop: PHONE_BACKDROP,
+        prop: CutscenePropCue::Hidden,
+    },
+    CutsceneBeat {
+        duration: 2.2,
+        text: CutsceneText::Append(
+            "THEM\nokay professional athlete. do you want to hang out tuesday?",
+        ),
+        backdrop: PHONE_BACKDROP,
+        prop: CutscenePropCue::Hidden,
+    },
+    CutsceneBeat {
+        duration: 1.5,
+        text: CutsceneText::Append("JEREMY IS TYPING…\nyeah, actually. i've just been—"),
+        backdrop: PHONE_BACKDROP,
+        prop: CutscenePropCue::Hidden,
+    },
+    CutsceneBeat {
+        duration: 1.1,
+        text: CutsceneText::Append("OH FUCK.\nHE'S ABOUT TO SAY SOMETHING REAL."),
+        backdrop: PHONE_BACKDROP,
+        prop: CutscenePropCue::Hidden,
+    },
+    CutsceneBeat {
+        duration: 2.6,
+        text: CutsceneText::Replace(
+            "JEREMY IS TYPING…\nyeah, actually. i've just been—\n\nOH FUCK.\nHE'S ABOUT TO SAY SOMETHING REAL.\n\nPERSONAL GROWTH™\nGET THE $190 PADDLE.\nLOCK HIM IN THE HOBBY HOLE.\nWE CAN STILL TURN THIS INTO A PERSONALITY.",
+        ),
+        backdrop: PHONE_BACKDROP,
+        prop: CutscenePropCue::Hidden,
+    },
+    CutsceneBeat {
+        duration: 0.75,
+        text: CutsceneText::Append("[ A $190 PADDLE HAS ENTERED THE CHAT ]"),
+        backdrop: IMPACT_BACKDROP,
+        prop: CutscenePropCue::Animate(&PREMIUM_PADDLE),
+    },
+    CutsceneBeat {
+        duration: 0.9,
+        text: CutsceneText::Append("[ PHONE SCREEN INTEGRITY: FUCKED ]"),
+        backdrop: IMPACT_BACKDROP,
+        prop: CutscenePropCue::Hold(&PREMIUM_PADDLE),
+    },
+];
+
+const OPENING_PHONE_SCRIPT: CutsceneScript = CutsceneScript {
+    id: CutsceneId::OpeningPhone,
+    heading: "PHONE // 11:47 PM",
+    beats: &OPENING_PHONE_BEATS,
+    completion: CutsceneCompletion::EnterGameplay,
+};
+
+#[cfg(test)]
+const ALL_SCRIPTS: [&CutsceneScript; 1] = [&OPENING_PHONE_SCRIPT];
+
+const fn script(id: CutsceneId) -> &'static CutsceneScript {
+    match id {
+        CutsceneId::OpeningPhone => &OPENING_PHONE_SCRIPT,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn advance(director: &mut CutsceneDirector, count: usize) {
+        for _ in 0..count {
+            assert_eq!(director.tick(0.2, true, false), None);
+        }
+    }
+
+    #[test]
+    fn scripts_are_bounded_and_have_valid_typed_completions() {
+        for expected in ALL_SCRIPTS {
+            assert_eq!(script(expected.id), expected);
+            assert!(!expected.heading.is_empty());
+            assert!(expected.heading.len() <= 80);
+            assert!(!expected.beats.is_empty());
+            assert!(expected.beats.len() <= 32);
+            assert!(expected.beats.iter().all(|beat| beat.duration.is_finite()
+                && (0.05..=10.0).contains(&beat.duration)));
+            assert!(expected.beats.iter().all(|beat| match beat.text {
+                CutsceneText::Append(text) | CutsceneText::Replace(text) => text.len() <= 512,
+            }));
+        }
+    }
+
+    #[test]
+    fn director_is_skippable_and_ignores_the_key_that_started_it() {
+        let mut director = CutsceneDirector::default();
+        director.play(CutsceneId::OpeningPhone);
+        assert!(director.is_active());
+        assert_eq!(director.tick(0.0, true, false), None);
+        assert_eq!(
+            director.presentation().expect("active").text,
+            "THEM\nhey stranger. you alive?"
+        );
+        assert_eq!(
+            director.tick(0.0, false, true),
+            Some(CutsceneCompletion::EnterGameplay)
+        );
+        assert!(!director.is_active());
+    }
+
+    #[test]
+    fn append_and_replace_beats_build_bounded_context_before_the_interrupt() {
+        let mut director = CutsceneDirector::default();
+        director.play(CutsceneId::OpeningPhone);
+        advance(&mut director, 4);
+        let setup = director.presentation().expect("active").text;
+        for required in ["been busy", "pickleball", "hang out tuesday"] {
+            assert!(setup.contains(required), "missing setup beat: {required}");
+        }
+        advance(&mut director, 3);
+        let interruption = director.presentation().expect("active").text;
+        for required in ["SOMETHING REAL", "HOBBY HOLE"] {
+            assert!(
+                interruption.contains(required),
+                "missing interruption: {required}"
+            );
+        }
+        assert!(!interruption.contains("hey stranger"));
+    }
+
+    #[test]
+    fn timeline_finishes_automatically_and_progress_stays_bounded() {
+        let mut director = CutsceneDirector::default();
+        director.play(CutsceneId::OpeningPhone);
+        for _ in 0..100 {
+            let presentation = director.presentation().expect("active until completion");
+            assert!((0.0..=1.0).contains(&presentation.beat_progress));
+            if director.tick(1.0, false, false).is_some() {
+                assert!(!director.is_active());
+                return;
+            }
+        }
+        panic!("bounded cutscene did not finish");
+    }
+}
