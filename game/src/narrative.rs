@@ -104,63 +104,21 @@ const fn landmark_position(kind: FloorLandmark, template: RoomTemplate) -> [i16;
 }
 
 pub(crate) fn dialogue_definitions() -> Vec<DialogueDefinition> {
-    let mut definitions = vec![DialogueDefinition {
-        id: intro_dialogue_id(),
-        mode: DialogueMode::Conversation,
-        entry: DialogueNodeId::new("unread"),
-        nodes: vec![
-            DialogueNode {
-                id: DialogueNodeId::new("unread"),
-                speaker: SpeakerId::new("1 UNREAD MESSAGE"),
-                text: "hey. haven't heard from you in a while. you good?".to_owned(),
-                choices: vec![],
-                next: Some(DialogueNodeId::new("typing")),
-            },
-            DialogueNode {
-                id: DialogueNodeId::new("typing"),
-                speaker: SpeakerId::new("JEREMY IS TYPING…"),
-                text: "yeah, i've just been—".to_owned(),
-                choices: vec![],
-                next: Some(DialogueNodeId::new("panic")),
-            },
-            DialogueNode {
-                id: DialogueNodeId::new("panic"),
-                speaker: SpeakerId::new("OH FUCK."),
-                text: "HE'S ABOUT TO SAY SOMETHING REAL.".to_owned(),
-                choices: vec![],
-                next: Some(DialogueNodeId::new("deployment")),
-            },
-            DialogueNode {
-                id: DialogueNodeId::new("deployment"),
-                speaker: SpeakerId::new("PERSONAL GROWTH™"),
-                text: "GET THE $190 PADDLE.\nLOCK HIM IN THE HOBBY HOLE.\nWE CAN STILL TURN THIS INTO A PERSONALITY."
-                    .to_owned(),
+    FloorLandmark::ALL
+        .into_iter()
+        .map(|kind| DialogueDefinition {
+            id: landmark_dialogue_id(kind),
+            mode: DialogueMode::Bark,
+            entry: DialogueNodeId::new("observation"),
+            nodes: vec![DialogueNode {
+                id: DialogueNodeId::new("observation"),
+                speaker: SpeakerId::new("JEREMY"),
+                text: landmark_observation(kind).to_owned(),
                 choices: vec![],
                 next: None,
-            },
-        ],
-    }];
-    definitions.extend(
-        FloorLandmark::ALL
-            .into_iter()
-            .map(|kind| DialogueDefinition {
-                id: landmark_dialogue_id(kind),
-                mode: DialogueMode::Bark,
-                entry: DialogueNodeId::new("observation"),
-                nodes: vec![DialogueNode {
-                    id: DialogueNodeId::new("observation"),
-                    speaker: SpeakerId::new("JEREMY"),
-                    text: landmark_observation(kind).to_owned(),
-                    choices: vec![],
-                    next: None,
-                }],
-            }),
-    );
-    definitions
-}
-
-pub(crate) fn intro_dialogue_id() -> DialogueId {
-    DialogueId::new("run.introduction")
+            }],
+        })
+        .collect()
 }
 
 pub(crate) fn landmark_dialogue_id(kind: FloorLandmark) -> DialogueId {
@@ -429,38 +387,12 @@ mod tests {
     #[test]
     fn landmark_dialogue_is_short_and_non_modal() {
         let definitions = dialogue_definitions();
-        assert_eq!(definitions.len(), MAX_FLOOR_LANDMARKS + 1);
-        for definition in definitions.into_iter().skip(1) {
+        assert_eq!(definitions.len(), MAX_FLOOR_LANDMARKS);
+        for definition in definitions {
             assert_eq!(definition.mode, DialogueMode::Bark);
             assert!(definition.nodes[0].text.chars().count() <= 68);
             definition.validate().expect("valid landmark dialogue");
         }
-    }
-
-    #[test]
-    fn introduction_establishes_avoidance_through_an_unhinged_interruption() {
-        let definitions = dialogue_definitions();
-        let introduction = definitions
-            .iter()
-            .find(|definition| definition.id == intro_dialogue_id())
-            .expect("canonical introduction");
-        assert_eq!(introduction.mode, DialogueMode::Conversation);
-        let text = introduction
-            .nodes
-            .iter()
-            .map(|node| node.text.as_str())
-            .collect::<Vec<_>>()
-            .join(" ");
-        for required in [
-            "heard from you",
-            "SOMETHING REAL",
-            "$190 PADDLE",
-            "HOBBY HOLE",
-            "PERSONALITY",
-        ] {
-            assert!(text.contains(required), "missing premise term: {required}");
-        }
-        introduction.validate().expect("valid introduction");
     }
 
     #[test]

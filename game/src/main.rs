@@ -1,7 +1,9 @@
 use bevy::{
     app::AppExit,
     ecs::system::SystemParam,
+    math::Rot2,
     prelude::*,
+    ui::{UiTransform, Val2},
     window::{PrimaryWindow, WindowResolution},
 };
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -17,6 +19,7 @@ mod item;
 mod item_visual;
 mod narrative;
 mod navigation;
+mod opening;
 mod run;
 mod save;
 mod settings;
@@ -44,10 +47,10 @@ use item_visual::{
     SpikedDrinkVisualLayer, UsedTamponVisualLayer,
 };
 use narrative::{
-    FloorLandmark, extraction_epilogue, floor_landmarks, intro_dialogue_id, landmark_art,
-    landmark_dialogue_id,
+    FloorLandmark, extraction_epilogue, floor_landmarks, landmark_art, landmark_dialogue_id,
 };
 use navigation::{NavigationObstacle, has_line_of_sight, next_navigation_direction};
+use opening::OpeningCutscene;
 use run::{BossReflectionChoice, MAX_REFLECTION_METER, RunPhase, RunSession};
 use save::{RunCheckpoint, SaveJournal, SaveRecord};
 use settings::{AccessibilitySettings, PreferenceStore, Preferences};
@@ -177,6 +180,7 @@ fn main() {
         })
         .init_resource::<DeveloperHud>()
         .init_resource::<UiTransition>()
+        .init_resource::<OpeningCutscene>()
         .insert_resource(PlayerItems {
             equipment,
             inspect_open: false,
@@ -221,7 +225,13 @@ fn main() {
         )
         .add_systems(
             Update,
-            (poll_companion, update_run_menu, update_dialogue).chain(),
+            (
+                poll_companion,
+                update_run_menu,
+                update_opening_cutscene,
+                update_dialogue,
+            )
+                .chain(),
         )
         .add_systems(
             Update,
@@ -278,7 +288,7 @@ fn main() {
                 render_ai_debug,
                 update_readout,
                 update_sleep_readout,
-                update_completion_readout,
+                (render_opening_cutscene, update_completion_readout).chain(),
                 update_dialogue_readout,
                 persist_requested_checkpoint,
                 persist_preferences,
@@ -365,6 +375,7 @@ struct InitialPlayerPosition(Vec2);
 #[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
 enum GameScreen {
     Title,
+    Opening,
     Gameplay,
     Paused,
     Settings,
@@ -673,6 +684,15 @@ struct MapLegendReadout;
 struct TransitionOverlay;
 
 #[derive(Component)]
+struct OpeningCutsceneBackdrop;
+
+#[derive(Component)]
+struct OpeningCutsceneReadout;
+
+#[derive(Component)]
+struct OpeningCutscenePaddle;
+
+#[derive(Component)]
 struct SleepReadout;
 
 #[derive(Component)]
@@ -857,6 +877,7 @@ struct RunMenuState<'w, 's> {
     audio_settings: ResMut<'w, AudioSettings>,
     accessibility: ResMut<'w, AccessibilitySettings>,
     companion: ResMut<'w, CompanionRuntime>,
+    opening: ResMut<'w, OpeningCutscene>,
     players: Query<'w, 's, (&'static mut Player, &'static mut Transform)>,
 }
 
@@ -1124,6 +1145,83 @@ fn setup(
             height: percent(100.0),
             ..default()
         },
+        BackgroundColor(Color::srgb(0.015, 0.018, 0.03)),
+        Visibility::Hidden,
+        GlobalZIndex(70),
+        OpeningCutsceneBackdrop,
+    ));
+    commands.spawn((
+        Text::new(""),
+        TextFont {
+            font_size: FontSize::Px(23.0),
+            ..default()
+        },
+        TextColor(Color::srgb(0.94, 0.96, 1.0)),
+        BackgroundColor(Color::srgb(0.045, 0.055, 0.085)),
+        Node {
+            position_type: PositionType::Absolute,
+            top: percent(5.0),
+            left: percent(18.0),
+            width: percent(64.0),
+            padding: UiRect::all(px(24.0)),
+            ..default()
+        },
+        Visibility::Hidden,
+        GlobalZIndex(80),
+        OpeningCutsceneReadout,
+    ));
+    commands
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                left: percent(50.0),
+                top: percent(38.0),
+                width: px(180.0),
+                height: px(110.0),
+                ..default()
+            },
+            BackgroundColor(Color::srgb(0.82, 0.12, 0.22)),
+            UiTransform::from_rotation(Rot2::radians(-0.55)),
+            Visibility::Hidden,
+            GlobalZIndex(90),
+            OpeningCutscenePaddle,
+        ))
+        .with_children(|parent| {
+            parent.spawn((
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: px(74.0),
+                    top: px(88.0),
+                    width: px(32.0),
+                    height: px(125.0),
+                    ..default()
+                },
+                BackgroundColor(Color::srgb(0.55, 0.31, 0.15)),
+            ));
+            parent.spawn((
+                Text::new("$190\nPRO"),
+                TextFont {
+                    font_size: FontSize::Px(25.0),
+                    ..default()
+                },
+                TextColor(Color::WHITE),
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: px(55.0),
+                    top: px(24.0),
+                    ..default()
+                },
+            ));
+        });
+    commands.spawn((
+        Node {
+            position_type: PositionType::Absolute,
+            left: px(0.0),
+            top: px(0.0),
+            width: percent(100.0),
+            height: percent(100.0),
+            ..default()
+        },
         BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.0)),
         GlobalZIndex(100),
         Interaction::None,
@@ -1137,6 +1235,25 @@ fn dialogue_not_modal(dialogue: Res<GameDialogue>) -> bool {
 
 fn gameplay_simulation_active(screen: Res<GameScreen>, run: Res<RunWorld>) -> bool {
     *screen == GameScreen::Gameplay && run.phase == RunPhase::Playing
+}
+
+fn update_opening_cutscene(
+    time: Res<Time>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mut screen: ResMut<GameScreen>,
+    mut opening: ResMut<OpeningCutscene>,
+) {
+    if *screen != GameScreen::Opening {
+        return;
+    }
+    let advance = keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::Space);
+    if opening.tick(
+        time.delta_secs(),
+        advance,
+        keys.just_pressed(KeyCode::Escape),
+    ) {
+        *screen = GameScreen::Gameplay;
+    }
 }
 
 fn poll_companion(
@@ -1210,7 +1327,10 @@ fn sync_audio_soundscape(
     mut mixer: ResMut<AudioMixer>,
 ) {
     let soundscape = match (*screen, run.phase) {
-        (GameScreen::Title | GameScreen::Paused | GameScreen::Settings, _) => Soundscape::Menu,
+        (
+            GameScreen::Title | GameScreen::Opening | GameScreen::Paused | GameScreen::Settings,
+            _,
+        ) => Soundscape::Menu,
         (GameScreen::Gameplay, RunPhase::Extracted | RunPhase::Defeated) => Soundscape::Menu,
         (GameScreen::Gameplay, RunPhase::BossReflection | RunPhase::ExtractionDecision) => {
             Soundscape::Explore
@@ -1857,6 +1977,9 @@ fn update_run_menu(
     if state.dialogue.director.is_modal() {
         return;
     }
+    if *state.screen == GameScreen::Opening {
+        return;
+    }
     if *state.screen == GameScreen::Gameplay
         && state.run.phase == RunPhase::Playing
         && keys.just_pressed(KeyCode::Escape)
@@ -2252,11 +2375,7 @@ fn start_new_run(
     state.feedback.pending.clear();
     state.companion.reset();
     state.dialogue.director.reset_runtime();
-    state
-        .dialogue
-        .director
-        .queue(intro_dialogue_id())
-        .expect("canonical introduction is registered");
+    state.opening.begin();
     spawn_current_floor(
         commands,
         &state.run,
@@ -2266,7 +2385,7 @@ fn start_new_run(
     state.save.last_seed = Some(seed);
     state.save.has_continue = true;
     state.checkpoint.active();
-    *state.screen = GameScreen::Gameplay;
+    *state.screen = GameScreen::Opening;
 }
 
 fn descend_to_next_floor(
@@ -4618,6 +4737,7 @@ fn update_completion_readout(
         return;
     };
     let rendered = match *data.screen {
+        GameScreen::Opening => String::new(),
         GameScreen::Title => {
             let choices = [
                 ("CONTINUE", data.save.has_continue),
@@ -4931,6 +5051,83 @@ fn update_sleep_readout(
     } else {
         String::new()
     };
+}
+
+#[allow(clippy::type_complexity)]
+fn render_opening_cutscene(
+    screen: Res<GameScreen>,
+    opening: Res<OpeningCutscene>,
+    accessibility: Res<AccessibilitySettings>,
+    mut backdrops: Query<
+        (&mut BackgroundColor, &mut Visibility),
+        (
+            With<OpeningCutsceneBackdrop>,
+            Without<OpeningCutsceneReadout>,
+            Without<OpeningCutscenePaddle>,
+        ),
+    >,
+    mut readouts: Query<
+        (&mut Text, &mut Visibility),
+        (
+            With<OpeningCutsceneReadout>,
+            Without<OpeningCutsceneBackdrop>,
+            Without<OpeningCutscenePaddle>,
+        ),
+    >,
+    mut paddles: Query<
+        (&mut UiTransform, &mut Visibility),
+        (
+            With<OpeningCutscenePaddle>,
+            Without<OpeningCutsceneBackdrop>,
+            Without<OpeningCutsceneReadout>,
+        ),
+    >,
+) {
+    let visible = *screen == GameScreen::Opening;
+    let Ok((mut backdrop, mut backdrop_visibility)) = backdrops.single_mut() else {
+        return;
+    };
+    let Ok((mut readout, mut readout_visibility)) = readouts.single_mut() else {
+        return;
+    };
+    let Ok((mut paddle_transform, mut paddle_visibility)) = paddles.single_mut() else {
+        return;
+    };
+    if !visible {
+        *backdrop_visibility = Visibility::Hidden;
+        *readout_visibility = Visibility::Hidden;
+        *paddle_visibility = Visibility::Hidden;
+        return;
+    }
+
+    *backdrop_visibility = Visibility::Visible;
+    *readout_visibility = Visibility::Visible;
+    **readout = format!(
+        "PHONE // 11:47 PM\n\n{}\n\nEnter/Space: hurry up · Esc: skip",
+        opening.rendered_text()
+    );
+    let impact = opening.beat() >= 8;
+    *backdrop = BackgroundColor(if impact && accessibility.flashes_enabled {
+        Color::srgb(0.14, 0.015, 0.025)
+    } else {
+        Color::srgb(0.015, 0.018, 0.03)
+    });
+
+    *paddle_visibility = if opening.paddle_visible() {
+        Visibility::Visible
+    } else {
+        Visibility::Hidden
+    };
+    if opening.paddle_visible() {
+        let progress = if opening.beat() > 8 {
+            1.0
+        } else {
+            opening.beat_progress()
+        };
+        let eased = progress * progress;
+        paddle_transform.translation = Val2::px(700.0 - eased * 930.0, -180.0 + eased * 240.0);
+        paddle_transform.rotation = Rot2::radians(-0.55 + eased * 1.1);
+    }
 }
 
 fn update_dialogue_readout(
