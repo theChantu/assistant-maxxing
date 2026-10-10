@@ -207,6 +207,13 @@ impl DialogueDirector {
         self.queue_request(dialogue, true)
     }
 
+    pub(crate) fn reset_runtime(&mut self) {
+        self.pending.clear();
+        self.active = None;
+        self.flags.clear();
+        self.seen.clear();
+    }
+
     fn queue_request(&mut self, dialogue: DialogueId, once: bool) -> Result<bool, DialogueError> {
         let Some(definition) = self.definitions.get(&dialogue) else {
             return Err(DialogueError::UnknownDialogue(dialogue));
@@ -492,6 +499,27 @@ mod tests {
         assert!(director.queue_once(id("test")).expect("known dialogue"));
         director.advance();
         assert!(!director.queue_once(id("test")).expect("known dialogue"));
+        assert!(director.active_view().is_none());
+    }
+
+    #[test]
+    fn runtime_reset_clears_active_pending_flags_and_seen_state() {
+        let flag = DialogueFlagId::new("temporary");
+        let second = DialogueDefinition {
+            id: id("second"),
+            ..definition(DialogueMode::Conversation)
+        };
+        let mut director = DialogueDirector::new([definition(DialogueMode::Conversation), second])
+            .expect("valid dialogue");
+        director.flags.insert(flag.clone());
+        director.queue_once(id("test")).expect("known dialogue");
+        director.queue(id("second")).expect("known dialogue");
+        director.reset_runtime();
+
+        assert!(director.active_view().is_none());
+        assert!(!director.has_flag(&flag));
+        assert!(director.queue_once(id("test")).expect("known dialogue"));
+        director.advance();
         assert!(director.active_view().is_none());
     }
 

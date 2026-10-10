@@ -44,7 +44,8 @@ use item_visual::{
     SpikedDrinkVisualLayer, UsedTamponVisualLayer,
 };
 use narrative::{
-    FloorLandmark, extraction_epilogue, floor_landmarks, landmark_art, landmark_dialogue_id,
+    FloorLandmark, extraction_epilogue, floor_landmarks, intro_dialogue_id, landmark_art,
+    landmark_dialogue_id,
 };
 use navigation::{NavigationObstacle, has_line_of_sight, next_navigation_direction};
 use run::{BossReflectionChoice, MAX_REFLECTION_METER, RunPhase, RunSession};
@@ -851,7 +852,7 @@ struct RunMenuState<'w, 's> {
     checkpoint: ResMut<'w, CheckpointRequest>,
     visuals: Res<'w, ItemVisualLibrary>,
     character_visuals: Res<'w, CharacterVisualLibrary>,
-    dialogue: Res<'w, GameDialogue>,
+    dialogue: ResMut<'w, GameDialogue>,
     audio: ResMut<'w, AudioCueQueue>,
     audio_settings: ResMut<'w, AudioSettings>,
     accessibility: ResMut<'w, AccessibilitySettings>,
@@ -2250,6 +2251,12 @@ fn start_new_run(
     state.menu.reflection_selection = 0;
     state.feedback.pending.clear();
     state.companion.reset();
+    state.dialogue.director.reset_runtime();
+    state
+        .dialogue
+        .director
+        .queue(intro_dialogue_id())
+        .expect("canonical introduction is registered");
     spawn_current_floor(
         commands,
         &state.run,
@@ -4639,7 +4646,7 @@ fn update_completion_readout(
                 .as_ref()
                 .map_or(String::new(), |error| format!("\n\nsave warning: {error}"));
             format!(
-                "ASSISTANT MAXXING\nJEREMY HAS A LOT OF HOBBIES.\nJEREMY DOES NOT HAVE PLANS TONIGHT.\n\n{options}\n\nUp/Down · Enter\nF7 mute · F8/F9 volume ({}){error}",
+                "ASSISTANT MAXXING\nJEREMY WANTS COMPANY.\nJEREMY SAYS HE WANTS MORE HOBBIES.\nTHE HOBBIES KNOW HE IS LYING.\n\n{options}\n\nUp/Down · Enter\nF7 mute · F8/F9 volume ({}){error}",
                 data.audio.status()
             )
         }
@@ -4673,19 +4680,21 @@ fn update_completion_readout(
                     .first()
                     .map_or(EncounterEnemyKind::DinkTank, |enemy| enemy.kind);
                 let script = reflection_script(boss_kind);
-                let avoidance = if data.menu.reflection_selection == 0 {
-                    format!("> {}", script.avoidance_choice)
-                } else {
-                    format!("  {}", script.avoidance_choice)
-                };
-                let vulnerability = if data.menu.reflection_selection == 1 {
-                    format!("> {}", script.vulnerability_choice)
-                } else {
-                    format!("  {}", script.vulnerability_choice)
-                };
+                let avoidance = reflection_option(
+                    data.menu.reflection_selection == 0,
+                    "THE LIE",
+                    "AVOIDANCE",
+                    script.avoidance_choice,
+                );
+                let vulnerability = reflection_option(
+                    data.menu.reflection_selection == 1,
+                    "THE ADMISSION",
+                    "VULNERABILITY",
+                    script.vulnerability_choice,
+                );
                 let companion = render_companion_reflection(&data.companion);
                 format!(
-                    "{}\n\n\"{}\"\n\n{}\n{}\n\nPERSONAL GROWTH™\nAVOIDANCE     {}  {}/{}\nVULNERABILITY {}  {}/{}{}\n\nUp/Down · Enter",
+                    "{}\n\n\"{}\"\n\nCHOOSE WHAT JEREMY TELLS HIMSELF.\n{}\n\n{}\n\nThe Lie hides behind the hobby. The Admission says what he actually wants.\nExtraction sends a reply shaped by these choices.\n\nPERSONAL GROWTH™\nAVOIDANCE     {}  {}/{}\nVULNERABILITY {}  {}/{}{}\n\nUp/Down · Enter",
                     script.speaker,
                     script.doctrine,
                     avoidance,
@@ -4804,6 +4813,11 @@ fn update_completion_readout(
         Visibility::Visible
     };
     **readout = rendered;
+}
+
+fn reflection_option(selected: bool, title: &str, meter: &str, choice: &str) -> String {
+    let marker = if selected { ">" } else { " " };
+    format!("{marker} {title}  [+1 {meter}]\n    \"{choice}\"")
 }
 
 fn menu_line(index: usize, selected: usize, label: &str) -> String {
@@ -4985,6 +4999,18 @@ mod tests {
         assert_eq!(wrap_selection(3, 1, 4), 0);
         assert_eq!(title_choice(2), TitleChoice::RetrySeed);
         assert_eq!(title_choice(3), TitleChoice::Settings);
+    }
+
+    #[test]
+    fn reflection_options_name_the_choice_and_its_consequence() {
+        assert_eq!(
+            reflection_option(true, "THE LIE", "AVOIDANCE", "IT IS JUST A HOBBY."),
+            "> THE LIE  [+1 AVOIDANCE]\n    \"IT IS JUST A HOBBY.\""
+        );
+        assert_eq!(
+            reflection_option(false, "THE ADMISSION", "VULNERABILITY", "I AM LONELY."),
+            "  THE ADMISSION  [+1 VULNERABILITY]\n    \"I AM LONELY.\""
+        );
     }
 
     #[test]

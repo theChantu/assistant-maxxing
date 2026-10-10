@@ -104,21 +104,58 @@ const fn landmark_position(kind: FloorLandmark, template: RoomTemplate) -> [i16;
 }
 
 pub(crate) fn dialogue_definitions() -> Vec<DialogueDefinition> {
-    FloorLandmark::ALL
-        .into_iter()
-        .map(|kind| DialogueDefinition {
-            id: landmark_dialogue_id(kind),
-            mode: DialogueMode::Bark,
-            entry: DialogueNodeId::new("observation"),
-            nodes: vec![DialogueNode {
-                id: DialogueNodeId::new("observation"),
-                speaker: SpeakerId::new("JEREMY"),
-                text: landmark_observation(kind).to_owned(),
+    let mut definitions = vec![DialogueDefinition {
+        id: intro_dialogue_id(),
+        mode: DialogueMode::Conversation,
+        entry: DialogueNodeId::new("loneliness"),
+        nodes: vec![
+            DialogueNode {
+                id: DialogueNodeId::new("loneliness"),
+                speaker: SpeakerId::new("NARRATOR"),
+                text: "Jeremy wanted company. He told everyone he wanted hobbies. The hobbies believed him."
+                    .to_owned(),
+                choices: vec![],
+                next: Some(DialogueNodeId::new("dungeon")),
+            },
+            DialogueNode {
+                id: DialogueNodeId::new("dungeon"),
+                speaker: SpeakerId::new("PERSONAL GROWTH™"),
+                text: "This dungeon is made from every hobby Jeremy used to avoid admitting he was lonely. Fight through the excuses."
+                    .to_owned(),
+                choices: vec![],
+                next: Some(DialogueNodeId::new("choice")),
+            },
+            DialogueNode {
+                id: DialogueNodeId::new("choice"),
+                speaker: SpeakerId::new("PERSONAL GROWTH™"),
+                text: "After each boss, choose THE LIE to hide behind the hobby or THE ADMISSION to say what Jeremy actually wants. Extraction sends the reply."
+                    .to_owned(),
                 choices: vec![],
                 next: None,
-            }],
-        })
-        .collect()
+            },
+        ],
+    }];
+    definitions.extend(
+        FloorLandmark::ALL
+            .into_iter()
+            .map(|kind| DialogueDefinition {
+                id: landmark_dialogue_id(kind),
+                mode: DialogueMode::Bark,
+                entry: DialogueNodeId::new("observation"),
+                nodes: vec![DialogueNode {
+                    id: DialogueNodeId::new("observation"),
+                    speaker: SpeakerId::new("JEREMY"),
+                    text: landmark_observation(kind).to_owned(),
+                    choices: vec![],
+                    next: None,
+                }],
+            }),
+    );
+    definitions
+}
+
+pub(crate) fn intro_dialogue_id() -> DialogueId {
+    DialogueId::new("run.introduction")
 }
 
 pub(crate) fn landmark_dialogue_id(kind: FloorLandmark) -> DialogueId {
@@ -132,11 +169,17 @@ pub(crate) fn landmark_dialogue_id(kind: FloorLandmark) -> DialogueId {
 
 pub(crate) const fn landmark_observation(kind: FloorLandmark) -> &'static str {
     match kind {
-        FloorLandmark::OpenPlaySignup => "Tuesday open play is still in my calendar.",
-        FloorLandmark::SparePaddle => "The second paddle came in a bundle.",
-        FloorLandmark::SoloTrainer => "I was going to introduce myself after one more drill.",
+        FloorLandmark::OpenPlaySignup => {
+            "I saved Tuesday for open play. I never went. I wanted an invitation."
+        }
+        FloorLandmark::SparePaddle => {
+            "The bundle had two paddles. I pretended the spare was for nobody."
+        }
+        FloorLandmark::SoloTrainer => {
+            "One more drill before I introduced myself. There was always another."
+        }
         FloorLandmark::DisciplinePoster => {
-            "Apparently isolation becomes discipline if you laminate it."
+            "I called it discipline because loneliness sounded too needy."
         }
     }
 }
@@ -383,12 +426,39 @@ mod tests {
     #[test]
     fn landmark_dialogue_is_short_and_non_modal() {
         let definitions = dialogue_definitions();
-        assert_eq!(definitions.len(), MAX_FLOOR_LANDMARKS);
-        for definition in definitions {
+        assert_eq!(definitions.len(), MAX_FLOOR_LANDMARKS + 1);
+        for definition in definitions.into_iter().skip(1) {
             assert_eq!(definition.mode, DialogueMode::Bark);
             assert!(definition.nodes[0].text.chars().count() <= 68);
             definition.validate().expect("valid landmark dialogue");
         }
+    }
+
+    #[test]
+    fn introduction_establishes_the_premise_and_reflection_stakes() {
+        let definitions = dialogue_definitions();
+        let introduction = definitions
+            .iter()
+            .find(|definition| definition.id == intro_dialogue_id())
+            .expect("canonical introduction");
+        assert_eq!(introduction.mode, DialogueMode::Conversation);
+        let text = introduction
+            .nodes
+            .iter()
+            .map(|node| node.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        for required in [
+            "company",
+            "dungeon",
+            "lonely",
+            "THE LIE",
+            "THE ADMISSION",
+            "Extraction",
+        ] {
+            assert!(text.contains(required), "missing premise term: {required}");
+        }
+        introduction.validate().expect("valid introduction");
     }
 
     #[test]
