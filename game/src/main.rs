@@ -411,6 +411,7 @@ struct RunMenu {
     terminal_selection: usize,
     settings_selection: usize,
     settings_return: SettingsReturn,
+    cutscene_preview_index: usize,
     input_lock_remaining: f32,
 }
 
@@ -424,6 +425,7 @@ impl RunMenu {
             terminal_selection: 0,
             settings_selection: 0,
             settings_return: SettingsReturn::Title,
+            cutscene_preview_index: 0,
             input_lock_remaining: 0.0,
         }
     }
@@ -1332,6 +1334,7 @@ fn update_cutscene(
         match completion {
             CutsceneCompletion::EnterGameplay => *screen = GameScreen::Gameplay,
             CutsceneCompletion::ShowExtractionSummary => *screen = GameScreen::Gameplay,
+            CutsceneCompletion::ReturnToTitle => *screen = GameScreen::Title,
         }
     }
 }
@@ -2112,6 +2115,15 @@ fn update_run_menu(
         return;
     }
     if *state.screen == GameScreen::Title {
+        if keys.just_pressed(KeyCode::F11) {
+            let preview = CutsceneId::preview_at(state.menu.cutscene_preview_index);
+            state.menu.cutscene_preview_index =
+                (state.menu.cutscene_preview_index + 1) % CutsceneId::preview_count();
+            state.cutscenes.preview(preview);
+            *state.screen = GameScreen::Cutscene;
+            state.audio.emit(AudioCue::MenuConfirm, 0xc075ce4e);
+            return;
+        }
         let previous_selection = state.menu.title_selection;
         update_title_selection(
             &keys,
@@ -4861,8 +4873,9 @@ fn update_completion_readout(
                 .as_ref()
                 .map_or(String::new(), |error| format!("\n\nsave warning: {error}"));
             format!(
-                "ASSISTANT MAXXING\nJEREMY HAS A LOT OF HOBBIES.\nJEREMY DOES NOT HAVE PLANS TONIGHT.\n\n{options}\n\nUp/Down · Enter\nF7 mute · F8/F9 volume ({}){error}",
-                data.audio.status()
+                "ASSISTANT MAXXING\nJEREMY HAS A LOT OF HOBBIES.\nJEREMY DOES NOT HAVE PLANS TONIGHT.\n\n{options}\n\nUp/Down · Enter\nF7 mute · F8/F9 volume ({})\nF11 cutscene lab (next: {}){error}",
+                data.audio.status(),
+                CutsceneId::preview_at(data.menu.cutscene_preview_index).preview_name(),
             )
         }
         GameScreen::Paused => {
@@ -5190,8 +5203,13 @@ fn render_cutscene(
     } else {
         "continue"
     };
+    let preview_banner = if presentation.preview {
+        "[ NON-CANONICAL CUTSCENE LAB ]\n\n"
+    } else {
+        ""
+    };
     **readout = format!(
-        "{}\n\n{}\n\nEnter/Space: {advance_prompt} · Esc: skip",
+        "{preview_banner}{}\n\n{}\n\nEnter/Space: {advance_prompt} · Esc: skip",
         presentation.heading, presentation.text
     );
     let backdrop_color = if accessibility.flashes_enabled {

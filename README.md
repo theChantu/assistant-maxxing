@@ -677,9 +677,10 @@ Conversations use Up/Down, Enter, and Escape.
 New runs begin with a deterministic phone-chat cutscene that waits at every beat: Enter or Space
 advances, and Escape skips directly to gameplay. The cutscene is presentation-only and is not
 replayed when continuing an existing checkpoint. Cutscenes share one bounded director and visual
-rig; scripts
-declare timed append/replace text, backdrop and accessibility-safe flash colors, optional prop
-animation, and a typed completion outcome rather than implementing bespoke update systems.
+rig; scripts declare timed append/replace text, backdrop and accessibility-safe flash colors,
+optional prop animation, and a typed completion outcome rather than implementing bespoke update
+systems. F11 on the title screen cycles through clearly marked, non-canonical previews of every
+registered cutscene and always returns to the title without touching run or save state.
 The title, extraction, and terminal menus use Up/Down and Enter. Escape pauses an active run; T from
 the pause screen returns to the title and discards progress after the latest safe room checkpoint.
 The LLM companion is disabled by default and can be enabled in Settings. Launching the game with F9

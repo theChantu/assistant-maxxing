@@ -11,10 +11,37 @@ pub(crate) enum CutsceneId {
     ExtractionUnfinishedDraft,
 }
 
+impl CutsceneId {
+    const PREVIEWS: [Self; 4] = [
+        Self::OpeningPhone,
+        Self::ExtractionAdmission,
+        Self::ExtractionHobbyInvitation,
+        Self::ExtractionUnfinishedDraft,
+    ];
+
+    pub(crate) const fn preview_count() -> usize {
+        Self::PREVIEWS.len()
+    }
+
+    pub(crate) const fn preview_at(index: usize) -> Self {
+        Self::PREVIEWS[index % Self::PREVIEWS.len()]
+    }
+
+    pub(crate) const fn preview_name(self) -> &'static str {
+        match self {
+            Self::OpeningPhone => "opening",
+            Self::ExtractionAdmission => "admission extraction",
+            Self::ExtractionHobbyInvitation => "hobby-shaped extraction",
+            Self::ExtractionUnfinishedDraft => "unfinished-draft extraction",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CutsceneCompletion {
     EnterGameplay,
     ShowExtractionSummary,
+    ReturnToTitle,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -72,6 +99,7 @@ pub(crate) struct CutscenePresentation<'a> {
     pub(crate) prop: CutscenePropCue,
     pub(crate) beat_progress: f32,
     pub(crate) auto_advance: bool,
+    pub(crate) preview: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -81,6 +109,8 @@ struct ActiveCutscene {
     elapsed: f32,
     input_lock_remaining: f32,
     rendered_text: String,
+    completion: CutsceneCompletion,
+    preview: bool,
 }
 
 #[derive(Resource, Clone, Debug, Default)]
@@ -90,6 +120,14 @@ pub(crate) struct CutsceneDirector {
 
 impl CutsceneDirector {
     pub(crate) fn play(&mut self, id: CutsceneId) {
+        self.start(id, script(id).completion, false);
+    }
+
+    pub(crate) fn preview(&mut self, id: CutsceneId) {
+        self.start(id, CutsceneCompletion::ReturnToTitle, true);
+    }
+
+    fn start(&mut self, id: CutsceneId, completion: CutsceneCompletion, preview: bool) {
         let script = script(id);
         let mut active = ActiveCutscene {
             script: id,
@@ -97,6 +135,8 @@ impl CutsceneDirector {
             elapsed: 0.0,
             input_lock_remaining: 0.2,
             rendered_text: String::new(),
+            completion,
+            preview,
         };
         apply_text(&mut active.rendered_text, script.beats[0].text);
         self.active = Some(active);
@@ -111,8 +151,9 @@ impl CutsceneDirector {
         let active = self.active.as_mut()?;
         let script = script(active.script);
         if skip {
+            let completion = active.completion;
             self.active = None;
-            return Some(script.completion);
+            return Some(completion);
         }
         active.input_lock_remaining = (active.input_lock_remaining - delta).max(0.0);
         active.elapsed += delta.max(0.0);
@@ -123,8 +164,9 @@ impl CutsceneDirector {
         }
         active.beat += 1;
         if active.beat >= script.beats.len() {
+            let completion = active.completion;
             self.active = None;
-            return Some(script.completion);
+            return Some(completion);
         }
         active.elapsed = 0.0;
         active.input_lock_remaining = 0.08;
@@ -143,6 +185,7 @@ impl CutsceneDirector {
             prop: beat.prop,
             beat_progress: (active.elapsed / beat.duration).clamp(0.0, 1.0),
             auto_advance: script.auto_advance,
+            preview: active.preview,
         })
     }
 
@@ -414,6 +457,38 @@ mod tests {
         assert!(!beat_should_advance(true, 0.5, 1.0, false));
         assert!(beat_should_advance(true, 1.0, 1.0, false));
         assert!(beat_should_advance(false, 0.0, 1.0, true));
+    }
+
+    #[test]
+    fn developer_preview_catalog_is_complete_bounded_and_wraps() {
+        assert_eq!(CutsceneId::preview_count(), ALL_SCRIPTS.len());
+        for (index, expected) in ALL_SCRIPTS.into_iter().enumerate() {
+            let id = CutsceneId::preview_at(index);
+            assert_eq!(id, expected.id);
+            assert!(!id.preview_name().is_empty());
+        }
+        assert_eq!(
+            CutsceneId::preview_at(CutsceneId::preview_count()),
+            CutsceneId::OpeningPhone
+        );
+    }
+
+    #[test]
+    fn developer_preview_overrides_completion_without_changing_the_script() {
+        let mut director = CutsceneDirector::default();
+        director.preview(CutsceneId::OpeningPhone);
+        assert!(director.presentation().expect("preview").preview);
+        assert_eq!(
+            director.tick(0.0, false, true),
+            Some(CutsceneCompletion::ReturnToTitle)
+        );
+
+        director.play(CutsceneId::OpeningPhone);
+        assert!(!director.presentation().expect("canonical").preview);
+        assert_eq!(
+            director.tick(0.0, false, true),
+            Some(CutsceneCompletion::EnterGameplay)
+        );
     }
 
     #[test]
