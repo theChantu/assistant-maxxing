@@ -1,5 +1,8 @@
 use bevy::prelude::Resource;
 
+#[cfg(test)]
+const MAX_CUTSCENE_BEAT_TEXT_BYTES: usize = 1_024;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CutsceneId {
     OpeningPhone,
@@ -185,6 +188,23 @@ const PREMIUM_PADDLE: CutscenePropStyle = CutscenePropStyle {
     end_rotation: 0.08,
 };
 
+const PERSONAL_GROWTH_COMMENT: &str = concat!(
+    "PERSONAL GROWTH™\n",
+    "Before you answer them sit with why you feel like you need to say yes right away. ",
+    "Sometimes when we have been alone for awhile the mind gets excited because someone gives ",
+    "us attention and we mistake that dopamine release for a real connection. Give gratitude ",
+    "that they thought of you, but also thank the loneliness for showing you where you still ",
+    "need to show up for yourself.\n\n",
+    "You don't want to meet someone from an empty place and expect them to make you feel whole. ",
+    "Make new routines that create healthy dopamine releases like walking, gym or learning a ",
+    "social sport. If this person is meant for you the invitation will still be there when you ",
+    "are more regulated.\n\n",
+    "Be patient with the part of you that wants to be chosen but don't allow yourself to stay ",
+    "there for too long. Sometimes you have to reparent yourself and then reward yourself with ",
+    "something that builds the new you.\n\n",
+    "Hope this finds you well.",
+);
+
 const OPENING_PHONE_BEATS: [CutsceneBeat; 10] = [
     CutsceneBeat {
         duration: 2.8,
@@ -226,15 +246,13 @@ const OPENING_PHONE_BEATS: [CutsceneBeat; 10] = [
     },
     CutsceneBeat {
         duration: 2.0,
-        text: CutsceneText::Append("OH FUCK.\nHE'S ABOUT TO SAY SOMETHING REAL."),
+        text: CutsceneText::Append("PERSONAL GROWTH™ IS TYPING…"),
         backdrop: PHONE_BACKDROP,
         prop: CutscenePropCue::Hidden,
     },
     CutsceneBeat {
         duration: 4.0,
-        text: CutsceneText::Replace(
-            "JEREMY IS TYPING…\nyeah, actually. i've just been—\n\nOH FUCK.\nHE'S ABOUT TO SAY SOMETHING REAL.\n\nPERSONAL GROWTH™\nGET THE $190 PADDLE.\nLOCK HIM IN THE HOBBY HOLE.\nWE CAN STILL TURN THIS INTO A PERSONALITY.",
-        ),
+        text: CutsceneText::Replace(PERSONAL_GROWTH_COMMENT),
         backdrop: PHONE_BACKDROP,
         prop: CutscenePropCue::Hidden,
     },
@@ -290,7 +308,9 @@ mod tests {
             assert!(expected.beats.iter().all(|beat| beat.duration.is_finite()
                 && (0.05..=10.0).contains(&beat.duration)));
             assert!(expected.beats.iter().all(|beat| match beat.text {
-                CutsceneText::Append(text) | CutsceneText::Replace(text) => text.len() <= 512,
+                CutsceneText::Append(text) | CutsceneText::Replace(text) => {
+                    text.len() <= MAX_CUTSCENE_BEAT_TEXT_BYTES
+                }
             }));
         }
     }
@@ -356,13 +376,14 @@ mod tests {
         }
         advance(&mut director, 3);
         let interruption = director.presentation().expect("active").text;
-        for required in ["SOMETHING REAL", "HOBBY HOLE"] {
+        for required in ["dopamine release", "reparent yourself", "social sport"] {
             assert!(
                 interruption.contains(required),
                 "missing interruption: {required}"
             );
         }
         assert!(!interruption.contains("hey stranger"));
+        assert!(!interruption.contains("$190"));
     }
 
     #[test]
