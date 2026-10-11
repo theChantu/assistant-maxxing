@@ -16,6 +16,10 @@ const BOSS_CHARGE_SPEED: f32 = 700.0;
 const BOSS_PHASE_TWO_CHARGE_SPEED: f32 = 860.0;
 const MAX_CADENCE_MULTIPLIER: f32 = 1.5;
 const BOSS_SPREAD_RADIANS: f32 = 0.24;
+const GOON_SPIRAL_PROJECTILES: u8 = 12;
+const GOON_SPIRAL_SAFE_HALF_ANGLE: f32 = 0.6;
+const GOON_SPIRAL_ROTATION_STEP: f32 = 0.42;
+const GOON_PHASE_TWO_ROTATION_STEP: f32 = -0.52;
 const LUNGER_TELEGRAPH_DURATION: f32 = 0.55;
 const LUNGER_ATTACK_DURATION: f32 = 0.18;
 const COWARD_TELEGRAPH_DURATION: f32 = 0.65;
@@ -49,6 +53,15 @@ pub(crate) enum EnemyAttackPattern {
     SingleShot,
     Charge,
     Spread,
+    TissueSpiral,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct EnemyProjectileRing {
+    pub(crate) safe_direction: Vec2,
+    pub(crate) rotation_radians: f32,
+    pub(crate) projectile_count: u8,
+    pub(crate) safe_half_angle: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -68,6 +81,7 @@ pub(crate) struct EnemyIntent {
     pub(crate) aim_direction: Option<Vec2>,
     pub(crate) projectile_direction: Option<Vec2>,
     pub(crate) projectile_spread_radians: Option<f32>,
+    pub(crate) projectile_ring: Option<EnemyProjectileRing>,
     pub(crate) attack_preview: Option<EnemyAttackPreview>,
     pub(crate) recovery_progress: Option<f32>,
     pub(crate) cue: EnemyCue,
@@ -81,6 +95,7 @@ impl EnemyIntent {
         aim_direction: None,
         projectile_direction: None,
         projectile_spread_radians: None,
+        projectile_ring: None,
         attack_preview: None,
         recovery_progress: None,
         cue: EnemyCue::Chase,
@@ -124,10 +139,7 @@ impl EnemyBrain {
     pub(crate) const fn goon_king() -> Self {
         Self {
             archetype: EnemyArchetype::GoonKing,
-            behavior: EnemyBehavior::Boss(BossPhase::Pursuing {
-                attack_in: 1.0,
-                next_attack: BossAttack::Charge,
-            }),
+            behavior: EnemyBehavior::GoonKing(GoonKingPhase::Pursuing { attack_in: 1.0 }),
         }
     }
 
@@ -153,6 +165,7 @@ impl EnemyBrain {
                 *shot_in += delay;
             }
             EnemyBehavior::Boss(BossPhase::Pursuing { attack_in, .. }) => *attack_in += delay,
+            EnemyBehavior::GoonKing(GoonKingPhase::Pursuing { attack_in }) => *attack_in += delay,
             _ => {}
         }
         self
@@ -175,6 +188,11 @@ impl EnemyBrain {
                 self.behavior = EnemyBehavior::Boss(phase);
                 boss_intent(phase, observation)
             }
+            EnemyBehavior::GoonKing(mut phase) => {
+                phase = phase.advance(delta, observation);
+                self.behavior = EnemyBehavior::GoonKing(phase);
+                goon_king_intent(phase, observation)
+            }
         }
     }
 
@@ -183,17 +201,23 @@ impl EnemyBrain {
             EnemyBehavior::Lunger(LungerPhase::Chasing { .. })
             | EnemyBehavior::RangedCoward(CowardPhase::Repositioning { .. })
             | EnemyBehavior::Boss(BossPhase::Pursuing { .. }) => EnemyCue::Chase,
+            EnemyBehavior::GoonKing(GoonKingPhase::Pursuing { .. }) => EnemyCue::Chase,
             EnemyBehavior::Lunger(LungerPhase::Telegraphing { .. })
             | EnemyBehavior::RangedCoward(CowardPhase::Telegraphing { .. })
             | EnemyBehavior::Boss(BossPhase::ChargeTelegraph { .. })
             | EnemyBehavior::Boss(BossPhase::SpreadTelegraph { .. }) => EnemyCue::Telegraph,
+            EnemyBehavior::GoonKing(GoonKingPhase::SpiralTelegraph { .. }) => EnemyCue::Telegraph,
             EnemyBehavior::Lunger(LungerPhase::Lunging { .. })
             | EnemyBehavior::RangedCoward(CowardPhase::Firing { .. })
             | EnemyBehavior::Boss(BossPhase::Charging { .. })
             | EnemyBehavior::Boss(BossPhase::FiringSpread { .. }) => EnemyCue::Attack,
+            EnemyBehavior::GoonKing(
+                GoonKingPhase::FiringSpiral { .. } | GoonKingPhase::BetweenPulses { .. },
+            ) => EnemyCue::Attack,
             EnemyBehavior::Lunger(LungerPhase::Recovering { .. })
             | EnemyBehavior::RangedCoward(CowardPhase::Recovering { .. })
             | EnemyBehavior::Boss(BossPhase::Recovering { .. }) => EnemyCue::Recover,
+            EnemyBehavior::GoonKing(GoonKingPhase::Recovering { .. }) => EnemyCue::Recover,
         }
     }
 
@@ -214,6 +238,10 @@ impl EnemyBrain {
                 duration,
                 next_attack: BossAttack::Spread,
             }),
+            EnemyBehavior::GoonKing(_) => EnemyBehavior::GoonKing(GoonKingPhase::Recovering {
+                remaining: duration,
+                duration,
+            }),
         };
     }
 }
@@ -223,6 +251,7 @@ enum EnemyBehavior {
     Lunger(LungerPhase),
     RangedCoward(CowardPhase),
     Boss(BossPhase),
+    GoonKing(GoonKingPhase),
 }
 
 fn lunger_intent(phase: LungerPhase, observation: EnemyObservation) -> EnemyIntent {
@@ -270,6 +299,7 @@ fn lunger_intent(phase: LungerPhase, observation: EnemyObservation) -> EnemyInte
             aim_direction: Some(direction),
             projectile_direction: None,
             projectile_spread_radians: None,
+            projectile_ring: None,
             attack_preview: Some(EnemyAttackPreview {
                 pattern: EnemyAttackPattern::Lunge,
                 direction,
@@ -456,6 +486,98 @@ fn boss_intent(phase: BossPhase, observation: EnemyObservation) -> EnemyIntent {
     }
 }
 
+fn goon_king_intent(phase: GoonKingPhase, observation: EnemyObservation) -> EnemyIntent {
+    let phase_two = observation.health_fraction <= 0.5;
+    match phase {
+        GoonKingPhase::Pursuing { .. } => EnemyIntent {
+            movement_direction: observation.navigation_direction,
+            speed: if phase_two {
+                BOSS_PHASE_TWO_APPROACH_SPEED
+            } else {
+                BOSS_APPROACH_SPEED
+            },
+            cue: EnemyCue::Chase,
+            ..EnemyIntent::IDLE
+        },
+        GoonKingPhase::SpiralTelegraph {
+            remaining,
+            duration,
+            safe_direction,
+        } => EnemyIntent {
+            aim_direction: Some(safe_direction),
+            attack_preview: Some(EnemyAttackPreview {
+                pattern: EnemyAttackPattern::TissueSpiral,
+                direction: safe_direction,
+                progress: phase_progress(remaining, duration),
+                maximum_distance: ENEMY_PROJECTILE_RANGE,
+                spread_radians: GOON_SPIRAL_SAFE_HALF_ANGLE,
+            }),
+            cue: EnemyCue::Telegraph,
+            ..EnemyIntent::IDLE
+        },
+        GoonKingPhase::FiringSpiral {
+            safe_direction,
+            rotation_radians,
+            ..
+        } => {
+            let rotated_safe_direction = rotate(safe_direction, rotation_radians);
+            EnemyIntent {
+                aim_direction: Some(rotated_safe_direction),
+                projectile_ring: Some(EnemyProjectileRing {
+                    safe_direction,
+                    rotation_radians,
+                    projectile_count: GOON_SPIRAL_PROJECTILES,
+                    safe_half_angle: GOON_SPIRAL_SAFE_HALF_ANGLE,
+                }),
+                attack_preview: Some(EnemyAttackPreview {
+                    pattern: EnemyAttackPattern::TissueSpiral,
+                    direction: rotated_safe_direction,
+                    progress: 1.0,
+                    maximum_distance: ENEMY_PROJECTILE_RANGE,
+                    spread_radians: GOON_SPIRAL_SAFE_HALF_ANGLE,
+                }),
+                cue: EnemyCue::Attack,
+                ..EnemyIntent::IDLE
+            }
+        }
+        GoonKingPhase::BetweenPulses {
+            safe_direction,
+            rotation_radians,
+            ..
+        } => {
+            let rotated_safe_direction = rotate(safe_direction, rotation_radians);
+            EnemyIntent {
+                aim_direction: Some(rotated_safe_direction),
+                attack_preview: Some(EnemyAttackPreview {
+                    pattern: EnemyAttackPattern::TissueSpiral,
+                    direction: rotated_safe_direction,
+                    progress: 1.0,
+                    maximum_distance: ENEMY_PROJECTILE_RANGE,
+                    spread_radians: GOON_SPIRAL_SAFE_HALF_ANGLE,
+                }),
+                cue: EnemyCue::Attack,
+                ..EnemyIntent::IDLE
+            }
+        }
+        GoonKingPhase::Recovering {
+            remaining,
+            duration,
+        } => EnemyIntent {
+            recovery_progress: Some(phase_progress(remaining, duration)),
+            cue: EnemyCue::Recover,
+            ..EnemyIntent::IDLE
+        },
+    }
+}
+
+fn rotate(direction: Vec2, radians: f32) -> Vec2 {
+    let (sin, cos) = radians.sin_cos();
+    Vec2::new(
+        direction.x * cos - direction.y * sin,
+        direction.x * sin + direction.y * cos,
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum LungerPhase {
     Chasing {
@@ -605,6 +727,130 @@ impl CowardPhase {
             Self::Recovering { remaining, .. } if remaining <= paced_delta => {
                 Self::Repositioning { shot_in: 0.65 }
             }
+            Self::Recovering {
+                remaining,
+                duration,
+            } => Self::Recovering {
+                remaining: remaining - paced_delta,
+                duration,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum GoonKingPhase {
+    Pursuing {
+        attack_in: f32,
+    },
+    SpiralTelegraph {
+        remaining: f32,
+        duration: f32,
+        safe_direction: Vec2,
+    },
+    FiringSpiral {
+        pulses_remaining: u8,
+        safe_direction: Vec2,
+        rotation_radians: f32,
+    },
+    BetweenPulses {
+        remaining: f32,
+        pulses_remaining: u8,
+        safe_direction: Vec2,
+        rotation_radians: f32,
+    },
+    Recovering {
+        remaining: f32,
+        duration: f32,
+    },
+}
+
+impl GoonKingPhase {
+    fn advance(self, delta: f32, observation: EnemyObservation) -> Self {
+        let phase_two = observation.health_fraction <= 0.5;
+        let paced_delta = delta
+            * observation
+                .cadence_multiplier
+                .clamp(1.0, MAX_CADENCE_MULTIPLIER);
+        let telegraph_duration = if phase_two { 0.65 } else { 0.85 };
+        let pulse_count = if phase_two { 5 } else { 3 };
+        let pulse_interval = if phase_two { 0.2 } else { 0.3 };
+        let rotation_step = if phase_two {
+            GOON_PHASE_TWO_ROTATION_STEP
+        } else {
+            GOON_SPIRAL_ROTATION_STEP
+        };
+        match self {
+            Self::Pursuing { attack_in }
+                if attack_in <= paced_delta && observation.attacks_allowed =>
+            {
+                Self::SpiralTelegraph {
+                    remaining: telegraph_duration,
+                    duration: telegraph_duration,
+                    safe_direction: observation.direction_to_player,
+                }
+            }
+            Self::Pursuing { attack_in } => Self::Pursuing {
+                attack_in: (attack_in - paced_delta).max(0.0),
+            },
+            Self::SpiralTelegraph {
+                remaining,
+                safe_direction,
+                ..
+            } if remaining <= delta => Self::FiringSpiral {
+                pulses_remaining: pulse_count,
+                safe_direction,
+                rotation_radians: 0.0,
+            },
+            Self::SpiralTelegraph {
+                remaining,
+                duration,
+                safe_direction,
+            } => Self::SpiralTelegraph {
+                remaining: remaining - delta,
+                duration,
+                safe_direction,
+            },
+            Self::FiringSpiral {
+                pulses_remaining, ..
+            } if pulses_remaining <= 1 => Self::Recovering {
+                remaining: if phase_two { 0.48 } else { 0.65 },
+                duration: if phase_two { 0.48 } else { 0.65 },
+            },
+            Self::FiringSpiral {
+                pulses_remaining,
+                safe_direction,
+                rotation_radians,
+            } => Self::BetweenPulses {
+                remaining: pulse_interval,
+                pulses_remaining: pulses_remaining - 1,
+                safe_direction,
+                rotation_radians: rotation_radians + rotation_step,
+            },
+            Self::BetweenPulses {
+                remaining,
+                pulses_remaining,
+                safe_direction,
+                rotation_radians,
+            } if remaining <= delta => Self::FiringSpiral {
+                pulses_remaining,
+                safe_direction,
+                rotation_radians,
+            },
+            Self::BetweenPulses {
+                remaining,
+                pulses_remaining,
+                safe_direction,
+                rotation_radians,
+            } => Self::BetweenPulses {
+                remaining: remaining - delta,
+                pulses_remaining,
+                safe_direction,
+                rotation_radians,
+            },
+            Self::Recovering { remaining, .. } if remaining <= paced_delta => Self::Pursuing {
+                attack_in: if phase_two { 0.45 } else { 0.7 },
+            },
             Self::Recovering {
                 remaining,
                 duration,
@@ -967,7 +1213,7 @@ mod tests {
 
     #[test]
     fn boss_alternates_committed_charge_and_spread_attacks() {
-        let mut brain = EnemyBrain::goon_king();
+        let mut brain = EnemyBrain::dink_tank();
         let charge_warning = brain.tick(1.2, observation());
         assert_eq!(charge_warning.cue, EnemyCue::Telegraph);
         assert_eq!(
@@ -999,11 +1245,11 @@ mod tests {
 
     #[test]
     fn boss_second_phase_increases_charge_speed() {
-        let mut full_health = EnemyBrain::goon_king();
+        let mut full_health = EnemyBrain::dink_tank();
         full_health.tick(1.2, observation());
         let first_phase = full_health.tick(0.7, observation());
 
-        let mut half_health = EnemyBrain::goon_king();
+        let mut half_health = EnemyBrain::dink_tank();
         half_health.tick(
             1.2,
             EnemyObservation {
@@ -1023,7 +1269,60 @@ mod tests {
     }
 
     #[test]
-    fn approved_bosses_share_controller_without_losing_identity() {
+    fn goon_king_uses_stationary_rotating_tissue_rings_instead_of_dink_attacks() {
+        let mut brain = EnemyBrain::goon_king();
+        let warning = brain.tick(1.2, observation());
+        assert_eq!(warning.cue, EnemyCue::Telegraph);
+        assert_eq!(
+            warning.attack_preview.map(|preview| preview.pattern),
+            Some(EnemyAttackPattern::TissueSpiral)
+        );
+
+        let first_pulse = brain.tick(0.85, observation());
+        let first_ring = first_pulse.projectile_ring.expect("first tissue ring");
+        assert_eq!(first_pulse.cue, EnemyCue::Attack);
+        assert_eq!(first_pulse.movement_direction, Vec2::ZERO);
+        assert!(!first_pulse.can_damage);
+        assert_eq!(first_pulse.projectile_direction, None);
+        assert_eq!(first_ring.projectile_count, GOON_SPIRAL_PROJECTILES);
+        assert_eq!(first_ring.rotation_radians, 0.0);
+
+        let between = brain.tick(0.01, observation());
+        assert_eq!(between.cue, EnemyCue::Attack);
+        assert_eq!(between.projectile_ring, None);
+        let second_pulse = brain.tick(0.3, observation());
+        assert_eq!(
+            second_pulse
+                .projectile_ring
+                .expect("second tissue ring")
+                .rotation_radians,
+            GOON_SPIRAL_ROTATION_STEP
+        );
+    }
+
+    #[test]
+    fn goon_king_phase_two_reverses_and_accelerates_the_spiral() {
+        let phase_two = EnemyObservation {
+            health_fraction: 0.5,
+            ..observation()
+        };
+        let mut brain = EnemyBrain::goon_king();
+        brain.tick(1.2, phase_two);
+        let first = brain.tick(0.65, phase_two);
+        assert!(first.projectile_ring.is_some());
+        brain.tick(0.01, phase_two);
+        let second = brain.tick(0.2, phase_two);
+        assert_eq!(
+            second
+                .projectile_ring
+                .expect("phase-two second ring")
+                .rotation_radians,
+            GOON_PHASE_TWO_ROTATION_STEP
+        );
+    }
+
+    #[test]
+    fn approved_bosses_keep_distinct_controller_identity() {
         assert_eq!(
             EnemyBrain::dink_tank().archetype(),
             EnemyArchetype::DinkTank
@@ -1085,7 +1384,7 @@ mod tests {
 
     #[test]
     fn spread_preview_matches_projectile_spread() {
-        let mut brain = EnemyBrain::goon_king();
+        let mut brain = EnemyBrain::dink_tank();
         brain.tick(1.2, observation());
         brain.tick(0.7, observation());
         brain.tick(0.28, observation());

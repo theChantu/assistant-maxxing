@@ -40,7 +40,7 @@ use dialogue_fixture::{
 };
 use enemy::{
     EnemyArchetype, EnemyAttackPattern, EnemyAttackPreview, EnemyBrain, EnemyCue, EnemyIntent,
-    EnemyObservation,
+    EnemyObservation, EnemyProjectileRing,
 };
 use item::{Equipment, ItemKind};
 use item_visual::{
@@ -3284,7 +3284,9 @@ fn update_enemy(
             );
             let bark_kind = match preview.pattern {
                 EnemyAttackPattern::Charge => Some(BossBarkKind::Charge),
-                EnemyAttackPattern::Spread => Some(BossBarkKind::Volley),
+                EnemyAttackPattern::Spread | EnemyAttackPattern::TissueSpiral => {
+                    Some(BossBarkKind::Volley)
+                }
                 EnemyAttackPattern::Lunge | EnemyAttackPattern::SingleShot => None,
             };
             if archetype.is_boss()
@@ -3327,6 +3329,22 @@ fn update_enemy(
             };
             for angle in angles {
                 let projectile_direction = rotate_direction(shot_direction, *angle);
+                commands.spawn((
+                    Sprite::from_color(projectile_visual.color, projectile_visual.size),
+                    Transform::from_translation(
+                        (enemy_position + projectile_direction * (enemy.size.x / 2.0 + 12.0))
+                            .extend(0.7),
+                    ),
+                    EnemyProjectile {
+                        velocity: projectile_direction * ENEMY_PROJECTILE_SPEED,
+                        remaining_seconds: 2.0,
+                    },
+                ));
+            }
+        }
+        if let Some(ring) = enemy.intent.projectile_ring {
+            let projectile_visual = enemy_projectile_visual(enemy.brain.archetype());
+            for projectile_direction in radial_ring_directions(ring) {
                 commands.spawn((
                     Sprite::from_color(projectile_visual.color, projectile_visual.size),
                     Transform::from_translation(
@@ -3394,6 +3412,23 @@ fn rotate_direction(direction: Vec2, radians: f32) -> Vec2 {
         direction.x * cos - direction.y * sin,
         direction.x * sin + direction.y * cos,
     )
+}
+
+fn radial_ring_directions(ring: EnemyProjectileRing) -> Vec<Vec2> {
+    let projectile_count = ring.projectile_count.clamp(3, 16);
+    let safe_half_angle = ring.safe_half_angle.clamp(0.0, std::f32::consts::FRAC_PI_2);
+    let safe_direction = rotate_direction(
+        ring.safe_direction.normalize_or(Vec2::X),
+        ring.rotation_radians,
+    );
+    (0..projectile_count)
+        .filter_map(|index| {
+            let angle = std::f32::consts::TAU * f32::from(index) / f32::from(projectile_count);
+            let signed_angle = (angle + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
+                - std::f32::consts::PI;
+            (signed_angle.abs() >= safe_half_angle).then(|| rotate_direction(safe_direction, angle))
+        })
+        .collect()
 }
 
 fn enemy_separation_direction(
@@ -3714,6 +3749,7 @@ fn spawn_combat_feedback(
                 EnemyAttackPattern::SingleShot => (6, 145.0, 0.16, 6.0, false),
                 EnemyAttackPattern::Charge => (8, 175.0, 0.18, 8.0, false),
                 EnemyAttackPattern::Spread => (10, 165.0, 0.2, 7.0, false),
+                EnemyAttackPattern::TissueSpiral => (12, 150.0, 0.24, 7.0, true),
             },
             CombatFeedbackKind::BossPhaseTransition => {
                 hit_stop.request(MAX_HIT_STOP * hit_stop_factor);
@@ -4071,7 +4107,9 @@ fn update_attack_visuals(
         } else {
             0.68 * (band.trail_remaining / 0.16).clamp(0.0, 1.0)
         }) * accessibility.telegraph_factor();
-        sprite.color = if warning_active {
+        sprite.color = if preview.pattern == EnemyAttackPattern::TissueSpiral {
+            Color::srgba(0.24, 0.95, 0.72, alpha)
+        } else if warning_active {
             Color::srgba(1.0, 0.58, 0.08, alpha)
         } else {
             Color::srgba(1.0, 0.08, 0.14, alpha)
@@ -4113,6 +4151,11 @@ fn preview_ray_direction(preview: EnemyAttackPreview, ray_index: i8) -> Option<V
             preview.direction,
             f32::from(ray_index) * preview.spread_radians,
         )),
+        EnemyAttackPattern::TissueSpiral if ray_index != 0 => Some(rotate_direction(
+            preview.direction,
+            f32::from(ray_index) * preview.spread_radians,
+        )),
+        EnemyAttackPattern::TissueSpiral => None,
         _ if ray_index == 0 => Some(preview.direction),
         _ => None,
     }
@@ -4124,15 +4167,16 @@ fn preview_visual_width(pattern: EnemyAttackPattern) -> f32 {
         EnemyAttackPattern::SingleShot => 8.0,
         EnemyAttackPattern::Charge => 72.0,
         EnemyAttackPattern::Spread => 10.0,
+        EnemyAttackPattern::TissueSpiral => 7.0,
     }
 }
 
 fn preview_collision_half_width(pattern: EnemyAttackPattern, enemy_size: Vec2) -> f32 {
     match pattern {
         EnemyAttackPattern::Lunge | EnemyAttackPattern::Charge => enemy_size.max_element() * 0.5,
-        EnemyAttackPattern::SingleShot | EnemyAttackPattern::Spread => {
-            ENEMY_PROJECTILE_SIZE.max_element() * 0.5
-        }
+        EnemyAttackPattern::SingleShot
+        | EnemyAttackPattern::Spread
+        | EnemyAttackPattern::TissueSpiral => ENEMY_PROJECTILE_SIZE.max_element() * 0.5,
     }
 }
 
@@ -4407,9 +4451,10 @@ fn goon_king_art_for(
         (EnemyCue::Telegraph | EnemyCue::Attack, Some(EnemyAttackPattern::Charge)) => {
             GoonKingArt::Charge
         }
-        (EnemyCue::Telegraph | EnemyCue::Attack, Some(EnemyAttackPattern::Spread)) => {
-            GoonKingArt::Volley
-        }
+        (
+            EnemyCue::Telegraph | EnemyCue::Attack,
+            Some(EnemyAttackPattern::Spread | EnemyAttackPattern::TissueSpiral),
+        ) => GoonKingArt::Volley,
         _ => GoonKingArt::Idle,
     }
 }
@@ -4445,13 +4490,14 @@ fn goon_king_pose(
             rotation: 0.035 * facing,
             scale: Vec2::new(0.96, 1.04),
         },
-        (EnemyCue::Telegraph | EnemyCue::Attack, Some(EnemyAttackPattern::Spread)) => {
-            GoonKingPose {
-                offset: Vec2::new(0.0, 1.0),
-                rotation: 0.0,
-                scale: Vec2::new(0.95, 1.05),
-            }
-        }
+        (
+            EnemyCue::Telegraph | EnemyCue::Attack,
+            Some(EnemyAttackPattern::Spread | EnemyAttackPattern::TissueSpiral),
+        ) => GoonKingPose {
+            offset: Vec2::new(0.0, 1.0),
+            rotation: 0.0,
+            scale: Vec2::new(0.95, 1.05),
+        },
         (EnemyCue::Recover, _) => GoonKingPose {
             offset: Vec2::new(0.0, -2.0),
             rotation: -0.025 * facing,
@@ -5719,6 +5765,43 @@ mod tests {
     }
 
     #[test]
+    fn tissue_spiral_preview_marks_the_two_safe_wedge_boundaries() {
+        let preview = EnemyAttackPreview {
+            pattern: EnemyAttackPattern::TissueSpiral,
+            direction: Vec2::X,
+            progress: 0.5,
+            maximum_distance: 500.0,
+            spread_radians: 0.6,
+        };
+
+        assert!(preview_ray_direction(preview, 0).is_none());
+        let lower = preview_ray_direction(preview, -1).expect("lower safe boundary");
+        let upper = preview_ray_direction(preview, 1).expect("upper safe boundary");
+        assert!((lower.to_angle() + 0.6).abs() < 0.0001);
+        assert!((upper.to_angle() - 0.6).abs() < 0.0001);
+    }
+
+    #[test]
+    fn tissue_ring_is_bounded_and_leaves_the_announced_gap_empty() {
+        let ring = EnemyProjectileRing {
+            safe_direction: Vec2::X,
+            rotation_radians: 0.42,
+            projectile_count: 12,
+            safe_half_angle: 0.6,
+        };
+        let safe_direction = rotate_direction(Vec2::X, ring.rotation_radians);
+        let directions = radial_ring_directions(ring);
+
+        assert_eq!(directions.len(), 9);
+        assert!(directions.len() <= 16);
+        for direction in directions {
+            let angle_from_safe = direction.dot(safe_direction).clamp(-1.0, 1.0).acos();
+            assert!(angle_from_safe >= ring.safe_half_angle - 0.0001);
+            assert!((direction.length() - 1.0).abs() < 0.0001);
+        }
+    }
+
+    #[test]
     fn boss_phase_transition_only_occurs_at_the_half_health_crossing() {
         assert!(!crossed_half_health(36, 35, 36));
         assert!(crossed_half_health(19, 18, 36));
@@ -5737,7 +5820,11 @@ mod tests {
             GoonKingArt::Charge
         );
         assert_eq!(
-            goon_king_art_for(EnemyCue::Attack, Some(EnemyAttackPattern::Spread), false,),
+            goon_king_art_for(
+                EnemyCue::Attack,
+                Some(EnemyAttackPattern::TissueSpiral),
+                false,
+            ),
             GoonKingArt::Volley
         );
         assert_eq!(
@@ -5745,7 +5832,11 @@ mod tests {
             GoonKingArt::Recover
         );
         assert_eq!(
-            goon_king_art_for(EnemyCue::Attack, Some(EnemyAttackPattern::Charge), true,),
+            goon_king_art_for(
+                EnemyCue::Attack,
+                Some(EnemyAttackPattern::TissueSpiral),
+                true,
+            ),
             GoonKingArt::PhaseTwo
         );
     }
@@ -5755,9 +5846,8 @@ mod tests {
         for phase_two in [false, true] {
             for (cue, pattern) in [
                 (EnemyCue::Chase, None),
-                (EnemyCue::Telegraph, Some(EnemyAttackPattern::Charge)),
-                (EnemyCue::Attack, Some(EnemyAttackPattern::Charge)),
-                (EnemyCue::Attack, Some(EnemyAttackPattern::Spread)),
+                (EnemyCue::Telegraph, Some(EnemyAttackPattern::TissueSpiral)),
+                (EnemyCue::Attack, Some(EnemyAttackPattern::TissueSpiral)),
                 (EnemyCue::Recover, None),
             ] {
                 let pose = goon_king_pose(cue, pattern, -Vec2::X, phase_two, 1);

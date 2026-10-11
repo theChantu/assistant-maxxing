@@ -377,7 +377,9 @@ fn cue_handle(library: &AudioLibrary, cue: AudioCue) -> Handle<AudioSource> {
             EnemyAttackPattern::Lunge => library.warning_lunge.clone(),
             EnemyAttackPattern::SingleShot => library.warning_shot.clone(),
             EnemyAttackPattern::Charge => library.warning_charge.clone(),
-            EnemyAttackPattern::Spread => library.warning_spread.clone(),
+            EnemyAttackPattern::Spread | EnemyAttackPattern::TissueSpiral => {
+                library.warning_spread.clone()
+            }
         },
         AudioCue::EnemyAttack(_) => library.enemy_attack.clone(),
         AudioCue::Hit => library.hit.clone(),

@@ -737,9 +737,11 @@ can trigger one short, non-modal Jeremy observation. Observations are idempotent
 bounded bitset, and have no route back into combat state. Later boss entrances may acknowledge which
 reflection meter leads, changing only their presentation text.
 Later floors currently culminate in the Goon King, a tissue-crowned flesh blob fused to a filthy
-office chair. Authored idle, charge, volley, and recovery sprites observe existing combat intent
-without changing it. Below half health, the blanket comes off, a pixel-censored phase-two sprite
-appears, and movement and attack cadence accelerate. Approved bosses deliver short combat barks from
+office chair. Unlike the Dink Tank's committed charges and three-ball volleys, the Goon King parks
+the chair and fires bounded rotating rings of tissue projectiles around a clearly telegraphed safe
+wedge. Below half health, the blanket comes off, the wedge reverses direction, and the spiral gains
+faster additional pulses. Authored poses observe this combat intent without changing it. Approved
+bosses deliver short combat barks from
 a bounded presentation-only queue. The text remains upright, pixel-snapped, anchored above its boss,
 clamped to the readable playfield, and subject to replacement cooldowns; attack intent and confirmed
 phase changes may request a bark but the bark system cannot alter combat state. Defeating a boss
