@@ -674,9 +674,10 @@ debug overlay. F4 opens a repeatable non-canonical dialogue fixture, F5 plays it
 F6 toggles the current interactive item-hover lab. F7 mutes audio, while F8 and F9 lower and raise the
 master volume. F10 toggles the developer tuning dashboard; normal play uses a compact HUD instead.
 Conversations use Up/Down, Enter, and Escape.
-New runs begin with a deterministic phone-chat cutscene: Enter or Space advances its current beat,
-and Escape skips directly to gameplay. The cutscene is presentation-only and is not replayed when
-continuing an existing checkpoint. Cutscenes share one bounded director and visual rig; scripts
+New runs begin with a deterministic phone-chat cutscene that waits at every beat: Enter or Space
+advances, and Escape skips directly to gameplay. The cutscene is presentation-only and is not
+replayed when continuing an existing checkpoint. Cutscenes share one bounded director and visual
+rig; scripts
 declare timed append/replace text, backdrop and accessibility-safe flash colors, optional prop
 animation, and a typed completion outcome rather than implementing bespoke update systems.
 The title, extraction, and terminal menus use Up/Down and Enter. Escape pauses an active run; T from

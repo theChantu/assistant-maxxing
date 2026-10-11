@@ -53,6 +53,7 @@ struct CutsceneScript {
     id: CutsceneId,
     heading: &'static str,
     beats: &'static [CutsceneBeat],
+    auto_advance: bool,
     completion: CutsceneCompletion,
 }
 
@@ -63,6 +64,7 @@ pub(crate) struct CutscenePresentation<'a> {
     pub(crate) backdrop: CutsceneBackdrop,
     pub(crate) prop: CutscenePropCue,
     pub(crate) beat_progress: f32,
+    pub(crate) auto_advance: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -108,7 +110,8 @@ impl CutsceneDirector {
         active.input_lock_remaining = (active.input_lock_remaining - delta).max(0.0);
         active.elapsed += delta.max(0.0);
         let duration = script.beats[active.beat].duration;
-        if active.elapsed < duration && !(advance && active.input_lock_remaining <= 0.0) {
+        let user_advanced = advance && active.input_lock_remaining <= 0.0;
+        if !beat_should_advance(script.auto_advance, active.elapsed, duration, user_advanced) {
             return None;
         }
         active.beat += 1;
@@ -132,6 +135,7 @@ impl CutsceneDirector {
             backdrop: beat.backdrop,
             prop: beat.prop,
             beat_progress: (active.elapsed / beat.duration).clamp(0.0, 1.0),
+            auto_advance: script.auto_advance,
         })
     }
 
@@ -139,6 +143,15 @@ impl CutsceneDirector {
     const fn is_active(&self) -> bool {
         self.active.is_some()
     }
+}
+
+const fn beat_should_advance(
+    auto_advance: bool,
+    elapsed: f32,
+    duration: f32,
+    user_advanced: bool,
+) -> bool {
+    user_advanced || (auto_advance && elapsed >= duration)
 }
 
 fn apply_text(rendered: &mut String, text: CutsceneText) {
@@ -243,6 +256,7 @@ const OPENING_PHONE_SCRIPT: CutsceneScript = CutsceneScript {
     id: CutsceneId::OpeningPhone,
     heading: "PHONE // 11:47 PM",
     beats: &OPENING_PHONE_BEATS,
+    auto_advance: false,
     completion: CutsceneCompletion::EnterGameplay,
 };
 
@@ -282,12 +296,23 @@ mod tests {
     }
 
     #[test]
-    fn opening_gives_the_conversation_and_interruption_room_to_land() {
-        let total_duration: f32 = OPENING_PHONE_BEATS.iter().map(|beat| beat.duration).sum();
-        assert!(total_duration >= 25.0);
-        assert!(OPENING_PHONE_BEATS[4].duration >= 4.0);
-        assert!(OPENING_PHONE_BEATS[5].duration >= 3.0);
-        assert!(OPENING_PHONE_BEATS[7].duration >= 4.0);
+    fn opening_requires_input_for_every_beat() {
+        let mut director = CutsceneDirector::default();
+        director.play(CutsceneId::OpeningPhone);
+        assert!(!director.presentation().expect("opening").auto_advance);
+        assert_eq!(director.tick(100.0, false, false), None);
+        assert_eq!(
+            director.presentation().expect("still waiting").text,
+            "THEM\nhey stranger. you alive?"
+        );
+    }
+
+    #[test]
+    fn automatic_and_manual_progression_policies_are_distinct() {
+        assert!(!beat_should_advance(false, 100.0, 1.0, false));
+        assert!(!beat_should_advance(true, 0.5, 1.0, false));
+        assert!(beat_should_advance(true, 1.0, 1.0, false));
+        assert!(beat_should_advance(false, 0.0, 1.0, true));
     }
 
     #[test]
@@ -328,17 +353,18 @@ mod tests {
     }
 
     #[test]
-    fn timeline_finishes_automatically_and_progress_stays_bounded() {
+    fn manual_timeline_finishes_only_after_every_beat_is_advanced() {
         let mut director = CutsceneDirector::default();
         director.play(CutsceneId::OpeningPhone);
-        for _ in 0..100 {
+        for _ in 0..OPENING_PHONE_BEATS.len() - 1 {
             let presentation = director.presentation().expect("active until completion");
             assert!((0.0..=1.0).contains(&presentation.beat_progress));
-            if director.tick(1.0, false, false).is_some() {
-                assert!(!director.is_active());
-                return;
-            }
+            assert_eq!(director.tick(0.2, true, false), None);
         }
-        panic!("bounded cutscene did not finish");
+        assert_eq!(
+            director.tick(0.2, true, false),
+            Some(CutsceneCompletion::EnterGameplay)
+        );
+        assert!(!director.is_active());
     }
 }

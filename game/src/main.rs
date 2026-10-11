@@ -80,6 +80,11 @@ const DEATH_HIT_STOP: f32 = 0.05;
 const MAX_HIT_STOP: f32 = 0.06;
 const MAX_FEEDBACK_ENTITIES: usize = 200;
 const MAX_FEEDBACK_MESSAGES: usize = 64;
+const CUTSCENE_BACKDROP_Z: i32 = 70;
+const CUTSCENE_PROP_Z: i32 = 75;
+const CUTSCENE_TEXT_Z: i32 = 80;
+const _: () = assert!(CUTSCENE_BACKDROP_Z < CUTSCENE_PROP_Z);
+const _: () = assert!(CUTSCENE_PROP_Z < CUTSCENE_TEXT_Z);
 
 fn main() {
     let preference_store = PreferenceStore::local();
@@ -1215,7 +1220,7 @@ fn setup(
         },
         BackgroundColor(Color::srgb(0.015, 0.018, 0.03)),
         Visibility::Hidden,
-        GlobalZIndex(70),
+        GlobalZIndex(CUTSCENE_BACKDROP_Z),
         CutsceneBackdropVisual,
     ));
     commands.spawn((
@@ -1235,7 +1240,7 @@ fn setup(
             ..default()
         },
         Visibility::Hidden,
-        GlobalZIndex(80),
+        GlobalZIndex(CUTSCENE_TEXT_Z),
         CutsceneReadout,
     ));
     commands
@@ -1251,7 +1256,7 @@ fn setup(
             BackgroundColor(Color::srgb(0.82, 0.12, 0.22)),
             UiTransform::from_rotation(Rot2::radians(-0.55)),
             Visibility::Hidden,
-            GlobalZIndex(90),
+            GlobalZIndex(CUTSCENE_PROP_Z),
             CutsceneProp,
         ))
         .with_children(|parent| {
@@ -5163,8 +5168,13 @@ fn render_cutscene(
 
     *backdrop_visibility = Visibility::Visible;
     *readout_visibility = Visibility::Visible;
+    let advance_prompt = if presentation.auto_advance {
+        "hurry up"
+    } else {
+        "continue"
+    };
     **readout = format!(
-        "{}\n\n{}\n\nEnter/Space: hurry up · Esc: skip",
+        "{}\n\n{}\n\nEnter/Space: {advance_prompt} · Esc: skip",
         presentation.heading, presentation.text
     );
     let backdrop_color = if accessibility.flashes_enabled {
