@@ -56,8 +56,8 @@ use run::{BossReflectionChoice, MAX_REFLECTION_METER, RunPhase, RunSession};
 use save::{RunCheckpoint, SaveJournal, SaveRecord};
 use settings::{AccessibilitySettings, PreferenceStore, Preferences};
 use world::{
-    Direction as RoomDirection, DungeonMap, EncounterEnemyKind, GridPosition, RoomKind, RoomState,
-    RoomTemplate,
+    Direction as RoomDirection, DungeonMap, EncounterEnemy, EncounterEnemyKind, GridPosition,
+    RoomKind, RoomState, RoomTemplate,
 };
 
 const ROOM_HALF_SIZE: Vec2 = Vec2::new(560.0, 300.0);
@@ -84,6 +84,7 @@ const MAX_FEEDBACK_MESSAGES: usize = 64;
 const CUTSCENE_BACKDROP_Z: i32 = 70;
 const CUTSCENE_TEXT_Z: i32 = 80;
 const CUTSCENE_PROP_Z: i32 = 90;
+const COMBAT_LAB_SEED: u64 = 0xc0ba_71ab;
 const _: () = assert!(CUTSCENE_BACKDROP_Z < CUTSCENE_TEXT_Z);
 const _: () = assert!(CUTSCENE_TEXT_Z < CUTSCENE_PROP_Z);
 
@@ -187,6 +188,7 @@ fn main() {
         .init_resource::<DeveloperHud>()
         .init_resource::<UiTransition>()
         .init_resource::<CutsceneDirector>()
+        .init_resource::<CombatLab>()
         .insert_resource(PlayerItems {
             equipment,
             inspect_open: false,
@@ -352,12 +354,12 @@ impl FeelTuning {
     }
 }
 
-#[derive(Resource, Default)]
+#[derive(Resource, Clone, Copy, Default)]
 struct CombatRound {
     item_prompt_visible: bool,
 }
 
-#[derive(Resource, Default)]
+#[derive(Resource, Clone, Default)]
 struct PlayerItems {
     equipment: Equipment,
     inspect_open: bool,
@@ -431,6 +433,110 @@ impl RunMenu {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CombatLabEncounter {
+    LungerPack,
+    RangedPressure,
+    DinkTank,
+    GoonKing,
+}
+
+impl CombatLabEncounter {
+    const ALL: [Self; 4] = [
+        Self::LungerPack,
+        Self::RangedPressure,
+        Self::DinkTank,
+        Self::GoonKing,
+    ];
+
+    const fn at(index: usize) -> Self {
+        Self::ALL[index % Self::ALL.len()]
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::LungerPack => "LUNGER PACK",
+            Self::RangedPressure => "RANGED PRESSURE",
+            Self::DinkTank => "THE DINK TANK",
+            Self::GoonKing => "THE GOON KING",
+        }
+    }
+
+    fn room(self) -> RoomState {
+        let (kind, template, enemies) = match self {
+            Self::LungerPack => (
+                RoomKind::Combat,
+                RoomTemplate::TwinPillars,
+                vec![
+                    EncounterEnemyKind::Lunger,
+                    EncounterEnemyKind::Lunger,
+                    EncounterEnemyKind::Lunger,
+                ],
+            ),
+            Self::RangedPressure => (
+                RoomKind::Combat,
+                RoomTemplate::SplitLane,
+                vec![EncounterEnemyKind::Lunger, EncounterEnemyKind::RangedCoward],
+            ),
+            Self::DinkTank => (
+                RoomKind::Boss,
+                RoomTemplate::BossArena,
+                vec![EncounterEnemyKind::DinkTank],
+            ),
+            Self::GoonKing => (
+                RoomKind::Boss,
+                RoomTemplate::BossArena,
+                vec![EncounterEnemyKind::GoonKing],
+            ),
+        };
+        RoomState {
+            kind,
+            template,
+            visited: true,
+            cleared: false,
+            item_reward: None,
+            respite_available: false,
+            encounter: enemies
+                .into_iter()
+                .map(|kind| EncounterEnemy {
+                    kind,
+                    health_bonus: 0,
+                    defeated: false,
+                })
+                .collect(),
+        }
+    }
+}
+
+struct CombatLabSnapshot {
+    run: RunSession,
+    items: PlayerItems,
+    round: CombatRound,
+    player: Player,
+    transform: Transform,
+    checkpoint: CheckpointRequest,
+}
+
+#[derive(Resource, Default)]
+struct CombatLab {
+    next_encounter: usize,
+    current: Option<CombatLabEncounter>,
+    snapshot: Option<CombatLabSnapshot>,
+}
+
+impl CombatLab {
+    const fn is_active(&self) -> bool {
+        self.snapshot.is_some()
+    }
+
+    fn take_next(&mut self) -> CombatLabEncounter {
+        let encounter = CombatLabEncounter::at(self.next_encounter);
+        self.next_encounter = (self.next_encounter + 1) % CombatLabEncounter::ALL.len();
+        self.current = Some(encounter);
+        encounter
+    }
+}
+
 #[derive(Resource)]
 struct SaveRuntime {
     journal: SaveJournal,
@@ -474,7 +580,7 @@ impl Default for UiTransition {
     }
 }
 
-#[derive(Resource, Default)]
+#[derive(Resource, Clone, Default)]
 struct CheckpointRequest {
     active: bool,
     tombstone_seed: Option<u64>,
@@ -630,7 +736,7 @@ impl CameraShake {
     }
 }
 
-#[derive(Component)]
+#[derive(Component, Clone)]
 struct Player {
     dash_direction: Vec2,
     dash_remaining: f32,
@@ -892,6 +998,7 @@ struct RunMenuState<'w, 's> {
     accessibility: ResMut<'w, AccessibilitySettings>,
     companion: ResMut<'w, CompanionRuntime>,
     cutscenes: ResMut<'w, CutsceneDirector>,
+    combat_lab: ResMut<'w, CombatLab>,
     players: Query<'w, 's, (&'static mut Player, &'static mut Transform)>,
 }
 
@@ -940,6 +1047,7 @@ struct MenuReadoutData<'w> {
     accessibility: Res<'w, AccessibilitySettings>,
     run: Res<'w, RunWorld>,
     companion: Res<'w, CompanionRuntime>,
+    combat_lab: Res<'w, CombatLab>,
 }
 
 type CutsceneBackdropQuery<'w, 's> = Query<
@@ -2063,6 +2171,14 @@ fn update_run_menu(
     if *state.screen == GameScreen::Cutscene {
         return;
     }
+    if state.combat_lab.is_active() {
+        if keys.just_pressed(KeyCode::Escape) {
+            exit_combat_lab(&mut commands, &mut state, &entities);
+        } else if keys.just_pressed(KeyCode::F12) {
+            load_next_combat_lab_encounter(&mut commands, &mut state, &entities);
+        }
+        return;
+    }
     if *state.screen == GameScreen::Gameplay
         && state.run.phase == RunPhase::Playing
         && keys.just_pressed(KeyCode::Escape)
@@ -2115,6 +2231,10 @@ fn update_run_menu(
         return;
     }
     if *state.screen == GameScreen::Title {
+        if keys.just_pressed(KeyCode::F12) {
+            enter_combat_lab(&mut commands, &mut state, &entities);
+            return;
+        }
         if keys.just_pressed(KeyCode::F11) {
             let preview = CutsceneId::preview_at(state.menu.cutscene_preview_index);
             state.menu.cutscene_preview_index =
@@ -2461,6 +2581,77 @@ fn wrap_selection(current: usize, direction: i32, length: usize) -> usize {
         .expect("wrapped selection is nonnegative")
 }
 
+fn enter_combat_lab(commands: &mut Commands, state: &mut RunMenuState, entities: &FloorEntities) {
+    let Ok((player, transform)) = state.players.single() else {
+        return;
+    };
+    state.combat_lab.snapshot = Some(CombatLabSnapshot {
+        run: state.run.0.clone(),
+        items: state.items.clone(),
+        round: *state.round,
+        player: player.clone(),
+        transform: *transform,
+        checkpoint: state.checkpoint.clone(),
+    });
+    *state.checkpoint = CheckpointRequest::default();
+    load_next_combat_lab_encounter(commands, state, entities);
+}
+
+fn load_next_combat_lab_encounter(
+    commands: &mut Commands,
+    state: &mut RunMenuState,
+    entities: &FloorEntities,
+) {
+    despawn_floor_entities(commands, entities);
+    let encounter = state.combat_lab.take_next();
+    state.run.0 = RunSession::new(COMBAT_LAB_SEED, None);
+    *state.run.map.current_mut() = encounter.room();
+    state.items.equipment = Equipment::default();
+    state.items.inspect_open = false;
+    reset_player_for_floor(
+        &mut state.players,
+        &state.items.equipment,
+        PLAYER_MAX_HEALTH,
+        false,
+    );
+    *state.round = CombatRound::default();
+    *state.checkpoint = CheckpointRequest::default();
+    state.feedback.pending.clear();
+    state.companion.reset();
+    state.dialogue.director.reset_runtime();
+    spawn_room_obstacles(commands, state.run.map.current().template);
+    spawn_room_encounter(commands, state.run.map.current(), &state.character_visuals);
+    *state.screen = GameScreen::Gameplay;
+    state.menu.input_lock_remaining = 0.15;
+}
+
+fn exit_combat_lab(commands: &mut Commands, state: &mut RunMenuState, entities: &FloorEntities) {
+    let Some(snapshot) = state.combat_lab.snapshot.take() else {
+        return;
+    };
+    despawn_floor_entities(commands, entities);
+    state.combat_lab.current = None;
+    state.run.0 = snapshot.run;
+    *state.items = snapshot.items;
+    *state.round = snapshot.round;
+    *state.checkpoint = snapshot.checkpoint;
+    if let Ok((mut player, mut transform)) = state.players.single_mut() {
+        *player = snapshot.player;
+        *transform = snapshot.transform;
+    }
+    state.feedback.pending.clear();
+    state.companion.reset();
+    state.dialogue.director.reset_runtime();
+    spawn_current_floor(
+        commands,
+        &state.run,
+        &state.visuals,
+        &state.character_visuals,
+    );
+    *state.screen = GameScreen::Title;
+    state.menu.input_lock_remaining = 0.15;
+}
+
 fn start_new_run(
     commands: &mut Commands,
     state: &mut RunMenuState,
@@ -2651,8 +2842,13 @@ fn persist_requested_checkpoint(
     mut save: ResMut<SaveRuntime>,
     run: Res<RunWorld>,
     items: Res<PlayerItems>,
+    combat_lab: Res<CombatLab>,
     players: Query<(&Player, &Transform)>,
 ) {
+    if combat_lab.is_active() {
+        *request = CheckpointRequest::default();
+        return;
+    }
     let record = if let Some(last_seed) = request.tombstone_seed.take() {
         Some(SaveRecord::Inactive { last_seed })
     } else if request.active {
@@ -4702,12 +4898,13 @@ fn update_readout(
     );
 }
 
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn update_hud(
     screen: Res<GameScreen>,
     run: Res<RunWorld>,
     items: Res<PlayerItems>,
     round: Res<CombatRound>,
+    combat_lab: Res<CombatLab>,
     players: Query<&Player>,
     enemies: Query<&TestEnemy>,
     mut readouts: Query<(
@@ -4719,7 +4916,8 @@ fn update_hud(
         Option<&MapLegendReadout>,
     )>,
 ) {
-    let visible = *screen == GameScreen::Gameplay && run.phase == RunPhase::Playing;
+    let visible = *screen == GameScreen::Gameplay
+        && (run.phase == RunPhase::Playing || combat_lab.is_active());
     let player = players.single().ok();
     let boss = enemies
         .iter()
@@ -4732,23 +4930,37 @@ fn update_hud(
                 Visibility::Hidden
             };
             if let Some(player) = player {
-                **text = format!(
-                    "JEREMY  {}  {}/{}    FLOOR {}  TIER {}    SCORE {}\nSEED {}",
-                    health_bar(
+                **text = if let Some(encounter) = combat_lab.current {
+                    format!(
+                        "COMBAT LAB [NON-CANONICAL] · {}\nJEREMY  {}  {}/{}    F12 NEXT · ESC EXIT",
+                        encounter.name(),
+                        health_bar(
+                            player.health,
+                            player.max_health,
+                            usize::from(player.max_health)
+                        ),
                         player.health,
                         player.max_health,
-                        usize::from(player.max_health)
-                    ),
-                    player.health,
-                    player.max_health,
-                    run.floor_number,
-                    run.difficulty().tier,
-                    run.score,
-                    run.root_seed,
-                );
+                    )
+                } else {
+                    format!(
+                        "JEREMY  {}  {}/{}    FLOOR {}  TIER {}    SCORE {}\nSEED {}",
+                        health_bar(
+                            player.health,
+                            player.max_health,
+                            usize::from(player.max_health)
+                        ),
+                        player.health,
+                        player.max_health,
+                        run.floor_number,
+                        run.difficulty().tier,
+                        run.score,
+                        run.root_seed,
+                    )
+                };
             }
         } else if item.is_some() {
-            *visibility = if visible {
+            *visibility = if visible && !combat_lab.is_active() {
                 Visibility::Visible
             } else {
                 Visibility::Hidden
@@ -4771,7 +4983,7 @@ fn update_hud(
                 );
             }
         } else if legend.is_some() {
-            *visibility = if visible {
+            *visibility = if visible && !combat_lab.is_active() {
                 Visibility::Visible
             } else {
                 Visibility::Hidden
@@ -4873,7 +5085,7 @@ fn update_completion_readout(
                 .as_ref()
                 .map_or(String::new(), |error| format!("\n\nsave warning: {error}"));
             format!(
-                "ASSISTANT MAXXING\nJEREMY HAS A LOT OF HOBBIES.\nJEREMY DOES NOT HAVE PLANS TONIGHT.\n\n{options}\n\nUp/Down · Enter\nF7 mute · F8/F9 volume ({})\nF11 cutscene lab (next: {}){error}",
+                "ASSISTANT MAXXING\nJEREMY HAS A LOT OF HOBBIES.\nJEREMY DOES NOT HAVE PLANS TONIGHT.\n\n{options}\n\nUp/Down · Enter\nF7 mute · F8/F9 volume ({})\nF11 cutscene lab (next: {})\nF12 combat lab{error}",
                 data.audio.status(),
                 CutsceneId::preview_at(data.menu.cutscene_preview_index).preview_name(),
             )
@@ -4897,6 +5109,7 @@ fn update_completion_readout(
             &data.preferences,
             &data.companion,
         ),
+        GameScreen::Gameplay if data.combat_lab.is_active() => String::new(),
         GameScreen::Gameplay => match data.run.phase {
             RunPhase::Playing => String::new(),
             RunPhase::BossReflection => {
@@ -5338,6 +5551,33 @@ mod tests {
         assert_eq!(
             extraction_cutscene_id(ExtractionEnding::UnfinishedDraft),
             CutsceneId::ExtractionUnfinishedDraft
+        );
+    }
+
+    #[test]
+    fn combat_lab_catalog_is_bounded_deterministic_and_matches_room_roles() {
+        for (index, expected) in CombatLabEncounter::ALL.into_iter().enumerate() {
+            assert_eq!(CombatLabEncounter::at(index), expected);
+            let room = expected.room();
+            assert!(room.visited);
+            assert!(!room.cleared);
+            assert!(room.item_reward.is_none());
+            assert!((1..=3).contains(&room.encounter.len()));
+            assert_eq!(
+                room.kind == RoomKind::Boss,
+                expected.name().starts_with("THE ")
+            );
+            assert_eq!(
+                room.encounter
+                    .iter()
+                    .filter(|enemy| enemy.kind == EncounterEnemyKind::RangedCoward)
+                    .count(),
+                usize::from(expected == CombatLabEncounter::RangedPressure)
+            );
+        }
+        assert_eq!(
+            CombatLabEncounter::at(CombatLabEncounter::ALL.len()),
+            CombatLabEncounter::LungerPack
         );
     }
 

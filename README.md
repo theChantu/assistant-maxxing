@@ -681,6 +681,10 @@ rig; scripts declare timed append/replace text, backdrop and accessibility-safe 
 optional prop animation, and a typed completion outcome rather than implementing bespoke update
 systems. F11 on the title screen cycles through clearly marked, non-canonical previews of every
 registered cutscene and always returns to the title without touching run or save state.
+F12 on the title screen enters a non-canonical deterministic combat lab covering a Lunger pack,
+ranged pressure, the Dink Tank, and the Goon King. F12 advances to a fresh encounter and Escape
+restores the exact in-memory run, equipment, player, and pending checkpoint state without persisting
+lab outcomes.
 The title, extraction, and terminal menus use Up/Down and Enter. Escape pauses an active run; T from
 the pause screen returns to the title and discards progress after the latest safe room checkpoint.
 The LLM companion is disabled by default and can be enabled in Settings. Launching the game with F9
