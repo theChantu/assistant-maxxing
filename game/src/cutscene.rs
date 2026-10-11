@@ -6,11 +6,15 @@ const MAX_CUTSCENE_BEAT_TEXT_BYTES: usize = 1_024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CutsceneId {
     OpeningPhone,
+    ExtractionAdmission,
+    ExtractionHobbyInvitation,
+    ExtractionUnfinishedDraft,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CutsceneCompletion {
     EnterGameplay,
+    ShowExtractionSummary,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -278,12 +282,89 @@ const OPENING_PHONE_SCRIPT: CutsceneScript = CutsceneScript {
     completion: CutsceneCompletion::EnterGameplay,
 };
 
+const EXTRACTION_ADMISSION_BEATS: [CutsceneBeat; 6] = [
+    phone_beat(CutsceneText::Replace("JEREMY IS TYPING…")),
+    phone_beat(CutsceneText::Replace(
+        "JEREMY\nhey. sorry i disappeared. want to do something tuesday?",
+    )),
+    phone_beat(CutsceneText::Append("[ SENT ]")),
+    phone_beat(CutsceneText::Append("THEM IS TYPING…")),
+    phone_beat(CutsceneText::Append(
+        "THEM\nyeah lol that's what i was asking. tacos?",
+    )),
+    phone_beat(CutsceneText::Append("JEREMY\nyeah")),
+];
+
+const EXTRACTION_HOBBY_INVITATION_BEATS: [CutsceneBeat; 7] = [
+    phone_beat(CutsceneText::Replace("JEREMY IS TYPING…")),
+    phone_beat(CutsceneText::Replace(
+        "JEREMY\nyou still play pickleball? i have an extra paddle.",
+    )),
+    phone_beat(CutsceneText::Append("[ SENT ]")),
+    phone_beat(CutsceneText::Append("THEM IS TYPING…")),
+    phone_beat(CutsceneText::Append(
+        "THEM\ni have never played pickleball in my life",
+    )),
+    phone_beat(CutsceneText::Append("THEM IS TYPING…")),
+    phone_beat(CutsceneText::Append("THEM\nbut sure lol. tuesday?")),
+];
+
+const EXTRACTION_UNFINISHED_DRAFT_BEATS: [CutsceneBeat; 6] = [
+    phone_beat(CutsceneText::Replace("JEREMY IS TYPING…")),
+    phone_beat(CutsceneText::Replace("JEREMY\nhey.")),
+    phone_beat(CutsceneText::Append("[ SENT ]")),
+    phone_beat(CutsceneText::Append("THEM IS TYPING…")),
+    phone_beat(CutsceneText::Append("THEM\nhey. tuesday still work?")),
+    phone_beat(CutsceneText::Append("JEREMY IS TYPING…")),
+];
+
+const EXTRACTION_ADMISSION_SCRIPT: CutsceneScript = CutsceneScript {
+    id: CutsceneId::ExtractionAdmission,
+    heading: "PHONE // 12:18 AM",
+    beats: &EXTRACTION_ADMISSION_BEATS,
+    auto_advance: false,
+    completion: CutsceneCompletion::ShowExtractionSummary,
+};
+
+const EXTRACTION_HOBBY_INVITATION_SCRIPT: CutsceneScript = CutsceneScript {
+    id: CutsceneId::ExtractionHobbyInvitation,
+    heading: "PHONE // 12:18 AM",
+    beats: &EXTRACTION_HOBBY_INVITATION_BEATS,
+    auto_advance: false,
+    completion: CutsceneCompletion::ShowExtractionSummary,
+};
+
+const EXTRACTION_UNFINISHED_DRAFT_SCRIPT: CutsceneScript = CutsceneScript {
+    id: CutsceneId::ExtractionUnfinishedDraft,
+    heading: "PHONE // 12:18 AM",
+    beats: &EXTRACTION_UNFINISHED_DRAFT_BEATS,
+    auto_advance: false,
+    completion: CutsceneCompletion::ShowExtractionSummary,
+};
+
+const fn phone_beat(text: CutsceneText) -> CutsceneBeat {
+    CutsceneBeat {
+        duration: 1.0,
+        text,
+        backdrop: PHONE_BACKDROP,
+        prop: CutscenePropCue::Hidden,
+    }
+}
+
 #[cfg(test)]
-const ALL_SCRIPTS: [&CutsceneScript; 1] = [&OPENING_PHONE_SCRIPT];
+const ALL_SCRIPTS: [&CutsceneScript; 4] = [
+    &OPENING_PHONE_SCRIPT,
+    &EXTRACTION_ADMISSION_SCRIPT,
+    &EXTRACTION_HOBBY_INVITATION_SCRIPT,
+    &EXTRACTION_UNFINISHED_DRAFT_SCRIPT,
+];
 
 const fn script(id: CutsceneId) -> &'static CutsceneScript {
     match id {
         CutsceneId::OpeningPhone => &OPENING_PHONE_SCRIPT,
+        CutsceneId::ExtractionAdmission => &EXTRACTION_ADMISSION_SCRIPT,
+        CutsceneId::ExtractionHobbyInvitation => &EXTRACTION_HOBBY_INVITATION_SCRIPT,
+        CutsceneId::ExtractionUnfinishedDraft => &EXTRACTION_UNFINISHED_DRAFT_SCRIPT,
     }
 }
 
@@ -400,5 +481,39 @@ mod tests {
             Some(CutsceneCompletion::EnterGameplay)
         );
         assert!(!director.is_active());
+    }
+
+    #[test]
+    fn extraction_scripts_send_distinct_replies_and_return_to_the_summary() {
+        for (id, required) in [
+            (
+                CutsceneId::ExtractionAdmission,
+                ["sorry i disappeared", "that's what i was asking", "tacos?"],
+            ),
+            (
+                CutsceneId::ExtractionHobbyInvitation,
+                ["extra paddle", "never played pickleball", "but sure"],
+            ),
+            (
+                CutsceneId::ExtractionUnfinishedDraft,
+                ["JEREMY\nhey.", "tuesday still work", "JEREMY IS TYPING"],
+            ),
+        ] {
+            let mut director = CutsceneDirector::default();
+            director.play(id);
+            let beat_count = script(id).beats.len();
+            advance(&mut director, beat_count - 1);
+            let final_text = director.presentation().expect("final extraction beat").text;
+            for expected in required {
+                assert!(
+                    final_text.contains(expected),
+                    "missing {expected} from {id:?}"
+                );
+            }
+            assert_eq!(
+                director.tick(0.2, true, false),
+                Some(CutsceneCompletion::ShowExtractionSummary)
+            );
+        }
     }
 }

@@ -48,7 +48,8 @@ use item_visual::{
     SpikedDrinkVisualLayer, UsedTamponVisualLayer,
 };
 use narrative::{
-    FloorLandmark, extraction_epilogue, floor_landmarks, landmark_art, landmark_dialogue_id,
+    ExtractionEnding, FloorLandmark, extraction_epilogue, floor_landmarks, landmark_art,
+    landmark_dialogue_id,
 };
 use navigation::{NavigationObstacle, has_line_of_sight, next_navigation_direction};
 use run::{BossReflectionChoice, MAX_REFLECTION_METER, RunPhase, RunSession};
@@ -1330,6 +1331,7 @@ fn update_cutscene(
     if let Some(completion) = completion {
         match completion {
             CutsceneCompletion::EnterGameplay => *screen = GameScreen::Gameplay,
+            CutsceneCompletion::ShowExtractionSummary => *screen = GameScreen::Gameplay,
         }
     }
 }
@@ -2224,9 +2226,16 @@ fn update_run_menu(
                 return;
             }
             if state.menu.extraction_selection == 0 {
+                let ending = extraction_epilogue(
+                    state.run.reflection.avoidance,
+                    state.run.reflection.vulnerability,
+                )
+                .ending;
                 if state.run.extract() {
                     state.audio.emit(AudioCue::Extract, state.run.floor_number);
                     state.checkpoint.tombstone(state.run.root_seed);
+                    state.cutscenes.play(extraction_cutscene_id(ending));
+                    *state.screen = GameScreen::Cutscene;
                 }
             } else {
                 state.audio.emit(AudioCue::Descend, state.run.floor_number);
@@ -2269,6 +2278,14 @@ fn title_choice(selection: usize) -> TitleChoice {
         2 => TitleChoice::RetrySeed,
         3 => TitleChoice::Settings,
         _ => TitleChoice::Quit,
+    }
+}
+
+const fn extraction_cutscene_id(ending: ExtractionEnding) -> CutsceneId {
+    match ending {
+        ExtractionEnding::Admission => CutsceneId::ExtractionAdmission,
+        ExtractionEnding::HobbyShapedInvitation => CutsceneId::ExtractionHobbyInvitation,
+        ExtractionEnding::UnfinishedDraft => CutsceneId::ExtractionUnfinishedDraft,
     }
 }
 
@@ -5288,6 +5305,22 @@ mod tests {
         assert_eq!(wrap_selection(3, 1, 4), 0);
         assert_eq!(title_choice(2), TitleChoice::RetrySeed);
         assert_eq!(title_choice(3), TitleChoice::Settings);
+    }
+
+    #[test]
+    fn every_extraction_ending_selects_its_matching_cutscene() {
+        assert_eq!(
+            extraction_cutscene_id(ExtractionEnding::Admission),
+            CutsceneId::ExtractionAdmission
+        );
+        assert_eq!(
+            extraction_cutscene_id(ExtractionEnding::HobbyShapedInvitation),
+            CutsceneId::ExtractionHobbyInvitation
+        );
+        assert_eq!(
+            extraction_cutscene_id(ExtractionEnding::UnfinishedDraft),
+            CutsceneId::ExtractionUnfinishedDraft
+        );
     }
 
     #[test]

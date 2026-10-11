@@ -746,8 +746,10 @@ letting dialogue presentation mutate arbitrary game state. The extraction decisi
 into a run summary or descend while retaining cursed-item state and recovering two health. Extraction
 resolves one of three typed, deterministic epilogues from the meter comparison: a direct admission, a
 hobby-shaped invitation, or a one-word unfinished draft. Every route sends an actual reply and shows
-the outgoing message, a short epilogue, complete run statistics, and the final `PERSONAL GROWTH™`
-totals; none can change score or combat state. Death is terminal;
+the resulting manually advanced phone exchange before returning to the outgoing message, short
+epilogue, complete run statistics, and final `PERSONAL GROWTH™` totals. The cutscene begins only after
+the extraction and terminal save transition succeed; it cannot change score or combat state. Death
+is terminal;
 room clears, kills, damage, elapsed time, deepest floor, seed, and non-farmable score accumulate until
 extraction or defeat.
 Items use typed definitions and stateful instances stored by either a persistent room reward or the
