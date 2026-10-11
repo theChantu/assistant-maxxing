@@ -179,10 +179,10 @@ const PREMIUM_PADDLE: CutscenePropStyle = CutscenePropStyle {
     label: "$190\nPRO",
     face_color: [0.82, 0.12, 0.22],
     handle_color: [0.55, 0.31, 0.15],
-    start_translation: [700.0, -180.0],
-    end_translation: [-230.0, 60.0],
-    start_rotation: -0.55,
-    end_rotation: 0.55,
+    start_translation: [700.0, -80.0],
+    end_translation: [440.0, 60.0],
+    start_rotation: -0.18,
+    end_rotation: 0.08,
 };
 
 const OPENING_PHONE_BEATS: [CutsceneBeat; 10] = [
@@ -313,6 +313,19 @@ mod tests {
         assert!(!beat_should_advance(true, 0.5, 1.0, false));
         assert!(beat_should_advance(true, 1.0, 1.0, false));
         assert!(beat_should_advance(false, 0.0, 1.0, true));
+    }
+
+    #[test]
+    fn opening_paddle_lands_in_the_gutter_beside_the_phone_panel() {
+        let mut director = CutsceneDirector::default();
+        director.play(CutsceneId::OpeningPhone);
+        advance(&mut director, 8);
+        let presentation = director.presentation().expect("paddle entrance");
+        let CutscenePropCue::Animate(style) = presentation.prop else {
+            panic!("paddle entrance must animate the prop");
+        };
+        assert!(style.end_translation[0] >= 440.0);
+        assert!(style.end_rotation.abs() <= 0.1);
     }
 
     #[test]

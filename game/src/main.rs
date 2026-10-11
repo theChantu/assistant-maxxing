@@ -81,10 +81,10 @@ const MAX_HIT_STOP: f32 = 0.06;
 const MAX_FEEDBACK_ENTITIES: usize = 200;
 const MAX_FEEDBACK_MESSAGES: usize = 64;
 const CUTSCENE_BACKDROP_Z: i32 = 70;
-const CUTSCENE_PROP_Z: i32 = 75;
 const CUTSCENE_TEXT_Z: i32 = 80;
-const _: () = assert!(CUTSCENE_BACKDROP_Z < CUTSCENE_PROP_Z);
-const _: () = assert!(CUTSCENE_PROP_Z < CUTSCENE_TEXT_Z);
+const CUTSCENE_PROP_Z: i32 = 90;
+const _: () = assert!(CUTSCENE_BACKDROP_Z < CUTSCENE_TEXT_Z);
+const _: () = assert!(CUTSCENE_TEXT_Z < CUTSCENE_PROP_Z);
 
 fn main() {
     let preference_store = PreferenceStore::local();
