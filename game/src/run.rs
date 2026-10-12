@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 use crate::{
     item::ItemKind,
     narrative::FloorLandmark,
+    pod::{PodOffer, PodState},
+    progression::{MAX_RUN_CREDITS, Upgrades},
     world::{DungeonMap, EncounterEnemyKind, EncounterOutcome, FloorSpec, RoomKind},
 };
 
@@ -81,6 +83,10 @@ pub(crate) struct RunStats {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RunSession {
+    pub(crate) upgrades: Upgrades,
+    pub(crate) tokens: u8,
+    pub(crate) earned_credits: u32,
+    pub(crate) banked_credits: u32,
     pub(crate) root_seed: u64,
     pub(crate) floor_number: u32,
     pub(crate) map: DungeonMap,
@@ -95,6 +101,10 @@ impl RunSession {
     pub(crate) fn new(root_seed: u64, equipped: Option<ItemKind>) -> Self {
         let floor_number = 1;
         Self {
+            upgrades: Upgrades::default(),
+            tokens: 0,
+            earned_credits: 0,
+            banked_credits: 0,
             root_seed,
             floor_number,
             map: generate_floor(root_seed, floor_number, equipped),
@@ -151,8 +161,28 @@ impl RunSession {
             .map(|enemy| u64::from(enemy_threat(enemy.kind)) * 100)
             .sum::<u64>();
         let room_kind = self.map.current().kind;
+        let partner =
+            self.map.current().encounter[slot].kind == EncounterEnemyKind::AccountabilityPartner;
         let outcome = self.map.defeat_current_enemy(slot);
         if outcome.newly_cleared {
+            if partner {
+                if let Some(pod) = self.map.current_mut().pod.as_mut() {
+                    pod.state = PodState::Open;
+                }
+                self.release_pod_item();
+                return outcome;
+            }
+            if self.map.current().token_drop {
+                self.tokens = self
+                    .tokens
+                    .saturating_add(1)
+                    .min(self.upgrades.token_capacity());
+                self.map.current_mut().token_drop = false;
+            }
+            self.earned_credits = self
+                .earned_credits
+                .saturating_add(if room_kind == RoomKind::Boss { 5 } else { 1 })
+                .min(MAX_RUN_CREDITS);
             self.stats.rooms_cleared = self.stats.rooms_cleared.saturating_add(1);
             self.score = self.score.saturating_add(room_points);
             if room_kind == RoomKind::Boss {
@@ -217,6 +247,10 @@ impl RunSession {
             return false;
         }
         self.phase = RunPhase::Extracted;
+        self.earned_credits = self
+            .earned_credits
+            .saturating_add(self.stats.floors_cleared.min(5) * 3)
+            .min(MAX_RUN_CREDITS);
         true
     }
 
@@ -239,11 +273,83 @@ impl RunSession {
             RunPhase::Extracted | RunPhase::Defeated => false,
         };
         self.floor_number > 0
+            && self.upgrades.is_valid()
+            && self.tokens <= self.upgrades.token_capacity()
+            && self.earned_credits <= MAX_RUN_CREDITS
+            && self.banked_credits <= self.earned_credits
             && self.reflection.avoidance <= MAX_REFLECTION_METER
             && self.reflection.vulnerability <= MAX_REFLECTION_METER
             && self.observed_landmarks & !FloorLandmark::ALL_MASK == 0
             && phase_matches_room
             && self.map.is_valid()
+    }
+
+    pub(crate) fn prepare_pod(
+        &mut self,
+        equipped: Option<ItemKind>,
+        health: u8,
+        maximum: u8,
+    ) -> bool {
+        if !self.map.current().cleared {
+            return false;
+        }
+        let Some(pod) = self.map.current_mut().pod.as_mut() else {
+            return false;
+        };
+        if pod.prepared || pod.state != PodState::Sealed {
+            return false;
+        }
+        pod.offer = if !pod.partner && maximum.saturating_sub(health) >= 2 {
+            PodOffer::Recovery
+        } else {
+            PodOffer::Item(reward_for_floor(self.floor_number, equipped))
+        };
+        pod.prepared = true;
+        true
+    }
+
+    /// A false pod reveals for free; genuine purchases change wallet and state together.
+    pub(crate) fn open_pod(&mut self, provoke: bool, health: u8, maximum: u8) -> Option<PodOffer> {
+        if self.phase != RunPhase::Playing
+            || !self.map.current().cleared
+            || self.map.current().item_reward.is_some()
+        {
+            return None;
+        }
+        let pod = self.map.current().pod?;
+        if pod.state != PodState::Sealed || !pod.prepared {
+            return None;
+        }
+        if pod.partner {
+            let health_bonus = self.difficulty().health_bonus;
+            let room = self.map.current_mut();
+            room.pod.as_mut()?.state = PodState::Active;
+            room.encounter = vec![crate::world::EncounterEnemy {
+                kind: EncounterEnemyKind::AccountabilityPartner,
+                health_bonus,
+                defeated: false,
+            }];
+            room.cleared = false;
+            return None;
+        }
+        if provoke
+            || self.tokens == 0
+            || (pod.offer == PodOffer::Recovery && maximum.saturating_sub(health) < 2)
+        {
+            return None;
+        }
+        self.tokens -= 1;
+        self.map.current_mut().pod.as_mut()?.state = PodState::Open;
+        self.release_pod_item();
+        Some(pod.offer)
+    }
+
+    fn release_pod_item(&mut self) {
+        if let Some(pod) = self.map.current().pod
+            && let PodOffer::Item(kind) = pod.offer
+        {
+            self.map.current_mut().item_reward = Some(crate::item::ItemInstance::new(kind));
+        }
     }
 }
 
@@ -285,6 +391,7 @@ fn floor_seed(root_seed: u64, floor_number: u32) -> u64 {
 
 const fn enemy_threat(kind: EncounterEnemyKind) -> u8 {
     match kind {
+        EncounterEnemyKind::AccountabilityPartner => 3,
         EncounterEnemyKind::Lunger => 2,
         EncounterEnemyKind::RangedCoward => 3,
         EncounterEnemyKind::DinkTank | EncounterEnemyKind::GoonKing => 10,
@@ -302,6 +409,117 @@ pub(crate) const fn boss_for_floor(floor_number: u32) -> EncounterEnemyKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cleared_pod(partner: bool) -> RunSession {
+        let mut run = RunSession::new(41, None);
+        let position = run
+            .map
+            .iter()
+            .find_map(|(position, room)| room.pod.is_some().then_some(position))
+            .unwrap();
+        run.map.set_current_for_test(position);
+        for slot in 0..run.map.current().encounter.len() {
+            run.defeat_current_enemy(slot);
+        }
+        run.map.current_mut().pod.as_mut().unwrap().partner = partner;
+        run.prepare_pod(None, 5, 5);
+        run
+    }
+
+    #[test]
+    fn pod_purchase_spends_once_and_preserves_reward_on_repeat_and_reload() {
+        let mut run = cleared_pod(false);
+        run.tokens = 2;
+        let offer = run.open_pod(false, 5, 5).unwrap();
+        assert!(matches!(offer, PodOffer::Item(_)));
+        assert_eq!(run.tokens, 1);
+        let mut loaded: RunSession =
+            serde_json::from_str(&serde_json::to_string(&run).unwrap()).unwrap();
+        assert!(loaded.open_pod(false, 5, 5).is_none());
+        assert_eq!(loaded.tokens, 1);
+        assert!(loaded.map.current().item_reward.is_some());
+        assert!(loaded.is_valid_checkpoint());
+    }
+
+    #[test]
+    fn false_pod_reveals_without_currency_and_does_not_credit_room_twice() {
+        let mut run = cleared_pod(true);
+        run.tokens = 0;
+        let earned = run.earned_credits;
+        let rooms = run.stats.rooms_cleared;
+        let score = run.score;
+        run.open_pod(true, 5, 5);
+        assert!(!run.map.current().cleared);
+        assert!(run.is_valid_checkpoint());
+        run.defeat_current_enemy(0);
+        assert!(run.map.current().item_reward.is_some());
+        assert_eq!(run.stats.rooms_cleared, rooms);
+        assert_eq!(run.earned_credits, earned);
+        assert_eq!(run.score, score);
+        assert_eq!(run.tokens, 0);
+        assert!(!run.defeat_current_enemy(0).newly_cleared);
+        assert!(run.is_valid_checkpoint());
+    }
+
+    #[test]
+    fn genuine_pod_cannot_be_shot_open_or_bought_with_empty_wallet() {
+        let mut run = cleared_pod(false);
+        run.tokens = 0;
+        assert!(run.open_pod(false, 5, 5).is_none());
+        run.tokens = 1;
+        assert!(run.open_pod(true, 5, 5).is_none());
+        assert_eq!(run.tokens, 1);
+        assert_eq!(run.map.current().pod.unwrap().state, PodState::Sealed);
+    }
+
+    #[test]
+    fn extraction_bonus_is_capped_once_and_death_adds_no_bonus() {
+        let mut run = RunSession::new(9, None);
+        run.earned_credits = 20;
+        run.stats.floors_cleared = 1000;
+        run.phase = RunPhase::ExtractionDecision;
+        assert!(run.extract());
+        assert_eq!(run.earned_credits, 35);
+        assert!(!run.extract());
+        assert_eq!(run.earned_credits, 35);
+        let mut death = RunSession::new(9, None);
+        death.earned_credits = 20;
+        death.stats.floors_cleared = 1000;
+        assert!(death.defeat());
+        assert_eq!(death.earned_credits, 20);
+    }
+
+    #[test]
+    fn recovery_offer_is_fixed_and_cannot_be_wasted_after_healing() {
+        let mut run = cleared_pod(false);
+        run.map.current_mut().pod.as_mut().unwrap().prepared = false;
+        run.tokens = 1;
+        run.prepare_pod(None, 2, 5);
+        assert_eq!(run.map.current().pod.unwrap().offer, PodOffer::Recovery);
+        assert!(run.open_pod(false, 4, 5).is_none());
+        assert_eq!(run.tokens, 1);
+        assert_eq!(run.open_pod(false, 2, 5), Some(PodOffer::Recovery));
+    }
+
+    #[test]
+    fn earned_credits_and_wallet_are_bounded_and_do_not_reward_repeated_clears() {
+        let mut run = RunSession::new(3, None);
+        let position = run
+            .map
+            .iter()
+            .find_map(|(position, room)| room.token_drop.then_some(position))
+            .unwrap();
+        run.map.set_current_for_test(position);
+        run.tokens = 3;
+        run.earned_credits = MAX_RUN_CREDITS;
+        for slot in 0..run.map.current().encounter.len() {
+            run.defeat_current_enemy(slot);
+        }
+        assert_eq!(run.tokens, 3);
+        assert_eq!(run.earned_credits, MAX_RUN_CREDITS);
+        assert!(!run.map.current().token_drop);
+        assert!(!run.defeat_current_enemy(0).newly_cleared);
+    }
 
     #[test]
     fn difficulty_grows_then_plateaus() {

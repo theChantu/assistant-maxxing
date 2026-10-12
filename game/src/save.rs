@@ -8,9 +8,10 @@ use std::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::progression::Profile;
 use crate::{item::Equipment, run::RunSession};
 
-const SAVE_SCHEMA_VERSION: u32 = 1;
+const SAVE_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RunCheckpoint {
@@ -37,8 +38,11 @@ impl SaveRecord {
     fn is_valid(&self) -> bool {
         match self {
             Self::Active(checkpoint) => {
-                let max_health =
-                    5_u8.saturating_sub(checkpoint.equipment.effects().max_health_penalty);
+                let max_health = checkpoint
+                    .run
+                    .upgrades
+                    .max_health()
+                    .saturating_sub(checkpoint.equipment.effects().max_health_penalty);
                 checkpoint.run.is_valid_checkpoint()
                     && checkpoint.equipment.is_valid()
                     && checkpoint.player_health > 0
@@ -55,6 +59,7 @@ impl SaveRecord {
 pub(crate) struct LoadedSave {
     pub(crate) generation: u64,
     pub(crate) record: SaveRecord,
+    pub(crate) profile: Profile,
 }
 
 #[derive(Debug)]
@@ -140,7 +145,16 @@ impl SaveJournal {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn store(&self, record: &SaveRecord) -> Result<u64, SaveError> {
+        self.store_with_profile(record, &Profile::default())
+    }
+
+    pub(crate) fn store_with_profile(
+        &self,
+        record: &SaveRecord,
+        profile: &Profile,
+    ) -> Result<u64, SaveError> {
         fs::create_dir_all(&self.directory)?;
         let slots = [
             read_slot(&self.slot_path(0)).ok(),
@@ -161,7 +175,10 @@ impl SaveJournal {
             (Some(first), Some(second)) if first.generation <= second.generation => 0,
             _ => 1,
         };
-        let payload = serde_json::to_string(record)?;
+        let payload = serde_json::to_string(&ProfileSave {
+            record: record.clone(),
+            profile: profile.clone(),
+        })?;
         let envelope = DiskEnvelope {
             schema_version: SAVE_SCHEMA_VERSION,
             generation,
@@ -185,6 +202,13 @@ impl SaveJournal {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProfileSave {
+    record: SaveRecord,
+    profile: Profile,
+}
+
+#[derive(Serialize, Deserialize)]
 struct DiskEnvelope {
     schema_version: u32,
     generation: u64,
@@ -199,13 +223,14 @@ fn read_slot(path: &Path) -> Result<LoadedSave, SaveError> {
     {
         return Err(SaveError::Corrupt);
     }
-    let record: SaveRecord = serde_json::from_str(&envelope.payload)?;
-    if !record.is_valid() {
+    let saved: ProfileSave = serde_json::from_str(&envelope.payload)?;
+    if !saved.record.is_valid() || !saved.profile.is_valid() {
         return Err(SaveError::Corrupt);
     }
     Ok(LoadedSave {
         generation: envelope.generation,
-        record,
+        record: saved.record,
+        profile: saved.profile,
     })
 }
 
@@ -241,6 +266,66 @@ mod tests {
         let loaded = journal.load().expect("load succeeds").expect("save exists");
         assert_eq!(loaded.generation, 2);
         assert_eq!(loaded.record.last_seed(), 2);
+    }
+
+    #[test]
+    fn profile_and_run_credit_receipt_commit_and_roll_back_together() {
+        let directory = tempfile::tempdir().unwrap();
+        let journal = SaveJournal::at(directory.path());
+        let SaveRecord::Active(mut checkpoint) = active(7) else {
+            unreachable!()
+        };
+        journal
+            .store(&SaveRecord::Active(checkpoint.clone()))
+            .unwrap();
+        checkpoint.run.earned_credits = 8;
+        checkpoint.run.banked_credits = 8;
+        let profile = Profile {
+            credits: 8,
+            ..Profile::default()
+        };
+        journal
+            .store_with_profile(&SaveRecord::Active(checkpoint), &profile)
+            .unwrap();
+        let loaded = journal.load().unwrap().unwrap();
+        assert_eq!(loaded.profile.credits, 8);
+        let SaveRecord::Active(checkpoint) = loaded.record else {
+            unreachable!()
+        };
+        assert_eq!(
+            checkpoint.run.earned_credits - checkpoint.run.banked_credits,
+            0
+        );
+        fs::write(journal.slot_path(1), b"torn").unwrap();
+        let loaded = journal.load().unwrap().unwrap();
+        assert_eq!(loaded.profile.credits, 0);
+        let SaveRecord::Active(checkpoint) = loaded.record else {
+            unreachable!()
+        };
+        assert_eq!(checkpoint.run.banked_credits, 0);
+    }
+
+    #[test]
+    fn permanent_upgrades_survive_terminal_record_and_failed_purchase_write() {
+        let directory = tempfile::tempdir().unwrap();
+        let journal = SaveJournal::at(directory.path());
+        let mut profile = Profile {
+            credits: 30,
+            ..Profile::default()
+        };
+        assert!(profile.buy(0));
+        journal
+            .store_with_profile(&SaveRecord::Inactive { last_seed: 9 }, &profile)
+            .unwrap();
+        assert_eq!(journal.load().unwrap().unwrap().profile, profile);
+        let blocked = directory.path().join("not-a-directory");
+        fs::write(&blocked, b"occupied").unwrap();
+        assert!(
+            SaveJournal::at(blocked)
+                .store_with_profile(&SaveRecord::Inactive { last_seed: 9 }, &profile)
+                .is_err()
+        );
+        assert_eq!(journal.load().unwrap().unwrap().profile, profile);
     }
 
     #[test]

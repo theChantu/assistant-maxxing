@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, VecDeque};
 use serde::{Deserialize, Serialize};
 
 use crate::item::{ItemInstance, ItemKind};
+use crate::pod::FulfillmentPod;
 
 const MAX_ROOM_COUNT: usize = 64;
 
@@ -77,6 +78,7 @@ pub(crate) enum EncounterEnemyKind {
     RangedCoward,
     DinkTank,
     GoonKing,
+    AccountabilityPartner,
 }
 
 impl EncounterEnemyKind {
@@ -100,6 +102,8 @@ pub(crate) struct EncounterEnemy {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RoomState {
+    pub(crate) pod: Option<FulfillmentPod>,
+    pub(crate) token_drop: bool,
     pub(crate) kind: RoomKind,
     pub(crate) template: RoomTemplate,
     pub(crate) visited: bool,
@@ -188,6 +192,8 @@ impl DungeonMap {
         let mut rooms = BTreeMap::from([(
             start,
             RoomState {
+                pod: None,
+                token_drop: false,
                 kind: RoomKind::Start,
                 template: RoomTemplate::Open,
                 visited: true,
@@ -210,6 +216,8 @@ impl DungeonMap {
             rooms.insert(
                 candidate,
                 RoomState {
+                    pod: None,
+                    token_drop: false,
                     kind: RoomKind::Combat,
                     template,
                     visited: false,
@@ -231,7 +239,10 @@ impl DungeonMap {
             .get_mut(&reward_position)
             .expect("reward position exists");
         reward_room.kind = RoomKind::Reward;
-        reward_room.item_reward = Some(ItemInstance::new(spec.reward_kind));
+        reward_room.pod = Some(FulfillmentPod::new(
+            spec.reward_kind,
+            spec.boss_kind != EncounterEnemyKind::DinkTank && random.index(100) < 15,
+        ));
         let respite_room = rooms
             .get_mut(&respite_position)
             .expect("respite position exists");
@@ -241,6 +252,30 @@ impl DungeonMap {
         let mut encounter_random = DeterministicRandom::new(seed ^ 0xd1ff_1c01);
         for room in rooms.values_mut() {
             room.encounter = encounter_for(room.kind, room.template, spec, &mut encounter_random);
+        }
+        let guaranteed = primary_path
+            .iter()
+            .copied()
+            .find(|position| rooms[position].kind == RoomKind::Combat)
+            .or_else(|| {
+                rooms.iter().find_map(|(position, room)| {
+                    (room.kind == RoomKind::Combat).then_some(*position)
+                })
+            });
+        if let Some(position) = guaranteed {
+            rooms.get_mut(&position).expect("token room").token_drop = true;
+        }
+        let optional = rooms.iter().find_map(|(position, room)| {
+            (room.kind == RoomKind::Combat && !primary_path.contains(position)).then_some(*position)
+        });
+        if let Some(position) = optional {
+            let room = rooms.get_mut(&position).expect("optional room");
+            if random.index(4) == 0 {
+                room.token_drop = true;
+            }
+            if room_count >= 11 {
+                room.pod = Some(FulfillmentPod::new(spec.reward_kind, false));
+            }
         }
         Self {
             rooms,
@@ -336,6 +371,26 @@ impl DungeonMap {
             if room.encounter.len() > 4 {
                 return true;
             }
+            let partner_roster = room
+                .encounter
+                .iter()
+                .any(|enemy| enemy.kind == EncounterEnemyKind::AccountabilityPartner);
+            if let Some(pod) = room.pod {
+                if !matches!(room.kind, RoomKind::Combat | RoomKind::Reward)
+                    || (pod.state != crate::pod::PodState::Sealed && !pod.prepared)
+                    || (pod.state == crate::pod::PodState::Active
+                        && (!pod.partner || room.cleared || !partner_roster))
+                    || (partner_roster
+                        && (!pod.partner
+                            || pod.state == crate::pod::PodState::Sealed
+                            || room.encounter.len() != 1))
+                    || (pod.state == crate::pod::PodState::Open && !room.cleared)
+                {
+                    return true;
+                }
+            } else if partner_roster {
+                return true;
+            }
             match room.kind {
                 RoomKind::Start | RoomKind::Respite => !room.cleared || !room.encounter.is_empty(),
                 RoomKind::Combat | RoomKind::Reward => {
@@ -425,6 +480,7 @@ fn encounter_for(
 
 const fn threat_cost(kind: EncounterEnemyKind) -> u8 {
     match kind {
+        EncounterEnemyKind::AccountabilityPartner => 3,
         EncounterEnemyKind::Lunger => 2,
         EncounterEnemyKind::RangedCoward => 3,
         EncounterEnemyKind::DinkTank | EncounterEnemyKind::GoonKing => 0,
@@ -490,35 +546,24 @@ fn role_positions(
     primary_path: &[GridPosition],
     boss: GridPosition,
 ) -> (GridPosition, GridPosition) {
-    let mut candidates = primary_path
-        .iter()
+    // Keep the first ordinary room on the boss route available for the guaranteed
+    // token. Prefer a side branch for the optional pod and then the respite room.
+    let protected = primary_path
+        .get(1)
         .copied()
-        .filter(|position| *position != GridPosition::default() && *position != boss)
-        .collect::<Vec<_>>();
-    for position in rooms.keys().copied() {
-        if position != GridPosition::default()
-            && position != boss
-            && !candidates.contains(&position)
-        {
-            candidates.push(position);
-        }
-    }
-    debug_assert!(candidates.len() >= 2);
-    let reward_index = candidates.len() / 3;
-    let reward = candidates[reward_index.min(candidates.len() - 1)];
-    let respite = candidates
-        .iter()
+        .filter(|position| *position != boss);
+    let mut candidates = rooms
+        .keys()
         .copied()
-        .skip((candidates.len() * 2 / 3).min(candidates.len() - 1))
-        .find(|position| *position != reward)
-        .or_else(|| {
-            candidates
-                .iter()
-                .copied()
-                .find(|position| *position != reward)
+        .filter(|position| {
+            *position != GridPosition::default()
+                && *position != boss
+                && Some(*position) != protected
         })
-        .expect("floor has distinct reward and respite candidates");
-    (reward, respite)
+        .collect::<Vec<_>>();
+    candidates.sort_by_key(|position| (primary_path.contains(position), *position));
+    debug_assert!(candidates.len() >= 2);
+    (candidates[0], candidates[1])
 }
 
 #[derive(Clone, Copy)]
@@ -701,6 +746,53 @@ mod tests {
                         | RoomTemplate::TwinPillars
                         | RoomTemplate::SplitLane
                 )),
+            }
+        }
+    }
+
+    #[test]
+    fn pod_economy_is_seeded_bounded_and_floor_one_never_has_a_partner() {
+        for seed in 0..256 {
+            for later in [false, true] {
+                let mut floor = spec(13);
+                if later {
+                    floor.boss_kind = EncounterEnemyKind::GoonKing;
+                }
+                let dungeon = DungeonMap::generate(seed, floor);
+                assert_eq!(dungeon, DungeonMap::generate(seed, floor));
+                let boss = dungeon
+                    .rooms
+                    .iter()
+                    .find_map(|(position, room)| (room.kind == RoomKind::Boss).then_some(*position))
+                    .unwrap();
+                let path = shortest_path(&dungeon.rooms, GridPosition::default(), boss);
+                assert!(
+                    path.iter()
+                        .any(|position| dungeon.rooms[position].token_drop)
+                );
+                let pods = dungeon
+                    .rooms
+                    .values()
+                    .filter_map(|room| room.pod)
+                    .collect::<Vec<_>>();
+                assert!((1..=2).contains(&pods.len()));
+                assert!(pods.iter().filter(|pod| pod.partner).count() <= usize::from(later));
+                assert!(
+                    (1..=2).contains(
+                        &dungeon
+                            .rooms
+                            .values()
+                            .filter(|room| room.token_drop)
+                            .count()
+                    )
+                );
+                assert!(
+                    dungeon
+                        .rooms
+                        .values()
+                        .filter(|room| room.token_drop)
+                        .all(|room| !room.encounter.is_empty())
+                );
             }
         }
     }

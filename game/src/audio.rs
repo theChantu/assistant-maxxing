@@ -374,12 +374,14 @@ fn cue_handle(library: &AudioLibrary, cue: AudioCue) -> Handle<AudioSource> {
         AudioCue::MenuConfirm => library.menu_confirm.clone(),
         AudioCue::PlayerShot => library.player_shot.clone(),
         AudioCue::EnemyTelegraph(pattern) => match pattern {
-            EnemyAttackPattern::Lunge => library.warning_lunge.clone(),
+            EnemyAttackPattern::Lunge | EnemyAttackPattern::Embrace => {
+                library.warning_lunge.clone()
+            }
             EnemyAttackPattern::SingleShot => library.warning_shot.clone(),
             EnemyAttackPattern::Charge => library.warning_charge.clone(),
-            EnemyAttackPattern::Spread | EnemyAttackPattern::TissueSpiral => {
-                library.warning_spread.clone()
-            }
+            EnemyAttackPattern::Spread
+            | EnemyAttackPattern::TissueSpiral
+            | EnemyAttackPattern::BoundarySweep => library.warning_spread.clone(),
         },
         AudioCue::EnemyAttack(_) => library.enemy_attack.clone(),
         AudioCue::Hit => library.hit.clone(),

@@ -122,6 +122,7 @@ impl ItemEffectMaterial {
 }
 
 #[derive(Resource)]
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct ItemVisualLibrary {
     mesh: Handle<Mesh>,
     spiked_drink_textures: Vec<Handle<Image>>,

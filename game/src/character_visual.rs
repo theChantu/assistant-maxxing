@@ -120,6 +120,7 @@ impl GoonKingArt {
 }
 
 #[derive(Resource)]
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct CharacterVisualLibrary {
     fixture_textures: Vec<Handle<Image>>,
     dink_tank_texture: Handle<Image>,

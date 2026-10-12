@@ -22,6 +22,10 @@ mod item_visual;
 mod narrative;
 mod navigation;
 mod obstacle_visual;
+mod partner;
+mod pod;
+mod pod_scene;
+mod progression;
 mod run;
 mod save;
 mod settings;
@@ -54,6 +58,7 @@ use narrative::{
     landmark_dialogue_id,
 };
 use navigation::{NavigationObstacle, has_line_of_sight, next_navigation_direction};
+use pod_scene::{manage_pods, spawn_partner_art, update_partner_art, update_pod_visuals};
 use run::{BossReflectionChoice, MAX_REFLECTION_METER, RunPhase, RunSession};
 use save::{RunCheckpoint, SaveJournal, SaveRecord};
 use settings::{AccessibilitySettings, PreferenceStore, Preferences};
@@ -107,6 +112,12 @@ fn main() {
     let companion_enabled = preferences.companion_enabled;
     let journal = SaveJournal::local();
     let loaded = journal.load();
+    let profile = loaded
+        .as_ref()
+        .ok()
+        .and_then(|save| save.as_ref())
+        .map(|save| save.profile.clone())
+        .unwrap_or_default();
     let (
         run,
         equipment,
@@ -201,6 +212,7 @@ fn main() {
         .insert_resource(GameScreen::Title)
         .insert_resource(RunMenu::new(has_continue))
         .insert_resource(SaveRuntime {
+            profile,
             journal,
             generation,
             has_continue,
@@ -249,6 +261,7 @@ fn main() {
                 toggle_developer_hud,
                 tune_feel,
                 track_floor_time,
+                manage_pods,
                 manage_items,
                 aim_player,
             )
@@ -293,7 +306,7 @@ fn main() {
                     .chain(),
                 update_camera_shake,
                 toggle_item_shader_preview,
-                update_room_visuals,
+                (update_room_visuals, update_pod_visuals, update_partner_art).chain(),
                 update_hud,
                 render_ai_debug,
                 update_readout,
@@ -408,6 +421,7 @@ enum SettingsReturn {
 
 #[derive(Resource)]
 struct RunMenu {
+    catalog_open: bool,
     title_selection: usize,
     pause_selection: usize,
     extraction_selection: usize,
@@ -422,6 +436,7 @@ struct RunMenu {
 impl RunMenu {
     const fn new(has_continue: bool) -> Self {
         Self {
+            catalog_open: false,
             title_selection: if has_continue { 0 } else { 1 },
             pause_selection: 0,
             extraction_selection: 0,
@@ -441,14 +456,24 @@ enum CombatLabEncounter {
     RangedPressure,
     DinkTank,
     GoonKing,
+    FulfillmentPod,
+    AccountabilityPartner,
+    EmptyWallet,
+    FullWallet,
+    RecoveryPod,
 }
 
 impl CombatLabEncounter {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 9] = [
         Self::LungerPack,
         Self::RangedPressure,
         Self::DinkTank,
         Self::GoonKing,
+        Self::FulfillmentPod,
+        Self::AccountabilityPartner,
+        Self::EmptyWallet,
+        Self::FullWallet,
+        Self::RecoveryPod,
     ];
 
     const fn at(index: usize) -> Self {
@@ -461,11 +486,44 @@ impl CombatLabEncounter {
             Self::RangedPressure => "RANGED PRESSURE",
             Self::DinkTank => "THE DINK TANK",
             Self::GoonKing => "THE GOON KING",
+            Self::FulfillmentPod => "FULFILLMENT POD",
+            Self::AccountabilityPartner => "ACCOUNTABILITY PARTNER",
+            Self::EmptyWallet => "POD · EMPTY WALLET",
+            Self::FullWallet => "POD · FULL WALLET",
+            Self::RecoveryPod => "POD · RECOVERY OFFER",
         }
     }
 
     fn room(self) -> RoomState {
+        if matches!(
+            self,
+            Self::FulfillmentPod
+                | Self::AccountabilityPartner
+                | Self::EmptyWallet
+                | Self::FullWallet
+                | Self::RecoveryPod
+        ) {
+            return RoomState {
+                kind: RoomKind::Reward,
+                template: RoomTemplate::Open,
+                visited: true,
+                cleared: true,
+                item_reward: None,
+                respite_available: false,
+                token_drop: false,
+                encounter: Vec::new(),
+                pod: Some(pod::FulfillmentPod::new(
+                    ItemKind::SpikedDrink,
+                    self == Self::AccountabilityPartner,
+                )),
+            };
+        }
         let (kind, template, enemies) = match self {
+            Self::FulfillmentPod
+            | Self::AccountabilityPartner
+            | Self::EmptyWallet
+            | Self::FullWallet
+            | Self::RecoveryPod => unreachable!("pod preview handled above"),
             Self::LungerPack => (
                 RoomKind::Combat,
                 RoomTemplate::TwinPillars,
@@ -492,6 +550,8 @@ impl CombatLabEncounter {
             ),
         };
         RoomState {
+            pod: None,
+            token_drop: false,
             kind,
             template,
             visited: true,
@@ -541,6 +601,7 @@ impl CombatLab {
 
 #[derive(Resource)]
 struct SaveRuntime {
+    profile: progression::Profile,
     journal: SaveJournal,
     generation: u64,
     has_continue: bool,
@@ -741,6 +802,7 @@ impl CameraShake {
 
 #[derive(Component, Clone)]
 struct Player {
+    base_max_health: u8,
     dash_direction: Vec2,
     dash_remaining: f32,
     dash_cooldown_remaining: f32,
@@ -1175,12 +1237,16 @@ fn setup(
         ));
     }
 
-    let max_health = PLAYER_MAX_HEALTH.saturating_sub(items.equipment.effects().max_health_penalty);
+    let max_health = run
+        .upgrades
+        .max_health()
+        .saturating_sub(items.equipment.effects().max_health_penalty);
     commands
         .spawn((
             Sprite::from_color(Color::srgb(0.35, 0.85, 0.95), PLAYER_SIZE),
             Transform::from_translation(initial_position.0.extend(1.0)),
             Player {
+                base_max_health: run.upgrades.max_health(),
                 dash_direction: Vec2::ZERO,
                 dash_remaining: 0.0,
                 dash_cooldown_remaining: 0.0,
@@ -1204,7 +1270,12 @@ fn setup(
     if !run.map.current().cleared {
         spawn_room_encounter(&mut commands, run.map.current(), &character_visuals);
     } else if let Some(item) = run.map.current().item_reward.as_ref() {
-        spawn_item_pickup(&mut commands, &visuals, item.kind, Vec2::ZERO);
+        spawn_item_pickup(
+            &mut commands,
+            &visuals,
+            item.kind,
+            room_reward_position(run.map.current()),
+        );
     }
     spawn_map_tiles(&mut commands, &run.map);
     spawn_doors(&mut commands, &run.map);
@@ -1521,7 +1592,9 @@ fn reflection_companion_request(run: &RunSession) -> Option<CompanionRequest> {
     let boss = match boss {
         EncounterEnemyKind::DinkTank => "dink_tank",
         EncounterEnemyKind::GoonKing => "goon_king",
-        EncounterEnemyKind::Lunger | EncounterEnemyKind::RangedCoward => return None,
+        EncounterEnemyKind::Lunger
+        | EncounterEnemyKind::RangedCoward
+        | EncounterEnemyKind::AccountabilityPartner => return None,
     };
     Some(CompanionRequest {
         boss,
@@ -1768,7 +1841,11 @@ fn spawn_room_encounter(
                 slot,
                 enemy.kind,
                 enemy.health_bonus,
-                encounter_spawn_position(room.template, slot),
+                if enemy.kind == EncounterEnemyKind::AccountabilityPartner {
+                    pod_scene::POD_POSITION
+                } else {
+                    encounter_spawn_position(room.template, slot)
+                },
                 character_visuals,
             );
         }
@@ -1784,6 +1861,12 @@ fn spawn_enemy(
     character_visuals: &CharacterVisualLibrary,
 ) {
     let (brain, health, size, color) = match kind {
+        EncounterEnemyKind::AccountabilityPartner => (
+            EnemyBrain::accountability_partner(),
+            18,
+            Vec2::new(72.0, 64.0),
+            Color::srgb(0.7, 0.77, 0.64),
+        ),
         EncounterEnemyKind::Lunger => (
             EnemyBrain::lunger(),
             LUNGER_MAX_HEALTH,
@@ -1831,6 +1914,9 @@ fn spawn_enemy(
         owner_commands.insert(Sprite::from_color(color, size));
     }
     let owner = owner_commands.id();
+    if kind == EncounterEnemyKind::AccountabilityPartner {
+        spawn_partner_art(commands, owner);
+    }
     if kind.is_boss() {
         commands.entity(owner).with_children(|parent| {
             let (sprite, goon_king_art) = match kind {
@@ -1839,7 +1925,9 @@ fn spawn_enemy(
                     character_visuals.goon_king_sprite(GoonKingArt::Idle),
                     Some(GoonKingArt::Idle),
                 ),
-                EncounterEnemyKind::Lunger | EncounterEnemyKind::RangedCoward => {
+                EncounterEnemyKind::Lunger
+                | EncounterEnemyKind::RangedCoward
+                | EncounterEnemyKind::AccountabilityPartner => {
                     unreachable!("only boss kinds receive boss visuals")
                 }
             };
@@ -1917,6 +2005,16 @@ fn encounter_spawn_position(template: RoomTemplate, slot: usize) -> Vec2 {
         ],
     };
     positions[slot % positions.len()]
+}
+
+fn room_reward_position(room: &RoomState) -> Vec2 {
+    if room.pod.is_some() {
+        pod_scene::POD_POSITION + Vec2::new(100.0, 0.0)
+    } else if room.template == RoomTemplate::CenterBlock {
+        Vec2::new(0.0, -150.0)
+    } else {
+        Vec2::ZERO
+    }
 }
 
 fn spawn_item_pickup(
@@ -2060,6 +2158,12 @@ fn manage_items(
 
     if keys.just_pressed(KeyCode::KeyX)
         && state
+            .run
+            .map
+            .current()
+            .pod
+            .is_none_or(|pod| pod.state != pod::PodState::Active)
+        && state
             .items
             .equipment
             .drop_into(&mut state.run.map.current_mut().item_reward)
@@ -2134,7 +2238,9 @@ fn manage_items(
 }
 
 fn apply_item_health(player: &mut Player, equipment: &Equipment) {
-    player.max_health = PLAYER_MAX_HEALTH.saturating_sub(equipment.effects().max_health_penalty);
+    player.max_health = player
+        .base_max_health
+        .saturating_sub(equipment.effects().max_health_penalty);
     player.health = player.health.min(player.max_health);
 }
 
@@ -2202,6 +2308,62 @@ fn update_run_menu(
     }
     if state.dialogue.director.is_modal() {
         return;
+    }
+    if *state.screen == GameScreen::Title {
+        if keys.just_pressed(KeyCode::F6) {
+            state.menu.catalog_open = !state.menu.catalog_open;
+        }
+        if state.menu.catalog_open {
+            if keys.just_pressed(KeyCode::Escape) {
+                state.menu.catalog_open = false;
+                return;
+            }
+            let mut candidate = state.save.profile.clone();
+            let mut changed = false;
+            for (index, key) in [
+                KeyCode::Digit1,
+                KeyCode::Digit2,
+                KeyCode::Digit3,
+                KeyCode::Digit4,
+                KeyCode::Digit5,
+                KeyCode::Digit6,
+                KeyCode::Digit7,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if keys.just_pressed(key) {
+                    changed |= candidate.buy(index);
+                }
+            }
+            if keys.just_pressed(KeyCode::Tab) {
+                candidate.cycle_starter();
+                changed = true;
+            }
+            if changed {
+                let loaded = state.save.journal.load();
+                match loaded {
+                    Ok(saved) => {
+                        let record =
+                            saved
+                                .map(|save| save.record)
+                                .unwrap_or(SaveRecord::Inactive {
+                                    last_seed: state.run.root_seed,
+                                });
+                        match state.save.journal.store_with_profile(&record, &candidate) {
+                            Ok(generation) => {
+                                state.save.profile = candidate;
+                                state.save.generation = generation;
+                                state.save.error = None;
+                            }
+                            Err(error) => state.save.error = Some(error.to_string()),
+                        }
+                    }
+                    Err(error) => state.save.error = Some(error.to_string()),
+                }
+            }
+            return;
+        }
     }
     if *state.screen == GameScreen::Cutscene {
         return;
@@ -2651,6 +2813,9 @@ fn load_next_combat_lab_encounter(
     despawn_floor_entities(commands, entities);
     let encounter = state.combat_lab.take_next();
     state.run.0 = RunSession::new(COMBAT_LAB_SEED, None);
+    if let Ok((mut player, _)) = state.players.single_mut() {
+        player.base_max_health = PLAYER_MAX_HEALTH;
+    }
     *state.run.map.current_mut() = encounter.room();
     state.items.equipment = Equipment::default();
     state.items.inspect_open = false;
@@ -2660,6 +2825,19 @@ fn load_next_combat_lab_encounter(
         PLAYER_MAX_HEALTH,
         false,
     );
+    if state.run.map.current().pod.is_some() {
+        state.run.tokens = match encounter {
+            CombatLabEncounter::EmptyWallet => 0,
+            CombatLabEncounter::FullWallet => 3,
+            _ => 1,
+        };
+        if let Ok((mut player, mut transform)) = state.players.single_mut() {
+            transform.translation = (pod_scene::POD_POSITION + Vec2::new(100.0, 0.0)).extend(1.0);
+            if encounter == CombatLabEncounter::RecoveryPod {
+                player.health = 3;
+            }
+        }
+    }
     *state.round = CombatRound::default();
     *state.checkpoint = CheckpointRequest::default();
     state.feedback.pending.clear();
@@ -2707,11 +2885,18 @@ fn start_new_run(
     despawn_floor_entities(commands, entities);
     state.items.equipment = Equipment::default();
     state.items.inspect_open = false;
-    state.run.0 = RunSession::new(seed, None);
+    state.run.0 = RunSession::new(seed, state.save.profile.starter);
+    state.run.upgrades = state.save.profile.upgrades;
+    if let Some(kind) = state.save.profile.starter {
+        state.items.equipment.equip(item::ItemInstance::new(kind));
+    }
+    if let Ok((mut player, _)) = state.players.single_mut() {
+        player.base_max_health = state.run.upgrades.max_health();
+    }
     reset_player_for_floor(
         &mut state.players,
         &state.items.equipment,
-        PLAYER_MAX_HEALTH,
+        state.run.upgrades.max_health(),
         false,
     );
     *state.round = CombatRound::default();
@@ -2747,8 +2932,11 @@ fn descend_to_next_floor(
         .players
         .single()
         .map_or(PLAYER_MAX_HEALTH, |(player, _)| player.health);
-    let max_health =
-        PLAYER_MAX_HEALTH.saturating_sub(state.items.equipment.effects().max_health_penalty);
+    let max_health = state
+        .run
+        .upgrades
+        .max_health()
+        .saturating_sub(state.items.equipment.effects().max_health_penalty);
     reset_player_for_floor(
         &mut state.players,
         &state.items.equipment,
@@ -2784,6 +2972,10 @@ fn restore_latest_checkpoint(
             if let SaveRecord::Active(checkpoint) = loaded.record {
                 despawn_floor_entities(commands, entities);
                 state.run.0 = checkpoint.run;
+                state.save.profile = loaded.profile;
+                if let Ok((mut player, _)) = state.players.single_mut() {
+                    player.base_max_health = state.run.upgrades.max_health();
+                }
                 state.items.equipment = checkpoint.equipment;
                 reset_player_for_floor(
                     &mut state.players,
@@ -2872,7 +3064,12 @@ fn spawn_current_floor(
     if !map.current().cleared {
         spawn_room_encounter(commands, map.current(), character_visuals);
     } else if let Some(item) = map.current().item_reward.as_ref() {
-        spawn_item_pickup(commands, visuals, item.kind, Vec2::ZERO);
+        spawn_item_pickup(
+            commands,
+            visuals,
+            item.kind,
+            room_reward_position(map.current()),
+        );
     }
 }
 
@@ -2886,7 +3083,7 @@ fn fresh_seed() -> u64 {
 fn persist_requested_checkpoint(
     mut request: ResMut<CheckpointRequest>,
     mut save: ResMut<SaveRuntime>,
-    run: Res<RunWorld>,
+    mut run: ResMut<RunWorld>,
     items: Res<PlayerItems>,
     combat_lab: Res<CombatLab>,
     players: Query<(&Player, &Transform)>,
@@ -2895,6 +3092,12 @@ fn persist_requested_checkpoint(
         *request = CheckpointRequest::default();
         return;
     }
+    let mut profile = save.profile.clone();
+    profile.credits = profile
+        .credits
+        .saturating_add(run.earned_credits.saturating_sub(run.banked_credits));
+    let mut snapshot = run.0.clone();
+    snapshot.banked_credits = snapshot.earned_credits;
     let record = if let Some(last_seed) = request.tombstone_seed.take() {
         Some(SaveRecord::Inactive { last_seed })
     } else if request.active {
@@ -2903,7 +3106,7 @@ fn persist_requested_checkpoint(
             return;
         };
         Some(SaveRecord::Active(RunCheckpoint {
-            run: run.0.clone(),
+            run: snapshot,
             equipment: items.equipment.clone(),
             player_health: player.health,
             player_position: [
@@ -2917,8 +3120,10 @@ fn persist_requested_checkpoint(
     let Some(record) = record else {
         return;
     };
-    match save.journal.store(&record) {
+    match save.journal.store_with_profile(&record, &profile) {
         Ok(generation) => {
+            save.profile = profile;
+            run.banked_credits = run.earned_credits;
             save.generation = generation;
             save.last_seed = Some(record.last_seed());
             save.has_continue = matches!(record, SaveRecord::Active(_));
@@ -3013,7 +3218,8 @@ fn move_player(
     } else {
         (direction, tuning.player_speed)
     };
-    let movement = direction * speed * delta + player.knockback * delta;
+    let movement = direction * speed * if run.upgrades.movement { 1.05 } else { 1.0 } * delta
+        + player.knockback * delta;
     let obstacle_values = obstacles.iter().copied().collect::<Vec<_>>();
     transform.translation = move_around_obstacles(
         transform.translation.truncate(),
@@ -3367,7 +3573,10 @@ fn update_enemy(
                 EnemyAttackPattern::Spread | EnemyAttackPattern::TissueSpiral => {
                     Some(BossBarkKind::Volley)
                 }
-                EnemyAttackPattern::Lunge | EnemyAttackPattern::SingleShot => None,
+                EnemyAttackPattern::Lunge
+                | EnemyAttackPattern::SingleShot
+                | EnemyAttackPattern::Embrace
+                | EnemyAttackPattern::BoundarySweep => None,
             };
             if archetype.is_boss()
                 && let Some(kind) = bark_kind
@@ -3512,7 +3721,9 @@ fn enemy_projectile_visual(archetype: EnemyArchetype) -> EnemyProjectileVisual {
             color: Color::srgb(0.9, 0.86, 0.74),
             size: Vec2::new(14.0, 8.0),
         },
-        EnemyArchetype::Lunger | EnemyArchetype::RangedCoward => EnemyProjectileVisual {
+        EnemyArchetype::Lunger
+        | EnemyArchetype::RangedCoward
+        | EnemyArchetype::AccountabilityPartner => EnemyProjectileVisual {
             color: Color::srgb(1.0, 0.38, 0.12),
             size: ENEMY_PROJECTILE_SIZE,
         },
@@ -3580,7 +3791,10 @@ fn resolve_projectile_hits(
 ) {
     for (projectile_entity, projectile_transform, mut projectile) in &mut targets.projectiles {
         for (enemy_entity, mut enemy, enemy_transform) in &mut targets.enemies {
-            if enemy.health == 0 || projectile.hit_enemies.contains(&Some(enemy_entity)) {
+            if enemy.health == 0
+                || enemy.brain.is_revealing()
+                || projectile.hit_enemies.contains(&Some(enemy_entity))
+            {
                 continue;
             }
             if overlaps(
@@ -3702,6 +3916,7 @@ fn damage_player(
     mut state: PlayerDamageState,
     mut players: Query<(&mut Player, &Transform)>,
     mut sources: DamageSources,
+    obstacles: Query<&RoomObstacle>,
 ) {
     if state.run.phase != RunPhase::Playing {
         return;
@@ -3737,13 +3952,28 @@ fn damage_player(
         return;
     }
     for (mut enemy, enemy_transform) in &mut sources.enemies {
+        let partner_hit = if enemy.brain.archetype() == EnemyArchetype::AccountabilityPartner {
+            let obstacles = obstacles.iter().copied().collect::<Vec<_>>();
+            enemy.intent.attack_preview.is_some_and(|preview| {
+                partner_attack_hits(
+                    enemy_transform.translation.truncate(),
+                    player_transform.translation.truncate(),
+                    preview,
+                    &obstacles,
+                )
+            })
+        } else {
+            false
+        };
         if !enemy.intent.can_damage
-            || !overlaps(
-                player_transform.translation.truncate(),
-                PLAYER_SIZE,
-                enemy_transform.translation.truncate(),
-                enemy.size,
-            )
+            || !(partner_hit
+                || (enemy.brain.archetype() != EnemyArchetype::AccountabilityPartner
+                    && overlaps(
+                        player_transform.translation.truncate(),
+                        PLAYER_SIZE,
+                        enemy_transform.translation.truncate(),
+                        enemy.size,
+                    )))
         {
             continue;
         }
@@ -3776,6 +4006,31 @@ fn damage_player(
         }
         break;
     }
+}
+
+fn partner_attack_hits(
+    origin: Vec2,
+    target: Vec2,
+    preview: EnemyAttackPreview,
+    obstacles: &[RoomObstacle],
+) -> bool {
+    let width = preview_collision_half_width(preview.pattern, Vec2::ZERO);
+    let reach = predicted_attack_distance(
+        origin,
+        preview.direction,
+        preview.maximum_distance,
+        width,
+        obstacles,
+    );
+    let offset = target - origin;
+    let along = offset.dot(preview.direction);
+    let across = offset.perp_dot(preview.direction).abs();
+    along >= 0.0
+        && along <= reach
+        && across <= width + PLAYER_SIZE.x * 0.5
+        && obstacles.iter().all(|obstacle| {
+            ballistics::box_impact(origin, offset, obstacle.center, obstacle.size * 0.5).is_none()
+        })
 }
 
 fn damage_player_once(
@@ -3885,6 +4140,9 @@ fn spawn_combat_feedback(
                 EnemyAttackPattern::Charge => (8, 175.0, 0.18, 8.0, false),
                 EnemyAttackPattern::Spread => (10, 165.0, 0.2, 7.0, false),
                 EnemyAttackPattern::TissueSpiral => (12, 150.0, 0.24, 7.0, true),
+                EnemyAttackPattern::Embrace | EnemyAttackPattern::BoundarySweep => {
+                    (8, 130.0, 0.2, 7.0, false)
+                }
             },
             CombatFeedbackKind::BossPhaseTransition => {
                 hit_stop.request(MAX_HIT_STOP * hit_stop_factor);
@@ -4093,6 +4351,7 @@ fn feedback_color(palette: FeedbackPalette) -> Color {
 
 fn feedback_palette_for_enemy(archetype: EnemyArchetype) -> FeedbackPalette {
     match archetype {
+        EnemyArchetype::AccountabilityPartner => FeedbackPalette::Wall,
         EnemyArchetype::Lunger => FeedbackPalette::Lunger,
         EnemyArchetype::RangedCoward => FeedbackPalette::Coward,
         EnemyArchetype::DinkTank | EnemyArchetype::GoonKing => FeedbackPalette::Boss,
@@ -4282,7 +4541,10 @@ fn update_attack_visuals(
 
 fn preview_ray_direction(preview: EnemyAttackPreview, ray_index: i8) -> Option<Vec2> {
     match preview.pattern {
-        EnemyAttackPattern::Spread => Some(rotate_direction(
+        EnemyAttackPattern::BoundarySweep if preview.progress >= 1.0 => {
+            (ray_index == 0).then_some(preview.direction)
+        }
+        EnemyAttackPattern::Spread | EnemyAttackPattern::BoundarySweep => Some(rotate_direction(
             preview.direction,
             f32::from(ray_index) * preview.spread_radians,
         )),
@@ -4303,11 +4565,15 @@ fn preview_visual_width(pattern: EnemyAttackPattern) -> f32 {
         EnemyAttackPattern::Charge => 72.0,
         EnemyAttackPattern::Spread => 10.0,
         EnemyAttackPattern::TissueSpiral => 7.0,
+        EnemyAttackPattern::Embrace => 100.0,
+        EnemyAttackPattern::BoundarySweep => 16.0,
     }
 }
 
 fn preview_collision_half_width(pattern: EnemyAttackPattern, enemy_size: Vec2) -> f32 {
     match pattern {
+        EnemyAttackPattern::Embrace => 50.0,
+        EnemyAttackPattern::BoundarySweep => 8.0,
         EnemyAttackPattern::Lunge | EnemyAttackPattern::Charge => enemy_size.max_element() * 0.5,
         EnemyAttackPattern::SingleShot
         | EnemyAttackPattern::Spread
@@ -4509,7 +4775,9 @@ fn spawn_boss_barks(
         let accent = match request.archetype {
             EnemyArchetype::DinkTank => Color::srgb(0.72, 1.0, 0.88),
             EnemyArchetype::GoonKing => Color::srgb(1.0, 0.7, 0.86),
-            EnemyArchetype::Lunger | EnemyArchetype::RangedCoward => Color::WHITE,
+            EnemyArchetype::Lunger
+            | EnemyArchetype::RangedCoward
+            | EnemyArchetype::AccountabilityPartner => Color::WHITE,
         };
         let position = boss_bark_position(owner_transform.translation.truncate());
         commands
@@ -4650,6 +4918,9 @@ fn goon_king_pose(
 
 fn enemy_color(archetype: EnemyArchetype, cue: EnemyCue, infected: bool, phase_two: bool) -> Color {
     match (archetype, cue, infected, phase_two) {
+        (EnemyArchetype::AccountabilityPartner, EnemyCue::Chase | EnemyCue::Recover, false, _) => {
+            Color::srgb(0.65, 0.74, 0.57)
+        }
         (_, EnemyCue::Telegraph, _, _) => Color::srgb(1.0, 0.65, 0.15),
         (_, EnemyCue::Attack, _, _) => Color::srgb(1.0, 0.2, 0.25),
         (_, EnemyCue::Recover, true, _) => Color::srgb(0.2, 0.5, 0.25),
@@ -4803,7 +5074,10 @@ fn transition_rooms(
     let room_event = state.items.equipment.on_room_entered(first_visit);
     apply_item_health(&mut player, &state.items.equipment);
     if state.run.map.use_current_respite() {
-        player.health = player.health.saturating_add(1).min(player.max_health);
+        player.health = player
+            .health
+            .saturating_add(1 + u8::from(state.run.upgrades.respite))
+            .min(player.max_health);
     }
     player.knockback = Vec2::ZERO;
     player.dash_remaining = 0.0;
@@ -4832,7 +5106,12 @@ fn transition_rooms(
     if !room.cleared {
         spawn_room_encounter(&mut commands, room, &state.character_visuals);
     } else if let Some(item) = room.item_reward.as_ref() {
-        spawn_item_pickup(&mut commands, &state.visuals, item.kind, Vec2::ZERO);
+        spawn_item_pickup(
+            &mut commands,
+            &state.visuals,
+            item.kind,
+            room_reward_position(room),
+        );
         state.round.item_prompt_visible = true;
     }
     state.checkpoint.active();
@@ -5125,7 +5404,7 @@ fn update_hud(
                     )
                 } else {
                     format!(
-                        "JEREMY  {}  {}/{}    FLOOR {}  TIER {}    SCORE {}\nSEED {}",
+                        "JEREMY  {}  {}/{}    FLOOR {}  TIER {}    SCORE {}\nSEED {} · VALIDATION {}/{} · RUN CREDITS {}",
                         health_bar(
                             player.health,
                             player.max_health,
@@ -5137,6 +5416,9 @@ fn update_hud(
                         run.difficulty().tier,
                         run.score,
                         run.root_seed,
+                        run.tokens,
+                        run.upgrades.token_capacity(),
+                        run.earned_credits,
                     )
                 };
             }
@@ -5188,6 +5470,7 @@ const fn boss_name(archetype: EnemyArchetype) -> &'static str {
         EnemyArchetype::DinkTank => "THE DINK TANK",
         EnemyArchetype::GoonKing => "THE GOON KING",
         EnemyArchetype::Lunger | EnemyArchetype::RangedCoward => "BOSS",
+        EnemyArchetype::AccountabilityPartner => "ACCOUNTABILITY PARTNER",
     }
 }
 
@@ -5238,6 +5521,37 @@ fn update_completion_readout(
     };
     let rendered = match *data.screen {
         GameScreen::Cutscene => String::new(),
+        GameScreen::Title if data.menu.catalog_open => {
+            let options = progression::CATALOG
+                .iter()
+                .enumerate()
+                .map(|(index, (label, cost))| {
+                    format!(
+                        "{}  {}  [{}]",
+                        index + 1,
+                        label,
+                        if data.save.profile.owns(index) {
+                            "OWNED".to_owned()
+                        } else {
+                            format!("{cost} credits")
+                        }
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!(
+                "PERSONAL GROWTH™ CATALOG\n{} credits secured\n\n{options}\n\nStarting item: {}\n1–7 purchase · Tab choose starter · Escape close\nChanges apply to NEW runs.\n{}",
+                data.save.profile.credits,
+                data.save
+                    .profile
+                    .starter
+                    .map_or("NONE", |kind| kind.definition().name),
+                data.save
+                    .error
+                    .as_deref()
+                    .unwrap_or("EVERYTHING YOU NEED IS ALREADY WITHIN. TERMS APPLY.")
+            )
+        }
         GameScreen::Title => {
             let choices = [
                 ("CONTINUE", data.save.has_continue),
@@ -5266,7 +5580,7 @@ fn update_completion_readout(
                 .as_ref()
                 .map_or(String::new(), |error| format!("\n\nsave warning: {error}"));
             format!(
-                "ASSISTANT MAXXING\nJEREMY HAS A LOT OF HOBBIES.\nJEREMY DOES NOT HAVE PLANS TONIGHT.\n\n{options}\n\nUp/Down · Enter\nF7 mute · F8/F9 volume ({})\nF11 cutscene lab (next: {})\nF12 combat lab{error}",
+                "ASSISTANT MAXXING\nJEREMY HAS A LOT OF HOBBIES.\nJEREMY DOES NOT HAVE PLANS TONIGHT.\n\n{options}\n\nUp/Down · Enter\nF6 permanent-upgrade catalog\nF7 mute · F8/F9 volume ({})\nF11 cutscene lab (next: {})\nF12 combat lab{error}",
                 data.audio.status(),
                 CutsceneId::preview_at(data.menu.cutscene_preview_index).preview_name(),
             )
@@ -5741,8 +6055,13 @@ mod tests {
             assert_eq!(CombatLabEncounter::at(index), expected);
             let room = expected.room();
             assert!(room.visited);
-            assert!(!room.cleared);
             assert!(room.item_reward.is_none());
+            if room.pod.is_some() {
+                assert!(room.cleared);
+                assert!(room.encounter.is_empty());
+                continue;
+            }
+            assert!(!room.cleared);
             assert!((1..=3).contains(&room.encounter.len()));
             assert_eq!(
                 room.kind == RoomKind::Boss,
@@ -6054,6 +6373,209 @@ mod tests {
                     reached.contains(&destination),
                     "{template:?}: {destination:?}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn partner_arm_hits_stop_at_cover_and_miss_outside_the_announced_lane() {
+        let preview = EnemyAttackPreview {
+            pattern: EnemyAttackPattern::BoundarySweep,
+            direction: Vec2::X,
+            progress: 1.0,
+            maximum_distance: 260.0,
+            spread_radians: 0.6,
+        };
+        assert!(partner_attack_hits(
+            Vec2::ZERO,
+            Vec2::new(180.0, 0.0),
+            preview,
+            &[]
+        ));
+        assert!(!partner_attack_hits(
+            Vec2::ZERO,
+            Vec2::new(180.0, 50.0),
+            preview,
+            &[]
+        ));
+        assert!(!partner_attack_hits(
+            Vec2::ZERO,
+            Vec2::new(180.0, 0.0),
+            preview,
+            &[RoomObstacle {
+                center: Vec2::new(100.0, 0.0),
+                size: Vec2::splat(40.0)
+            }]
+        ));
+        assert!(!partner_attack_hits(
+            Vec2::ZERO,
+            -Vec2::X * 10.0,
+            preview,
+            &[]
+        ));
+    }
+
+    fn checkpoint_test_app(journal: SaveJournal) -> App {
+        let mut app = App::new();
+        let mut run = RunSession::new(91, None);
+        run.earned_credits = 7;
+        app.insert_resource(RunWorld(run))
+            .insert_resource(PlayerItems {
+                equipment: Equipment::default(),
+                inspect_open: false,
+            })
+            .insert_resource(SaveRuntime {
+                journal,
+                generation: 0,
+                has_continue: false,
+                last_seed: None,
+                error: None,
+                profile: progression::Profile::default(),
+            })
+            .init_resource::<CombatLab>()
+            .init_resource::<CheckpointRequest>()
+            .add_systems(Update, persist_requested_checkpoint);
+        app.world_mut().spawn((
+            Player {
+                base_max_health: 5,
+                health: 5,
+                max_health: 5,
+                dash_direction: Vec2::ZERO,
+                dash_remaining: 0.0,
+                dash_cooldown_remaining: 0.0,
+                attack_cooldown_remaining: 0.0,
+                invulnerability_remaining: 0.0,
+                knockback: Vec2::ZERO,
+                sleep_remaining: 0.0,
+                aim_sway_phase: 0.0,
+                aim_sway_intensity: 0.0,
+            },
+            Transform::from_translation(PLAYER_START.extend(1.0)),
+        ));
+        app
+    }
+
+    #[test]
+    fn checkpoint_credit_banking_is_idempotent_and_lab_cannot_persist() {
+        let directory = tempfile::tempdir().unwrap();
+        let journal = SaveJournal::at(directory.path());
+        let mut app = checkpoint_test_app(journal.clone());
+        for _ in 0..3 {
+            app.world_mut().resource_mut::<CheckpointRequest>().active();
+            app.update();
+        }
+        assert_eq!(journal.load().unwrap().unwrap().profile.credits, 7);
+        let mut players = app.world_mut().query::<(&Player, &Transform)>();
+        let (player, transform) = players.single(app.world()).unwrap();
+        let snapshot = CombatLabSnapshot {
+            run: app.world().resource::<RunWorld>().0.clone(),
+            items: app.world().resource::<PlayerItems>().clone(),
+            round: CombatRound::default(),
+            player: player.clone(),
+            transform: *transform,
+            checkpoint: CheckpointRequest::default(),
+        };
+        app.world_mut().resource_mut::<CombatLab>().snapshot = Some(snapshot);
+        app.world_mut().resource_mut::<CombatLab>().current =
+            Some(CombatLabEncounter::FulfillmentPod);
+        app.world_mut().resource_mut::<RunWorld>().earned_credits = 99;
+        app.world_mut().resource_mut::<CheckpointRequest>().active();
+        app.update();
+        assert_eq!(journal.load().unwrap().unwrap().profile.credits, 7);
+        assert_eq!(app.world().resource::<SaveRuntime>().profile.credits, 7);
+    }
+
+    #[test]
+    fn failed_checkpoint_does_not_mark_credits_as_banked() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("blocked");
+        std::fs::write(&path, b"file").unwrap();
+        let mut app = checkpoint_test_app(SaveJournal::at(path));
+        app.world_mut().resource_mut::<CheckpointRequest>().active();
+        app.update();
+        assert_eq!(app.world().resource::<RunWorld>().banked_credits, 0);
+        assert_eq!(app.world().resource::<SaveRuntime>().profile.credits, 0);
+        assert!(app.world().resource::<SaveRuntime>().error.is_some());
+    }
+
+    #[test]
+    fn pod_scene_reveals_one_partner_and_recovery_purchase_updates_player_once() {
+        for encounter in [
+            CombatLabEncounter::AccountabilityPartner,
+            CombatLabEncounter::RecoveryPod,
+            CombatLabEncounter::EmptyWallet,
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut app = checkpoint_test_app(SaveJournal::at(directory.path()));
+            *app.world_mut().resource_mut::<RunWorld>().map.current_mut() = encounter.room();
+            app.world_mut().resource_mut::<RunWorld>().tokens =
+                if encounter == CombatLabEncounter::EmptyWallet {
+                    0
+                } else {
+                    1
+                };
+            let mut players = app.world_mut().query::<(&mut Player, &mut Transform)>();
+            let (mut player, mut transform) = players.single_mut(app.world_mut()).unwrap();
+            player.health = 3;
+            transform.translation = (pod_scene::POD_POSITION + Vec2::X * 100.0).extend(1.0);
+            app.init_resource::<Time>()
+                .init_resource::<ButtonInput<KeyCode>>()
+                .init_resource::<CombatRound>()
+                .init_resource::<ItemVisualLibrary>()
+                .init_resource::<CharacterVisualLibrary>()
+                .insert_resource(GameScreen::Gameplay)
+                .add_systems(
+                    Update,
+                    (manage_pods, update_pod_visuals, update_partner_art).chain(),
+                );
+            app.world_mut()
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .press(KeyCode::KeyF);
+            app.update();
+            app.update();
+            let run = app.world().resource::<RunWorld>();
+            match encounter {
+                CombatLabEncounter::AccountabilityPartner => {
+                    assert_eq!(run.tokens, 1);
+                    assert_eq!(run.map.current().pod.unwrap().state, pod::PodState::Active);
+                    let mut enemies = app.world_mut().query::<&TestEnemy>();
+                    assert_eq!(enemies.iter(app.world()).count(), 1);
+                    assert!(enemies.single(app.world()).unwrap().brain.is_revealing());
+                }
+                CombatLabEncounter::RecoveryPod => {
+                    assert_eq!(run.tokens, 0);
+                    assert_eq!(run.map.current().pod.unwrap().state, pod::PodState::Open);
+                    assert_eq!(players.single(app.world()).unwrap().0.health, 5);
+                }
+                _ => {
+                    assert_eq!(run.tokens, 0);
+                    assert_eq!(run.map.current().pod.unwrap().state, pod::PodState::Sealed);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pod_and_reloaded_reward_positions_stay_clear_of_every_obstacle_layout() {
+        for template in [
+            RoomTemplate::Open,
+            RoomTemplate::CenterBlock,
+            RoomTemplate::TwinPillars,
+            RoomTemplate::SplitLane,
+        ] {
+            for (center, size) in room_obstacle_layout(template) {
+                assert!(!overlaps(
+                    pod_scene::POD_POSITION,
+                    Vec2::new(88.0, 70.0),
+                    center,
+                    size
+                ));
+                assert!(!overlaps(
+                    pod_scene::POD_POSITION + Vec2::new(100.0, 0.0),
+                    PLAYER_SIZE,
+                    center,
+                    size
+                ));
             }
         }
     }

@@ -768,6 +768,46 @@ is terminal;
 room clears, kills, damage, elapsed time, deepest floor, seed, and non-farmable score accumulate until
 extraction or defeat.
 Items use typed definitions and stateful instances stored by either a persistent room reward or the
+single cursed-passive equipment slot.
+
+### Fulfillment, accountability, and permanent progression
+
+Guarded reward rooms now contain **Fulfillment Pods**. Clear the room to inspect the advertised
+offer, then approach and press **F** to spend one **Validation Token**. Offers avoid the equipped
+item; a genuine pod can instead advertise two health when at least two health are missing. Spending
+and opening happen together, and a purchased item uses the existing E/swap controls. Loose dropped
+items must be collected before opening a pod. Tokens carry between floors, start at zero, and cap
+at three (four with the permanent wallet upgrade). Each generated floor assigns one combat-room
+token award, plus a seeded 25% optional extra. Larger floors can contain a second genuine pod.
+
+Floor one's pod is genuine. Later floors have a seeded 15% chance for the primary pod to be an
+**Accountability Partner**, with at most one per floor. Its breathing upholstery and periodically
+visible coercive fine print are tells. Shooting or attempting to open it reveals it without spending
+a token. It unfolds for one invulnerable second, then pursues Jeremy with a telegraphed short embrace
+and a longer sweeping-arm attack. Arms stop at cover; embraces and strong shoves can cause wall slams.
+It has 18 base health plus bounded floor scaling, does not summon adds, and drops its advertised item
+for free. Killing it does not award the room's tokens, score, or progression credits again.
+
+**F6 on the title screen** opens the permanent-upgrade catalog. Number keys **1–7** purchase finite
+upgrades; **Tab** cycles owned starting-item licenses and no item. The catalog offers +1 starting
+health, +1 token capacity, +5% movement speed, +1 respite healing, and a starting license for each
+existing cursed item. Existing reward-pool items remain available without a license. Upgrades are
+snapshotted into new runs; buying an upgrade does not alter a suspended run.
+
+Ordinary room clears secure one catalog credit; bosses secure five. Extraction adds three per
+completed floor, capped at fifteen bonus credits. Total earnings cap at 100 per run. Death retains
+secured credits, but grants no extraction bonus. Credits, purchases, starter selection, and the run's
+banking receipt share the checksummed two-slot save journal, so a rollback restores both sides of a
+transaction. This is save schema 2; development saves from the prior schema are not migrated.
+Validation Tokens, current equipment, and reflection meters reset for a new run.
+
+F12 Combat Lab now appends genuine pod, Accountability Partner, empty-wallet, full-wallet, and
+recovery-offer previews after its four combat encounters. **T** still cycles items. Lab previews
+snapshot/restore the run and player and cannot write permanent credits or saves.
+
+### Cursed items
+
+Items occupy the
 single cursed-passive equipment slot. E takes or replaces a nearby item, Q dismisses the offer while
 leaving it in the room, I inspects equipped and offered items, and X drops the equipped instance. The
 items also change projectile tactics: Used Tampon grants 3.5× shot knockback for wall-slam setups;

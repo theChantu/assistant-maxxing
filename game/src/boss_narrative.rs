@@ -28,7 +28,9 @@ pub(crate) const fn reflection_script(kind: EncounterEnemyKind) -> BossReflectio
             avoidance_choice: "I'M JUST RELIEVING STRESS.",
             vulnerability_choice: "I WANT SOMEONE TO WANT ME.",
         },
-        EncounterEnemyKind::Lunger | EncounterEnemyKind::RangedCoward => BossReflectionScript {
+        EncounterEnemyKind::Lunger
+        | EncounterEnemyKind::RangedCoward
+        | EncounterEnemyKind::AccountabilityPartner => BossReflectionScript {
             speaker: "JEREMY",
             doctrine: "THIS WAS NOT SUPPOSED TO BE A BOSS.",
             avoidance_choice: "PRETEND THIS IS FINE.",
@@ -78,7 +80,12 @@ pub(crate) const fn boss_bark_text_with_reflection(
             Some("PRIVATE BROWSING. PUBLIC CONSEQUENCES.")
         }
         (EnemyArchetype::GoonKing, BossBarkKind::PhaseTwo) => Some("HANDS-FREE MODE DISABLED."),
-        (EnemyArchetype::Lunger | EnemyArchetype::RangedCoward, _) => None,
+        (
+            EnemyArchetype::Lunger
+            | EnemyArchetype::RangedCoward
+            | EnemyArchetype::AccountabilityPartner,
+            _,
+        ) => None,
     }
 }
 

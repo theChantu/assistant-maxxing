@@ -31,6 +31,7 @@ pub(crate) enum EnemyArchetype {
     RangedCoward,
     DinkTank,
     GoonKing,
+    AccountabilityPartner,
 }
 
 impl EnemyArchetype {
@@ -54,6 +55,8 @@ pub(crate) enum EnemyAttackPattern {
     Charge,
     Spread,
     TissueSpiral,
+    Embrace,
+    BoundarySweep,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -122,6 +125,27 @@ pub(crate) struct EnemyBrain {
 }
 
 impl EnemyBrain {
+    pub(crate) const fn accountability_partner() -> Self {
+        Self {
+            archetype: EnemyArchetype::AccountabilityPartner,
+            behavior: EnemyBehavior::Partner(crate::partner::PartnerPhase::Reveal(1.0)),
+        }
+    }
+    pub(crate) fn is_revealing(self) -> bool {
+        matches!(
+            self.behavior,
+            EnemyBehavior::Partner(crate::partner::PartnerPhase::Reveal(_))
+        )
+    }
+
+    pub(crate) fn reveal_progress(self) -> Option<f32> {
+        match self.behavior {
+            EnemyBehavior::Partner(crate::partner::PartnerPhase::Reveal(remaining)) => {
+                Some((1.0 - remaining).clamp(0.0, 1.0))
+            }
+            _ => None,
+        }
+    }
     pub(crate) const fn lunger() -> Self {
         Self {
             archetype: EnemyArchetype::Lunger,
@@ -173,6 +197,11 @@ impl EnemyBrain {
 
     pub(crate) fn tick(&mut self, delta: f32, observation: EnemyObservation) -> EnemyIntent {
         match self.behavior {
+            EnemyBehavior::Partner(phase) => {
+                let phase = phase.advance(delta, observation);
+                self.behavior = EnemyBehavior::Partner(phase);
+                phase.intent(observation)
+            }
             EnemyBehavior::Lunger(mut phase) => {
                 phase = phase.advance(delta, observation);
                 self.behavior = EnemyBehavior::Lunger(phase);
@@ -198,6 +227,7 @@ impl EnemyBrain {
 
     pub(crate) const fn cue(self) -> EnemyCue {
         match self.behavior {
+            EnemyBehavior::Partner(phase) => phase.cue(),
             EnemyBehavior::Lunger(LungerPhase::Chasing { .. })
             | EnemyBehavior::RangedCoward(CowardPhase::Repositioning { .. })
             | EnemyBehavior::Boss(BossPhase::Pursuing { .. }) => EnemyCue::Chase,
@@ -223,6 +253,9 @@ impl EnemyBrain {
 
     pub(crate) fn interrupt_into_recovery(&mut self, duration: f32) {
         self.behavior = match self.behavior {
+            EnemyBehavior::Partner(_) => {
+                EnemyBehavior::Partner(crate::partner::PartnerPhase::Recover(duration))
+            }
             EnemyBehavior::Lunger(_) => EnemyBehavior::Lunger(LungerPhase::Recovering {
                 remaining: duration,
                 duration,
@@ -248,6 +281,7 @@ impl EnemyBrain {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum EnemyBehavior {
+    Partner(crate::partner::PartnerPhase),
     Lunger(LungerPhase),
     RangedCoward(CowardPhase),
     Boss(BossPhase),
