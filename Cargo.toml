@@ -40,3 +40,32 @@ uuid = { version = "1.24.0", features = ["v4"] }
 
 [dev-dependencies]
 wiremock = "0.6.5"
+
+# Bevy's dependency graph produces very large Windows PDBs and incremental caches.
+# Keep line-level symbols for workspace code without retaining hundreds of gigabytes
+# of duplicated dependency symbols and incremental build state.
+[profile.dev]
+debug = 1
+incremental = false
+
+[profile.dev.package."*"]
+debug = 0
+
+[profile.dev.package.assistant-maxxing]
+debug = 1
+
+[profile.dev.package.assistant-game]
+debug = 1
+
+[profile.test]
+debug = 1
+incremental = false
+
+[profile.test.package."*"]
+debug = 0
+
+[profile.test.package.assistant-maxxing]
+debug = 1
+
+[profile.test.package.assistant-game]
+debug = 1
