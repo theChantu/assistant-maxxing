@@ -708,6 +708,14 @@ The cyan ranged coward seeks a clear firing lane, retreats when rushed, commits 
 and responds to the cursed avoidance effect without sharing the lunger's controller. Shared separation
 keeps enemies from stacking, rooms clear only after the complete roster is defeated, and player death
 ends the run. Retry recreates the complete run from its displayed root seed.
+Combat layouts now shape their rosters: twin pillars host flanking Lunger packs, center cover and
+split lanes favor one ranged defender backed by Lungers, and open rooms mix pressure without cover.
+Rosters stay within the floor's threat budget, four enemies, and one ranged enemy; four distinct
+authored spawn positions avoid stacking additional enemies onto the first slot.
+Lunges and Dink Tank charges stopped by cover or walls stagger the attacker. Strong knockback slams
+do the same. A slam creates a 0.9-second double-damage window and interrupts the enemy into recovery;
+ordinary pursuit does not trigger it, and impacts cannot refresh an active stagger. Stone fragments,
+a brief impact pulse, sound, and accessibility-scaled hit-stop communicate the opening.
 Confirmed combat outcomes feed a presentation-only effects queue: hits produce directional chunky
 fragments and a bounded 35 ms combat freeze, deaths produce deterministic radial bursts, and room
 completion adds a brief stamp plus door emphasis. Feedback entities are capped and cleared across
@@ -762,6 +770,12 @@ extraction or defeat.
 Items use typed definitions and stateful instances stored by either a persistent room reward or the
 single cursed-passive equipment slot. E takes or replaces a nearby item, Q dismisses the offer while
 leaving it in the room, I inspects equipped and offered items, and X drops the equipped instance. The
+items also change projectile tactics: Used Tampon grants 3.5× shot knockback for wall-slam setups;
+Spiked Drink shots ricochet once off cover or room walls; and Found in Mom's Drawer shots pierce one
+additional enemy at full vibration. Piercing cannot hit the same enemy twice, ricochets retain the
+original lifetime, and projectile effects are captured when fired. In the isolated F12 Combat Lab,
+**T** cycles no item → Used Tampon → Spiked Drink → Found in Mom's Drawer; Escape restores the original
+equipment along with the run snapshot. The
 first approved cursed passive, `Used Tampon`, creates an enemy-avoidance aura and accumulating, visible
 room-transition risk for an intentionally unnamed fictional infection; the instance preserves its
 state across swaps and floors. Infection reduces maximum health and can transfer a slowing infection
@@ -814,8 +828,13 @@ limit preserve readability after the endless difficulty plateau. Room traversal,
 visited/cleared state, and uncollected reward state are held in a renderer-independent Rust model;
 returning to a cleared room does not respawn its encounter, and an item left behind remains available.
 Generated rooms select from a small set of handcrafted, door-compatible graybox templates: open,
-central cover, twin pillars, split lanes, and a dedicated boss arena. Players, enemies, projectiles,
-and knockback respect template obstacles. Active runs are persisted only at stable room boundaries and
+central cover, twin pillars, split lanes, and a dedicated boss arena. Twin-pillar rooms and boss
+arenas feature oversized stone penis monuments: fixed 20×40 pixel art, a six-color stone palette,
+and integer-scaled clusters over visible rectangular plinths that mark their collision footprints.
+They block movement, projectiles, and sightlines; the center lane and routes to all doors stay open.
+The first F12 Combat Lab encounter previews the tall pair, and both boss previews include four
+smaller monuments. Players, enemies, projectiles, and knockback respect template obstacles.
+Active runs are persisted only at stable room boundaries and
 item transactions using a checksummed two-slot journal. A torn newest write falls back to the previous
 valid generation, while extraction and death write a newer tombstone so stale runs cannot reappear.
 Save schemas are exact and intentionally have no legacy migration path while the game is undeployed.

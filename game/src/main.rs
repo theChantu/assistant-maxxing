@@ -9,6 +9,7 @@ use bevy::{
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod audio;
+mod ballistics;
 mod boss_narrative;
 mod character_visual;
 mod companion;
@@ -20,6 +21,7 @@ mod item;
 mod item_visual;
 mod narrative;
 mod navigation;
+mod obstacle_visual;
 mod run;
 mod save;
 mod settings;
@@ -658,6 +660,7 @@ enum CombatFeedbackKind {
     Infection,
     Sleep,
     WallImpact,
+    WallSlam,
     EnemyAttack { pattern: EnemyAttackPattern },
     BossPhaseTransition,
 }
@@ -755,6 +758,24 @@ struct Player {
 struct Projectile {
     velocity: Vec2,
     remaining_seconds: f32,
+    ricochets: u8,
+    pierces: u8,
+    hit_enemies: [Option<Entity>; 2],
+    knockback_multiplier: f32,
+}
+
+impl Projectile {
+    /// Returns whether this hit spends the shot; duplicate hits are ignored.
+    fn register_hit(&mut self, enemy: Entity) -> Option<bool> {
+        if self.hit_enemies.contains(&Some(enemy)) {
+            return None;
+        }
+        let slot = self.hit_enemies.iter_mut().find(|slot| slot.is_none())?;
+        *slot = Some(enemy);
+        let spent = self.pierces == 0;
+        self.pierces = self.pierces.saturating_sub(1);
+        Some(spent)
+    }
 }
 
 #[derive(Component)]
@@ -774,6 +795,7 @@ struct TestEnemy {
     hit_flash_remaining: f32,
     knockback: Vec2,
     infected: bool,
+    stagger_remaining: f32,
 }
 
 #[derive(Component)]
@@ -915,7 +937,7 @@ struct RoomObstacle {
 
 #[derive(SystemParam)]
 struct HitTargets<'w, 's> {
-    projectiles: Query<'w, 's, (Entity, &'static Transform), With<Projectile>>,
+    projectiles: Query<'w, 's, (Entity, &'static Transform, &'static mut Projectile)>,
     enemy_projectiles: Query<'w, 's, Entity, With<EnemyProjectile>>,
     enemies: Query<'w, 's, (Entity, &'static mut TestEnemy, &'static Transform)>,
 }
@@ -1579,11 +1601,19 @@ fn update_dialogue(
 
 fn spawn_room_obstacles(commands: &mut Commands, template: RoomTemplate) {
     for (center, size) in room_obstacle_layout(template) {
-        commands.spawn((
-            Sprite::from_color(Color::srgb(0.24, 0.27, 0.34), size),
-            Transform::from_translation(center.extend(0.2)),
-            RoomObstacle { center, size },
-        ));
+        let owner = commands
+            .spawn((
+                Sprite::from_color(Color::srgb(0.24, 0.27, 0.34), size),
+                Transform::from_translation(center.extend(0.2)),
+                RoomObstacle { center, size },
+            ))
+            .id();
+        if matches!(
+            template,
+            RoomTemplate::TwinPillars | RoomTemplate::BossArena
+        ) {
+            obstacle_visual::spawn_pillar(commands, owner, size);
+        }
     }
 }
 
@@ -1668,18 +1698,18 @@ fn room_obstacle_layout(template: RoomTemplate) -> Vec<(Vec2, Vec2)> {
         RoomTemplate::Open => vec![],
         RoomTemplate::CenterBlock => vec![(Vec2::ZERO, Vec2::new(150.0, 110.0))],
         RoomTemplate::TwinPillars => vec![
-            (Vec2::new(-150.0, 0.0), Vec2::new(74.0, 170.0)),
-            (Vec2::new(150.0, 0.0), Vec2::new(74.0, 170.0)),
+            (Vec2::new(-150.0, 0.0), Vec2::new(80.0, 160.0)),
+            (Vec2::new(150.0, 0.0), Vec2::new(80.0, 160.0)),
         ],
         RoomTemplate::SplitLane => vec![
             (Vec2::new(0.0, 155.0), Vec2::new(220.0, 70.0)),
             (Vec2::new(0.0, -155.0), Vec2::new(220.0, 70.0)),
         ],
         RoomTemplate::BossArena => vec![
-            (Vec2::new(-220.0, 135.0), Vec2::new(60.0, 60.0)),
-            (Vec2::new(220.0, 135.0), Vec2::new(60.0, 60.0)),
-            (Vec2::new(-220.0, -135.0), Vec2::new(60.0, 60.0)),
-            (Vec2::new(220.0, -135.0), Vec2::new(60.0, 60.0)),
+            (Vec2::new(-220.0, 135.0), Vec2::new(60.0, 120.0)),
+            (Vec2::new(220.0, 135.0), Vec2::new(60.0, 120.0)),
+            (Vec2::new(-220.0, -135.0), Vec2::new(60.0, 120.0)),
+            (Vec2::new(220.0, -135.0), Vec2::new(60.0, 120.0)),
         ],
     }
 }
@@ -1794,6 +1824,7 @@ fn spawn_enemy(
             hit_flash_remaining: 0.0,
             knockback: Vec2::ZERO,
             infected: false,
+            stagger_remaining: 0.0,
         },
     ));
     if !kind.is_boss() {
@@ -1859,21 +1890,25 @@ fn encounter_spawn_position(template: RoomTemplate, slot: usize) -> Vec2 {
             Vec2::new(300.0, 0.0),
             Vec2::new(170.0, -160.0),
             Vec2::new(250.0, 170.0),
+            Vec2::new(-250.0, -170.0),
         ],
         RoomTemplate::CenterBlock => &[
             Vec2::new(300.0, -150.0),
             Vec2::new(300.0, 150.0),
             Vec2::new(-260.0, 170.0),
+            Vec2::new(-260.0, -170.0),
         ],
         RoomTemplate::TwinPillars => &[
-            Vec2::new(0.0, 210.0),
+            Vec2::new(-150.0, 200.0),
             Vec2::new(310.0, 0.0),
-            Vec2::new(0.0, -210.0),
+            Vec2::new(150.0, -200.0),
+            Vec2::new(-310.0, 0.0),
         ],
         RoomTemplate::SplitLane => &[
             Vec2::new(300.0, 0.0),
-            Vec2::new(-220.0, 0.0),
-            Vec2::new(300.0, 235.0),
+            Vec2::new(-280.0, -130.0),
+            Vec2::new(-280.0, 130.0),
+            Vec2::new(300.0, 180.0),
         ],
         RoomTemplate::BossArena => &[
             Vec2::new(0.0, 0.0),
@@ -2176,6 +2211,17 @@ fn update_run_menu(
             exit_combat_lab(&mut commands, &mut state, &entities);
         } else if keys.just_pressed(KeyCode::F12) {
             load_next_combat_lab_encounter(&mut commands, &mut state, &entities);
+        } else if keys.just_pressed(KeyCode::KeyT) {
+            let next = match state.items.equipment.equipped().map(|item| item.kind) {
+                None => Some(ItemKind::UsedTampon),
+                Some(ItemKind::UsedTampon) => Some(ItemKind::SpikedDrink),
+                Some(ItemKind::SpikedDrink) => Some(ItemKind::FoundInMomsDrawer),
+                Some(ItemKind::FoundInMomsDrawer) => None,
+            };
+            state.items.equipment = Equipment::default();
+            if let Some(kind) = next {
+                state.items.equipment.equip(item::ItemInstance::new(kind));
+            }
         }
         return;
     }
@@ -3122,6 +3168,10 @@ fn fire_projectiles(
                 * tuning.projectile_speed
                 * effects.projectile_speed_multiplier,
             remaining_seconds: 1.5,
+            ricochets: effects.ricochets.min(1),
+            pierces: effects.pierces.min(1),
+            hit_enemies: [None; 2],
+            knockback_multiplier: effects.knockback_multiplier,
         },
     ));
     audio.emit(
@@ -3146,26 +3196,56 @@ fn move_projectiles(
 ) {
     let delta = time.delta_secs();
     for (entity, mut projectile, mut transform) in &mut projectiles {
-        transform.translation += (projectile.velocity * delta).extend(0.0);
         projectile.remaining_seconds -= delta;
-        let hit_obstacle = obstacles.iter().any(|obstacle| {
-            entity_overlaps(transform.translation.truncate(), PROJECTILE_SIZE, *obstacle)
-        });
-        let boundary_impact = room_boundary_impact_position(transform.translation.truncate());
-        if projectile.remaining_seconds <= 0.0 || boundary_impact.is_some() || hit_obstacle {
-            if let Some(position) = hit_obstacle
-                .then_some(transform.translation.truncate())
-                .or(boundary_impact)
-            {
-                feedback.push(CombatFeedback {
-                    kind: CombatFeedbackKind::WallImpact,
-                    position,
-                    direction: -projectile.velocity.normalize_or_zero(),
-                    palette: FeedbackPalette::Wall,
-                    seed: feedback_seed(position, 0x51a7),
-                });
-            }
+        if projectile.remaining_seconds <= 0.0 {
             commands.entity(entity).despawn();
+            continue;
+        }
+        let start = transform.translation.truncate();
+        let movement = projectile.velocity * delta;
+        let mut impact = obstacles
+            .iter()
+            .filter_map(|obstacle| {
+                ballistics::box_impact(
+                    start,
+                    movement,
+                    obstacle.center,
+                    obstacle.size * 0.5 + Vec2::splat(7.0),
+                )
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        let limit = ROOM_HALF_SIZE - Vec2::splat(7.0);
+        for axis in 0..2 {
+            if movement[axis].abs() < 0.00001 {
+                continue;
+            }
+            let sign = movement[axis].signum();
+            let fraction = (sign * limit[axis] - start[axis]) / movement[axis];
+            if (0.0..=1.0).contains(&fraction) && impact.is_none_or(|hit| fraction < hit.0) {
+                let mut normal = Vec2::ZERO;
+                normal[axis] = -sign;
+                impact = Some((fraction, normal));
+            }
+        }
+        if let Some((fraction, normal)) = impact {
+            let position = start + movement * fraction;
+            feedback.push(CombatFeedback {
+                kind: CombatFeedbackKind::WallImpact,
+                position,
+                direction: -projectile.velocity.normalize_or_zero(),
+                palette: FeedbackPalette::Wall,
+                seed: feedback_seed(position, 0x51a7),
+            });
+            if projectile.ricochets > 0 {
+                projectile.ricochets -= 1;
+                projectile.velocity = ballistics::reflect(projectile.velocity, normal);
+                transform.translation = (position + normal * 0.1).extend(transform.translation.z);
+                transform.rotation = Quat::from_rotation_z(projectile.velocity.to_angle());
+            } else {
+                commands.entity(entity).despawn();
+            }
+        } else {
+            transform.translation += movement.extend(0.0);
         }
     }
 }
@@ -3368,15 +3448,29 @@ fn update_enemy(
             &obstacle_values,
         );
         transform.translation = new_position.extend(transform.translation.z);
-        if enemy.intent.cue == EnemyCue::Attack
-            && intentional_movement.length_squared() > 0.0
-            && new_position.distance_squared(enemy_position + intentional_movement) > 1.0
-        {
-            enemy.brain.interrupt_into_recovery(0.65);
+        enemy.stagger_remaining = (enemy.stagger_remaining - delta).max(0.0);
+        if enemy_wall_slam(
+            &enemy,
+            enemy_position,
+            intentional_movement,
+            delta,
+            &obstacle_values,
+        ) {
+            enemy.stagger_remaining = 0.9;
+            enemy.brain.interrupt_into_recovery(1.35);
+            enemy.knockback = Vec2::ZERO;
             enemy.intent = EnemyIntent {
                 cue: EnemyCue::Recover,
+                recovery_progress: Some(0.0),
                 ..EnemyIntent::IDLE
             };
+            state.feedback.push(CombatFeedback {
+                kind: CombatFeedbackKind::WallSlam,
+                position: new_position,
+                direction: -intentional_movement.normalize_or_zero(),
+                palette: FeedbackPalette::Wall,
+                seed: feedback_seed(new_position, enemy.encounter_slot as u32),
+            });
         }
         enemy.knockback *= (-8.0 * delta).exp();
         enemy.hit_flash_remaining = (enemy.hit_flash_remaining - delta).max(0.0);
@@ -3387,6 +3481,25 @@ fn update_enemy(
 struct EnemyProjectileVisual {
     color: Color,
     size: Vec2,
+}
+
+fn enemy_wall_slam(
+    enemy: &TestEnemy,
+    origin: Vec2,
+    movement: Vec2,
+    delta: f32,
+    obstacles: &[RoomObstacle],
+) -> bool {
+    if enemy.stagger_remaining > 0.0 {
+        return false;
+    }
+    let blocked = |displacement| {
+        move_around_obstacles(origin, displacement, enemy.size, obstacles)
+            .distance_squared(origin + displacement)
+            > 1.0
+    };
+    (enemy.intent.can_damage && blocked(movement))
+        || (enemy.knockback.length() >= 180.0 && blocked(movement + enemy.knockback * delta))
 }
 
 fn enemy_projectile_visual(archetype: EnemyArchetype) -> EnemyProjectileVisual {
@@ -3465,9 +3578,9 @@ fn resolve_projectile_hits(
     mut state: ProjectileHitState,
     mut targets: HitTargets,
 ) {
-    for (projectile_entity, projectile_transform) in &targets.projectiles {
+    for (projectile_entity, projectile_transform, mut projectile) in &mut targets.projectiles {
         for (enemy_entity, mut enemy, enemy_transform) in &mut targets.enemies {
-            if enemy.health == 0 {
+            if enemy.health == 0 || projectile.hit_enemies.contains(&Some(enemy_entity)) {
                 continue;
             }
             if overlaps(
@@ -3476,7 +3589,12 @@ fn resolve_projectile_hits(
                 enemy_transform.translation.truncate(),
                 enemy.size,
             ) {
-                commands.entity(projectile_entity).despawn();
+                let Some(spent) = projectile.register_hit(enemy_entity) else {
+                    continue;
+                };
+                if spent {
+                    commands.entity(projectile_entity).despawn();
+                }
                 state.run.record_hit();
                 let archetype = enemy.brain.archetype();
                 let palette = feedback_palette_for_enemy(archetype);
@@ -3484,12 +3602,16 @@ fn resolve_projectile_hits(
                     .truncate()
                     .normalize_or_zero();
                 let previous_health = enemy.health;
-                enemy.health = enemy.health.saturating_sub(1);
+                enemy.health = enemy
+                    .health
+                    .saturating_sub(if enemy.stagger_remaining > 0.0 { 2 } else { 1 });
                 enemy.hit_flash_remaining = 0.08;
                 let impact_direction = (enemy_transform.translation.truncate()
                     - projectile_transform.translation.truncate())
                 .normalize_or_zero();
-                enemy.knockback += impact_direction * 80.0;
+                enemy.knockback = (enemy.knockback
+                    + impact_direction * 80.0 * projectile.knockback_multiplier)
+                    .clamp_length_max(420.0);
                 state.shake.kick(0.09, 4.0);
                 state.feedback.push(CombatFeedback {
                     kind: CombatFeedbackKind::Impact,
@@ -3563,7 +3685,9 @@ fn resolve_projectile_hits(
                     }
                     state.shake.kick(0.2, 9.0);
                 }
-                break;
+                if spent {
+                    break;
+                }
             }
         }
     }
@@ -3744,6 +3868,17 @@ fn spawn_combat_feedback(
             CombatFeedbackKind::Infection => (9, 105.0, 0.42, 7.0, true),
             CombatFeedbackKind::Sleep => (12, 75.0, 0.58, 8.0, false),
             CombatFeedbackKind::WallImpact => (3, 100.0, 0.12, 5.0, false),
+            CombatFeedbackKind::WallSlam => {
+                hit_stop.request(NORMAL_HIT_STOP * hit_stop_factor);
+                spawn_feedback_pulse(
+                    &mut commands,
+                    feedback.position,
+                    feedback_color(FeedbackPalette::Wall),
+                    80.0,
+                    &mut budget,
+                );
+                (14, 190.0, 0.3, 8.0, true)
+            }
             CombatFeedbackKind::EnemyAttack { pattern } => match pattern {
                 EnemyAttackPattern::Lunge => (4, 125.0, 0.14, 6.0, false),
                 EnemyAttackPattern::SingleShot => (6, 145.0, 0.16, 6.0, false),
@@ -3786,7 +3921,7 @@ fn audio_cue_for_feedback(kind: CombatFeedbackKind) -> AudioCue {
         CombatFeedbackKind::RoomCleared { boss: true } => AudioCue::BossClear,
         CombatFeedbackKind::Infection => AudioCue::Infection,
         CombatFeedbackKind::Sleep => AudioCue::Sleep,
-        CombatFeedbackKind::WallImpact => AudioCue::WallImpact,
+        CombatFeedbackKind::WallImpact | CombatFeedbackKind::WallSlam => AudioCue::WallImpact,
         CombatFeedbackKind::EnemyAttack { pattern } => AudioCue::EnemyAttack(pattern),
         CombatFeedbackKind::BossPhaseTransition => AudioCue::BossPhase,
     }
@@ -4978,7 +5113,7 @@ fn update_hud(
             if let Some(player) = player {
                 **text = if let Some(encounter) = combat_lab.current {
                     format!(
-                        "COMBAT LAB [NON-CANONICAL] · {}\nJEREMY  {}  {}/{}    F12 NEXT · ESC EXIT",
+                        "COMBAT LAB [NON-CANONICAL] · {}\nJEREMY  {}  {}/{}    T ITEM · F12 NEXT · ESC EXIT",
                         encounter.name(),
                         health_bar(
                             player.health,
@@ -5887,6 +6022,148 @@ mod tests {
     }
 
     #[test]
+    fn pillar_rooms_connect_all_doors_player_start_and_center_reward() {
+        use std::collections::{BTreeSet, VecDeque};
+
+        for template in [RoomTemplate::TwinPillars, RoomTemplate::BossArena] {
+            let obstacles = room_obstacle_layout(template)
+                .into_iter()
+                .map(|(center, size)| RoomObstacle { center, size })
+                .collect::<Vec<_>>();
+            let mut reached = BTreeSet::from([(0_i32, 0_i32)]);
+            let mut frontier = VecDeque::from([(0_i32, 0_i32)]);
+            while let Some((x, y)) = frontier.pop_front() {
+                for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    let next = (x + dx, y + dy);
+                    let position = Vec2::new(next.0 as f32, next.1 as f32) * 20.0;
+                    if next.0.abs() > 26
+                        || next.1.abs() > 13
+                        || obstacles
+                            .iter()
+                            .any(|obstacle| entity_overlaps(position, PLAYER_SIZE, *obstacle))
+                    {
+                        continue;
+                    }
+                    if reached.insert(next) {
+                        frontier.push_back(next);
+                    }
+                }
+            }
+            for destination in [(0, 13), (0, -13), (26, 0), (-26, 0), (-13, 0)] {
+                assert!(
+                    reached.contains(&destination),
+                    "{template:?}: {destination:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn piercing_shots_hit_two_distinct_enemies_without_repeated_overlap_damage() {
+        let mut world = World::new();
+        let first = world.spawn_empty().id();
+        let second = world.spawn_empty().id();
+        let third = world.spawn_empty().id();
+        let mut shot = Projectile {
+            velocity: Vec2::X,
+            remaining_seconds: 1.5,
+            ricochets: 0,
+            pierces: 1,
+            hit_enemies: [None; 2],
+            knockback_multiplier: 1.0,
+        };
+        assert_eq!(shot.register_hit(first), Some(false));
+        assert_eq!(shot.register_hit(first), None);
+        assert_eq!(shot.register_hit(second), Some(true));
+        assert_eq!(shot.register_hit(third), None);
+    }
+
+    #[test]
+    fn slams_require_a_blocked_charge_or_strong_shove_and_cannot_refresh_stagger() {
+        let obstacle = RoomObstacle {
+            center: Vec2::ZERO,
+            size: Vec2::splat(80.0),
+        };
+        let origin = Vec2::new(-70.0, 0.0);
+        let mut enemy = TestEnemy {
+            encounter_slot: 0,
+            health: 12,
+            max_health: 12,
+            size: ENEMY_SIZE,
+            brain: EnemyBrain::lunger(),
+            intent: EnemyIntent {
+                can_damage: true,
+                ..EnemyIntent::IDLE
+            },
+            hit_flash_remaining: 0.0,
+            knockback: Vec2::ZERO,
+            infected: false,
+            stagger_remaining: 0.0,
+        };
+        assert!(enemy_wall_slam(
+            &enemy,
+            origin,
+            Vec2::X * 15.0,
+            0.05,
+            &[obstacle]
+        ));
+        assert!(!enemy_wall_slam(&enemy, origin, Vec2::X * 15.0, 0.05, &[]));
+        enemy.intent.can_damage = false;
+        assert!(!enemy_wall_slam(
+            &enemy,
+            origin,
+            Vec2::X * 15.0,
+            0.05,
+            &[obstacle]
+        ));
+        enemy.knockback = Vec2::X * 280.0;
+        assert!(enemy_wall_slam(
+            &enemy,
+            origin,
+            Vec2::ZERO,
+            0.05,
+            &[obstacle]
+        ));
+        enemy.stagger_remaining = 0.1;
+        assert!(!enemy_wall_slam(
+            &enemy,
+            origin,
+            Vec2::ZERO,
+            0.05,
+            &[obstacle]
+        ));
+    }
+
+    #[test]
+    fn pillar_cover_blocks_sight_and_projectiles_and_leaves_boss_spawn_clear() {
+        for template in [RoomTemplate::TwinPillars, RoomTemplate::BossArena] {
+            for (center, size) in room_obstacle_layout(template) {
+                let start = center - Vec2::X * (size.x * 0.5 + 100.0);
+                let end = center + Vec2::X * (size.x * 0.5 + 100.0);
+                assert!(!has_line_of_sight(
+                    start,
+                    end,
+                    &[NavigationObstacle { center, size }]
+                ));
+                let distance = predicted_attack_distance(
+                    start,
+                    Vec2::X,
+                    1000.0,
+                    6.0,
+                    &[RoomObstacle { center, size }],
+                );
+                assert!((distance - 94.0).abs() < 0.001);
+                assert!(!overlaps(
+                    encounter_spawn_position(template, 0),
+                    BOSS_SIZE,
+                    center,
+                    size,
+                ));
+            }
+        }
+    }
+
+    #[test]
     fn authored_encounter_spawns_do_not_overlap_room_obstacles() {
         for template in [
             RoomTemplate::Open,
@@ -5896,8 +6173,21 @@ mod tests {
             RoomTemplate::BossArena,
         ] {
             let obstacles = room_obstacle_layout(template);
-            for slot in 0..3 {
+            for slot in 0..4 {
                 let position = encounter_spawn_position(template, slot);
+                if template != RoomTemplate::BossArena {
+                    for direction in RoomDirection::ALL {
+                        assert!(position.distance(room_entry_position(direction)) >= 140.0);
+                    }
+                    for previous in 0..slot {
+                        assert!(!overlaps(
+                            position,
+                            ENEMY_SIZE,
+                            encounter_spawn_position(template, previous),
+                            ENEMY_SIZE
+                        ));
+                    }
+                }
                 assert!(
                     obstacles
                         .iter()

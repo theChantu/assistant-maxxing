@@ -201,10 +201,11 @@ impl DungeonMap {
 
         while rooms.len() < room_count {
             let candidate = next_open_position(&rooms, &mut random);
-            let template = match random.index(3) {
+            let template = match random.index(4) {
                 0 => RoomTemplate::CenterBlock,
                 1 => RoomTemplate::TwinPillars,
-                _ => RoomTemplate::SplitLane,
+                2 => RoomTemplate::SplitLane,
+                _ => RoomTemplate::Open,
             };
             rooms.insert(
                 candidate,
@@ -396,28 +397,16 @@ fn encounter_for(
     }
     let mut budget = spec.threat_budget.max(2);
     let mut encounter: Vec<EncounterEnemy> = Vec::new();
-    while encounter.len() < spec.max_enemies.max(1) && budget >= 2 {
+    while encounter.len() < spec.max_enemies.clamp(1, 4) && budget >= 2 {
         let prefers_coward = match template {
-            RoomTemplate::TwinPillars => true,
-            RoomTemplate::SplitLane => false,
+            RoomTemplate::TwinPillars => false,
+            RoomTemplate::SplitLane | RoomTemplate::CenterBlock => encounter.is_empty(),
             _ => random.index(2) == 0,
-        };
-        let repeated_kind = if encounter.len() >= 2
-            && encounter[encounter.len() - 1].kind == encounter[encounter.len() - 2].kind
-        {
-            Some(encounter[encounter.len() - 1].kind)
-        } else {
-            None
         };
         let has_ranged = encounter
             .iter()
             .any(|enemy| enemy.kind == EncounterEnemyKind::RangedCoward);
-        let prefers_coward = match repeated_kind {
-            Some(EncounterEnemyKind::RangedCoward) => false,
-            Some(EncounterEnemyKind::Lunger) if budget >= 3 && !has_ranged => true,
-            Some(EncounterEnemyKind::Lunger) => break,
-            _ => prefers_coward && !has_ranged,
-        };
+        let prefers_coward = prefers_coward && !has_ranged;
         let kind = if prefers_coward && budget >= 3 {
             RangedCoward
         } else {
@@ -707,7 +696,10 @@ mod tests {
                 RoomKind::Boss => assert_eq!(room.template, RoomTemplate::BossArena),
                 RoomKind::Combat | RoomKind::Reward | RoomKind::Respite => assert!(matches!(
                     room.template,
-                    RoomTemplate::CenterBlock | RoomTemplate::TwinPillars | RoomTemplate::SplitLane
+                    RoomTemplate::Open
+                        | RoomTemplate::CenterBlock
+                        | RoomTemplate::TwinPillars
+                        | RoomTemplate::SplitLane
                 )),
             }
         }
@@ -819,12 +811,45 @@ mod tests {
                         .map(|enemy| threat_cost(enemy.kind))
                         .sum::<u8>();
                     assert!(spent <= floor_spec.threat_budget);
-                    for window in room.encounter.windows(3) {
-                        assert!(
-                            !(window[0].kind == window[1].kind && window[1].kind == window[2].kind)
-                        );
-                    }
+                    assert!(
+                        room.encounter
+                            .iter()
+                            .filter(|enemy| enemy.kind == EncounterEnemyKind::RangedCoward)
+                            .count()
+                            <= 1
+                    );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn pillar_packs_and_firing_lanes_have_distinct_bounded_compositions() {
+        for seed in 0..64 {
+            let mut random = DeterministicRandom::new(seed);
+            let mut floor = spec(13);
+            floor.threat_budget = 9;
+            floor.max_enemies = 4;
+            let pack = encounter_for(
+                RoomKind::Combat,
+                RoomTemplate::TwinPillars,
+                floor,
+                &mut random,
+            );
+            assert_eq!(pack.len(), 4);
+            assert!(
+                pack.iter()
+                    .all(|enemy| enemy.kind == EncounterEnemyKind::Lunger)
+            );
+            for template in [RoomTemplate::SplitLane, RoomTemplate::CenterBlock] {
+                let mixed = encounter_for(RoomKind::Combat, template, floor, &mut random);
+                assert_eq!(mixed[0].kind, EncounterEnemyKind::RangedCoward);
+                assert!(
+                    mixed[1..]
+                        .iter()
+                        .all(|enemy| enemy.kind == EncounterEnemyKind::Lunger)
+                );
+                assert_eq!(mixed.len(), 4);
             }
         }
     }

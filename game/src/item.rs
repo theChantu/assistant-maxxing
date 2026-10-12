@@ -33,21 +33,21 @@ impl ItemKind {
                 name: "USED TAMPON",
                 description: "It is exactly what it looks like. You should not be holding it.",
                 slot: ItemSlot::CursedPassive,
-                benefit: "Enemies strongly prefer not to approach you.",
+                benefit: "Enemies avoid you; shots shove them hard enough to set up wall slams.",
                 drawback: "Room transitions risk an unnamed infection.",
             },
             Self::SpikedDrink => ItemDefinition {
                 name: "SPIKED DRINK",
                 description: "An unattended cocktail with a chemical aftertaste and no paper trail.",
                 slot: ItemSlot::CursedPassive,
-                benefit: "Fire faster and launch substantially faster projectiles.",
+                benefit: "Faster fire and projectiles; each shot ricochets once off cover or walls.",
                 drawback: "Aim sways while firing; new rooms may cause sudden sleep.",
             },
             Self::FoundInMomsDrawer => ItemDefinition {
                 name: "FOUND IN MOM'S DRAWER",
                 description: "A humming 'personal massager' with sticky residue dried around the base. It's probably lotion. Please let it be lotion.",
                 slot: ItemSlot::CursedPassive,
-                benefit: "Sustained firing winds it up, increasing fire rate by up to 50%.",
+                benefit: "Sustained fire grants up to 50% fire rate; at full vibration shots pierce one enemy.",
                 drawback: "Higher settings cause increasingly violent aim wobble.",
             },
         }
@@ -183,17 +183,21 @@ impl ItemInstance {
                 projectile_speed_multiplier: 1.0,
                 maximum_aim_sway_radians: 0.0,
                 sleep_chance_percent: 0,
+                knockback_multiplier: 3.5,
+                ..ItemEffects::default()
             },
             ItemState::SpikedDrink { .. } => ItemEffects {
                 fire_rate_multiplier: 1.6,
                 projectile_speed_multiplier: 1.35,
                 maximum_aim_sway_radians: 0.14,
                 sleep_chance_percent: SPIKED_DRINK_SLEEP_CHANCE_PERCENT,
+                ricochets: 1,
                 ..ItemEffects::default()
             },
             ItemState::FoundInMomsDrawer { vibration, .. } => ItemEffects {
                 fire_rate_multiplier: 1.0 + f32::from(vibration.min(MASSAGER_MAX_VIBRATION)) * 0.1,
                 maximum_aim_sway_radians: f32::from(vibration.min(MASSAGER_MAX_VIBRATION)) * 0.025,
+                pierces: u8::from(vibration >= MASSAGER_MAX_VIBRATION),
                 ..ItemEffects::default()
             },
         }
@@ -217,6 +221,9 @@ enum ItemState {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ItemEffects {
+    pub(crate) ricochets: u8,
+    pub(crate) pierces: u8,
+    pub(crate) knockback_multiplier: f32,
     pub(crate) repel_enemies: bool,
     pub(crate) max_health_penalty: u8,
     pub(crate) infect_enemies_on_contact: bool,
@@ -229,6 +236,9 @@ pub(crate) struct ItemEffects {
 impl Default for ItemEffects {
     fn default() -> Self {
         Self {
+            ricochets: 0,
+            pierces: 0,
+            knockback_multiplier: 1.0,
             repel_enemies: false,
             max_health_penalty: 0,
             infect_enemies_on_contact: false,
@@ -330,6 +340,30 @@ fn sleep_occurs(rooms_sampled: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tactical_effects_are_distinct_and_piercing_requires_sustained_fire() {
+        let tampon = ItemInstance::new(ItemKind::UsedTampon).effects();
+        assert_eq!(tampon.knockback_multiplier, 3.5);
+        assert_eq!((tampon.ricochets, tampon.pierces), (0, 0));
+        let drink = ItemInstance::new(ItemKind::SpikedDrink).effects();
+        assert_eq!((drink.ricochets, drink.pierces), (1, 0));
+        let mut massager = ItemInstance::new(ItemKind::FoundInMomsDrawer);
+        for _ in 0..MASSAGER_MAX_VIBRATION {
+            assert_eq!(massager.effects().pierces, 0);
+            massager.on_shot_fired();
+        }
+        assert_eq!(massager.effects().pierces, 1);
+        for _ in 0..1000 {
+            massager.on_shot_fired();
+        }
+        assert_eq!(massager.effects().pierces, 1);
+        for _ in 0..=MASSAGER_SHOT_DECAY_DELAY_TICKS {
+            massager.on_fixed_tick();
+        }
+        assert_eq!(massager.effects().pierces, 0);
+        assert_eq!(ItemEffects::default().ricochets, 0);
+    }
 
     #[test]
     fn equipment_replaces_and_returns_item_instances_without_losing_state() {
