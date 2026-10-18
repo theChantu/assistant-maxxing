@@ -15,6 +15,7 @@ mod boss_narrative;
 mod character_visual;
 mod companion;
 mod connection;
+mod connection_presentation;
 mod connection_progress;
 mod connection_scene;
 mod cutscene;
@@ -342,6 +343,8 @@ fn main() {
                     trainer_scene::render_trainer,
                     observation_scene::render_observation,
                     connection_scene::render_connection,
+                    connection_presentation::update_presentation,
+                    connection_presentation::render_decor,
                     automatic_trainer::render_automatic_trainer,
                 )
                     .chain(),
@@ -530,6 +533,8 @@ enum CombatLabEncounter {
     ConnectionDetour,
     ConnectionProtection,
     ConnectionSupport,
+    ConnectionReward,
+    ConnectionApproach,
 }
 
 impl CombatLabEncounter {
@@ -543,10 +548,12 @@ impl CombatLabEncounter {
             "--connection-preview=protection" => Self::ConnectionProtection,
             "--connection-preview=support" => Self::ConnectionSupport,
             "--connection-preview=gate" => Self::ConnectionGate,
+            "--connection-preview=reward" => Self::ConnectionReward,
+            "--connection-preview=approach" => Self::ConnectionApproach,
             _ => return None,
         })
     }
-    const ALL: [Self; 33] = [
+    const ALL: [Self; 35] = [
         Self::LungerPack,
         Self::RangedPressure,
         Self::DinkTank,
@@ -580,6 +587,8 @@ impl CombatLabEncounter {
         Self::ConnectionProtection,
         Self::ConnectionSupport,
         Self::ConnectionGate,
+        Self::ConnectionReward,
+        Self::ConnectionApproach,
     ];
 
     const fn at(index: usize) -> Self {
@@ -621,6 +630,8 @@ impl CombatLabEncounter {
             Self::ConnectionDetour => "CONNECTION CENTER · OPTIONAL DETOUR",
             Self::ConnectionProtection => "CONNECTION CENTER · PROTECTION",
             Self::ConnectionSupport => "CONNECTION CENTER · SUPPORTED AVOIDANCE",
+            Self::ConnectionReward => "CONNECTION CENTER · PROTECTION CEREMONY (N REPLAY)",
+            Self::ConnectionApproach => "CONNECTION CENTER · QUIET APPROACH (N REPLAY)",
         }
     }
 
@@ -682,6 +693,8 @@ impl CombatLabEncounter {
             | Self::ConnectionDetour
             | Self::ConnectionProtection
             | Self::ConnectionSupport
+            | Self::ConnectionReward
+            | Self::ConnectionApproach
             | Self::ConnectionGate => unreachable!("scene preview handled above"),
             Self::TrainerTarget | Self::TrainerLunger => (
                 RoomKind::Combat,
@@ -791,7 +804,9 @@ impl CombatLabEncounter {
             | Self::AutomaticFight
             | Self::ConnectionDetour
             | Self::ConnectionProtection
-            | Self::ConnectionSupport => (RoomKind::Combat, RoomTemplate::Open),
+            | Self::ConnectionSupport
+            | Self::ConnectionReward
+            | Self::ConnectionApproach => (RoomKind::Combat, RoomTemplate::Open),
             Self::ObservationPreview => (RoomKind::Combat, RoomTemplate::Open),
             Self::EnvironmentLobby => (RoomKind::Start, RoomTemplate::Open),
             Self::EnvironmentCourt => (RoomKind::Combat, RoomTemplate::Open),
@@ -1296,6 +1311,7 @@ struct DynamicRoomEntities<'w, 's> {
 
 #[derive(SystemParam)]
 struct FloorEntities<'w, 's> {
+    center_audio: Query<'w, 's, Entity, With<audio::CenterVoice>>,
     enemies: Query<'w, 's, Entity, With<TestEnemy>>,
     projectiles: Query<'w, 's, Entity, With<Projectile>>,
     enemy_projectiles: Query<'w, 's, Entity, With<EnemyProjectile>>,
@@ -1867,6 +1883,9 @@ fn sync_audio_soundscape(
     enemies: Query<Entity, With<TestEnemy>>,
     mut mixer: ResMut<AudioMixer>,
 ) {
+    if *screen == GameScreen::Paused && run.connection.is_some() {
+        return;
+    }
     let soundscape = match (*screen, run.phase) {
         (GameScreen::Gameplay, _)
             if matches!(
@@ -1876,9 +1895,7 @@ fn sync_audio_soundscape(
         {
             Soundscape::Silent
         }
-        (GameScreen::Gameplay, RunPhase::ConnectionCenter) if run.combat_active() => {
-            Soundscape::Combat
-        }
+        (GameScreen::Gameplay, RunPhase::ConnectionCenter) => Soundscape::Center,
         (
             GameScreen::Title | GameScreen::Cutscene | GameScreen::Paused | GameScreen::Settings,
             _,
@@ -1891,9 +1908,7 @@ fn sync_audio_soundscape(
             Soundscape::Boss
         }
         (GameScreen::Gameplay, RunPhase::Playing) if !enemies.is_empty() => Soundscape::Combat,
-        (GameScreen::Gameplay, RunPhase::Playing | RunPhase::ConnectionCenter) => {
-            Soundscape::Explore
-        }
+        (GameScreen::Gameplay, RunPhase::Playing) => Soundscape::Explore,
     };
     mixer.set_soundscape(soundscape);
 }
@@ -2697,6 +2712,8 @@ fn update_run_menu(
                         | CombatLabEncounter::ConnectionDetour
                         | CombatLabEncounter::ConnectionProtection
                         | CombatLabEncounter::ConnectionSupport
+                        | CombatLabEncounter::ConnectionReward
+                        | CombatLabEncounter::ConnectionApproach
                 )
             })
         {
@@ -3159,6 +3176,7 @@ fn load_next_combat_lab_encounter(
 ) {
     despawn_floor_entities(commands, entities);
     let encounter = state.combat_lab.take_next();
+    state.audio.clear_center();
     state.connection.reset();
     state.observation.reset();
     state.trainer.reset();
@@ -3172,6 +3190,8 @@ fn load_next_combat_lab_encounter(
         CombatLabEncounter::ConnectionFull => Some(connection::ConnectionStage::Reception),
         CombatLabEncounter::ConnectionPreparation => Some(connection::ConnectionStage::Preparation),
         CombatLabEncounter::ConnectionGate => Some(connection::ConnectionStage::Readiness),
+        CombatLabEncounter::ConnectionReward => Some(connection::ConnectionStage::DetourReward),
+        CombatLabEncounter::ConnectionApproach => Some(connection::ConnectionStage::Approach),
         CombatLabEncounter::AutomaticTarget | CombatLabEncounter::AutomaticFight => {
             Some(connection::ConnectionStage::Diverted)
         }
@@ -3231,6 +3251,7 @@ fn exit_combat_lab(commands: &mut Commands, state: &mut RunMenuState, entities: 
     };
     despawn_floor_entities(commands, entities);
     state.combat_lab.current = None;
+    state.audio.clear_center();
     *state.gratitude = snapshot.gratitude;
     *state.trainer = snapshot.trainer;
     *state.observation = snapshot.observation;
@@ -3433,6 +3454,7 @@ fn despawn_floor_entities(commands: &mut Commands, entities: &FloorEntities) {
         .chain(entities.map_tiles.iter())
         .chain(entities.feedback.iter())
         .chain(entities.landmarks.iter())
+        .chain(entities.center_audio.iter())
     {
         commands.entity(entity).despawn();
     }

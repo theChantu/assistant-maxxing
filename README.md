@@ -848,7 +848,34 @@ Use `--connection-preview=target`, `=trainer`, `=route`, `=detour`, `=protection
 equipment, protective charge, circuit progress, and presentation state. Lab checkpoints and rewards
 cannot persist. The stationary automatic-Trainer target allows repeated shove/wall-slam inspection.
 
-The coordinated spectacle and authored meeting conversation remain subsequent milestones.
+### Connection Center — presentation staging
+
+The Center now has a stage-driven presentation director: warm stepped light around the waiting
+chairs, reception lighting that yields to preparation, partition-edge warnings, floor arrows,
+recessed machinery, and an assessment console. Partition indicators remain pending while a closure
+is blocked; local motor settling starts only after the authoritative transition commits.
+
+The automatic Trainer's countdown housing, retracting pistons, filling directional lane, warning
+tone, and shove sound distinguish it from the manual Trainer. Its sprites are retained and updated
+in place. The shared Dispenser visuals use a thin connecting link, a shield marker, a short local
+break effect/sound, and a visible recalibration state.
+
+Optional protection receives an oversized certificate frame and a brief eight-cluster acquisition
+effect around Jeremy. Readiness inspection runs a local scan and fills its three finite indicators.
+**GO ANYWAY** extinguishes assessment activity, dims preparation, removes the Trainer's lane lights,
+and shifts focus to the chairs while the quiet facility ambience fades. Player control continues
+throughout. The figure and conversation remain identity/narrative placeholders.
+
+All presentation clocks pause with gameplay, modal dialogue, and hit-stop. Turning flashes off
+uses steady warning indicators, static acquisition clusters, and reduced machinery motion. Stable
+stage recovery adopts the current pose without replaying ceremonies. These effects do not change
+collision, encounter timing, equipment, rewards, reflection, or progression; no new save schema is
+needed. The lab's existing runtime snapshot includes the presentation clocks.
+
+Two additional F12 fixtures expose **Protection Ceremony** and **Quiet Approach** directly:
+`--connection-preview=reward` and `--connection-preview=approach`. **N** replays their presentation
+only; **R** reloads the fixture, and Escape restores the original run. Other fixtures retain their
+existing controls. Center audio voices and pending Center cues are cleared when switching fixtures.
 
 ### Observation Court — Please Remain Visible
 

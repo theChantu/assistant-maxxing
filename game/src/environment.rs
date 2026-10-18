@@ -245,6 +245,8 @@ pub(super) fn update_environment(
 #[derive(Component)]
 pub(super) struct SupportVisual {
     owner: Entity,
+    shielded: bool,
+    rupture: f32,
 }
 #[derive(Component)]
 pub(super) struct SupportTongue;
@@ -269,7 +271,11 @@ pub(super) fn spawn_dispenser_art(commands: &mut Commands, owner: Entity) {
         }
     });
     commands.spawn((
-        SupportVisual { owner },
+        SupportVisual {
+            owner,
+            shielded: false,
+            rupture: 0.0,
+        },
         SupportTongue,
         Sprite::from_color(Color::srgb(0.74, 0.44, 0.46), Vec2::new(1.0, 8.0)),
         Transform::default(),
@@ -277,7 +283,11 @@ pub(super) fn spawn_dispenser_art(commands: &mut Commands, owner: Entity) {
     ));
     commands
         .spawn((
-            SupportVisual { owner },
+            SupportVisual {
+                owner,
+                shielded: false,
+                rupture: 0.0,
+            },
             SupportStar,
             Transform::default(),
             Visibility::Hidden,
@@ -295,7 +305,11 @@ pub(super) fn spawn_dispenser_art(commands: &mut Commands, owner: Entity) {
             }
         });
     commands.spawn((
-        SupportVisual { owner },
+        SupportVisual {
+            owner,
+            shielded: false,
+            rupture: 0.0,
+        },
         SupportText,
         Text2d::new(""),
         TextFont {
@@ -313,7 +327,7 @@ type SupportArtQuery<'w, 's> = Query<
     's,
     (
         Entity,
-        &'static SupportVisual,
+        &'static mut SupportVisual,
         &'static mut Transform,
         &'static mut Visibility,
         Option<&'static mut Sprite>,
@@ -327,10 +341,14 @@ type SupportArtQuery<'w, 's> = Query<
 pub(super) fn update_support_art(
     mut commands: Commands,
     enemies: Query<(&TestEnemy, &Transform)>,
-    screen: Res<GameScreen>,
+    clock: crate::connection_presentation::PresentationClock,
+    mut audio: ResMut<AudioCueQueue>,
     mut art: SupportArtQuery,
 ) {
-    for (entity, visual, mut transform, mut visibility, sprite, text, tongue, star) in &mut art {
+    let reduced = !clock.accessibility.flashes_enabled;
+    let advancing = clock.advancing();
+    for (entity, mut visual, mut transform, mut visibility, sprite, text, tongue, star) in &mut art
+    {
         let Ok((source, origin)) = enemies.get(visual.owner) else {
             commands.entity(entity).despawn();
             continue;
@@ -339,8 +357,52 @@ pub(super) fn update_support_art(
             .support
             .target()
             .and_then(|target| enemies.get(target).ok());
-        let visible =
-            *screen == GameScreen::Gameplay && target.is_some_and(|(enemy, _)| enemy.health > 0);
+        let shielded = target.is_some_and(|(enemy, _)| enemy.shield_source == Some(visual.owner));
+        if advancing {
+            visual.rupture = (visual.rupture - clock.time.delta_secs()).max(0.0);
+            if visual.shielded && !shielded {
+                visual.rupture = 0.22;
+                if tongue.is_some() {
+                    audio.emit(
+                        AudioCue::Center(crate::audio::CenterSound::LinkBreak),
+                        0xce10,
+                    );
+                }
+            }
+            visual.shielded = shielded;
+        }
+        if let Some(mut text) = text {
+            transform.translation =
+                boss_bark_position(origin.translation.truncate() + Vec2::Y * 60.0).extend(4.0);
+            text.0 = match source.support {
+                SupportState::Winding { .. } => "YOU DON'T OWE ANYONE VULNERABILITY.",
+                SupportState::Cooldown(_) => "RECALIBRATING AFFIRMATION",
+                _ => "",
+            }
+            .to_owned();
+            *visibility = if *clock.screen == GameScreen::Gameplay && !text.0.is_empty() {
+                Visibility::Visible
+            } else {
+                Visibility::Hidden
+            };
+            continue;
+        }
+        if visual.rupture > 0.0 && star.is_some() {
+            *visibility = if matches!(*clock.screen, GameScreen::Gameplay | GameScreen::Paused) {
+                Visibility::Visible
+            } else {
+                Visibility::Hidden
+            };
+            transform.scale = Vec3::splat(if reduced {
+                0.65
+            } else {
+                0.65 + visual.rupture * 2.0
+            });
+            continue;
+        }
+        transform.scale = Vec3::ONE;
+        let visible = matches!(*clock.screen, GameScreen::Gameplay | GameScreen::Paused)
+            && target.is_some_and(|(enemy, _)| enemy.health > 0);
         *visibility = if visible {
             Visibility::Visible
         } else {
@@ -351,7 +413,6 @@ pub(super) fn update_support_art(
         };
         let start = origin.translation.truncate();
         let end = target.translation.truncate();
-        let shielded = client.shield_source == Some(visual.owner);
         if tongue.is_some() {
             let progress = match source.support {
                 SupportState::Winding { remaining, .. } => 1.0 - remaining / 0.9,
@@ -361,7 +422,13 @@ pub(super) fn update_support_art(
             transform.translation = (start + vector * 0.5).round().extend(0.65);
             transform.rotation = Quat::from_rotation_z(vector.to_angle());
             if let Some(mut sprite) = sprite {
-                sprite.custom_size = Some(Vec2::new(vector.length(), 8.0));
+                sprite.custom_size =
+                    Some(Vec2::new(vector.length(), if shielded { 6.0 } else { 4.0 }));
+                sprite.color = if shielded {
+                    Color::srgb(0.74, 0.58, 0.40)
+                } else {
+                    Color::srgb(0.60, 0.39, 0.43)
+                };
             }
             if matches!(source.support, SupportState::Shielding { .. }) && !shielded {
                 *visibility = Visibility::Hidden;
@@ -375,14 +442,6 @@ pub(super) fn update_support_art(
             } else {
                 Visibility::Hidden
             };
-        } else if let Some(mut text) = text {
-            transform.translation = boss_bark_position(start + Vec2::Y * 60.0).extend(4.0);
-            **text = "YOU DON'T OWE ANYONE VULNERABILITY.".to_owned();
-            *visibility = if matches!(source.support, SupportState::Winding { .. }) {
-                Visibility::Visible
-            } else {
-                Visibility::Hidden
-            };
         }
     }
 }
@@ -390,6 +449,97 @@ pub(super) fn update_support_art(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn support_interruption_is_local_freezes_on_pause_and_cleans_up_with_source() {
+        let mut app = App::new();
+        let mut time = Time::<()>::default();
+        time.advance_by(std::time::Duration::from_millis(50));
+        app.insert_resource(time)
+            .insert_resource(GameScreen::Gameplay)
+            .init_resource::<GameDialogue>()
+            .init_resource::<HitStop>()
+            .init_resource::<AudioCueQueue>()
+            .init_resource::<CharacterVisualLibrary>()
+            .insert_resource(AccessibilitySettings::from_preferences(
+                &Preferences::default(),
+            ))
+            .add_systems(
+                Startup,
+                |mut commands: Commands, characters: Res<CharacterVisualLibrary>| {
+                    spawn_enemy(
+                        &mut commands,
+                        0,
+                        EncounterEnemyKind::Lunger,
+                        0,
+                        Vec2::ZERO,
+                        &characters,
+                    );
+                    spawn_enemy(
+                        &mut commands,
+                        1,
+                        EncounterEnemyKind::AffirmationDispenser,
+                        0,
+                        Vec2::new(100.0, 0.0),
+                        &characters,
+                    );
+                },
+            )
+            .add_systems(Update, update_support_art);
+        app.update();
+        let mut enemies = app.world_mut().query::<(Entity, &TestEnemy)>();
+        let source = enemies
+            .iter(app.world())
+            .find(|(_, enemy)| enemy.encounter_slot == 1)
+            .unwrap()
+            .0;
+        let target = enemies
+            .iter(app.world())
+            .find(|(_, enemy)| enemy.encounter_slot == 0)
+            .unwrap()
+            .0;
+        app.world_mut()
+            .get_mut::<TestEnemy>(source)
+            .unwrap()
+            .support = SupportState::Shielding { target };
+        app.world_mut()
+            .get_mut::<TestEnemy>(target)
+            .unwrap()
+            .shield_source = Some(source);
+        app.update();
+        app.world_mut()
+            .get_mut::<TestEnemy>(source)
+            .unwrap()
+            .support = SupportState::Cooldown(3.0);
+        app.world_mut()
+            .get_mut::<TestEnemy>(target)
+            .unwrap()
+            .shield_source = None;
+        app.update();
+        let mut stars = app
+            .world_mut()
+            .query_filtered::<(&SupportVisual, &Visibility), With<SupportStar>>();
+        assert_eq!(stars.single(app.world()).unwrap().0.rupture, 0.22);
+        assert_eq!(*stars.single(app.world()).unwrap().1, Visibility::Visible);
+        *app.world_mut().resource_mut::<GameScreen>() = GameScreen::Paused;
+        for _ in 0..10 {
+            app.update();
+        }
+        assert_eq!(stars.single(app.world()).unwrap().0.rupture, 0.22);
+        *app.world_mut().resource_mut::<GameScreen>() = GameScreen::Gameplay;
+        for _ in 0..10 {
+            app.update();
+        }
+        assert_eq!(stars.single(app.world()).unwrap().0.rupture, 0.0);
+        assert_eq!(*stars.single(app.world()).unwrap().1, Visibility::Hidden);
+        assert_eq!(
+            app.world().get::<TestEnemy>(source).unwrap().support,
+            SupportState::Cooldown(3.0)
+        );
+        app.world_mut().despawn(source);
+        app.update();
+        let mut art = app.world_mut().query::<&SupportVisual>();
+        assert_eq!(art.iter(app.world()).count(), 0);
+    }
     #[test]
     fn decorations_are_bounded_and_circle_footprints_leave_open_routes() {
         for template in [

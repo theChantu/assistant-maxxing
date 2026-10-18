@@ -238,6 +238,7 @@ pub(super) struct ConnectionRuntime {
     pub(super) pending: Option<PendingPartition>,
     pub(super) elapsed: f32,
     pub(super) automatic: crate::automatic_trainer::AutomaticTrainer,
+    pub(super) presentation: crate::connection_presentation::CenterPresentation,
 }
 
 impl ConnectionRuntime {
@@ -268,7 +269,6 @@ pub(super) struct ConnectionState<'w, 's> {
     hit_stop: Res<'w, HitStop>,
     accessibility: Res<'w, AccessibilitySettings>,
     characters: Res<'w, CharacterVisualLibrary>,
-    audio: ResMut<'w, AudioCueQueue>,
     players: Query<'w, 's, (&'static mut Player, &'static mut Transform), Without<TestEnemy>>,
     enemies: Query<'w, 's, (&'static TestEnemy, &'static Transform), Without<Player>>,
 }
@@ -342,9 +342,6 @@ pub(super) fn update_connection(
                 spawn_layout(&mut commands, pending.target);
                 spawn_encounter(&mut commands, &state.run, &state.characters);
                 state.runtime.automatic = default();
-                if pending.target == ConnectionStage::Approach {
-                    state.audio.emit(AudioCue::MenuConfirm, 0xc011);
-                }
                 state.checkpoint.active();
             }
             state.runtime.pending = None;
@@ -360,7 +357,6 @@ pub(super) fn update_connection(
         && state.run.inspect_readiness()
     {
         state.checkpoint.active();
-        state.audio.emit(AudioCue::MenuConfirm, 0xc012);
     }
     let target = match stage {
         ConnectionStage::Reception => (position.x > -420.0).then_some(ConnectionStage::Diverted),

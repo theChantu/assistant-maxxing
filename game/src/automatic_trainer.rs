@@ -38,14 +38,6 @@ impl AutomaticTrainer {
         }
         false
     }
-    fn frame(self) -> (u8, u16) {
-        match self {
-            Self::Dormant(left) => (0, left.div_ceil(15)),
-            Self::Warning(left) => (1, left.div_ceil(15)),
-            Self::Recovery(left) => (2, left.div_ceil(15)),
-            Self::Parked => (3, 0),
-        }
-    }
     pub(super) fn label(self) -> String {
         match self {
             Self::Dormant(left) => format!("AUTOMATIC ASSISTANCE\nBEGINS IN {}", left.div_ceil(60)),
@@ -93,12 +85,18 @@ pub(super) fn tick_automatic_trainer(
     if matches!(previous, AutomaticTrainer::Dormant(_))
         && matches!(runtime.automatic, AutomaticTrainer::Warning(_))
     {
-        audio.emit(AudioCue::MenuConfirm, 0xa070);
+        audio.emit(
+            AudioCue::Center(crate::audio::CenterSound::TrainerWarning),
+            0xa070,
+        );
     }
     if !pulse {
         return;
     }
-    audio.emit(AudioCue::WallImpact, 0xa071);
+    audio.emit(
+        AudioCue::Center(crate::audio::CenterSound::TrainerPulse),
+        0xa071,
+    );
     let distance = reach(&obstacles.iter().copied().collect::<Vec<_>>());
     for (mut player, transform) in &mut players {
         if player.dash_remaining <= 0.0 && contains(transform.translation.truncate(), distance) {
@@ -116,50 +114,141 @@ pub(super) fn tick_automatic_trainer(
 }
 
 #[derive(Component)]
-pub(super) struct AutomaticArt((u8, u16));
+pub(super) struct AutomaticArt;
+
+#[derive(Component)]
+pub(super) enum AutomaticPart {
+    Piston,
+    Lamp,
+    Lane { along: f32, edge: bool },
+    Label,
+}
+
+fn extension(clock: AutomaticTrainer, reduced: bool) -> f32 {
+    if reduced {
+        return 4.0;
+    }
+    match clock {
+        AutomaticTrainer::Dormant(left) => (f32::from(left) / 180.0 * 2.0).ceil() * 4.0,
+        AutomaticTrainer::Warning(_) | AutomaticTrainer::Parked => 0.0,
+        AutomaticTrainer::Recovery(left) => (f32::from(left) / 240.0 * 5.0).ceil() * 4.0,
+    }
+}
+
+type AutomaticParts<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static AutomaticPart,
+        &'static mut Transform,
+        Option<&'static mut Sprite>,
+        Option<&'static mut Text2d>,
+        Option<&'static mut TextColor>,
+        &'static mut Visibility,
+    ),
+>;
 
 pub(super) fn render_automatic_trainer(
     mut commands: Commands,
     run: Res<RunWorld>,
     runtime: Res<ConnectionRuntime>,
     screen: Res<GameScreen>,
-    roots: Query<(Entity, &AutomaticArt)>,
+    accessibility: Res<AccessibilitySettings>,
+    roots: Query<Entity, With<AutomaticArt>>,
+    mut parts: AutomaticParts,
 ) {
-    let visible = run.connection.is_some() && *screen == GameScreen::Gameplay;
+    let visible =
+        run.connection.is_some() && matches!(*screen, GameScreen::Gameplay | GameScreen::Paused);
     let clock = if run.connection == Some(ConnectionStage::Diverted) && run.combat_active() {
         runtime.automatic
     } else {
         AutomaticTrainer::Parked
     };
-    let frame = clock.frame();
-    let mut found = false;
-    for (entity, root) in &roots {
-        if visible && root.0 == frame {
-            found = true;
-        } else {
+    if !visible {
+        for entity in &roots {
             commands.entity(entity).despawn();
         }
-    }
-    if !visible || found {
         return;
     }
     let gold = Color::srgb(0.95, 0.78, 0.25);
     let purple = Color::srgb(0.36, 0.28, 0.40);
-    let extension = match clock {
-        AutomaticTrainer::Dormant(_) => 8.0,
-        AutomaticTrainer::Warning(_) | AutomaticTrainer::Parked => 0.0,
-        AutomaticTrainer::Recovery(left) => (f32::from(left) / 240.0 * 5.0).ceil() * 4.0,
-    };
+    let reduced = !accessibility.flashes_enabled;
+    let distance = reach(&crate::connection::layout(run.connection.unwrap()));
+    for (part, mut transform, sprite, text, color, mut visibility) in &mut parts {
+        *visibility = Visibility::Visible;
+        if let Some(mut text) = text {
+            let label = clock.label();
+            if text.0 != label {
+                text.0 = label;
+            }
+        }
+        if let Some(mut color) = color {
+            color.0 = if clock == AutomaticTrainer::Parked {
+                Color::srgb(0.46, 0.48, 0.38)
+            } else {
+                gold
+            };
+        }
+        let Some(mut sprite) = sprite else {
+            continue;
+        };
+        match *part {
+            AutomaticPart::Piston => {
+                let amount = extension(clock, reduced);
+                transform.translation.x = -164.0 - amount * 0.5;
+                sprite.custom_size = Some(Vec2::new(8.0 + amount, 12.0));
+            }
+            AutomaticPart::Lamp => {
+                sprite.color = if clock == AutomaticTrainer::Parked {
+                    purple
+                } else {
+                    gold
+                };
+            }
+            AutomaticPart::Lane { along, edge } => {
+                if along > distance
+                    || run
+                        .connection
+                        .is_some_and(crate::connection_presentation::quiet)
+                {
+                    *visibility = Visibility::Hidden;
+                }
+                let lit = match clock {
+                    AutomaticTrainer::Warning(left) => {
+                        reduced || along <= distance * (1.0 - f32::from(left) / 60.0)
+                    }
+                    AutomaticTrainer::Recovery(left) => left > 228,
+                    _ => false,
+                };
+                sprite.color = if lit {
+                    gold
+                } else if edge {
+                    Color::srgb(0.36, 0.41, 0.34)
+                } else {
+                    purple
+                };
+            }
+            AutomaticPart::Label => {}
+        }
+    }
+    if !roots.is_empty() {
+        return;
+    }
+    let extension = extension(clock, reduced);
     commands
-        .spawn((
-            AutomaticArt(frame),
-            Transform::default(),
-            Visibility::Visible,
-        ))
+        .spawn((AutomaticArt, Transform::default(), Visibility::Visible))
         .with_children(|parent| {
             for (position, size, color) in [
                 (Vec2::new(-160.0, 0.0), Vec2::new(24.0, 80.0), purple),
-                (Vec2::new(-164.0, 0.0), Vec2::new(8.0, 32.0), gold),
+                (
+                    Vec2::new(-164.0, 0.0),
+                    Vec2::new(8.0, 32.0),
+                    if clock == AutomaticTrainer::Parked {
+                        purple
+                    } else {
+                        gold
+                    },
+                ),
                 (
                     Vec2::new(-164.0 - extension * 0.5, -28.0),
                     Vec2::new(8.0 + extension, 12.0),
@@ -171,48 +260,49 @@ pub(super) fn render_automatic_trainer(
                     Color::srgb(0.74, 0.44, 0.46),
                 ),
             ] {
-                parent.spawn((
+                let mut part = parent.spawn((
                     Sprite::from_color(color, size),
                     Transform::from_translation(position.extend(0.32)),
+                    Visibility::Visible,
                 ));
+                if position.y.abs() == 28.0 {
+                    part.insert(AutomaticPart::Piston);
+                } else if size.x == 8.0 {
+                    part.insert(AutomaticPart::Lamp);
+                }
             }
-            let distance = reach(&crate::connection::layout(run.connection.unwrap()));
-            for index in 0..=(distance / 24.0) as usize {
+            for index in 0..=14 {
                 let along = index as f32 * 24.0;
-                let lit = match clock {
-                    AutomaticTrainer::Warning(left) => {
-                        along / distance <= 1.0 - f32::from(left) / 60.0
-                    }
-                    AutomaticTrainer::Recovery(left) => left > 228,
-                    _ => false,
-                };
                 for y in [-48.0, 48.0] {
                     parent.spawn((
-                        Sprite::from_color(
-                            if lit {
-                                gold
-                            } else {
-                                Color::srgb(0.36, 0.41, 0.34)
-                            },
-                            Vec2::new(12.0, 4.0),
-                        ),
+                        AutomaticPart::Lane { along, edge: true },
+                        Visibility::Hidden,
+                        Sprite::from_color(Color::srgb(0.36, 0.41, 0.34), Vec2::new(12.0, 4.0)),
                         Transform::from_xyz(ORIGIN.x - along, y, -0.3),
                     ));
                 }
                 for (x, y) in [(0.0, 0.0), (4.0, -4.0), (4.0, 4.0)] {
                     parent.spawn((
-                        Sprite::from_color(if lit { gold } else { purple }, Vec2::splat(4.0)),
+                        AutomaticPart::Lane { along, edge: false },
+                        Visibility::Hidden,
+                        Sprite::from_color(purple, Vec2::splat(4.0)),
                         Transform::from_xyz(ORIGIN.x - along + x, y, -0.3),
                     ));
                 }
             }
             parent.spawn((
+                AutomaticPart::Label,
+                Visibility::Visible,
                 Text2d::new(clock.label()),
                 TextFont {
                     font_size: FontSize::Px(12.0),
                     ..default()
                 },
-                TextColor(gold),
+                TextColor(if clock == AutomaticTrainer::Parked {
+                    Color::srgb(0.46, 0.48, 0.38)
+                } else {
+                    gold
+                }),
                 Transform::from_xyz(-350.0, 68.0, 0.33),
             ));
         });

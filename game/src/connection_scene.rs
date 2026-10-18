@@ -1,4 +1,4 @@
-//! Graybox presentation only. Solid partition sprites are built by connection.rs.
+//! Center architecture and signage. Solid partitions are owned by connection.rs.
 use super::*;
 use crate::connection::{
     ASSESSMENT_PANEL, CONTINUE_PANEL, ConnectionRuntime, ConnectionStage, DETOUR_PANEL,
@@ -25,7 +25,7 @@ pub(super) fn render_connection(
     let stage = view
         .run
         .connection
-        .filter(|_| *view.screen == GameScreen::Gameplay);
+        .filter(|_| matches!(*view.screen, GameScreen::Gameplay | GameScreen::Paused));
     let Some(stage) = stage else {
         for (entity, _) in &roots {
             commands.entity(entity).despawn();
@@ -42,15 +42,12 @@ pub(super) fn render_connection(
     let near_detour = position.distance(DETOUR_PANEL) < 60.0;
     let near_assessment = position.distance(ASSESSMENT_PANEL) < 60.0;
     let near_chair = position.distance(EMPTY_CHAIR) < 64.0;
-    let wave = stage == ConnectionStage::Reception
-        && view.runtime.elapsed < 3.0
-        && ((view.runtime.elapsed * 2.0) as u32).is_multiple_of(2);
     let pending = view
         .runtime
         .pending
-        .map(|pending| (pending.target, (pending.remaining * 4.0).ceil() as u8));
+        .map(|pending| (pending.target, pending.remaining > 0.0));
     let key = format!(
-        "{}:{}:{stage:?}:{pending:?}:{near_door}:{near_chair}:{near_continue}:{near_detour}:{near_assessment}:{wave}:{}:{}:{}",
+        "{}:{}:{stage:?}:{pending:?}:{near_door}:{near_chair}:{near_continue}:{near_detour}:{near_assessment}:{}:{}:{}",
         view.run.root_seed,
         view.run.floor_number,
         view.lab.is_active(),
@@ -150,12 +147,6 @@ pub(super) fn render_connection(
                     0.4,
                 ),
                 (Vec2::new(470.0, 124.0), Vec2::splat(16.0), cream, 0.41),
-                (
-                    Vec2::new(490.0, if wave { 120.0 } else { 100.0 }),
-                    Vec2::new(8.0, 20.0),
-                    cream,
-                    0.4,
-                ),
                 (Vec2::new(180.0, 100.0), Vec2::new(32.0, 72.0), purple, 0.3),
             ] {
                 parent.spawn((

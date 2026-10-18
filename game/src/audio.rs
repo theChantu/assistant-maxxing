@@ -27,13 +27,15 @@ impl Plugin for GameAudioPlugin {
                     fade_music,
                     play_audio_cues,
                 )
-                    .chain(),
+                    .chain()
+                    .after(crate::sync_audio_soundscape),
             );
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum AudioCue {
+    Center(CenterSound),
     ProtectionBreak,
     Observation(ObservationSound),
     MenuMove,
@@ -65,6 +67,18 @@ pub(crate) enum ObservationSound {
     Restore,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum CenterSound {
+    Redirect,
+    Partition,
+    TrainerWarning,
+    TrainerPulse,
+    Protection,
+    Scan,
+    Release,
+    LinkBreak,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct AudioRequest {
     cue: AudioCue,
@@ -77,6 +91,10 @@ pub(crate) struct AudioCueQueue {
 }
 
 impl AudioCueQueue {
+    pub(crate) fn clear_center(&mut self) {
+        self.pending
+            .retain(|request| !matches!(request.cue, AudioCue::Center(_)));
+    }
     pub(crate) fn emit(&mut self, cue: AudioCue, seed: u32) {
         if self.pending.len() < MAX_PENDING_CUES {
             self.pending.push(AudioRequest { cue, seed });
@@ -119,6 +137,7 @@ pub(crate) enum Soundscape {
     Silent,
     Menu,
     Explore,
+    Center,
     Combat,
     Boss,
 }
@@ -147,16 +166,22 @@ struct AudioVoice {
 struct MusicVoice;
 
 #[derive(Component)]
+pub(crate) struct CenterVoice;
+
+#[derive(Component)]
 struct MusicFade(f32);
 
 fn fade_music(
     mut commands: Commands,
-    time: Res<Time>,
+    clock: crate::connection_presentation::PresentationClock,
     settings: Res<AudioSettings>,
     mut music: Query<(Entity, &AudioVoice, &mut MusicFade, Option<&mut AudioSink>)>,
 ) {
+    if !clock.advancing() {
+        return;
+    }
     for (entity, voice, mut fade, sink) in &mut music {
-        fade.0 = (fade.0 - time.delta_secs()).max(0.0);
+        fade.0 = (fade.0 - clock.time.delta_secs()).max(0.0);
         if let Some(mut sink) = sink {
             sink.set_volume(Volume::Linear(
                 effective_volume(&settings, *voice) * (fade.0 / 0.7).clamp(0.0, 1.0),
@@ -186,6 +211,14 @@ enum AudioBus {
 
 #[derive(Resource)]
 struct AudioLibrary {
+    center_redirect: Handle<AudioSource>,
+    center_partition: Handle<AudioSource>,
+    center_warning: Handle<AudioSource>,
+    center_pulse: Handle<AudioSource>,
+    center_protection: Handle<AudioSource>,
+    center_scan: Handle<AudioSource>,
+    center_release: Handle<AudioSource>,
+    center_link_break: Handle<AudioSource>,
     observation_switch: Handle<AudioSource>,
     observation_hum: Handle<AudioSource>,
     observation_seat: Handle<AudioSource>,
@@ -214,6 +247,7 @@ struct AudioLibrary {
     menu_confirm: Handle<AudioSource>,
     ambience_menu: Handle<AudioSource>,
     ambience_explore: Handle<AudioSource>,
+    ambience_center: Handle<AudioSource>,
     ambience_combat: Handle<AudioSource>,
     ambience_boss: Handle<AudioSource>,
 }
@@ -225,6 +259,14 @@ fn initialize_audio_assets(mut commands: Commands, mut sources: ResMut<Assets<Au
         })
     };
     commands.insert_resource(AudioLibrary {
+        center_redirect: add(SynthSpec::chime(480.0, 0.32)),
+        center_partition: add(SynthSpec::drop(82.0, 0.24)),
+        center_warning: add(SynthSpec::rise(240.0, 0.42)),
+        center_pulse: add(SynthSpec::noise(0.12, 0xce01)),
+        center_protection: add(SynthSpec::chime(640.0, 0.5)),
+        center_scan: add(SynthSpec::pulse(360.0, 0.2)),
+        center_release: add(SynthSpec::drop(110.0, 0.35)),
+        center_link_break: add(SynthSpec::drop(420.0, 0.16)),
         observation_switch: add(SynthSpec::noise(0.09, 0x0b51)),
         observation_hum: add(SynthSpec::drop(96.0, 1.5)),
         observation_seat: add(SynthSpec::rise(62.0, 0.35)),
@@ -253,6 +295,7 @@ fn initialize_audio_assets(mut commands: Commands, mut sources: ResMut<Assets<Au
         menu_confirm: add(SynthSpec::chime(620.0, 0.12)),
         ambience_menu: add(SynthSpec::ambience(73.0, 0x101)),
         ambience_explore: add(SynthSpec::ambience(92.0, 0x202)),
+        ambience_center: add(SynthSpec::ambience(82.0, 0xce00)),
         ambience_combat: add(SynthSpec::ambience(123.0, 0x303)),
         ambience_boss: add(SynthSpec::ambience(55.0, 0x404)),
     });
@@ -295,13 +338,18 @@ fn update_soundscape(
         Soundscape::Silent => return,
         Soundscape::Menu => library.ambience_menu.clone(),
         Soundscape::Explore => library.ambience_explore.clone(),
+        Soundscape::Center => library.ambience_center.clone(),
         Soundscape::Combat => library.ambience_combat.clone(),
         Soundscape::Boss => library.ambience_boss.clone(),
     };
     let voice = AudioVoice {
         class: VoiceClass::Menu,
         bus: AudioBus::Music,
-        base_volume: 1.0,
+        base_volume: if mixer.active_soundscape == Soundscape::Center {
+            0.55
+        } else {
+            1.0
+        },
     };
     commands.spawn((
         AudioPlayer::new(handle),
@@ -354,7 +402,7 @@ fn play_audio_cues(
             bus: AudioBus::Effects,
             base_volume: profile.volume,
         };
-        commands.spawn((
+        let mut entity = commands.spawn((
             AudioPlayer::new(cue_handle(&library, request.cue)),
             PlaybackSettings {
                 mode: PlaybackMode::Despawn,
@@ -364,6 +412,9 @@ fn play_audio_cues(
             },
             voice,
         ));
+        if matches!(request.cue, AudioCue::Center(_)) {
+            entity.insert(CenterVoice);
+        }
     }
 }
 
@@ -388,6 +439,11 @@ struct CueProfile {
 
 fn cue_profile(cue: AudioCue) -> CueProfile {
     let (class, volume, cooldown, voice_limit, pitch_variation) = match cue {
+        AudioCue::Center(CenterSound::TrainerWarning) => (VoiceClass::Warning, 0.55, 0.1, 2, 0.0),
+        AudioCue::Center(CenterSound::Protection | CenterSound::LinkBreak) => {
+            (VoiceClass::Payoff, 0.38, 0.1, 2, 0.0)
+        }
+        AudioCue::Center(_) => (VoiceClass::Environment, 0.25, 0.1, 2, 0.0),
         AudioCue::ProtectionBreak => (VoiceClass::Payoff, 0.5, 0.1, 2, 0.0),
         AudioCue::Observation(_) => (VoiceClass::Environment, 0.24, 0.08, 2, 0.0),
         AudioCue::PlayerShot => (VoiceClass::Shot, 0.34, 0.035, 4, 0.055),
@@ -418,6 +474,9 @@ fn cue_profile(cue: AudioCue) -> CueProfile {
 
 fn cue_priority(cue: AudioCue) -> u8 {
     match cue {
+        AudioCue::Center(CenterSound::TrainerWarning) => 3,
+        AudioCue::Center(CenterSound::Protection | CenterSound::LinkBreak) => 2,
+        AudioCue::Center(_) => 0,
         AudioCue::ProtectionBreak => 4,
         AudioCue::Observation(_) => 0,
         AudioCue::Defeat | AudioCue::Extract | AudioCue::BossClear | AudioCue::BossPhase => 5,
@@ -431,6 +490,16 @@ fn cue_priority(cue: AudioCue) -> u8 {
 
 fn cue_handle(library: &AudioLibrary, cue: AudioCue) -> Handle<AudioSource> {
     match cue {
+        AudioCue::Center(sound) => match sound {
+            CenterSound::Redirect => library.center_redirect.clone(),
+            CenterSound::Partition => library.center_partition.clone(),
+            CenterSound::TrainerWarning => library.center_warning.clone(),
+            CenterSound::TrainerPulse => library.center_pulse.clone(),
+            CenterSound::Protection => library.center_protection.clone(),
+            CenterSound::Scan => library.center_scan.clone(),
+            CenterSound::Release => library.center_release.clone(),
+            CenterSound::LinkBreak => library.center_link_break.clone(),
+        },
         AudioCue::ProtectionBreak => library.menu_confirm.clone(),
         AudioCue::Observation(sound) => match sound {
             ObservationSound::Switch => library.observation_switch.clone(),
@@ -611,12 +680,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn center_cues_are_bounded_prioritize_warnings_and_clear_on_preview_switch() {
+        let warning = AudioCue::Center(CenterSound::TrainerWarning);
+        let ambience = AudioCue::Center(CenterSound::Partition);
+        assert!(cue_priority(warning) > cue_priority(ambience));
+        assert_eq!(cue_profile(warning).class, VoiceClass::Warning);
+        let mut queue = AudioCueQueue::default();
+        queue.emit(AudioCue::MenuConfirm, 0);
+        for seed in 0..200 {
+            queue.emit(ambience, seed);
+        }
+        assert_eq!(queue.pending.len(), MAX_PENDING_CUES);
+        queue.clear_center();
+        assert_eq!(queue.pending.len(), 1);
+        assert_eq!(queue.pending[0].cue, AudioCue::MenuConfirm);
+    }
+
+    #[test]
     fn quiet_exit_fades_then_removes_music_even_without_an_audio_device() {
         let mut app = App::new();
         let mut time = Time::<()>::default();
         time.advance_by(std::time::Duration::from_millis(100));
         app.insert_resource(time)
             .init_resource::<AudioSettings>()
+            .init_resource::<crate::GameDialogue>()
+            .init_resource::<crate::HitStop>()
+            .insert_resource(crate::GameScreen::Gameplay)
+            .insert_resource(crate::AccessibilitySettings::from_preferences(
+                &crate::Preferences::default(),
+            ))
             .insert_resource(AudioMixer {
                 desired_soundscape: Soundscape::Silent,
                 active_soundscape: Soundscape::Explore,
@@ -636,6 +728,13 @@ mod tests {
             .id();
         app.update();
         assert!(app.world().get::<MusicFade>(voice).is_some());
+        let remaining = app.world().get::<MusicFade>(voice).unwrap().0;
+        app.insert_resource(crate::GameScreen::Paused);
+        for _ in 0..10 {
+            app.update();
+        }
+        assert_eq!(app.world().get::<MusicFade>(voice).unwrap().0, remaining);
+        app.insert_resource(crate::GameScreen::Gameplay);
         for _ in 0..10 {
             app.update();
         }
