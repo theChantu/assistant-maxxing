@@ -30,7 +30,8 @@ pub(crate) const fn reflection_script(kind: EncounterEnemyKind) -> BossReflectio
         },
         EncounterEnemyKind::Lunger
         | EncounterEnemyKind::RangedCoward
-        | EncounterEnemyKind::AccountabilityPartner => BossReflectionScript {
+        | EncounterEnemyKind::AccountabilityPartner
+        | EncounterEnemyKind::AffirmationDispenser => BossReflectionScript {
             speaker: "JEREMY",
             doctrine: "THIS WAS NOT SUPPOSED TO BE A BOSS.",
             avoidance_choice: "PRETEND THIS IS FINE.",
@@ -83,7 +84,8 @@ pub(crate) const fn boss_bark_text_with_reflection(
         (
             EnemyArchetype::Lunger
             | EnemyArchetype::RangedCoward
-            | EnemyArchetype::AccountabilityPartner,
+            | EnemyArchetype::AccountabilityPartner
+            | EnemyArchetype::AffirmationDispenser,
             _,
         ) => None,
     }

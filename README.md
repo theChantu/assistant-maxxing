@@ -770,6 +770,38 @@ extraction or defeat.
 Items use typed definitions and stateful instances stored by either a persistent room reward or the
 single cursed-passive equipment slot.
 
+### Floor-one wellness facility, gratitude, and support enemies
+
+Floor one is dressed as a single-occupancy wellness/recreation facility: sage courts, cream signage,
+institutional-purple equipment, empty perimeter seating facing metrics, a private doubles arena,
+and role-specific reward/respite spaces. Solid prop faces stay within the existing collision
+footprints. Decorative seating lives outside the walkable room; floor paint has no collision.
+**F10 from the title** jumps to eight non-canonical environment previews. **F12** cycles onward;
+Escape restores the original run. The first-floor art uses small, integer-aligned clusters and a
+shared restrained palette, rather than randomized visual noise.
+
+Selected ordinary encounters contain one **Compulsory Gratitude Circle**. It starts dormant for a
+seeded 4–6 seconds, warns for 1.25 seconds with a filling segmented border, then slows walking and
+enemy travel by 35% for two seconds. Dashes, projectiles, and attack timers are unaffected. The cycle
+uses fixed simulation ticks, pauses with gameplay/hit-stop, and becomes harmless immediately on room
+clear. Circles avoid obstacles, door approaches, pods, respite rooms, and boss arenas; a route around
+each is always available. Restarting an encounter starts its same seeded cycle dormant.
+
+The **Affirmation Dispenser** is a six-health support kiosk with bounded health scaling. Its tongue
+extends toward one ordinary client within 240 units and clear line of sight. A 0.9-second windup
+grants one visible gold-star shield. The shield absorbs one projectile hit while preserving knockback
+and consuming a piercing shot's normal hit budget. Breaking it triggers a three-second support
+cooldown; a wall slam strips protection and grants the normal vulnerability window. Losing range or
+sight requires a fresh windup. Dispenser death removes its protection, and it cannot protect itself,
+another Dispenser, a boss, or an Accountability Partner. It neither attacks nor retreats when alone.
+
+Seeded generation orders ordinary rooms by distance from the start and introduces circle-only,
+support-only, then combined families alongside baseline encounters. These replace existing pressure
+within the normal threat budget. No room stacks Dispensers or combines one with ranged enemies in
+this version. F12 adds **Compulsory Gratitude**, **Supported Avoidance**, and **Advanced Gratitude**
+combat previews before the environment previews. These mechanics grant no extra currencies for
+shield breaks, reconnects, or hazard cycles.
+
 ### Fulfillment, accountability, and permanent progression
 
 Guarded reward rooms now contain **Fulfillment Pods**. Clear the room to inspect the advertised
@@ -798,7 +830,7 @@ Ordinary room clears secure one catalog credit; bosses secure five. Extraction a
 completed floor, capped at fifteen bonus credits. Total earnings cap at 100 per run. Death retains
 secured credits, but grants no extraction bonus. Credits, purchases, starter selection, and the run's
 banking receipt share the checksummed two-slot save journal, so a rollback restores both sides of a
-transaction. This is save schema 2; development saves from the prior schema are not migrated.
+transaction. This is save schema 3; development saves from prior schemas are not migrated.
 Validation Tokens, current equipment, and reflection meters reset for a new run.
 
 F12 Combat Lab now appends genuine pod, Accountability Partner, empty-wallet, full-wallet, and

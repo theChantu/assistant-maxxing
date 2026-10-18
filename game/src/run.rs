@@ -391,6 +391,7 @@ fn floor_seed(root_seed: u64, floor_number: u32) -> u64 {
 
 const fn enemy_threat(kind: EncounterEnemyKind) -> u8 {
     match kind {
+        EncounterEnemyKind::AffirmationDispenser => 2,
         EncounterEnemyKind::AccountabilityPartner => 3,
         EncounterEnemyKind::Lunger => 2,
         EncounterEnemyKind::RangedCoward => 3,

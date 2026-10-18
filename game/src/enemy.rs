@@ -32,6 +32,7 @@ pub(crate) enum EnemyArchetype {
     DinkTank,
     GoonKing,
     AccountabilityPartner,
+    AffirmationDispenser,
 }
 
 impl EnemyArchetype {
@@ -125,6 +126,12 @@ pub(crate) struct EnemyBrain {
 }
 
 impl EnemyBrain {
+    pub(crate) const fn affirmation_dispenser() -> Self {
+        Self {
+            archetype: EnemyArchetype::AffirmationDispenser,
+            behavior: EnemyBehavior::Dispenser { recovery: 0.0 },
+        }
+    }
     pub(crate) const fn accountability_partner() -> Self {
         Self {
             archetype: EnemyArchetype::AccountabilityPartner,
@@ -197,6 +204,28 @@ impl EnemyBrain {
 
     pub(crate) fn tick(&mut self, delta: f32, observation: EnemyObservation) -> EnemyIntent {
         match self.behavior {
+            EnemyBehavior::Dispenser { recovery } => {
+                let recovery = (recovery - delta).max(0.0);
+                self.behavior = EnemyBehavior::Dispenser { recovery };
+                if recovery > 0.0 {
+                    EnemyIntent {
+                        cue: EnemyCue::Recover,
+                        ..EnemyIntent::IDLE
+                    }
+                } else {
+                    EnemyIntent {
+                        movement_direction: observation.navigation_direction,
+                        speed: if observation.distance_to_player > 150.0
+                            || !observation.has_line_of_sight
+                        {
+                            100.0
+                        } else {
+                            0.0
+                        },
+                        ..EnemyIntent::IDLE
+                    }
+                }
+            }
             EnemyBehavior::Partner(phase) => {
                 let phase = phase.advance(delta, observation);
                 self.behavior = EnemyBehavior::Partner(phase);
@@ -227,6 +256,13 @@ impl EnemyBrain {
 
     pub(crate) const fn cue(self) -> EnemyCue {
         match self.behavior {
+            EnemyBehavior::Dispenser { recovery } => {
+                if recovery > 0.0 {
+                    EnemyCue::Recover
+                } else {
+                    EnemyCue::Chase
+                }
+            }
             EnemyBehavior::Partner(phase) => phase.cue(),
             EnemyBehavior::Lunger(LungerPhase::Chasing { .. })
             | EnemyBehavior::RangedCoward(CowardPhase::Repositioning { .. })
@@ -253,6 +289,7 @@ impl EnemyBrain {
 
     pub(crate) fn interrupt_into_recovery(&mut self, duration: f32) {
         self.behavior = match self.behavior {
+            EnemyBehavior::Dispenser { .. } => EnemyBehavior::Dispenser { recovery: duration },
             EnemyBehavior::Partner(_) => {
                 EnemyBehavior::Partner(crate::partner::PartnerPhase::Recover(duration))
             }
@@ -281,6 +318,7 @@ impl EnemyBrain {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum EnemyBehavior {
+    Dispenser { recovery: f32 },
     Partner(crate::partner::PartnerPhase),
     Lunger(LungerPhase),
     RangedCoward(CowardPhase),

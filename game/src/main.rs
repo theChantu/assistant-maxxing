@@ -17,6 +17,8 @@ mod cutscene;
 mod dialogue;
 mod dialogue_fixture;
 mod enemy;
+mod environment;
+mod gratitude;
 mod item;
 mod item_visual;
 mod narrative;
@@ -29,6 +31,7 @@ mod progression;
 mod run;
 mod save;
 mod settings;
+mod support;
 mod world;
 
 use audio::{AudioCue, AudioCueQueue, AudioMixer, AudioSettings, GameAudioPlugin, Soundscape};
@@ -202,6 +205,7 @@ fn main() {
         .init_resource::<UiTransition>()
         .init_resource::<CutsceneDirector>()
         .init_resource::<CombatLab>()
+        .init_resource::<gratitude::GratitudeClock>()
         .insert_resource(PlayerItems {
             equipment,
             inspect_open: false,
@@ -306,7 +310,14 @@ fn main() {
                     .chain(),
                 update_camera_shake,
                 toggle_item_shader_preview,
-                (update_room_visuals, update_pod_visuals, update_partner_art).chain(),
+                (
+                    update_room_visuals,
+                    update_pod_visuals,
+                    update_partner_art,
+                    environment::update_environment,
+                    environment::update_support_art,
+                )
+                    .chain(),
                 update_hud,
                 render_ai_debug,
                 update_readout,
@@ -323,7 +334,12 @@ fn main() {
         )
         .add_systems(
             FixedUpdate,
-            (tick_item_state, update_enemy)
+            (
+                tick_item_state,
+                gratitude::tick_gratitude,
+                update_enemy,
+                support::update_support,
+            )
                 .chain()
                 .run_if(dialogue_not_modal)
                 .run_if(gameplay_simulation_active)
@@ -461,10 +477,21 @@ enum CombatLabEncounter {
     EmptyWallet,
     FullWallet,
     RecoveryPod,
+    GratitudeExercise,
+    SupportedAvoidance,
+    AdvancedGratitude,
+    EnvironmentLobby,
+    EnvironmentCourt,
+    EnvironmentPillars,
+    EnvironmentTrainer,
+    EnvironmentBooths,
+    EnvironmentBoss,
+    EnvironmentRespite,
+    EnvironmentPod,
 }
 
 impl CombatLabEncounter {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 20] = [
         Self::LungerPack,
         Self::RangedPressure,
         Self::DinkTank,
@@ -474,6 +501,17 @@ impl CombatLabEncounter {
         Self::EmptyWallet,
         Self::FullWallet,
         Self::RecoveryPod,
+        Self::GratitudeExercise,
+        Self::SupportedAvoidance,
+        Self::AdvancedGratitude,
+        Self::EnvironmentLobby,
+        Self::EnvironmentCourt,
+        Self::EnvironmentPillars,
+        Self::EnvironmentTrainer,
+        Self::EnvironmentBooths,
+        Self::EnvironmentBoss,
+        Self::EnvironmentRespite,
+        Self::EnvironmentPod,
     ];
 
     const fn at(index: usize) -> Self {
@@ -491,10 +529,36 @@ impl CombatLabEncounter {
             Self::EmptyWallet => "POD · EMPTY WALLET",
             Self::FullWallet => "POD · FULL WALLET",
             Self::RecoveryPod => "POD · RECOVERY OFFER",
+            Self::GratitudeExercise => "COMPULSORY GRATITUDE",
+            Self::SupportedAvoidance => "SUPPORTED AVOIDANCE",
+            Self::AdvancedGratitude => "ADVANCED GRATITUDE",
+            Self::EnvironmentLobby => "ENVIRONMENT · LOBBY",
+            Self::EnvironmentCourt => "ENVIRONMENT · PRACTICE COURT",
+            Self::EnvironmentPillars => "ENVIRONMENT · CONFIDENCE MONUMENTS",
+            Self::EnvironmentTrainer => "ENVIRONMENT · SOLO TRAINER",
+            Self::EnvironmentBooths => "ENVIRONMENT · CONNECTION BOOTHS",
+            Self::EnvironmentBoss => "ENVIRONMENT · PRIVATE ARENA",
+            Self::EnvironmentRespite => "ENVIRONMENT · TRACKED REST",
+            Self::EnvironmentPod => "ENVIRONMENT · FULFILLMENT SERVICES",
         }
     }
 
     fn room(self) -> RoomState {
+        if let Some((kind, template)) = self.environment_template() {
+            return RoomState {
+                kind,
+                template,
+                visited: true,
+                cleared: true,
+                item_reward: None,
+                respite_available: false,
+                token_drop: false,
+                gratitude: false,
+                encounter: Vec::new(),
+                pod: (kind == RoomKind::Reward)
+                    .then(|| pod::FulfillmentPod::new(ItemKind::SpikedDrink, false)),
+            };
+        }
         if matches!(
             self,
             Self::FulfillmentPod
@@ -504,6 +568,7 @@ impl CombatLabEncounter {
                 | Self::RecoveryPod
         ) {
             return RoomState {
+                gratitude: false,
                 kind: RoomKind::Reward,
                 template: RoomTemplate::Open,
                 visited: true,
@@ -519,6 +584,35 @@ impl CombatLabEncounter {
             };
         }
         let (kind, template, enemies) = match self {
+            Self::GratitudeExercise => (
+                RoomKind::Combat,
+                RoomTemplate::Open,
+                vec![EncounterEnemyKind::Lunger],
+            ),
+            Self::SupportedAvoidance => (
+                RoomKind::Combat,
+                RoomTemplate::TwinPillars,
+                vec![
+                    EncounterEnemyKind::Lunger,
+                    EncounterEnemyKind::AffirmationDispenser,
+                ],
+            ),
+            Self::AdvancedGratitude => (
+                RoomKind::Combat,
+                RoomTemplate::CenterBlock,
+                vec![
+                    EncounterEnemyKind::Lunger,
+                    EncounterEnemyKind::AffirmationDispenser,
+                ],
+            ),
+            Self::EnvironmentLobby
+            | Self::EnvironmentCourt
+            | Self::EnvironmentPillars
+            | Self::EnvironmentTrainer
+            | Self::EnvironmentBooths
+            | Self::EnvironmentBoss
+            | Self::EnvironmentRespite
+            | Self::EnvironmentPod => unreachable!("environment handled above"),
             Self::FulfillmentPod
             | Self::AccountabilityPartner
             | Self::EmptyWallet
@@ -550,6 +644,7 @@ impl CombatLabEncounter {
             ),
         };
         RoomState {
+            gratitude: matches!(self, Self::GratitudeExercise | Self::AdvancedGratitude),
             pod: None,
             token_drop: false,
             kind,
@@ -568,9 +663,24 @@ impl CombatLabEncounter {
                 .collect(),
         }
     }
+
+    fn environment_template(self) -> Option<(RoomKind, RoomTemplate)> {
+        Some(match self {
+            Self::EnvironmentLobby => (RoomKind::Start, RoomTemplate::Open),
+            Self::EnvironmentCourt => (RoomKind::Combat, RoomTemplate::Open),
+            Self::EnvironmentPillars => (RoomKind::Combat, RoomTemplate::TwinPillars),
+            Self::EnvironmentTrainer => (RoomKind::Combat, RoomTemplate::CenterBlock),
+            Self::EnvironmentBooths => (RoomKind::Combat, RoomTemplate::SplitLane),
+            Self::EnvironmentBoss => (RoomKind::Boss, RoomTemplate::BossArena),
+            Self::EnvironmentRespite => (RoomKind::Respite, RoomTemplate::Open),
+            Self::EnvironmentPod => (RoomKind::Reward, RoomTemplate::Open),
+            _ => return None,
+        })
+    }
 }
 
 struct CombatLabSnapshot {
+    gratitude: gratitude::GratitudeClock,
     run: RunSession,
     items: PlayerItems,
     round: CombatRound,
@@ -701,6 +811,7 @@ struct RoomClearCelebration {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FeedbackPalette {
+    Approval,
     Player,
     Lunger,
     Coward,
@@ -848,6 +959,9 @@ struct EnemyProjectile {
 
 #[derive(Component)]
 struct TestEnemy {
+    support: support::SupportState,
+    shield_source: Option<Entity>,
+    broken_shield_source: Option<Entity>,
     encounter_slot: usize,
     health: u8,
     max_health: u8,
@@ -1066,6 +1180,7 @@ struct DamageSources<'w, 's> {
 
 #[derive(SystemParam)]
 struct RunMenuState<'w, 's> {
+    gratitude: ResMut<'w, gratitude::GratitudeClock>,
     screen: ResMut<'w, GameScreen>,
     menu: ResMut<'w, RunMenu>,
     save: ResMut<'w, SaveRuntime>,
@@ -1594,7 +1709,8 @@ fn reflection_companion_request(run: &RunSession) -> Option<CompanionRequest> {
         EncounterEnemyKind::GoonKing => "goon_king",
         EncounterEnemyKind::Lunger
         | EncounterEnemyKind::RangedCoward
-        | EncounterEnemyKind::AccountabilityPartner => return None,
+        | EncounterEnemyKind::AccountabilityPartner
+        | EncounterEnemyKind::AffirmationDispenser => return None,
     };
     Some(CompanionRequest {
         boss,
@@ -1843,6 +1959,8 @@ fn spawn_room_encounter(
                 enemy.health_bonus,
                 if enemy.kind == EncounterEnemyKind::AccountabilityPartner {
                     pod_scene::POD_POSITION
+                } else if enemy.kind == EncounterEnemyKind::AffirmationDispenser {
+                    support::spawn_position(room.template)
                 } else {
                     encounter_spawn_position(room.template, slot)
                 },
@@ -1861,6 +1979,12 @@ fn spawn_enemy(
     character_visuals: &CharacterVisualLibrary,
 ) {
     let (brain, health, size, color) = match kind {
+        EncounterEnemyKind::AffirmationDispenser => (
+            EnemyBrain::affirmation_dispenser(),
+            6,
+            Vec2::new(40.0, 48.0),
+            Color::srgb(0.7, 0.75, 0.6),
+        ),
         EncounterEnemyKind::AccountabilityPartner => (
             EnemyBrain::accountability_partner(),
             18,
@@ -1898,6 +2022,9 @@ fn spawn_enemy(
         Transform::from_translation(position.extend(0.5)),
         Visibility::Visible,
         TestEnemy {
+            support: support::SupportState::default(),
+            shield_source: None,
+            broken_shield_source: None,
             encounter_slot,
             health,
             max_health: health,
@@ -1917,6 +2044,9 @@ fn spawn_enemy(
     if kind == EncounterEnemyKind::AccountabilityPartner {
         spawn_partner_art(commands, owner);
     }
+    if kind == EncounterEnemyKind::AffirmationDispenser {
+        environment::spawn_dispenser_art(commands, owner);
+    }
     if kind.is_boss() {
         commands.entity(owner).with_children(|parent| {
             let (sprite, goon_king_art) = match kind {
@@ -1927,7 +2057,8 @@ fn spawn_enemy(
                 ),
                 EncounterEnemyKind::Lunger
                 | EncounterEnemyKind::RangedCoward
-                | EncounterEnemyKind::AccountabilityPartner => {
+                | EncounterEnemyKind::AccountabilityPartner
+                | EncounterEnemyKind::AffirmationDispenser => {
                     unreachable!("only boss kinds receive boss visuals")
                 }
             };
@@ -2439,6 +2570,14 @@ fn update_run_menu(
         return;
     }
     if *state.screen == GameScreen::Title {
+        if keys.just_pressed(KeyCode::F10) {
+            state.combat_lab.next_encounter = CombatLabEncounter::ALL
+                .iter()
+                .position(|encounter| *encounter == CombatLabEncounter::EnvironmentLobby)
+                .expect("environment preview registered");
+            enter_combat_lab(&mut commands, &mut state, &entities);
+            return;
+        }
         if keys.just_pressed(KeyCode::F12) {
             enter_combat_lab(&mut commands, &mut state, &entities);
             return;
@@ -2794,6 +2933,7 @@ fn enter_combat_lab(commands: &mut Commands, state: &mut RunMenuState, entities:
         return;
     };
     state.combat_lab.snapshot = Some(CombatLabSnapshot {
+        gratitude: state.gratitude.clone(),
         run: state.run.0.clone(),
         items: state.items.clone(),
         round: *state.round,
@@ -2812,6 +2952,7 @@ fn load_next_combat_lab_encounter(
 ) {
     despawn_floor_entities(commands, entities);
     let encounter = state.combat_lab.take_next();
+    state.gratitude.reset();
     state.run.0 = RunSession::new(COMBAT_LAB_SEED, None);
     if let Ok((mut player, _)) = state.players.single_mut() {
         player.base_max_health = PLAYER_MAX_HEALTH;
@@ -2855,6 +2996,7 @@ fn exit_combat_lab(commands: &mut Commands, state: &mut RunMenuState, entities: 
     };
     despawn_floor_entities(commands, entities);
     state.combat_lab.current = None;
+    *state.gratitude = snapshot.gratitude;
     state.run.0 = snapshot.run;
     *state.items = snapshot.items;
     *state.round = snapshot.round;
@@ -2882,6 +3024,7 @@ fn start_new_run(
     entities: &FloorEntities,
     seed: u64,
 ) {
+    state.gratitude.reset();
     despawn_floor_entities(commands, entities);
     state.items.equipment = Equipment::default();
     state.items.inspect_open = false;
@@ -2965,6 +3108,7 @@ fn restore_latest_checkpoint(
     state: &mut RunMenuState,
     entities: &FloorEntities,
 ) {
+    state.gratitude.reset();
     match state.save.journal.load() {
         Ok(Some(loaded)) => {
             state.save.generation = loaded.generation;
@@ -3175,6 +3319,7 @@ fn track_floor_time(time: Res<Time>, mut run: ResMut<RunWorld>) {
 }
 
 fn move_player(
+    gratitude: Res<gratitude::GratitudeClock>,
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
     tuning: Res<FeelTuning>,
@@ -3218,7 +3363,15 @@ fn move_player(
     } else {
         (direction, tuning.player_speed)
     };
-    let movement = direction * speed * if run.upgrades.movement { 1.05 } else { 1.0 } * delta
+    let movement = direction
+        * speed
+        * if run.upgrades.movement { 1.05 } else { 1.0 }
+        * delta
+        * gratitude.movement_factor(
+            &run,
+            transform.translation.truncate(),
+            player.dash_remaining > 0.0,
+        )
         + player.knockback * delta;
     let obstacle_values = obstacles.iter().copied().collect::<Vec<_>>();
     transform.translation = move_around_obstacles(
@@ -3494,6 +3647,7 @@ fn move_enemy_projectiles(
 }
 
 fn update_enemy(
+    gratitude: Res<gratitude::GratitudeClock>,
     mut commands: Commands,
     time: Res<Time<Fixed>>,
     mut state: EnemyUpdateState,
@@ -3517,9 +3671,26 @@ fn update_enemy(
         .iter()
         .map(|(_, enemy, transform)| (enemy.encounter_slot, transform.translation.truncate()))
         .collect::<Vec<_>>();
+    let clients = enemies
+        .iter()
+        .filter(|(_, enemy, _)| support::eligible(enemy.brain.archetype()) && enemy.health > 0)
+        .map(|(_, enemy, transform)| (enemy.encounter_slot, transform.translation.truncate()))
+        .collect::<Vec<_>>();
     for (enemy_entity, mut enemy, mut transform) in &mut enemies {
         let enemy_position = transform.translation.truncate();
-        let player_position = player_transform.translation.truncate();
+        let player_position = if enemy.brain.archetype() == EnemyArchetype::AffirmationDispenser {
+            clients
+                .iter()
+                .min_by(|a, b| {
+                    enemy_position
+                        .distance_squared(a.1)
+                        .total_cmp(&enemy_position.distance_squared(b.1))
+                        .then(a.0.cmp(&b.0))
+                })
+                .map_or(player_transform.translation.truncate(), |client| client.1)
+        } else {
+            player_transform.translation.truncate()
+        };
         let to_player = player_position - enemy_position;
         let direction = to_player.normalize_or_zero();
         let distance = to_player.length();
@@ -3648,8 +3819,11 @@ fn update_enemy(
             }
         }
         let infection_slowdown = if enemy.infected { 0.65 } else { 1.0 };
-        let intentional_movement =
-            enemy.intent.movement_direction * enemy.intent.speed * infection_slowdown * delta;
+        let intentional_movement = enemy.intent.movement_direction
+            * enemy.intent.speed
+            * infection_slowdown
+            * delta
+            * gratitude.movement_factor(&state.run, enemy_position, false);
         let new_position = move_around_obstacles(
             enemy_position,
             intentional_movement + enemy.knockback * delta,
@@ -3666,6 +3840,7 @@ fn update_enemy(
             &obstacle_values,
         ) {
             enemy.stagger_remaining = 0.9;
+            enemy.broken_shield_source = enemy.shield_source.take();
             enemy.brain.interrupt_into_recovery(1.35);
             enemy.knockback = Vec2::ZERO;
             enemy.intent = EnemyIntent {
@@ -3723,7 +3898,8 @@ fn enemy_projectile_visual(archetype: EnemyArchetype) -> EnemyProjectileVisual {
         },
         EnemyArchetype::Lunger
         | EnemyArchetype::RangedCoward
-        | EnemyArchetype::AccountabilityPartner => EnemyProjectileVisual {
+        | EnemyArchetype::AccountabilityPartner
+        | EnemyArchetype::AffirmationDispenser => EnemyProjectileVisual {
             color: Color::srgb(1.0, 0.38, 0.12),
             size: ENEMY_PROJECTILE_SIZE,
         },
@@ -3788,7 +3964,23 @@ fn resolve_projectile_hits(
     mut commands: Commands,
     mut state: ProjectileHitState,
     mut targets: HitTargets,
+    obstacles: Query<&RoomObstacle>,
 ) {
+    let mut sources = targets
+        .enemies
+        .iter()
+        .filter(|(_, enemy, _)| {
+            enemy.health > 0 && enemy.brain.archetype() == EnemyArchetype::AffirmationDispenser
+        })
+        .map(|(entity, _, transform)| (entity, transform.translation.truncate()))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let obstacles = obstacles
+        .iter()
+        .map(|obstacle| NavigationObstacle {
+            center: obstacle.center,
+            size: obstacle.size,
+        })
+        .collect::<Vec<_>>();
     for (projectile_entity, projectile_transform, mut projectile) in &mut targets.projectiles {
         for (enemy_entity, mut enemy, enemy_transform) in &mut targets.enemies {
             if enemy.health == 0
@@ -3811,14 +4003,34 @@ fn resolve_projectile_hits(
                 }
                 state.run.record_hit();
                 let archetype = enemy.brain.archetype();
-                let palette = feedback_palette_for_enemy(archetype);
+                let shielded = enemy.stagger_remaining <= 0.0
+                    && enemy.shield_source.is_some_and(|source| {
+                        sources.get(&source).is_some_and(|origin| {
+                            origin.distance_squared(enemy_transform.translation.truncate())
+                                <= support::SUPPORT_RANGE.powi(2)
+                                && has_line_of_sight(
+                                    *origin,
+                                    enemy_transform.translation.truncate(),
+                                    &obstacles,
+                                )
+                        })
+                    });
+                let palette = if shielded {
+                    FeedbackPalette::Approval
+                } else {
+                    feedback_palette_for_enemy(archetype)
+                };
                 let shot_direction = (projectile_transform.rotation * Vec3::X)
                     .truncate()
                     .normalize_or_zero();
                 let previous_health = enemy.health;
-                enemy.health = enemy
-                    .health
-                    .saturating_sub(if enemy.stagger_remaining > 0.0 { 2 } else { 1 });
+                if shielded {
+                    enemy.broken_shield_source = enemy.shield_source.take();
+                } else {
+                    enemy.health = enemy
+                        .health
+                        .saturating_sub(if enemy.stagger_remaining > 0.0 { 2 } else { 1 });
+                }
                 enemy.hit_flash_remaining = 0.08;
                 let impact_direction = (enemy_transform.translation.truncate()
                     - projectile_transform.translation.truncate())
@@ -3852,6 +4064,7 @@ fn resolve_projectile_hits(
                     });
                 }
                 if enemy.health == 0 {
+                    sources.remove(&enemy_entity);
                     state.feedback.push(CombatFeedback {
                         kind: CombatFeedbackKind::EnemyDeath,
                         position: enemy_transform.translation.truncate(),
@@ -3903,6 +4116,14 @@ fn resolve_projectile_hits(
                     break;
                 }
             }
+        }
+    }
+    for (_, mut enemy, _) in &mut targets.enemies {
+        if enemy
+            .shield_source
+            .is_some_and(|source| !sources.contains_key(&source))
+        {
+            enemy.shield_source = None;
         }
     }
 }
@@ -4346,12 +4567,14 @@ fn feedback_color(palette: FeedbackPalette) -> Color {
         FeedbackPalette::Sleep => Color::srgb(0.68, 0.4, 1.0),
         FeedbackPalette::RoomClear => Color::srgb(1.0, 0.82, 0.22),
         FeedbackPalette::Wall => Color::srgb(0.62, 0.66, 0.74),
+        FeedbackPalette::Approval => Color::srgb(1.0, 0.83, 0.25),
     }
 }
 
 fn feedback_palette_for_enemy(archetype: EnemyArchetype) -> FeedbackPalette {
     match archetype {
         EnemyArchetype::AccountabilityPartner => FeedbackPalette::Wall,
+        EnemyArchetype::AffirmationDispenser => FeedbackPalette::Approval,
         EnemyArchetype::Lunger => FeedbackPalette::Lunger,
         EnemyArchetype::RangedCoward => FeedbackPalette::Coward,
         EnemyArchetype::DinkTank | EnemyArchetype::GoonKing => FeedbackPalette::Boss,
@@ -4777,7 +5000,8 @@ fn spawn_boss_barks(
             EnemyArchetype::GoonKing => Color::srgb(1.0, 0.7, 0.86),
             EnemyArchetype::Lunger
             | EnemyArchetype::RangedCoward
-            | EnemyArchetype::AccountabilityPartner => Color::WHITE,
+            | EnemyArchetype::AccountabilityPartner
+            | EnemyArchetype::AffirmationDispenser => Color::WHITE,
         };
         let position = boss_bark_position(owner_transform.translation.truncate());
         commands
@@ -4918,9 +5142,12 @@ fn goon_king_pose(
 
 fn enemy_color(archetype: EnemyArchetype, cue: EnemyCue, infected: bool, phase_two: bool) -> Color {
     match (archetype, cue, infected, phase_two) {
-        (EnemyArchetype::AccountabilityPartner, EnemyCue::Chase | EnemyCue::Recover, false, _) => {
-            Color::srgb(0.65, 0.74, 0.57)
-        }
+        (
+            EnemyArchetype::AccountabilityPartner | EnemyArchetype::AffirmationDispenser,
+            EnemyCue::Chase | EnemyCue::Recover,
+            false,
+            _,
+        ) => Color::srgb(0.65, 0.74, 0.57),
         (_, EnemyCue::Telegraph, _, _) => Color::srgb(1.0, 0.65, 0.15),
         (_, EnemyCue::Attack, _, _) => Color::srgb(1.0, 0.2, 0.25),
         (_, EnemyCue::Recover, true, _) => Color::srgb(0.2, 0.5, 0.25),
@@ -5471,6 +5698,7 @@ const fn boss_name(archetype: EnemyArchetype) -> &'static str {
         EnemyArchetype::GoonKing => "THE GOON KING",
         EnemyArchetype::Lunger | EnemyArchetype::RangedCoward => "BOSS",
         EnemyArchetype::AccountabilityPartner => "ACCOUNTABILITY PARTNER",
+        EnemyArchetype::AffirmationDispenser => "AFFIRMATION DISPENSER",
     }
 }
 
@@ -5580,7 +5808,7 @@ fn update_completion_readout(
                 .as_ref()
                 .map_or(String::new(), |error| format!("\n\nsave warning: {error}"));
             format!(
-                "ASSISTANT MAXXING\nJEREMY HAS A LOT OF HOBBIES.\nJEREMY DOES NOT HAVE PLANS TONIGHT.\n\n{options}\n\nUp/Down · Enter\nF6 permanent-upgrade catalog\nF7 mute · F8/F9 volume ({})\nF11 cutscene lab (next: {})\nF12 combat lab{error}",
+                "ASSISTANT MAXXING\nJEREMY HAS A LOT OF HOBBIES.\nJEREMY DOES NOT HAVE PLANS TONIGHT.\n\n{options}\n\nUp/Down · Enter\nF6 permanent-upgrade catalog\nF7 mute · F8/F9 volume ({})\nF10 environment lab\nF11 cutscene lab (next: {})\nF12 combat lab{error}",
                 data.audio.status(),
                 CutsceneId::preview_at(data.menu.cutscene_preview_index).preview_name(),
             )
@@ -6056,7 +6284,7 @@ mod tests {
             let room = expected.room();
             assert!(room.visited);
             assert!(room.item_reward.is_none());
-            if room.pod.is_some() {
+            if room.pod.is_some() || expected.environment_template().is_some() {
                 assert!(room.cleared);
                 assert!(room.encounter.is_empty());
                 continue;
@@ -6415,6 +6643,99 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn shield_absorbs_one_hit_preserves_knockback_and_consumes_piercing_budget() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = checkpoint_test_app(SaveJournal::at(directory.path()));
+        app.init_resource::<CombatRound>()
+            .init_resource::<CameraShake>()
+            .init_resource::<CombatFeedbackQueue>()
+            .init_resource::<BossBarkQueue>()
+            .init_resource::<ItemVisualLibrary>()
+            .add_systems(Update, resolve_projectile_hits);
+        let enemy = |brain, slot| TestEnemy {
+            brain,
+            encounter_slot: slot,
+            health: 12,
+            max_health: 12,
+            size: ENEMY_SIZE,
+            intent: EnemyIntent::IDLE,
+            hit_flash_remaining: 0.0,
+            knockback: Vec2::ZERO,
+            infected: false,
+            stagger_remaining: 0.0,
+            support: support::SupportState::default(),
+            shield_source: None,
+            broken_shield_source: None,
+        };
+        let source = app
+            .world_mut()
+            .spawn((
+                enemy(EnemyBrain::affirmation_dispenser(), 1),
+                Transform::default(),
+            ))
+            .id();
+        let target = app
+            .world_mut()
+            .spawn((
+                enemy(EnemyBrain::lunger(), 0),
+                Transform::from_xyz(100.0, 0.0, 0.0),
+            ))
+            .id();
+        app.world_mut()
+            .get_mut::<TestEnemy>(target)
+            .unwrap()
+            .shield_source = Some(source);
+        let shot = app
+            .world_mut()
+            .spawn((
+                Projectile {
+                    velocity: Vec2::X * 500.0,
+                    remaining_seconds: 1.5,
+                    ricochets: 0,
+                    pierces: 1,
+                    hit_enemies: [None; 2],
+                    knockback_multiplier: 1.0,
+                },
+                Transform::from_xyz(90.0, 0.0, 0.0),
+            ))
+            .id();
+        app.update();
+        let client = app.world().get::<TestEnemy>(target).unwrap();
+        assert_eq!(client.health, 12);
+        assert!(client.knockback.x > 0.0);
+        assert_eq!(client.shield_source, None);
+        assert_eq!(client.broken_shield_source, Some(source));
+        assert_eq!(app.world().get::<Projectile>(shot).unwrap().pierces, 0);
+        app.update();
+        assert_eq!(app.world().get::<TestEnemy>(target).unwrap().health, 12);
+        let second = app
+            .world_mut()
+            .spawn((
+                enemy(EnemyBrain::lunger(), 2),
+                Transform::from_xyz(200.0, 0.0, 0.0),
+            ))
+            .id();
+        app.world_mut()
+            .get_mut::<Transform>(shot)
+            .unwrap()
+            .translation
+            .x = 190.0;
+        app.update();
+        assert_eq!(app.world().get::<TestEnemy>(second).unwrap().health, 11);
+        assert!(app.world().get::<Projectile>(shot).is_none());
+        app.world_mut()
+            .get_mut::<TestEnemy>(target)
+            .unwrap()
+            .shield_source = Some(source);
+        app.world_mut().get_mut::<TestEnemy>(source).unwrap().health = 0;
+        app.update();
+        assert_eq!(
+            app.world().get::<TestEnemy>(target).unwrap().shield_source,
+            None
+        );
+    }
+
     fn checkpoint_test_app(journal: SaveJournal) -> App {
         let mut app = App::new();
         let mut run = RunSession::new(91, None);
@@ -6468,6 +6789,7 @@ mod tests {
         let mut players = app.world_mut().query::<(&Player, &Transform)>();
         let (player, transform) = players.single(app.world()).unwrap();
         let snapshot = CombatLabSnapshot {
+            gratitude: gratitude::GratitudeClock::default(),
             run: app.world().resource::<RunWorld>().0.clone(),
             items: app.world().resource::<PlayerItems>().clone(),
             round: CombatRound::default(),
@@ -6608,6 +6930,9 @@ mod tests {
         };
         let origin = Vec2::new(-70.0, 0.0);
         let mut enemy = TestEnemy {
+            support: support::SupportState::default(),
+            shield_source: None,
+            broken_shield_source: None,
             encounter_slot: 0,
             health: 12,
             max_health: 12,

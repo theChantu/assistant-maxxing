@@ -79,6 +79,7 @@ pub(crate) enum EncounterEnemyKind {
     DinkTank,
     GoonKing,
     AccountabilityPartner,
+    AffirmationDispenser,
 }
 
 impl EncounterEnemyKind {
@@ -102,6 +103,7 @@ pub(crate) struct EncounterEnemy {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RoomState {
+    pub(crate) gratitude: bool,
     pub(crate) pod: Option<FulfillmentPod>,
     pub(crate) token_drop: bool,
     pub(crate) kind: RoomKind,
@@ -192,6 +194,7 @@ impl DungeonMap {
         let mut rooms = BTreeMap::from([(
             start,
             RoomState {
+                gratitude: false,
                 pod: None,
                 token_drop: false,
                 kind: RoomKind::Start,
@@ -216,6 +219,7 @@ impl DungeonMap {
             rooms.insert(
                 candidate,
                 RoomState {
+                    gratitude: false,
                     pod: None,
                     token_drop: false,
                     kind: RoomKind::Combat,
@@ -253,6 +257,34 @@ impl DungeonMap {
         for room in rooms.values_mut() {
             room.encounter = encounter_for(room.kind, room.template, spec, &mut encounter_random);
         }
+        let mut ordinary = rooms
+            .iter()
+            .filter(|(_, room)| room.kind == RoomKind::Combat)
+            .map(|(position, _)| (*position, shortest_path(&rooms, start, *position).len()))
+            .collect::<Vec<_>>();
+        ordinary.sort_by_key(|(position, distance)| (*distance, *position));
+        for (index, (position, _)) in ordinary.into_iter().enumerate() {
+            // Introduce the circle and support separately before their combined family.
+            let family = index % 4;
+            let room = rooms.get_mut(&position).expect("ordinary room");
+            if family == 0 {
+                continue;
+            }
+            let supported = family >= 2 && spec.threat_budget >= 4 && spec.max_enemies >= 2;
+            room.gratitude = family == 1 || (family == 3 && supported);
+            room.encounter = vec![EncounterEnemy {
+                kind: EncounterEnemyKind::Lunger,
+                health_bonus: spec.health_bonus,
+                defeated: false,
+            }];
+            if supported {
+                room.encounter.push(EncounterEnemy {
+                    kind: EncounterEnemyKind::AffirmationDispenser,
+                    health_bonus: spec.health_bonus.min(2),
+                    defeated: false,
+                });
+            }
+        }
         let guaranteed = primary_path
             .iter()
             .copied()
@@ -274,6 +306,7 @@ impl DungeonMap {
                 room.token_drop = true;
             }
             if room_count >= 11 {
+                room.gratitude = false;
                 room.pod = Some(FulfillmentPod::new(spec.reward_kind, false));
             }
         }
@@ -368,6 +401,20 @@ impl DungeonMap {
             }
         }
         if self.rooms.values().any(|room| {
+            let dispensers = room
+                .encounter
+                .iter()
+                .filter(|enemy| enemy.kind == EncounterEnemyKind::AffirmationDispenser)
+                .count();
+            if dispensers > 1
+                || (dispensers > 0
+                    && room.encounter.iter().any(|enemy| {
+                        enemy.kind == EncounterEnemyKind::RangedCoward || enemy.kind.is_boss()
+                    }))
+                || (room.gratitude && (room.kind != RoomKind::Combat || room.pod.is_some()))
+            {
+                return true;
+            }
             if room.encounter.len() > 4 {
                 return true;
             }
@@ -480,6 +527,7 @@ fn encounter_for(
 
 const fn threat_cost(kind: EncounterEnemyKind) -> u8 {
     match kind {
+        EncounterEnemyKind::AffirmationDispenser => 2,
         EncounterEnemyKind::AccountabilityPartner => 3,
         EncounterEnemyKind::Lunger => 2,
         EncounterEnemyKind::RangedCoward => 3,
@@ -795,6 +843,45 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn hazard_and_support_families_remain_separate_from_safe_rooms_and_ranged_pressure() {
+        let mut seen_circle = false;
+        let mut seen_support = false;
+        let mut seen_combined = false;
+        for seed in 0..128 {
+            let dungeon = DungeonMap::generate(seed, spec(13));
+            for room in dungeon.rooms.values() {
+                let support = room
+                    .encounter
+                    .iter()
+                    .filter(|enemy| enemy.kind == EncounterEnemyKind::AffirmationDispenser)
+                    .count();
+                assert!(support <= 1);
+                if room.gratitude {
+                    assert_eq!(room.kind, RoomKind::Combat);
+                    assert!(room.pod.is_none());
+                    assert!(room.encounter.iter().all(|enemy| matches!(
+                        enemy.kind,
+                        EncounterEnemyKind::Lunger | EncounterEnemyKind::AffirmationDispenser
+                    )));
+                }
+                if support > 0 {
+                    assert!(room.encounter.iter().all(|enemy| matches!(
+                        enemy.kind,
+                        EncounterEnemyKind::Lunger | EncounterEnemyKind::AffirmationDispenser
+                    )));
+                }
+                seen_circle |= room.gratitude && support == 0;
+                seen_support |= !room.gratitude && support == 1;
+                seen_combined |= room.gratitude && support == 1;
+            }
+            let restored: DungeonMap =
+                serde_json::from_str(&serde_json::to_string(&dungeon).unwrap()).unwrap();
+            assert_eq!(restored, dungeon);
+        }
+        assert!(seen_circle && seen_support && seen_combined);
     }
 
     #[test]
