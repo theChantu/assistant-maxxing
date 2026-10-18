@@ -115,7 +115,8 @@ pub(super) fn update_environment(
         room.kind,
         room.gratitude,
     );
-    let visible = !room.observation
+    let visible = view.run.connection.is_none()
+        && !room.observation
         && *view.screen == GameScreen::Gameplay
         && (view.run.floor_number == 1 || room.gratitude);
     let mut found = false;

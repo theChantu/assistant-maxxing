@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use crate::progression::Profile;
 use crate::{item::Equipment, run::RunSession};
 
-const SAVE_SCHEMA_VERSION: u32 = 5;
+const SAVE_SCHEMA_VERSION: u32 = 6;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RunCheckpoint {

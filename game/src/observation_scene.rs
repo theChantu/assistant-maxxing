@@ -282,7 +282,9 @@ pub(super) fn render_observation(
     mut sprites: Query<(&ObservationCluster, &mut Sprite, &mut Transform)>,
     mut texts: Query<(&ObservationText, &mut Text2d)>,
 ) {
-    let visible = view.run.map.current().observation && *view.screen == GameScreen::Gameplay;
+    let visible = view.run.connection.is_none()
+        && view.run.map.current().observation
+        && *view.screen == GameScreen::Gameplay;
     let key = (
         view.run.root_seed,
         view.run.floor_number,

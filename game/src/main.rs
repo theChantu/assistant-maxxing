@@ -13,6 +13,8 @@ mod ballistics;
 mod boss_narrative;
 mod character_visual;
 mod companion;
+mod connection;
+mod connection_scene;
 mod cutscene;
 mod dialogue;
 mod dialogue_fixture;
@@ -209,6 +211,7 @@ fn main() {
         .init_resource::<UiTransition>()
         .init_resource::<CutsceneDirector>()
         .insert_resource(CombatLab {
+            launch_connection: std::env::args().any(|argument| argument == "--connection-preview"),
             launch_observation: std::env::args()
                 .any(|argument| argument == "--observation-preview"),
             ..default()
@@ -216,6 +219,7 @@ fn main() {
         .init_resource::<gratitude::GratitudeClock>()
         .init_resource::<trainer::Trainer>()
         .init_resource::<observation::Observation>()
+        .init_resource::<connection::ConnectionRuntime>()
         .insert_resource(PlayerItems {
             equipment,
             inspect_open: false,
@@ -276,6 +280,7 @@ fn main() {
                 tune_feel,
                 track_floor_time,
                 manage_pods,
+                connection::update_connection,
                 trainer::request_activation,
                 manage_items,
                 aim_player,
@@ -333,6 +338,7 @@ fn main() {
                     environment::update_support_art,
                     trainer_scene::render_trainer,
                     observation_scene::render_observation,
+                    connection_scene::render_connection,
                 )
                     .chain(),
                 update_hud,
@@ -511,10 +517,13 @@ enum CombatLabEncounter {
     EnvironmentPod,
     ObservationPreview,
     ObservationCombat,
+    ConnectionFull,
+    ConnectionPreparation,
+    ConnectionGate,
 }
 
 impl CombatLabEncounter {
-    const ALL: [Self; 25] = [
+    const ALL: [Self; 28] = [
         Self::LungerPack,
         Self::RangedPressure,
         Self::DinkTank,
@@ -540,6 +549,9 @@ impl CombatLabEncounter {
         Self::EnvironmentPod,
         Self::ObservationPreview,
         Self::ObservationCombat,
+        Self::ConnectionFull,
+        Self::ConnectionPreparation,
+        Self::ConnectionGate,
     ];
 
     const fn at(index: usize) -> Self {
@@ -573,6 +585,9 @@ impl CombatLabEncounter {
             Self::EnvironmentPod => "ENVIRONMENT · FULFILLMENT SERVICES",
             Self::ObservationPreview => "OBSERVATION COURT · SCENE",
             Self::ObservationCombat => "OBSERVATION COURT · COMBAT",
+            Self::ConnectionFull => "CONNECTION CENTER · FULL GRAYBOX",
+            Self::ConnectionPreparation => "CONNECTION CENTER · PREPARATION",
+            Self::ConnectionGate => "CONNECTION CENTER · READINESS GATE",
         }
     }
 
@@ -626,7 +641,10 @@ impl CombatLabEncounter {
                 RoomTemplate::Open,
                 vec![EncounterEnemyKind::Lunger],
             ),
-            Self::ObservationPreview => unreachable!("scene preview handled above"),
+            Self::ObservationPreview
+            | Self::ConnectionFull
+            | Self::ConnectionPreparation
+            | Self::ConnectionGate => unreachable!("scene preview handled above"),
             Self::TrainerTarget | Self::TrainerLunger => (
                 RoomKind::Combat,
                 RoomTemplate::CenterBlock,
@@ -728,6 +746,9 @@ impl CombatLabEncounter {
 
     fn environment_template(self) -> Option<(RoomKind, RoomTemplate)> {
         Some(match self {
+            Self::ConnectionFull | Self::ConnectionPreparation | Self::ConnectionGate => {
+                (RoomKind::Combat, RoomTemplate::Open)
+            }
             Self::ObservationPreview => (RoomKind::Combat, RoomTemplate::Open),
             Self::EnvironmentLobby => (RoomKind::Start, RoomTemplate::Open),
             Self::EnvironmentCourt => (RoomKind::Combat, RoomTemplate::Open),
@@ -743,6 +764,7 @@ impl CombatLabEncounter {
 }
 
 struct CombatLabSnapshot {
+    connection: connection::ConnectionRuntime,
     observation: observation::Observation,
     trainer: trainer::Trainer,
     gratitude: gratitude::GratitudeClock,
@@ -756,6 +778,7 @@ struct CombatLabSnapshot {
 
 #[derive(Resource, Default)]
 struct CombatLab {
+    launch_connection: bool,
     launch_observation: bool,
     next_encounter: usize,
     current: Option<CombatLabEncounter>,
@@ -1247,6 +1270,7 @@ struct DamageSources<'w, 's> {
 
 #[derive(SystemParam)]
 struct RunMenuState<'w, 's> {
+    connection: ResMut<'w, connection::ConnectionRuntime>,
     observation: ResMut<'w, observation::Observation>,
     trainer: ResMut<'w, trainer::Trainer>,
     gratitude: ResMut<'w, gratitude::GratitudeClock>,
@@ -1697,7 +1721,8 @@ fn dialogue_not_modal(dialogue: Res<GameDialogue>) -> bool {
 }
 
 fn gameplay_simulation_active(screen: Res<GameScreen>, run: Res<RunWorld>) -> bool {
-    *screen == GameScreen::Gameplay && run.phase == RunPhase::Playing
+    *screen == GameScreen::Gameplay
+        && matches!(run.phase, RunPhase::Playing | RunPhase::ConnectionCenter)
 }
 
 fn update_cutscene(
@@ -1810,7 +1835,9 @@ fn sync_audio_soundscape(
             Soundscape::Boss
         }
         (GameScreen::Gameplay, RunPhase::Playing) if !enemies.is_empty() => Soundscape::Combat,
-        (GameScreen::Gameplay, RunPhase::Playing) => Soundscape::Explore,
+        (GameScreen::Gameplay, RunPhase::Playing | RunPhase::ConnectionCenter) => {
+            Soundscape::Explore
+        }
     };
     mixer.set_soundscape(soundscape);
 }
@@ -2501,6 +2528,15 @@ fn update_run_menu(
 ) {
     state.menu.input_lock_remaining =
         (state.menu.input_lock_remaining - time.delta_secs()).max(0.0);
+    if std::mem::take(&mut state.combat_lab.launch_connection) {
+        state.combat_lab.launch_observation = false;
+        state.combat_lab.next_encounter = CombatLabEncounter::ALL
+            .iter()
+            .position(|encounter| *encounter == CombatLabEncounter::ConnectionFull)
+            .expect("registered connection preview");
+        enter_combat_lab(&mut commands, &mut state, &entities);
+        return;
+    }
     if std::mem::take(&mut state.combat_lab.launch_observation) {
         state.combat_lab.next_encounter = CombatLabEncounter::ALL
             .iter()
@@ -2596,6 +2632,9 @@ fn update_run_menu(
                         | CombatLabEncounter::TrainerSupport
                         | CombatLabEncounter::ObservationPreview
                         | CombatLabEncounter::ObservationCombat
+                        | CombatLabEncounter::ConnectionFull
+                        | CombatLabEncounter::ConnectionPreparation
+                        | CombatLabEncounter::ConnectionGate
                 )
             })
         {
@@ -2619,7 +2658,10 @@ fn update_run_menu(
         return;
     }
     if *state.screen == GameScreen::Gameplay
-        && state.run.phase == RunPhase::Playing
+        && matches!(
+            state.run.phase,
+            RunPhase::Playing | RunPhase::ConnectionCenter
+        )
         && keys.just_pressed(KeyCode::Escape)
     {
         *state.screen = GameScreen::Paused;
@@ -2846,7 +2888,7 @@ fn update_run_menu(
             }
             state.menu.input_lock_remaining = 0.15;
         }
-        RunPhase::Playing => {}
+        RunPhase::Playing | RunPhase::ConnectionCenter => {}
     }
 }
 
@@ -3033,6 +3075,7 @@ fn enter_combat_lab(commands: &mut Commands, state: &mut RunMenuState, entities:
         return;
     };
     state.combat_lab.snapshot = Some(CombatLabSnapshot {
+        connection: state.connection.clone(),
         observation: state.observation.clone(),
         trainer: state.trainer.clone(),
         gratitude: state.gratitude.clone(),
@@ -3054,6 +3097,7 @@ fn load_next_combat_lab_encounter(
 ) {
     despawn_floor_entities(commands, entities);
     let encounter = state.combat_lab.take_next();
+    state.connection.reset();
     state.observation.reset();
     state.trainer.reset();
     state.gratitude.reset();
@@ -3062,6 +3106,15 @@ fn load_next_combat_lab_encounter(
         player.base_max_health = PLAYER_MAX_HEALTH;
     }
     *state.run.map.current_mut() = encounter.room();
+    state.run.connection = match encounter {
+        CombatLabEncounter::ConnectionFull => Some(connection::ConnectionStage::Reception),
+        CombatLabEncounter::ConnectionPreparation => Some(connection::ConnectionStage::Preparation),
+        CombatLabEncounter::ConnectionGate => Some(connection::ConnectionStage::Readiness),
+        _ => None,
+    };
+    if state.run.connection.is_some() {
+        state.run.phase = RunPhase::ConnectionCenter;
+    }
     state.items.equipment = Equipment::default();
     state.items.inspect_open = false;
     reset_player_for_floor(
@@ -3108,6 +3161,7 @@ fn exit_combat_lab(commands: &mut Commands, state: &mut RunMenuState, entities: 
     *state.gratitude = snapshot.gratitude;
     *state.trainer = snapshot.trainer;
     *state.observation = snapshot.observation;
+    *state.connection = snapshot.connection;
     state.run.0 = snapshot.run;
     *state.items = snapshot.items;
     *state.round = snapshot.round;
@@ -3135,6 +3189,7 @@ fn start_new_run(
     entities: &FloorEntities,
     seed: u64,
 ) {
+    state.connection.reset();
     state.observation.reset();
     state.trainer.reset();
     state.gratitude.reset();
@@ -3221,6 +3276,7 @@ fn restore_latest_checkpoint(
     state: &mut RunMenuState,
     entities: &FloorEntities,
 ) {
+    state.connection.reset();
     state.observation.reset();
     state.trainer.reset();
     state.gratitude.reset();
@@ -3315,6 +3371,10 @@ fn spawn_current_floor(
     visuals: &ItemVisualLibrary,
     character_visuals: &CharacterVisualLibrary,
 ) {
+    if let Some(stage) = run.connection {
+        connection::spawn_layout(commands, stage);
+        return;
+    }
     let map = &run.map;
     spawn_map_tiles(commands, map);
     spawn_doors(commands, map);
@@ -3427,7 +3487,7 @@ fn volume_percent(volume: f32) -> u8 {
 }
 
 fn track_floor_time(time: Res<Time>, mut run: ResMut<RunWorld>) {
-    if run.phase == RunPhase::Playing {
+    if matches!(run.phase, RunPhase::Playing | RunPhase::ConnectionCenter) {
         let millis = u64::try_from(time.delta().as_millis()).unwrap_or(u64::MAX);
         run.add_elapsed_millis(millis);
     }
@@ -3442,7 +3502,7 @@ fn move_player(
     mut players: Query<(&mut Player, &mut Transform)>,
     obstacles: Query<&RoomObstacle>,
 ) {
-    if run.phase != RunPhase::Playing {
+    if !matches!(run.phase, RunPhase::Playing | RunPhase::ConnectionCenter) {
         return;
     }
     let Ok((mut player, mut transform)) = players.single_mut() else {
@@ -5722,7 +5782,8 @@ fn update_hud(
     )>,
 ) {
     let visible = *screen == GameScreen::Gameplay
-        && (run.phase == RunPhase::Playing || combat_lab.is_active());
+        && (matches!(run.phase, RunPhase::Playing | RunPhase::ConnectionCenter)
+            || combat_lab.is_active());
     let player = players.single().ok();
     let boss = enemies
         .iter()
@@ -5747,6 +5808,11 @@ fn update_hud(
                         player.health,
                         player.max_health,
                     )
+                } else if run.connection.is_some() {
+                    format!(
+                        "CONNECTION CENTER [GRAYBOX]\nJEREMY {}/{} - WASD move - F interact - Escape pause",
+                        player.health, player.max_health
+                    )
                 } else {
                     format!(
                         "JEREMY  {}  {}/{}    FLOOR {}  TIER {}    SCORE {}\nSEED {} · VALIDATION {}/{} · RUN CREDITS {}",
@@ -5768,7 +5834,7 @@ fn update_hud(
                 };
             }
         } else if item.is_some() {
-            *visibility = if visible && !combat_lab.is_active() {
+            *visibility = if visible && !combat_lab.is_active() && run.connection.is_none() {
                 Visibility::Visible
             } else {
                 Visibility::Hidden
@@ -5791,7 +5857,7 @@ fn update_hud(
                 );
             }
         } else if legend.is_some() {
-            *visibility = if visible && !combat_lab.is_active() {
+            *visibility = if visible && !combat_lab.is_active() && run.connection.is_none() {
                 Visibility::Visible
             } else {
                 Visibility::Hidden
@@ -5952,7 +6018,7 @@ fn update_completion_readout(
         ),
         GameScreen::Gameplay if data.combat_lab.is_active() => String::new(),
         GameScreen::Gameplay => match data.run.phase {
-            RunPhase::Playing => String::new(),
+            RunPhase::Playing | RunPhase::ConnectionCenter => String::new(),
             RunPhase::BossReflection => {
                 let boss_kind = data
                     .run
@@ -6907,6 +6973,7 @@ mod tests {
         let mut players = app.world_mut().query::<(&Player, &Transform)>();
         let (player, transform) = players.single(app.world()).unwrap();
         let snapshot = CombatLabSnapshot {
+            connection: connection::ConnectionRuntime::default(),
             observation: observation::Observation::default(),
             trainer: trainer::Trainer::default(),
             gratitude: gratitude::GratitudeClock::default(),

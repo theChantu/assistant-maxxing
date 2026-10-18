@@ -54,6 +54,7 @@ impl DifficultyProfile {
 pub(crate) enum RunPhase {
     Playing,
     BossReflection,
+    ConnectionCenter,
     ExtractionDecision,
     Extracted,
     Defeated,
@@ -83,6 +84,7 @@ pub(crate) struct RunStats {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RunSession {
+    pub(crate) connection: Option<crate::connection::ConnectionStage>,
     pub(crate) upgrades: Upgrades,
     pub(crate) tokens: u8,
     pub(crate) earned_credits: u32,
@@ -101,6 +103,7 @@ impl RunSession {
     pub(crate) fn new(root_seed: u64, equipped: Option<ItemKind>) -> Self {
         let floor_number = 1;
         Self {
+            connection: None,
             upgrades: Upgrades::default(),
             tokens: 0,
             earned_credits: 0,
@@ -121,7 +124,7 @@ impl RunSession {
     }
 
     pub(crate) fn add_elapsed_millis(&mut self, millis: u64) {
-        if self.phase == RunPhase::Playing {
+        if matches!(self.phase, RunPhase::Playing | RunPhase::ConnectionCenter) {
             self.stats.elapsed_millis = self.stats.elapsed_millis.saturating_add(millis);
         }
     }
@@ -216,7 +219,30 @@ impl RunSession {
                     .min(MAX_REFLECTION_METER);
             }
         }
-        self.phase = RunPhase::ExtractionDecision;
+        if self.floor_number == 1 {
+            self.connection = Some(crate::connection::ConnectionStage::Reception);
+            self.phase = RunPhase::ConnectionCenter;
+        } else {
+            self.phase = RunPhase::ExtractionDecision;
+        }
+        true
+    }
+
+    /// Expected-stage comparison makes repeated inputs and stale transitions inert.
+    pub(crate) fn advance_connection(
+        &mut self,
+        expected: crate::connection::ConnectionStage,
+    ) -> bool {
+        if self.phase != RunPhase::ConnectionCenter || self.connection != Some(expected) {
+            return false;
+        }
+        let Some(next) = expected.next() else {
+            return false;
+        };
+        self.connection = Some(next);
+        if next == crate::connection::ConnectionStage::Complete {
+            self.phase = RunPhase::ExtractionDecision;
+        }
         true
     }
 
@@ -237,6 +263,7 @@ impl RunSession {
             return false;
         }
         self.floor_number = self.floor_number.saturating_add(1);
+        self.connection = None;
         self.map = generate_floor(self.root_seed, self.floor_number, equipped);
         self.phase = RunPhase::Playing;
         true
@@ -267,12 +294,26 @@ impl RunSession {
             RunPhase::Playing => {
                 self.map.current().kind != RoomKind::Boss || !self.map.current().cleared
             }
-            RunPhase::BossReflection | RunPhase::ExtractionDecision => {
+            RunPhase::BossReflection
+            | RunPhase::ExtractionDecision
+            | RunPhase::ConnectionCenter => {
                 self.map.current().kind == RoomKind::Boss && self.map.current().cleared
             }
             RunPhase::Extracted | RunPhase::Defeated => false,
         };
         self.floor_number > 0
+            && match (self.phase, self.connection) {
+                (RunPhase::ConnectionCenter, Some(stage)) => {
+                    self.floor_number == 1 && stage != crate::connection::ConnectionStage::Complete
+                }
+                (RunPhase::ConnectionCenter, None) => false,
+                (RunPhase::ExtractionDecision, None) => self.floor_number > 1,
+                (RunPhase::ExtractionDecision, Some(stage)) => {
+                    self.floor_number == 1 && stage == crate::connection::ConnectionStage::Complete
+                }
+                (_, Some(_)) => false,
+                _ => true,
+            }
             && self.upgrades.is_valid()
             && self.tokens <= self.upgrades.token_capacity()
             && self.earned_credits <= MAX_RUN_CREDITS
@@ -603,7 +644,7 @@ mod tests {
         assert!(!run.extract());
         assert!(run.resolve_boss_reflection(BossReflectionChoice::HideBehindHobby));
         assert_eq!(run.reflection.avoidance, 1);
-        assert_eq!(run.phase, RunPhase::ExtractionDecision);
+        assert_eq!(run.phase, RunPhase::ConnectionCenter);
         assert!(!run.resolve_boss_reflection(BossReflectionChoice::AdmitNeed));
 
         for _ in 0..20 {
