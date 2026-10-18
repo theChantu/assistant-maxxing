@@ -80,11 +80,14 @@ pub(crate) enum EncounterEnemyKind {
     GoonKing,
     AccountabilityPartner,
     AffirmationDispenser,
+    SupplyCart,
+    VolunteerCoordinator,
+    VolunteerBoss,
 }
 
 impl EncounterEnemyKind {
     pub(crate) const fn is_boss(self) -> bool {
-        matches!(self, Self::DinkTank | Self::GoonKing)
+        matches!(self, Self::DinkTank | Self::GoonKing | Self::VolunteerBoss)
     }
 }
 
@@ -103,6 +106,7 @@ pub(crate) struct EncounterEnemy {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RoomState {
+    pub(crate) volunteer: Option<crate::volunteer::Room>,
     pub(crate) observation: bool,
     pub(crate) trainer: Option<crate::trainer::TrainerPlacement>,
     pub(crate) gratitude: bool,
@@ -191,11 +195,15 @@ mod room_map_serde {
 
 impl DungeonMap {
     pub(crate) fn generate(seed: u64, spec: FloorSpec) -> Self {
+        if spec.boss_kind == EncounterEnemyKind::VolunteerBoss {
+            return Self::volunteer_floor(seed, spec);
+        }
         let room_count = spec.room_count.clamp(5, MAX_ROOM_COUNT);
         let start = GridPosition::default();
         let mut rooms = BTreeMap::from([(
             start,
             RoomState {
+                volunteer: None,
                 observation: false,
                 trainer: None,
                 gratitude: false,
@@ -223,6 +231,7 @@ impl DungeonMap {
             rooms.insert(
                 candidate,
                 RoomState {
+                    volunteer: None,
                     observation: false,
                     trainer: None,
                     gratitude: false,
@@ -359,6 +368,37 @@ impl DungeonMap {
 
     pub(crate) const fn current_position(&self) -> GridPosition {
         self.current
+    }
+
+    fn volunteer_floor(seed: u64, spec: FloorSpec) -> Self {
+        use crate::volunteer::Room;
+        let mut rooms = BTreeMap::new();
+        let mirror = if seed & 1 == 0 { 1 } else { -1 };
+        for (index, role) in Room::ROUTE.into_iter().enumerate() {
+            let position = GridPosition {
+                x: index as i32 * mirror,
+                y: 0,
+            };
+            rooms.insert(
+                position,
+                crate::volunteer::room_state(role, spec.health_bonus, spec.boss_health_bonus),
+            );
+        }
+        rooms.insert(
+            GridPosition {
+                x: 3 * mirror,
+                y: if seed & 2 == 0 { 1 } else { -1 },
+            },
+            crate::volunteer::room_state(
+                Room::Donations,
+                spec.health_bonus,
+                spec.boss_health_bonus,
+            ),
+        );
+        Self {
+            rooms,
+            current: GridPosition::default(),
+        }
     }
 
     pub(crate) fn current(&self) -> &RoomState {
@@ -593,7 +633,10 @@ const fn threat_cost(kind: EncounterEnemyKind) -> u8 {
         EncounterEnemyKind::AccountabilityPartner => 3,
         EncounterEnemyKind::Lunger => 2,
         EncounterEnemyKind::RangedCoward => 3,
-        EncounterEnemyKind::DinkTank | EncounterEnemyKind::GoonKing => 0,
+        EncounterEnemyKind::DinkTank
+        | EncounterEnemyKind::GoonKing
+        | EncounterEnemyKind::VolunteerBoss => 0,
+        EncounterEnemyKind::SupplyCart | EncounterEnemyKind::VolunteerCoordinator => 3,
     }
 }
 

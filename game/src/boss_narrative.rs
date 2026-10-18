@@ -16,6 +16,12 @@ pub(crate) struct BossReflectionScript {
 
 pub(crate) const fn reflection_script(kind: EncounterEnemyKind) -> BossReflectionScript {
     match kind {
+        EncounterEnemyKind::VolunteerBoss => BossReflectionScript {
+            speaker: "COORDINATION BOSS [IDENTITY TBD]",
+            doctrine: "[WORKING REFLECTION] THE WORK HELPED. WHAT WERE YOU PUTTING OFF?",
+            avoidance_choice: "ONCE EVERY TASK IS DONE, I'LL MAKE TIME.",
+            vulnerability_choice: "I CAN HELP AND STILL ASK SOMEONE TO SPEND TIME WITH ME.",
+        },
         EncounterEnemyKind::DinkTank => BossReflectionScript {
             speaker: "THE DINK TANK",
             doctrine: "YOU DON'T WANT FRIENDS. YOU WANT A DOUBLES PARTNER.",
@@ -29,6 +35,8 @@ pub(crate) const fn reflection_script(kind: EncounterEnemyKind) -> BossReflectio
             vulnerability_choice: "I WANT SOMEONE TO WANT ME.",
         },
         EncounterEnemyKind::Lunger
+        | EncounterEnemyKind::SupplyCart
+        | EncounterEnemyKind::VolunteerCoordinator
         | EncounterEnemyKind::RangedCoward
         | EncounterEnemyKind::AccountabilityPartner
         | EncounterEnemyKind::AffirmationDispenser => BossReflectionScript {
@@ -63,6 +71,7 @@ pub(crate) const fn boss_bark_text_with_reflection(
     vulnerability: u8,
 ) -> Option<&'static str> {
     match (archetype, kind) {
+        (EnemyArchetype::VolunteerBoss, _) => None,
         (EnemyArchetype::DinkTank, BossBarkKind::Entrance) => Some("WHO NEEDS FRIENDS?"),
         (EnemyArchetype::DinkTank, BossBarkKind::Charge) => Some("DINK ALONE. DIE ALONE."),
         (EnemyArchetype::DinkTank, BossBarkKind::Volley) => Some("YOUR PARTNER CANCELED."),
@@ -83,6 +92,8 @@ pub(crate) const fn boss_bark_text_with_reflection(
         (EnemyArchetype::GoonKing, BossBarkKind::PhaseTwo) => Some("HANDS-FREE MODE DISABLED."),
         (
             EnemyArchetype::Lunger
+            | EnemyArchetype::SupplyCart
+            | EnemyArchetype::VolunteerCoordinator
             | EnemyArchetype::RangedCoward
             | EnemyArchetype::AccountabilityPartner
             | EnemyArchetype::AffirmationDispenser,
@@ -140,7 +151,11 @@ mod tests {
 
     #[test]
     fn every_approved_boss_has_distinct_lie_and_admission_text() {
-        for boss in [EncounterEnemyKind::DinkTank, EncounterEnemyKind::GoonKing] {
+        for boss in [
+            EncounterEnemyKind::DinkTank,
+            EncounterEnemyKind::GoonKing,
+            EncounterEnemyKind::VolunteerBoss,
+        ] {
             let script = reflection_script(boss);
             assert!(!script.speaker.is_empty());
             assert!(!script.doctrine.is_empty());

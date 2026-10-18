@@ -44,6 +44,7 @@ mod settings;
 mod support;
 mod trainer;
 mod trainer_scene;
+mod volunteer;
 mod world;
 
 use audio::{AudioCue, AudioCueQueue, AudioMixer, AudioSettings, GameAudioPlugin, Soundscape};
@@ -227,6 +228,8 @@ fn main() {
         .init_resource::<trainer::Trainer>()
         .init_resource::<observation::Observation>()
         .init_resource::<connection::ConnectionRuntime>()
+        .init_resource::<volunteer::ConveyorClock>()
+        .insert_resource(volunteer::Preview::from_args())
         .insert_resource(center_spectacle::ShowcaseConfig::from_args())
         .insert_resource(meeting::MeetingPreview::from_args())
         .insert_resource(PlayerItems {
@@ -278,6 +281,7 @@ fn main() {
             (
                 poll_companion,
                 update_run_menu,
+                volunteer::initialize_preview,
                 update_cutscene,
                 update_dialogue,
             )
@@ -310,6 +314,7 @@ fn main() {
                 move_enemy_projectiles,
                 resolve_projectile_hits,
                 damage_player,
+                volunteer::tick_assignments,
                 cleanup_terminal_combat,
                 transition_rooms,
                 trigger_landmark_observations,
@@ -347,6 +352,8 @@ fn main() {
                     update_pod_visuals,
                     update_partner_art,
                     environment::update_environment,
+                    volunteer::render_chapter,
+                    volunteer::cleanup_assignments,
                     environment::update_support_art,
                     environment::update_dispenser_mechanism,
                     trainer_scene::render_trainer,
@@ -362,6 +369,7 @@ fn main() {
                 )
                     .chain(),
                 update_hud,
+                volunteer::position_preview_hud,
                 render_ai_debug,
                 update_readout,
                 update_sleep_readout,
@@ -383,6 +391,7 @@ fn main() {
                 trainer::tick_trainer,
                 automatic_trainer::tick_automatic_trainer,
                 update_enemy,
+                volunteer::tick_conveyors,
                 support::update_support,
             )
                 .chain()
@@ -550,10 +559,14 @@ enum CombatLabEncounter {
     ConnectionReward,
     ConnectionApproach,
     ConnectionMeeting,
+    Volunteer(volunteer::Room),
 }
 
 impl CombatLabEncounter {
     fn connection_launch_argument(argument: &str) -> Option<Self> {
+        if let Some(role) = volunteer::preview_role(argument) {
+            return Some(Self::Volunteer(role));
+        }
         if let Some(beat) = center_spectacle::Showcase::parse(argument) {
             return Some(beat.fixture());
         }
@@ -578,7 +591,7 @@ impl CombatLabEncounter {
             _ => return None,
         })
     }
-    const ALL: [Self; 36] = [
+    const ALL: [Self; 46] = [
         Self::LungerPack,
         Self::RangedPressure,
         Self::DinkTank,
@@ -615,6 +628,16 @@ impl CombatLabEncounter {
         Self::ConnectionReward,
         Self::ConnectionApproach,
         Self::ConnectionMeeting,
+        Self::Volunteer(volunteer::Room::Arrival),
+        Self::Volunteer(volunteer::Room::Cart),
+        Self::Volunteer(volunteer::Room::Coordinator),
+        Self::Volunteer(volunteer::Room::Belts),
+        Self::Volunteer(volunteer::Room::CartBelts),
+        Self::Volunteer(volunteer::Room::Dispatch),
+        Self::Volunteer(volunteer::Room::Combined),
+        Self::Volunteer(volunteer::Room::Respite),
+        Self::Volunteer(volunteer::Room::Boss),
+        Self::Volunteer(volunteer::Room::Donations),
     ];
 
     const fn at(index: usize) -> Self {
@@ -623,6 +646,7 @@ impl CombatLabEncounter {
 
     const fn name(self) -> &'static str {
         match self {
+            Self::Volunteer(_) => "VOLUNTEER CHAPTER [WORKING ROLES]",
             Self::LungerPack => "LUNGER PACK",
             Self::RangedPressure => "RANGED PRESSURE",
             Self::DinkTank => "THE DINK TANK",
@@ -663,8 +687,12 @@ impl CombatLabEncounter {
     }
 
     fn room(self) -> RoomState {
+        if let Self::Volunteer(role) = self {
+            return volunteer::room_state(role, 0, 2);
+        }
         if let Some((kind, template)) = self.environment_template() {
             return RoomState {
+                volunteer: None,
                 observation: self == Self::ObservationPreview,
                 trainer: None,
                 kind,
@@ -689,6 +717,7 @@ impl CombatLabEncounter {
                 | Self::RecoveryPod
         ) {
             return RoomState {
+                volunteer: None,
                 observation: false,
                 trainer: None,
                 gratitude: false,
@@ -723,7 +752,8 @@ impl CombatLabEncounter {
             | Self::ConnectionReward
             | Self::ConnectionApproach
             | Self::ConnectionMeeting
-            | Self::ConnectionGate => unreachable!("scene preview handled above"),
+            | Self::ConnectionGate
+            | Self::Volunteer(_) => unreachable!("scene preview handled above"),
             Self::TrainerTarget | Self::TrainerLunger => (
                 RoomKind::Combat,
                 RoomTemplate::CenterBlock,
@@ -797,6 +827,7 @@ impl CombatLabEncounter {
             ),
         };
         RoomState {
+            volunteer: None,
             observation: self == Self::ObservationCombat,
             trainer: matches!(
                 self,
@@ -851,6 +882,7 @@ impl CombatLabEncounter {
 }
 
 struct CombatLabSnapshot {
+    conveyor: volunteer::ConveyorClock,
     connection: connection::ConnectionRuntime,
     observation: observation::Observation,
     trainer: trainer::Trainer,
@@ -1340,6 +1372,7 @@ struct DynamicRoomEntities<'w, 's> {
 
 #[derive(SystemParam)]
 struct FloorEntities<'w, 's> {
+    assignments: Query<'w, 's, Entity, With<volunteer::Assignment>>,
     center_audio: Query<'w, 's, Entity, With<audio::CenterVoice>>,
     enemies: Query<'w, 's, Entity, With<TestEnemy>>,
     projectiles: Query<'w, 's, Entity, With<Projectile>>,
@@ -1360,6 +1393,8 @@ struct DamageSources<'w, 's> {
 
 #[derive(SystemParam)]
 struct RunMenuState<'w, 's> {
+    volunteer_preview: Res<'w, volunteer::Preview>,
+    conveyor: ResMut<'w, volunteer::ConveyorClock>,
     showcase: Res<'w, center_spectacle::ShowcaseConfig>,
     connection: ResMut<'w, connection::ConnectionRuntime>,
     observation: ResMut<'w, observation::Observation>,
@@ -1897,7 +1932,10 @@ fn reflection_companion_request(run: &RunSession) -> Option<CompanionRequest> {
     let boss = match boss {
         EncounterEnemyKind::DinkTank => "dink_tank",
         EncounterEnemyKind::GoonKing => "goon_king",
+        EncounterEnemyKind::VolunteerBoss => "volunteer_boss",
         EncounterEnemyKind::Lunger
+        | EncounterEnemyKind::SupplyCart
+        | EncounterEnemyKind::VolunteerCoordinator
         | EncounterEnemyKind::RangedCoward
         | EncounterEnemyKind::AccountabilityPartner
         | EncounterEnemyKind::AffirmationDispenser => return None,
@@ -2191,6 +2229,24 @@ fn spawn_enemy(
     character_visuals: &CharacterVisualLibrary,
 ) -> Entity {
     let (brain, health, size, color) = match kind {
+        EncounterEnemyKind::SupplyCart => (
+            EnemyBrain::volunteer(EnemyArchetype::SupplyCart),
+            7,
+            Vec2::new(48.0, 40.0),
+            Color::srgb(0.60, 0.40, 0.16),
+        ),
+        EncounterEnemyKind::VolunteerCoordinator => (
+            EnemyBrain::volunteer(EnemyArchetype::VolunteerCoordinator),
+            6,
+            Vec2::new(32.0, 40.0),
+            Color::srgb(0.32, 0.46, 0.58),
+        ),
+        EncounterEnemyKind::VolunteerBoss => (
+            EnemyBrain::volunteer(EnemyArchetype::VolunteerBoss),
+            BOSS_MAX_HEALTH,
+            Vec2::new(80.0, 64.0),
+            Color::srgb(0.60, 0.40, 0.16),
+        ),
         EncounterEnemyKind::AffirmationDispenser => (
             EnemyBrain::affirmation_dispenser(),
             6,
@@ -2249,17 +2305,28 @@ fn spawn_enemy(
             stagger_remaining: 0.0,
         },
     ));
-    if !kind.is_boss() {
+    if !kind.is_boss() || kind == EncounterEnemyKind::VolunteerBoss {
         owner_commands.insert(Sprite::from_color(color, size));
     }
     let owner = owner_commands.id();
+    if matches!(
+        kind,
+        EncounterEnemyKind::SupplyCart
+            | EncounterEnemyKind::VolunteerCoordinator
+            | EncounterEnemyKind::VolunteerBoss
+    ) {
+        volunteer::spawn_enemy_art(commands, owner, kind);
+    }
     if kind == EncounterEnemyKind::AccountabilityPartner {
         spawn_partner_art(commands, owner);
     }
     if kind == EncounterEnemyKind::AffirmationDispenser {
         environment::spawn_dispenser_art(commands, owner);
     }
-    if kind.is_boss() {
+    if matches!(
+        kind,
+        EncounterEnemyKind::DinkTank | EncounterEnemyKind::GoonKing
+    ) {
         commands.entity(owner).with_children(|parent| {
             let (sprite, goon_king_art) = match kind {
                 EncounterEnemyKind::DinkTank => (character_visuals.dink_tank_sprite(), None),
@@ -2273,6 +2340,7 @@ fn spawn_enemy(
                 | EncounterEnemyKind::AffirmationDispenser => {
                     unreachable!("only boss kinds receive boss visuals")
                 }
+                _ => unreachable!("volunteer boss uses its own rig"),
             };
             parent.spawn((
                 sprite,
@@ -2735,7 +2803,10 @@ fn update_run_menu(
         } else if keys.just_pressed(KeyCode::F12) {
             load_next_combat_lab_encounter(&mut commands, &mut state, &entities);
         } else if keys.just_pressed(KeyCode::KeyP)
-            && state.combat_lab.current == Some(CombatLabEncounter::ConnectionMeeting)
+            && matches!(
+                state.combat_lab.current,
+                Some(CombatLabEncounter::ConnectionMeeting | CombatLabEncounter::Volunteer(_))
+            )
         {
             *state.screen = if *state.screen == GameScreen::Paused {
                 GameScreen::Gameplay
@@ -2746,7 +2817,8 @@ fn update_run_menu(
             && state.combat_lab.current.is_some_and(|encounter| {
                 matches!(
                     encounter,
-                    CombatLabEncounter::TrainerTarget
+                    CombatLabEncounter::Volunteer(_)
+                        | CombatLabEncounter::TrainerTarget
                         | CombatLabEncounter::TrainerLunger
                         | CombatLabEncounter::TrainerSupport
                         | CombatLabEncounter::ObservationPreview
@@ -2780,6 +2852,22 @@ fn update_run_menu(
             state.items.equipment = Equipment::default();
             if let Some(kind) = next {
                 state.items.equipment.equip(item::ItemInstance::new(kind));
+            }
+        }
+        if matches!(
+            state.combat_lab.current,
+            Some(CombatLabEncounter::Volunteer(_))
+        ) && state.run.phase == RunPhase::BossReflection
+        {
+            let choice = if keys.just_pressed(KeyCode::Digit1) {
+                Some(BossReflectionChoice::HideBehindHobby)
+            } else if keys.just_pressed(KeyCode::Digit2) {
+                Some(BossReflectionChoice::AdmitNeed)
+            } else {
+                None
+            };
+            if let Some(choice) = choice {
+                state.run.resolve_boss_reflection(choice);
             }
         }
         return;
@@ -3206,6 +3294,7 @@ fn enter_combat_lab(commands: &mut Commands, state: &mut RunMenuState, entities:
         observation: state.observation.clone(),
         trainer: state.trainer.clone(),
         gratitude: state.gratitude.clone(),
+        conveyor: state.conveyor.clone(),
         run: state.run.0.clone(),
         items: state.items.clone(),
         round: *state.round,
@@ -3229,11 +3318,31 @@ fn load_next_combat_lab_encounter(
     state.observation.reset();
     state.trainer.reset();
     state.gratitude.reset();
+    *state.conveyor = default();
     state.run.0 = RunSession::new(COMBAT_LAB_SEED, None);
+    if matches!(encounter, CombatLabEncounter::Volunteer(_)) {
+        state.run.phase = RunPhase::ExtractionDecision;
+        state.run.descend(None);
+    }
     if let Ok((mut player, _)) = state.players.single_mut() {
         player.base_max_health = PLAYER_MAX_HEALTH;
     }
-    *state.run.map.current_mut() = encounter.room();
+    if encounter != CombatLabEncounter::Volunteer(volunteer::Room::Arrival) {
+        *state.run.map.current_mut() = encounter.room();
+    }
+    if encounter == CombatLabEncounter::Volunteer(volunteer::Room::Boss)
+        && matches!(
+            *state.volunteer_preview,
+            volunteer::Preview::Reflection | volunteer::Preview::Handoff
+        )
+    {
+        state.run.defeat_current_enemy(0);
+        if *state.volunteer_preview == volunteer::Preview::Handoff {
+            state
+                .run
+                .resolve_boss_reflection(BossReflectionChoice::AdmitNeed);
+        }
+    }
     state.run.connection = match encounter {
         CombatLabEncounter::ConnectionFull => Some(connection::ConnectionStage::Reception),
         CombatLabEncounter::ConnectionPreparation => Some(connection::ConnectionStage::Preparation),
@@ -3300,6 +3409,9 @@ fn load_next_combat_lab_encounter(
     state.dialogue.director.reset_runtime();
     spawn_room_obstacles(commands, state.run.map.current().template);
     spawn_room_encounter(commands, state.run.map.current(), &state.character_visuals);
+    if encounter == CombatLabEncounter::Volunteer(volunteer::Room::Arrival) {
+        spawn_doors(commands, &state.run.map);
+    }
     *state.screen = GameScreen::Gameplay;
     state.menu.input_lock_remaining = 0.15;
 }
@@ -3312,6 +3424,7 @@ fn exit_combat_lab(commands: &mut Commands, state: &mut RunMenuState, entities: 
     state.combat_lab.current = None;
     state.audio.clear_center();
     *state.gratitude = snapshot.gratitude;
+    *state.conveyor = snapshot.conveyor;
     *state.trainer = snapshot.trainer;
     *state.observation = snapshot.observation;
     *state.connection = snapshot.connection;
@@ -3514,6 +3627,7 @@ fn despawn_floor_entities(commands: &mut Commands, entities: &FloorEntities) {
         .chain(entities.feedback.iter())
         .chain(entities.landmarks.iter())
         .chain(entities.center_audio.iter())
+        .chain(entities.assignments.iter())
     {
         commands.entity(entity).despawn();
     }
@@ -4068,6 +4182,21 @@ fn update_enemy(
         }
         if previous_cue != EnemyCue::Telegraph
             && enemy.intent.cue == EnemyCue::Telegraph
+            && enemy.brain.assignment()
+        {
+            volunteer::spawn_assignment(
+                &mut commands,
+                enemy_entity,
+                player_transform.translation.truncate(),
+                enemy.brain.archetype() == EnemyArchetype::VolunteerBoss && health_fraction <= 0.5,
+            );
+            state.audio.emit(
+                AudioCue::EnemyTelegraph(EnemyAttackPattern::SingleShot),
+                enemy.encounter_slot as u32,
+            );
+        }
+        if previous_cue != EnemyCue::Telegraph
+            && enemy.intent.cue == EnemyCue::Telegraph
             && let Some(preview) = enemy.intent.attack_preview
         {
             let archetype = enemy.brain.archetype();
@@ -4224,6 +4353,12 @@ fn enemy_wall_slam(
 
 fn enemy_projectile_visual(archetype: EnemyArchetype) -> EnemyProjectileVisual {
     match archetype {
+        EnemyArchetype::SupplyCart
+        | EnemyArchetype::VolunteerCoordinator
+        | EnemyArchetype::VolunteerBoss => EnemyProjectileVisual {
+            color: Color::srgb(0.90, 0.71, 0.32),
+            size: ENEMY_PROJECTILE_SIZE,
+        },
         EnemyArchetype::DinkTank => EnemyProjectileVisual {
             color: Color::srgb(0.95, 0.82, 0.22),
             size: Vec2::splat(12.0),
@@ -4368,6 +4503,12 @@ fn resolve_projectile_hits(
                         .saturating_sub(if enemy.stagger_remaining > 0.0 { 2 } else { 1 });
                 }
                 enemy.hit_flash_remaining = 0.08;
+                if archetype == EnemyArchetype::VolunteerCoordinator
+                    && enemy.brain.cue() == EnemyCue::Telegraph
+                {
+                    enemy.brain.interrupt_into_recovery(1.3);
+                    enemy.intent = EnemyIntent::IDLE;
+                }
                 let impact_direction = (enemy_transform.translation.truncate()
                     - projectile_transform.translation.truncate())
                 .normalize_or_zero();
@@ -4417,7 +4558,10 @@ fn resolve_projectile_hits(
                     } else {
                         state.run.defeat_current_enemy(enemy.encounter_slot)
                     };
-                    if outcome.newly_cleared || center.is_some() {
+                    if outcome.newly_cleared
+                        || center.is_some()
+                        || state.run.map.current().volunteer.is_some()
+                    {
                         state.checkpoint.active();
                     }
                     if outcome.room_cleared {
@@ -4946,6 +5090,9 @@ fn feedback_color(palette: FeedbackPalette) -> Color {
 
 fn feedback_palette_for_enemy(archetype: EnemyArchetype) -> FeedbackPalette {
     match archetype {
+        EnemyArchetype::SupplyCart
+        | EnemyArchetype::VolunteerCoordinator
+        | EnemyArchetype::VolunteerBoss => FeedbackPalette::Boss,
         EnemyArchetype::AccountabilityPartner => FeedbackPalette::Wall,
         EnemyArchetype::AffirmationDispenser => FeedbackPalette::Approval,
         EnemyArchetype::Lunger => FeedbackPalette::Lunger,
@@ -5371,6 +5518,9 @@ fn spawn_boss_barks(
         let accent = match request.archetype {
             EnemyArchetype::DinkTank => Color::srgb(0.72, 1.0, 0.88),
             EnemyArchetype::GoonKing => Color::srgb(1.0, 0.7, 0.86),
+            EnemyArchetype::SupplyCart
+            | EnemyArchetype::VolunteerCoordinator
+            | EnemyArchetype::VolunteerBoss => Color::srgb(1.0, 0.85, 0.50),
             EnemyArchetype::Lunger
             | EnemyArchetype::RangedCoward
             | EnemyArchetype::AccountabilityPartner
@@ -5537,6 +5687,14 @@ fn enemy_color(archetype: EnemyArchetype, cue: EnemyCue, infected: bool, phase_t
         (EnemyArchetype::DinkTank, EnemyCue::Chase, false, true) => Color::srgb(0.3, 0.9, 0.82),
         (EnemyArchetype::GoonKing, EnemyCue::Chase, false, false) => Color::srgb(0.85, 0.18, 0.48),
         (EnemyArchetype::GoonKing, EnemyCue::Chase, false, true) => Color::srgb(1.0, 0.08, 0.32),
+        (
+            EnemyArchetype::SupplyCart
+            | EnemyArchetype::VolunteerCoordinator
+            | EnemyArchetype::VolunteerBoss,
+            _,
+            _,
+            _,
+        ) => Color::srgb(0.65, 0.47, 0.20),
     }
 }
 
@@ -6078,6 +6236,9 @@ const fn boss_name(archetype: EnemyArchetype) -> &'static str {
     match archetype {
         EnemyArchetype::DinkTank => "THE DINK TANK",
         EnemyArchetype::GoonKing => "THE GOON KING",
+        EnemyArchetype::SupplyCart => "SUPPLY CART [WORKING ROLE]",
+        EnemyArchetype::VolunteerCoordinator => "COORDINATOR [WORKING ROLE]",
+        EnemyArchetype::VolunteerBoss => "COORDINATION BOSS [IDENTITY TBD]",
         EnemyArchetype::Lunger | EnemyArchetype::RangedCoward => "BOSS",
         EnemyArchetype::AccountabilityPartner => "ACCOUNTABILITY PARTNER",
         EnemyArchetype::AffirmationDispenser => "AFFIRMATION DISPENSER",
@@ -6664,6 +6825,11 @@ mod tests {
         for (index, expected) in CombatLabEncounter::ALL.into_iter().enumerate() {
             assert_eq!(CombatLabEncounter::at(index), expected);
             let room = expected.room();
+            if matches!(expected, CombatLabEncounter::Volunteer(_)) {
+                assert!(room.volunteer.is_some());
+                assert!(room.encounter.len() <= 2);
+                continue;
+            }
             assert!(room.visited);
             assert!(room.item_reward.is_none());
             if room.pod.is_some() || expected.environment_template().is_some() {
@@ -7409,6 +7575,7 @@ mod tests {
         let mut players = app.world_mut().query::<(&Player, &Transform)>();
         let (player, transform) = players.single(app.world()).unwrap();
         let snapshot = CombatLabSnapshot {
+            conveyor: default(),
             connection: connection::ConnectionRuntime::default(),
             observation: observation::Observation::default(),
             trainer: trainer::Trainer::default(),

@@ -519,6 +519,8 @@ const fn enemy_threat(kind: EncounterEnemyKind) -> u8 {
         EncounterEnemyKind::AccountabilityPartner => 3,
         EncounterEnemyKind::Lunger => 2,
         EncounterEnemyKind::RangedCoward => 3,
+        EncounterEnemyKind::SupplyCart | EncounterEnemyKind::VolunteerCoordinator => 3,
+        EncounterEnemyKind::VolunteerBoss => 10,
         EncounterEnemyKind::DinkTank | EncounterEnemyKind::GoonKing => 10,
     }
 }
@@ -526,6 +528,8 @@ const fn enemy_threat(kind: EncounterEnemyKind) -> u8 {
 pub(crate) const fn boss_for_floor(floor_number: u32) -> EncounterEnemyKind {
     if floor_number <= 1 {
         EncounterEnemyKind::DinkTank
+    } else if floor_number == 2 {
+        EncounterEnemyKind::VolunteerBoss
     } else {
         EncounterEnemyKind::GoonKing
     }
@@ -675,9 +679,9 @@ mod tests {
     }
 
     #[test]
-    fn approved_boss_roster_starts_with_dink_tank_then_uses_goon_king() {
+    fn boss_roster_introduces_volunteer_chapter_before_goon_king() {
         assert_eq!(boss_for_floor(1), EncounterEnemyKind::DinkTank);
-        assert_eq!(boss_for_floor(2), EncounterEnemyKind::GoonKing);
+        assert_eq!(boss_for_floor(2), EncounterEnemyKind::VolunteerBoss);
         assert_eq!(boss_for_floor(u32::MAX), EncounterEnemyKind::GoonKing);
 
         let mut run = RunSession::new(42, None);
@@ -693,7 +697,7 @@ mod tests {
             .map
             .iter()
             .find_map(|(_, room)| (room.kind == RoomKind::Boss).then(|| room.encounter[0].kind));
-        assert_eq!(second_boss, Some(EncounterEnemyKind::GoonKing));
+        assert_eq!(second_boss, Some(EncounterEnemyKind::VolunteerBoss));
     }
 
     #[test]

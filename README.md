@@ -744,7 +744,7 @@ discipline poster. Each is assembled from at most eight clusters on a fixed 24×
 can trigger one short, non-modal Jeremy observation. Observations are idempotent, checkpointed as a
 bounded bitset, and have no route back into combat state. Later boss entrances may acknowledge which
 reflection meter leads, changing only their presentation text.
-Later floors currently culminate in the Goon King, a tissue-crowned flesh blob fused to a filthy
+Floors three and beyond currently culminate in the Goon King, a tissue-crowned flesh blob fused to a filthy
 office chair. Unlike the Dink Tank's committed charges and three-ball volleys, the Goon King parks
 the chair and fires bounded rotating rings of tissue projectiles around a clearly telegraphed safe
 wedge. Below half health, the blanket comes off, the wedge reverses direction, and the spiral gains
@@ -801,6 +801,65 @@ within the normal threat budget. No room stacks Dispensers or combines one with 
 this version. F12 adds **Compulsory Gratitude**, **Supported Avoidance**, and **Advanced Gratitude**
 combat previews before the environment previews. These mechanics grant no extra currencies for
 shield breaks, reconnects, or hazard cycles.
+
+### Floor two — volunteer logistics
+
+Floor two is now a distinct, playable volunteer-coordination chapter. Its premise is compulsive
+usefulness: Jeremy does worthwhile work while treating an endlessly renewed workload as a reason
+to postpone companionship. Recipients are not enemies or caricatures. Enemy role names, the boss
+identity, signage, and the labeled working reflection are provisional authoring material.
+
+The deterministic ten-room layout has an ordered main route: arrival, cart introduction,
+coordinator introduction, sorting belts, cart/belt combination, dispatch, combined logistics,
+respite, and boss. A guarded donation-storage branch offers an existing item. The seed mirrors
+the route and selects the branch side; encounter progression remains ordered. Floor one retains
+the Dink Tank and Connection Center; floor three onward retains the Goon King.
+
+- **Supply cart:** a long, cardinal-direction delivery charge. Its direction locks during a
+  1.2-second warning; a 0.6-second committed run is followed by recovery. Wall slams use the existing
+  interruption and double-damage window.
+- **Coordinator:** marks Jeremy's current location, then activates a bounded dispatch zone.
+  Move out, dash through, or shoot the coordinator during its warning to cancel the assignment.
+  Killing or interrupting the owner removes its pending zones. Normal invulnerability, protection,
+  damage statistics, and death handling apply.
+- **Sorting conveyors:** two opposing transport lanes with a six-second cycle: idle, one-second
+  warning, 2.5 seconds transporting, then recovery. They move both Jeremy and enemies through the
+  existing collision resolver. Dashes ignore their displacement; the center and perimeter remain
+  outside the belts. Clearing the room parks them. They deal no direct damage.
+- **Coordination boss [identity TBD]:** alternates marked assignments, a committed delivery run,
+  and a three-projectile dispatch volley. Below half health it reverses the attack ordering and
+  marks two separated zones per assignment. It uses the standard boss completion/reflection path.
+
+Presentation uses slate-blue rooms, cardboard supply stations, taped storage obstacles, opposing
+conveyor arrows, and distinct limited-palette 2× pixel-cluster enemy rigs. The boss is a provisional
+mobile assignment desk. Warnings remain spatially visible without audio; combat uses the shared
+telegraph/impact sounds and existing accessibility settings. Room art is cached between stage and
+belt-state changes rather than rebuilt every frame.
+
+Every volunteer enemy defeat requests a checkpoint. Saved rooms retain their role and defeated
+slots. Restart rebuilds surviving enemies and begins machinery from a safe idle state. Reflection
+changes only through the explicit boss-reflection choice; volunteering, route selection, and combat
+do not independently change the meters. All generated encounters stay within the existing limits.
+The optional companion accepts only the exact allowlisted volunteer reflection on floor two;
+its isolated context and tool restrictions are unchanged.
+
+```powershell
+# Complete chapter, starting in arrival; walk through the visible door.
+cargo run -p assistant-game -- --volunteer-preview
+
+# Isolated mechanics and boss starts.
+cargo run -p assistant-game -- --volunteer-preview=combined
+cargo run -p assistant-game -- --volunteer-preview=boss
+cargo run -p assistant-game -- --volunteer-preview=phase2
+cargo run -p assistant-game -- --volunteer-preview=reflection
+```
+
+Other fixtures: `cart`, `coordinator`, `belts`, `cart-belts`, `dispatch`, `respite`, `donations`,
+`charge`, `volley`, and `handoff`. Charge/volley fixtures begin the live boss cycle with that attack.
+**R** restarts, **P** pauses, **F12** advances fixtures, and **Escape** restores the original run,
+equipment, player state, and conveyor clock. In the volunteer reflection preview, **1/2** choose
+the working response; the preview stops at the extraction/descent handoff. Preview rewards cannot
+persist. The ordinary run retains its existing reflection and extraction controls.
 
 ### Connection Center — the Preparation Circuit
 
@@ -1066,7 +1125,7 @@ Ordinary room clears secure one catalog credit; bosses secure five. Extraction a
 completed floor, capped at fifteen bonus credits. Total earnings cap at 100 per run. Death retains
 secured credits, but grants no extraction bonus. Credits, purchases, starter selection, and the run's
 banking receipt share the checksummed two-slot save journal, so a rollback restores both sides of a
-transaction. The saved meeting stage uses save schema 8; development saves from prior schemas are not migrated.
+transaction. Volunteer chapter room roles use save schema 9; development saves from prior schemas are not migrated.
 Validation Tokens, current equipment, and reflection meters reset for a new run.
 
 F12 Combat Lab now appends genuine pod, Accountability Partner, empty-wallet, full-wallet, and

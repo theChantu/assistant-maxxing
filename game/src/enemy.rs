@@ -33,11 +33,14 @@ pub(crate) enum EnemyArchetype {
     GoonKing,
     AccountabilityPartner,
     AffirmationDispenser,
+    SupplyCart,
+    VolunteerCoordinator,
+    VolunteerBoss,
 }
 
 impl EnemyArchetype {
     pub(crate) const fn is_boss(self) -> bool {
-        matches!(self, Self::DinkTank | Self::GoonKing)
+        matches!(self, Self::DinkTank | Self::GoonKing | Self::VolunteerBoss)
     }
 }
 
@@ -126,6 +129,23 @@ pub(crate) struct EnemyBrain {
 }
 
 impl EnemyBrain {
+    pub(crate) fn volunteer_attack(attack: u8) -> Self {
+        Self {
+            archetype: EnemyArchetype::VolunteerBoss,
+            behavior: EnemyBehavior::Volunteer(
+                crate::volunteer::Brain::new(EnemyArchetype::VolunteerBoss).with_attack(attack),
+            ),
+        }
+    }
+    pub(crate) fn volunteer(archetype: EnemyArchetype) -> Self {
+        Self {
+            archetype,
+            behavior: EnemyBehavior::Volunteer(crate::volunteer::Brain::new(archetype)),
+        }
+    }
+    pub(crate) fn assignment(self) -> bool {
+        matches!(self.behavior,EnemyBehavior::Volunteer(brain) if brain.assignment())
+    }
     pub(crate) const fn affirmation_dispenser() -> Self {
         Self {
             archetype: EnemyArchetype::AffirmationDispenser,
@@ -191,6 +211,7 @@ impl EnemyBrain {
     pub(crate) fn with_opening_delay(mut self, delay: f32) -> Self {
         let delay = delay.clamp(0.0, 0.75);
         match &mut self.behavior {
+            EnemyBehavior::Volunteer(brain) => brain.delay(delay),
             EnemyBehavior::Lunger(LungerPhase::Chasing { attack_in }) => *attack_in += delay,
             EnemyBehavior::RangedCoward(CowardPhase::Repositioning { shot_in }) => {
                 *shot_in += delay;
@@ -204,6 +225,11 @@ impl EnemyBrain {
 
     pub(crate) fn tick(&mut self, delta: f32, observation: EnemyObservation) -> EnemyIntent {
         match self.behavior {
+            EnemyBehavior::Volunteer(mut brain) => {
+                let intent = brain.tick(delta, observation);
+                self.behavior = EnemyBehavior::Volunteer(brain);
+                intent
+            }
             EnemyBehavior::Dispenser { recovery } => {
                 let recovery = (recovery - delta).max(0.0);
                 self.behavior = EnemyBehavior::Dispenser { recovery };
@@ -256,6 +282,7 @@ impl EnemyBrain {
 
     pub(crate) const fn cue(self) -> EnemyCue {
         match self.behavior {
+            EnemyBehavior::Volunteer(brain) => brain.cue(),
             EnemyBehavior::Dispenser { recovery } => {
                 if recovery > 0.0 {
                     EnemyCue::Recover
@@ -289,6 +316,10 @@ impl EnemyBrain {
 
     pub(crate) fn interrupt_into_recovery(&mut self, duration: f32) {
         self.behavior = match self.behavior {
+            EnemyBehavior::Volunteer(mut brain) => {
+                brain.interrupt(duration);
+                EnemyBehavior::Volunteer(brain)
+            }
             EnemyBehavior::Dispenser { .. } => EnemyBehavior::Dispenser { recovery: duration },
             EnemyBehavior::Partner(_) => {
                 EnemyBehavior::Partner(crate::partner::PartnerPhase::Recover(duration))
@@ -318,6 +349,7 @@ impl EnemyBrain {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum EnemyBehavior {
+    Volunteer(crate::volunteer::Brain),
     Dispenser { recovery: f32 },
     Partner(crate::partner::PartnerPhase),
     Lunger(LungerPhase),
