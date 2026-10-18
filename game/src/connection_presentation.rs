@@ -8,11 +8,16 @@ pub(super) struct Observation {
     stage: ConnectionStage,
     pending: bool,
     claimed: bool,
+    protected: bool,
+    detour: bool,
     inspections: u8,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct CenterPresentation {
+    pub(super) showcase_time: f32,
+    pub(super) showcase_playing: bool,
+    pub(super) performance: crate::center_spectacle::Performance,
     previous: Option<Observation>,
     pub(super) acquisition: f32,
     pub(super) scan: f32,
@@ -27,10 +32,12 @@ impl CenterPresentation {
     fn rehearse(&mut self, fixture: Option<CombatLabEncounter>) -> Option<CenterSound> {
         match fixture {
             Some(CombatLabEncounter::ConnectionReward) => {
+                self.performance.rehearse(ConnectionStage::DetourReward);
                 self.acquisition = 1.4;
                 Some(CenterSound::Protection)
             }
             Some(CombatLabEncounter::ConnectionApproach) => {
+                self.performance.rehearse(ConnectionStage::Approach);
                 self.settling = 0.7;
                 Some(CenterSound::Release)
             }
@@ -38,6 +45,17 @@ impl CenterPresentation {
         }
     }
     fn observe(&mut self, next: Observation, delta: f32) -> Vec<CenterSound> {
+        let spectacle_cues = self.performance.observe(
+            crate::center_spectacle::Input {
+                stage: next.stage,
+                pending: next.pending,
+                claimed: next.claimed,
+                protected: next.protected,
+                inspections: next.inspections,
+                detour: next.detour,
+            },
+            delta,
+        );
         self.acquisition = (self.acquisition - delta).max(0.0);
         self.scan = (self.scan - delta).max(0.0);
         self.settling = (self.settling - delta).max(0.0);
@@ -45,7 +63,7 @@ impl CenterPresentation {
             // Recovery adopts the stable pose without replaying ceremonies.
             return Vec::new();
         };
-        let mut cues = Vec::new();
+        let mut cues = spectacle_cues;
         if next.stage == ConnectionStage::Reception && next.pending && !previous.pending {
             cues.push(CenterSound::Redirect);
         }
@@ -57,9 +75,12 @@ impl CenterPresentation {
             });
             self.settling = 0.7;
         }
-        if next.claimed && !previous.claimed {
+        if next.claimed && !previous.claimed && next.protected {
             self.acquisition = 1.4;
             cues.push(CenterSound::Protection);
+        }
+        if !next.protected || quiet(next.stage) {
+            self.acquisition = 0.0;
         }
         if next.inspections > previous.inspections {
             self.scan = 0.65;
@@ -71,6 +92,7 @@ impl CenterPresentation {
 
 #[derive(SystemParam)]
 pub(super) struct PresentationPreview<'w> {
+    config: Res<'w, crate::center_spectacle::ShowcaseConfig>,
     keys: Res<'w, ButtonInput<KeyCode>>,
     lab: Res<'w, CombatLab>,
 }
@@ -105,16 +127,34 @@ pub(super) fn update_presentation(
     let Some(stage) = run.connection else {
         return;
     };
+    if runtime.presentation.previous.is_none() && preview.config.active(&preview.lab).is_some() {
+        runtime.presentation.showcase_playing = preview.config.autoplay;
+    }
     let next = Observation {
         stage,
         pending: runtime.pending.is_some(),
         claimed: run.connection_progress.detour_claimed,
+        protected: run.protective_charge,
+        detour: run.connection_progress.route
+            == Some(crate::connection_progress::RouteChoice::Detour),
         inspections: run.connection_progress.inspections,
     };
     for cue in runtime.presentation.observe(next, clock.time.delta_secs()) {
         audio.emit(AudioCue::Center(cue), 0xce00 + cue as u32);
     }
-    if preview.lab.is_active()
+    if preview.config.active(&preview.lab).is_some() {
+        if preview.keys.just_pressed(KeyCode::KeyP) {
+            runtime.presentation.showcase_playing = !runtime.presentation.showcase_playing;
+        }
+        if preview.keys.just_pressed(KeyCode::KeyN) {
+            runtime.presentation.showcase_time =
+                (runtime.presentation.showcase_time + 0.2).min(8.0);
+        }
+        if runtime.presentation.showcase_playing {
+            runtime.presentation.showcase_time =
+                (runtime.presentation.showcase_time + clock.time.delta_secs()).min(8.0);
+        }
+    } else if preview.lab.is_active()
         && preview.keys.just_pressed(KeyCode::KeyN)
         && let Some(cue) = runtime.presentation.rehearse(preview.lab.current)
     {
@@ -144,14 +184,19 @@ pub(super) enum DecorPart {
 /// Persistent pixel-cluster rig. Animation changes only small transforms/colors.
 pub(super) fn render_decor(
     mut commands: Commands,
-    run: Res<RunWorld>,
-    runtime: Res<ConnectionRuntime>,
-    clock: PresentationClock,
+    view: crate::center_spectacle::SpectacleView,
     roots: Query<Entity, With<CenterDecor>>,
     mut parts: Query<(&DecorPart, &mut Sprite, &mut Transform, &mut Visibility), Without<Player>>,
     players: Query<&Transform, With<Player>>,
 ) {
-    let Some(stage) = run
+    let crate::center_spectacle::SpectacleView {
+        run,
+        runtime,
+        clock,
+        config,
+        lab,
+    } = view;
+    let Some(mut stage) = run
         .connection
         .filter(|_| matches!(*clock.screen, GameScreen::Gameplay | GameScreen::Paused))
     else {
@@ -217,7 +262,7 @@ pub(super) fn render_decor(
                         block(Vec2::new(x, y), Vec2::new(20.0, 8.0), cream, -0.41, None);
                     }
                 }
-                for x in [-440.0, -272.0] {
+                for x in [-440.0, -252.0] {
                     for (offset, size, color) in [
                         (Vec2::ZERO, Vec2::new(36.0, 28.0), purple),
                         (Vec2::new(0.0, 16.0), Vec2::new(36.0, 8.0), cream),
@@ -365,9 +410,25 @@ pub(super) fn render_decor(
                 }
             });
     }
-    let reduced = !clock.accessibility.flashes_enabled;
+    let showcase = config.active(&lab);
+    let sampled = showcase.map(|beat| beat.sample(runtime.presentation.showcase_time));
+    let mut input = crate::center_spectacle::input(&run, &runtime).unwrap();
+    let performance = if let Some((sample_input, performance)) = &sampled {
+        input = *sample_input;
+        stage = input.stage;
+        performance
+    } else {
+        &runtime.presentation.performance
+    };
+    let acquisition = if showcase.is_some() {
+        performance.treatment.min(1.4)
+    } else {
+        runtime.presentation.acquisition
+    };
+    let reduced = !clock.accessibility.flashes_enabled || showcase.is_some() && config.reduced;
     let quiet = quiet(stage);
-    let pending = runtime.pending.is_some();
+    let shutdown = performance.shutdown_progress(stage);
+    let pending = input.pending;
     let player = players
         .iter()
         .next()
@@ -385,22 +446,18 @@ pub(super) fn render_decor(
                 }
             }
             DecorPart::PreparationLight => {
-                if quiet {
+                if quiet && shutdown > 0.4 {
                     Color::srgb(0.24, 0.29, 0.26)
                 } else {
                     Color::srgb(0.29, 0.32, 0.29)
                 }
             }
             DecorPart::ChairLight => {
-                let warmth = if quiet {
-                    1.0 - runtime.presentation.settling / 0.7
-                } else {
-                    0.0
-                };
+                let warmth = if quiet { shutdown } else { 0.0 };
                 Color::srgb(0.38 + warmth * 0.05, 0.39 + warmth * 0.03, 0.29)
             }
             DecorPart::Route(index) => {
-                if quiet || stage == ConnectionStage::Reception && !pending {
+                if quiet && shutdown > 0.7 || stage == ConnectionStage::Reception && !pending {
                     dim
                 } else if index < 12 {
                     cream
@@ -429,7 +486,7 @@ pub(super) fn render_decor(
                     dim
                 } else if runtime.presentation.scan > 0.0 && !reduced {
                     Color::srgb(0.72, 0.67, 0.48)
-                } else if index < run.connection_progress.inspections {
+                } else if index < input.inspections {
                     cream
                 } else {
                     Color::srgb(0.42, 0.34, 0.43)
@@ -454,7 +511,7 @@ pub(super) fn render_decor(
                 Color::srgb(0.16, 0.22, 0.20)
             }
             DecorPart::DetourSeal(index) => {
-                if run.connection_progress.detour_claimed {
+                if input.claimed {
                     Color::srgb(0.45, 0.56, 0.42)
                 } else if matches!(
                     stage,
@@ -467,13 +524,13 @@ pub(super) fn render_decor(
                 }
             }
             DecorPart::Charge(index) => {
-                if runtime.presentation.acquisition <= 0.0 {
+                if acquisition <= 0.0 || !input.protected {
                     *visibility = Visibility::Hidden;
                 }
                 let radius = if reduced {
                     30.0
                 } else {
-                    30.0 + (1.4 - runtime.presentation.acquisition) * 16.0
+                    30.0 + (1.4 - acquisition) * 16.0
                 };
                 let angle = f32::from(index) * std::f32::consts::FRAC_PI_4;
                 transform.translation = (player + Vec2::new(angle.cos(), angle.sin()) * radius)
@@ -505,6 +562,8 @@ mod tests {
             stage,
             pending: false,
             claimed: false,
+            protected: false,
+            detour: false,
             inspections: 0,
         }
     }
@@ -522,6 +581,7 @@ mod tests {
         state.pending = false;
         assert_eq!(director.observe(state, 0.0), vec![CenterSound::Partition]);
         state.claimed = true;
+        state.protected = true;
         assert_eq!(director.observe(state, 0.0), vec![CenterSound::Protection]);
         assert!(director.acquisition > 0.0);
         assert!(CenterPresentation::default().observe(state, 0.0).is_empty());
@@ -552,6 +612,7 @@ mod tests {
             .init_resource::<HitStop>()
             .init_resource::<AudioCueQueue>()
             .init_resource::<CombatLab>()
+            .init_resource::<crate::center_spectacle::ShowcaseConfig>()
             .init_resource::<ButtonInput<KeyCode>>()
             .insert_resource(AccessibilitySettings::from_preferences(
                 &Preferences::default(),
@@ -563,6 +624,7 @@ mod tests {
                     update_presentation,
                     render_decor,
                     automatic_trainer::render_automatic_trainer,
+                    crate::center_spectacle::render_spectacle,
                 )
                     .chain(),
             );
@@ -581,6 +643,7 @@ mod tests {
             .resource_mut::<RunWorld>()
             .connection_progress
             .detour_claimed = true;
+        app.world_mut().resource_mut::<RunWorld>().protective_charge = true;
         let original = app.world().resource::<RunWorld>().0.clone();
         app.update();
         assert_eq!(
@@ -635,7 +698,7 @@ mod tests {
             app.update();
             let mut entities = app.world_mut().query_filtered::<Entity, With<Transform>>();
             let initial = entities.iter(app.world()).collect::<Vec<_>>();
-            assert!(initial.len() < 240);
+            assert!(initial.len() < 650);
             for tick in 0..500 {
                 app.world_mut()
                     .resource_mut::<ConnectionRuntime>()
@@ -678,6 +741,7 @@ mod tests {
                 ) && **visibility == Visibility::Visible)
                 .all(|(_, sprite, _)| sprite.color == gold)
         );
+        app.world_mut().resource_mut::<RunWorld>().protective_charge = true;
         app.world_mut()
             .resource_mut::<ConnectionRuntime>()
             .presentation

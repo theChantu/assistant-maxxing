@@ -77,6 +77,10 @@ pub(crate) enum CenterSound {
     Scan,
     Release,
     LinkBreak,
+    Network,
+    Latch,
+    Receipt,
+    Vent,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -169,7 +173,10 @@ struct MusicVoice;
 pub(crate) struct CenterVoice;
 
 #[derive(Component)]
-struct MusicFade(f32);
+struct MusicFade(f32, f32);
+
+#[derive(Component)]
+struct CenterLayer(u8);
 
 fn fade_music(
     mut commands: Commands,
@@ -184,7 +191,7 @@ fn fade_music(
         fade.0 = (fade.0 - clock.time.delta_secs()).max(0.0);
         if let Some(mut sink) = sink {
             sink.set_volume(Volume::Linear(
-                effective_volume(&settings, *voice) * (fade.0 / 0.7).clamp(0.0, 1.0),
+                effective_volume(&settings, *voice) * (fade.0 / fade.1).clamp(0.0, 1.0),
             ));
         }
         if fade.0 == 0.0 {
@@ -218,6 +225,12 @@ struct AudioLibrary {
     center_protection: Handle<AudioSource>,
     center_scan: Handle<AudioSource>,
     center_release: Handle<AudioSource>,
+    center_network: Handle<AudioSource>,
+    center_latch: Handle<AudioSource>,
+    center_receipt: Handle<AudioSource>,
+    center_vent: Handle<AudioSource>,
+    center_drive: Handle<AudioSource>,
+    center_air: Handle<AudioSource>,
     center_link_break: Handle<AudioSource>,
     observation_switch: Handle<AudioSource>,
     observation_hum: Handle<AudioSource>,
@@ -266,6 +279,12 @@ fn initialize_audio_assets(mut commands: Commands, mut sources: ResMut<Assets<Au
         center_protection: add(SynthSpec::chime(640.0, 0.5)),
         center_scan: add(SynthSpec::pulse(360.0, 0.2)),
         center_release: add(SynthSpec::drop(110.0, 0.35)),
+        center_network: add(SynthSpec::rise(95.0, 0.6)),
+        center_latch: add(SynthSpec::noise(0.1, 0xce02)),
+        center_receipt: add(SynthSpec::pulse(180.0, 0.28)),
+        center_vent: add(SynthSpec::drop(65.0, 0.4)),
+        center_drive: add(SynthSpec::ambience(46.0, 0xce03)),
+        center_air: add(SynthSpec::ambience(164.0, 0xce04)),
         center_link_break: add(SynthSpec::drop(420.0, 0.16)),
         observation_switch: add(SynthSpec::noise(0.09, 0x0b51)),
         observation_hum: add(SynthSpec::drop(96.0, 1.5)),
@@ -318,14 +337,21 @@ fn update_soundscape(
     settings: Res<AudioSettings>,
     library: Option<Res<AudioLibrary>>,
     mut mixer: ResMut<AudioMixer>,
-    music: Query<Entity, With<MusicVoice>>,
+    music: Query<(Entity, Option<&CenterLayer>), With<MusicVoice>>,
 ) {
     if mixer.desired_soundscape == mixer.active_soundscape {
         return;
     }
-    for entity in &music {
+    for (entity, layer) in &music {
         if mixer.desired_soundscape == Soundscape::Silent {
-            commands.entity(entity).insert(MusicFade(0.7));
+            let duration = layer.map_or(0.7, |layer| match layer.0 {
+                0 => 2.8,
+                1 => 1.6,
+                _ => 0.7,
+            });
+            commands
+                .entity(entity)
+                .insert(MusicFade(duration, duration));
         } else {
             commands.entity(entity).despawn();
         }
@@ -351,7 +377,7 @@ fn update_soundscape(
             1.0
         },
     };
-    commands.spawn((
+    let mut music = commands.spawn((
         AudioPlayer::new(handle),
         PlaybackSettings {
             mode: PlaybackMode::Loop,
@@ -361,6 +387,29 @@ fn update_soundscape(
         voice,
         MusicVoice,
     ));
+    if mixer.active_soundscape == Soundscape::Center {
+        music.insert(CenterLayer(0));
+        for (index, handle, volume) in [
+            (1, library.center_drive.clone(), 0.2),
+            (2, library.center_air.clone(), 0.12),
+        ] {
+            let layer_voice = AudioVoice {
+                base_volume: volume,
+                ..voice
+            };
+            commands.spawn((
+                MusicVoice,
+                CenterLayer(index),
+                layer_voice,
+                AudioPlayer::new(handle),
+                PlaybackSettings {
+                    mode: PlaybackMode::Loop,
+                    volume: Volume::Linear(effective_volume(&settings, layer_voice)),
+                    ..default()
+                },
+            ));
+        }
+    }
 }
 
 fn play_audio_cues(
@@ -499,6 +548,10 @@ fn cue_handle(library: &AudioLibrary, cue: AudioCue) -> Handle<AudioSource> {
             CenterSound::Scan => library.center_scan.clone(),
             CenterSound::Release => library.center_release.clone(),
             CenterSound::LinkBreak => library.center_link_break.clone(),
+            CenterSound::Network => library.center_network.clone(),
+            CenterSound::Latch => library.center_latch.clone(),
+            CenterSound::Receipt => library.center_receipt.clone(),
+            CenterSound::Vent => library.center_vent.clone(),
         },
         AudioCue::ProtectionBreak => library.menu_confirm.clone(),
         AudioCue::Observation(sound) => match sound {
@@ -678,6 +731,57 @@ fn encode_wav(samples: &[i16]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn facility_ambience_releases_in_three_bounded_layers() {
+        let mut app = App::new();
+        let mut time = Time::<()>::default();
+        time.advance_by(std::time::Duration::from_millis(100));
+        app.insert_resource(time)
+            .init_resource::<AudioSettings>()
+            .init_resource::<crate::GameDialogue>()
+            .init_resource::<crate::HitStop>()
+            .insert_resource(crate::GameScreen::Gameplay)
+            .insert_resource(crate::AccessibilitySettings::from_preferences(
+                &crate::Preferences::default(),
+            ))
+            .insert_resource(AudioMixer {
+                desired_soundscape: Soundscape::Silent,
+                active_soundscape: Soundscape::Center,
+                ..default()
+            })
+            .add_systems(Update, (update_soundscape, fade_music).chain());
+        let ids = (0..3)
+            .map(|index| {
+                app.world_mut()
+                    .spawn((
+                        MusicVoice,
+                        CenterLayer(index),
+                        AudioVoice {
+                            class: VoiceClass::Menu,
+                            bus: AudioBus::Music,
+                            base_volume: 0.2,
+                        },
+                    ))
+                    .id()
+            })
+            .collect::<Vec<_>>();
+        for _ in 0..8 {
+            app.update();
+        }
+        assert!(app.world().get_entity(ids[0]).is_ok());
+        assert!(app.world().get_entity(ids[1]).is_ok());
+        assert!(app.world().get_entity(ids[2]).is_err());
+        for _ in 0..10 {
+            app.update();
+        }
+        assert!(app.world().get_entity(ids[0]).is_ok());
+        assert!(app.world().get_entity(ids[1]).is_err());
+        for _ in 0..12 {
+            app.update();
+        }
+        assert!(ids.iter().all(|id| app.world().get_entity(*id).is_err()));
+    }
 
     #[test]
     fn center_cues_are_bounded_prioritize_warnings_and_clear_on_preview_switch() {

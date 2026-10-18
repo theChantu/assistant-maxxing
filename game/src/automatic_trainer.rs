@@ -148,18 +148,38 @@ type AutomaticParts<'w, 's> = Query<
     ),
 >;
 
+#[derive(SystemParam)]
+pub(super) struct AutomaticView<'w> {
+    run: Res<'w, RunWorld>,
+    runtime: Res<'w, ConnectionRuntime>,
+    screen: Res<'w, GameScreen>,
+    accessibility: Res<'w, AccessibilitySettings>,
+    config: Res<'w, crate::center_spectacle::ShowcaseConfig>,
+    lab: Res<'w, CombatLab>,
+}
+
 pub(super) fn render_automatic_trainer(
     mut commands: Commands,
-    run: Res<RunWorld>,
-    runtime: Res<ConnectionRuntime>,
-    screen: Res<GameScreen>,
-    accessibility: Res<AccessibilitySettings>,
+    view: AutomaticView,
     roots: Query<Entity, With<AutomaticArt>>,
     mut parts: AutomaticParts,
 ) {
+    let AutomaticView {
+        run,
+        runtime,
+        screen,
+        accessibility,
+        config,
+        lab,
+    } = view;
     let visible =
         run.connection.is_some() && matches!(*screen, GameScreen::Gameplay | GameScreen::Paused);
-    let clock = if run.connection == Some(ConnectionStage::Diverted) && run.combat_active() {
+    let showcase = config.active(&lab);
+    let clock = if let Some(automatic) =
+        showcase.and_then(|beat| beat.trainer(runtime.presentation.showcase_time))
+    {
+        automatic
+    } else if run.connection == Some(ConnectionStage::Diverted) && run.combat_active() {
         runtime.automatic
     } else {
         AutomaticTrainer::Parked
@@ -172,11 +192,16 @@ pub(super) fn render_automatic_trainer(
     }
     let gold = Color::srgb(0.95, 0.78, 0.25);
     let purple = Color::srgb(0.36, 0.28, 0.40);
-    let reduced = !accessibility.flashes_enabled;
+    let reduced = !accessibility.flashes_enabled || showcase.is_some() && config.reduced;
     let distance = reach(&crate::connection::layout(run.connection.unwrap()));
     for (part, mut transform, sprite, text, color, mut visibility) in &mut parts {
         *visibility = Visibility::Visible;
         if let Some(mut text) = text {
+            transform.translation.y = if clock == AutomaticTrainer::Parked {
+                -68.0
+            } else {
+                68.0
+            };
             let label = clock.label();
             if text.0 != label {
                 text.0 = label;
@@ -303,7 +328,15 @@ pub(super) fn render_automatic_trainer(
                 } else {
                     gold
                 }),
-                Transform::from_xyz(-350.0, 68.0, 0.33),
+                Transform::from_xyz(
+                    -350.0,
+                    if clock == AutomaticTrainer::Parked {
+                        -68.0
+                    } else {
+                        68.0
+                    },
+                    0.33,
+                ),
             ));
         });
 }

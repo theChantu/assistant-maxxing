@@ -12,6 +12,7 @@ mod audio;
 mod automatic_trainer;
 mod ballistics;
 mod boss_narrative;
+mod center_spectacle;
 mod character_visual;
 mod companion;
 mod connection;
@@ -224,6 +225,7 @@ fn main() {
         .init_resource::<trainer::Trainer>()
         .init_resource::<observation::Observation>()
         .init_resource::<connection::ConnectionRuntime>()
+        .insert_resource(center_spectacle::ShowcaseConfig::from_args())
         .insert_resource(PlayerItems {
             equipment,
             inspect_open: false,
@@ -340,11 +342,13 @@ fn main() {
                     update_partner_art,
                     environment::update_environment,
                     environment::update_support_art,
+                    environment::update_dispenser_mechanism,
                     trainer_scene::render_trainer,
                     observation_scene::render_observation,
                     connection_scene::render_connection,
                     connection_presentation::update_presentation,
                     connection_presentation::render_decor,
+                    center_spectacle::render_spectacle,
                     automatic_trainer::render_automatic_trainer,
                 )
                     .chain(),
@@ -539,6 +543,9 @@ enum CombatLabEncounter {
 
 impl CombatLabEncounter {
     fn connection_launch_argument(argument: &str) -> Option<Self> {
+        if let Some(beat) = center_spectacle::Showcase::parse(argument) {
+            return Some(beat.fixture());
+        }
         Some(match argument {
             "--connection-preview" | "--connection-preview=full" => Self::ConnectionFull,
             "--connection-preview=target" => Self::AutomaticTarget,
@@ -1331,6 +1338,7 @@ struct DamageSources<'w, 's> {
 
 #[derive(SystemParam)]
 struct RunMenuState<'w, 's> {
+    showcase: Res<'w, center_spectacle::ShowcaseConfig>,
     connection: ResMut<'w, connection::ConnectionRuntime>,
     observation: ResMut<'w, observation::Observation>,
     trainer: ResMut<'w, trainer::Trainer>,
@@ -3203,6 +3211,16 @@ fn load_next_combat_lab_encounter(
     };
     if let Some(stage) = state.run.connection {
         connection::prepare_preview(&mut state.run, stage);
+        if let Some(beat) = state.showcase.active(&state.combat_lab) {
+            use center_spectacle::Showcase;
+            match beat {
+                Showcase::Consumed => state.run.protective_charge = false,
+                Showcase::InspectionOne => state.run.connection_progress.inspections = 1,
+                Showcase::InspectionTwo => state.run.connection_progress.inspections = 2,
+                Showcase::InspectionThree => state.run.connection_progress.inspections = 3,
+                _ => {}
+            }
+        }
         if encounter == CombatLabEncounter::ConnectionProtection {
             state.run.protective_charge = true;
             state.run.connection_progress.defeated[2] = 2;

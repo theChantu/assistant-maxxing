@@ -255,6 +255,17 @@ pub(super) struct SupportStar;
 #[derive(Component)]
 pub(super) struct SupportText;
 
+#[derive(Component)]
+pub(super) struct DispenserMechanism {
+    owner: Entity,
+    part: DispenserPart,
+}
+enum DispenserPart {
+    Shutter(f32),
+    Bellows(u8),
+    Lamp,
+}
+
 pub(super) fn spawn_dispenser_art(commands: &mut Commands, owner: Entity) {
     commands.entity(owner).with_children(|parent| {
         for (position, size, color) in [
@@ -269,6 +280,34 @@ pub(super) fn spawn_dispenser_art(commands: &mut Commands, owner: Entity) {
                 Transform::from_translation(position.extend(0.03)),
             ));
         }
+        for side in [-1.0, 1.0] {
+            parent.spawn((
+                DispenserMechanism {
+                    owner,
+                    part: DispenserPart::Shutter(side),
+                },
+                Sprite::from_color(CREAM, Vec2::new(10.0, 12.0)),
+                Transform::from_xyz(side * 5.0, 8.0, 0.05),
+            ));
+        }
+        for index in 0..4 {
+            parent.spawn((
+                DispenserMechanism {
+                    owner,
+                    part: DispenserPart::Bellows(index),
+                },
+                Sprite::from_color(Color::srgb(0.62, 0.36, 0.42), Vec2::new(4.0, 4.0)),
+                Transform::from_xyz(-9.0 + f32::from(index) * 6.0, -14.0, 0.05),
+            ));
+        }
+        parent.spawn((
+            DispenserMechanism {
+                owner,
+                part: DispenserPart::Lamp,
+            },
+            Sprite::from_color(SAGE, Vec2::splat(4.0)),
+            Transform::from_xyz(0.0, 20.0, 0.05),
+        ));
     });
     commands.spawn((
         SupportVisual {
@@ -320,6 +359,47 @@ pub(super) fn spawn_dispenser_art(commands: &mut Commands, owner: Entity) {
         Transform::default(),
         Visibility::Hidden,
     ));
+}
+
+pub(super) fn update_dispenser_mechanism(
+    enemies: Query<&TestEnemy>,
+    clock: crate::connection_presentation::PresentationClock,
+    mut parts: Query<(&DispenserMechanism, &mut Sprite, &mut Transform)>,
+) {
+    for (mechanism, mut sprite, mut transform) in &mut parts {
+        let Ok(enemy) = enemies.get(mechanism.owner) else {
+            continue;
+        };
+        let opening = match enemy.support {
+            SupportState::Seeking => 0.2,
+            SupportState::Winding { remaining, .. } => (1.0 - remaining / 0.9).clamp(0.0, 1.0),
+            SupportState::Shielding { .. } => 1.0,
+            SupportState::Cooldown(_) => 0.0,
+        };
+        let opening = if clock.accessibility.flashes_enabled {
+            opening
+        } else {
+            opening.floor()
+        };
+        match mechanism.part {
+            DispenserPart::Shutter(side) => {
+                transform.translation.x = side * (5.0 + (opening * 8.0).round())
+            }
+            DispenserPart::Bellows(index) => {
+                sprite.custom_size = Some(Vec2::new(
+                    4.0,
+                    4.0 + (opening * (if index % 2 == 0 { 8.0 } else { 4.0 })).round(),
+                ))
+            }
+            DispenserPart::Lamp => {
+                sprite.color = match enemy.support {
+                    SupportState::Shielding { .. } => Color::srgb(0.87, 0.66, 0.29),
+                    SupportState::Cooldown(_) => PURPLE,
+                    _ => SAGE,
+                }
+            }
+        }
+    }
 }
 
 type SupportArtQuery<'w, 's> = Query<
@@ -484,7 +564,10 @@ mod tests {
                     );
                 },
             )
-            .add_systems(Update, update_support_art);
+            .add_systems(
+                Update,
+                (update_support_art, update_dispenser_mechanism).chain(),
+            );
         app.update();
         let mut enemies = app.world_mut().query::<(Entity, &TestEnemy)>();
         let source = enemies
@@ -506,6 +589,13 @@ mod tests {
             .unwrap()
             .shield_source = Some(source);
         app.update();
+        let mut shutters = app.world_mut().query::<(&DispenserMechanism, &Transform)>();
+        assert!(
+            shutters
+                .iter(app.world())
+                .filter(|(part, _)| matches!(part.part, DispenserPart::Shutter(_)))
+                .all(|(_, transform)| transform.translation.x.abs() == 13.0)
+        );
         app.world_mut()
             .get_mut::<TestEnemy>(source)
             .unwrap()
@@ -519,6 +609,12 @@ mod tests {
             .world_mut()
             .query_filtered::<(&SupportVisual, &Visibility), With<SupportStar>>();
         assert_eq!(stars.single(app.world()).unwrap().0.rupture, 0.22);
+        assert!(
+            shutters
+                .iter(app.world())
+                .filter(|(part, _)| matches!(part.part, DispenserPart::Shutter(_)))
+                .all(|(_, transform)| transform.translation.x.abs() == 5.0)
+        );
         assert_eq!(*stars.single(app.world()).unwrap().1, Visibility::Visible);
         *app.world_mut().resource_mut::<GameScreen>() = GameScreen::Paused;
         for _ in 0..10 {

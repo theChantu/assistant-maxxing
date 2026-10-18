@@ -877,6 +877,45 @@ Two additional F12 fixtures expose **Protection Ceremony** and **Quiet Approach*
 only; **R** reloads the fixture, and Escape restores the original run. Other fixtures retain their
 existing controls. Center audio voices and pending Center cues are cleared when switching fixtures.
 
+### Connection Center — coordinated facility spectacle
+
+The equipment now forms one visible institution. A segmented purple service trunk runs along the
+upper architecture, with separate Trainer, optional-treatment, support, and certification branches.
+Activation travels through the network; the declined detour stays dormant. Wider machinery backing
+is drawn behind actors, while foreground certification parts remain within the existing solid gate.
+
+The Trainer has a padded opening casing and tissue-like drive bellows synchronized to its unchanged
+3/1/4-second cycle. The protection apparatus occupies an upper service alcove: four applicators,
+staggered bellows, and a receipt slot perform a 2.2-second treatment ceremony after the authoritative
+reward. Immediate charge consumption cancels acquisition effects and the ceremony's receipt cue.
+The shared Dispenser has moving aperture shutters, contracting bellows, and a shielding indicator.
+
+The readiness gate assembles a large nested-bracket certification seal over 1.8 seconds. The three
+finite inspections produce a scan, partial mechanical alignment, and a stamp/receipt response.
+Going anyway interrupts the current alignment and starts a 2.8-second room-wide shutdown: the gate
+releases, activity drains backward through the conduits, support and treatment fittings settle,
+and the Trainer casing closes. Three ambient machinery layers fade separately. Reaching the chair
+early immediately settles the visual sequence; no animation delays movement or progression.
+
+The normal full circuit remains `cargo run -p assistant-game -- --connection-preview`. For rendered
+review without manually reaching an animation frame, launch an explicitly non-canonical held pose:
+
+```powershell
+cargo run -p assistant-game -- --center-beat=inspection3
+cargo run -p assistant-game -- --center-beat=treatment
+cargo run -p assistant-game -- --center-beat=shutdown --center-play
+cargo run -p assistant-game -- --center-beat=warning --center-low-motion
+```
+
+Available beats: `reception`, `clearance`, `ready`, `warning`, `pulse`, `recovery`, `direct`, `detour`,
+`treatment`, `consumed`, `assembly`, `inspection1`, `inspection2`, `inspection3`, `interrupted`,
+`shutdown`, and `settled`. Each chooses its corresponding lab fixture. **N** advances the sampled
+pose by 0.2 seconds; **P** toggles playback; **R** resets the fixture. `--center-play` starts playback
+automatically and `--center-low-motion` selects reduced presentation for those poses. Pose sampling
+does not drive combat or grant rewards; direct/detour fixtures still contain their normal combat.
+Use the existing `--connection-preview=support` fixture for live Dispenser connection/interruption.
+The pose override is inactive outside its matching lab fixture. Escape restores the original run.
+
 ### Observation Court — Please Remain Visible
 
 Floor one may contain one seeded **Observation Court**, an open room with a simple Lunger
