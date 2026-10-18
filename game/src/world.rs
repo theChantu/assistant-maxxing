@@ -103,6 +103,7 @@ pub(crate) struct EncounterEnemy {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RoomState {
+    pub(crate) observation: bool,
     pub(crate) trainer: Option<crate::trainer::TrainerPlacement>,
     pub(crate) gratitude: bool,
     pub(crate) pod: Option<FulfillmentPod>,
@@ -195,6 +196,7 @@ impl DungeonMap {
         let mut rooms = BTreeMap::from([(
             start,
             RoomState {
+                observation: false,
                 trainer: None,
                 gratitude: false,
                 pod: None,
@@ -221,6 +223,7 @@ impl DungeonMap {
             rooms.insert(
                 candidate,
                 RoomState {
+                    observation: false,
                     trainer: None,
                     gratitude: false,
                     pod: None,
@@ -332,6 +335,22 @@ impl DungeonMap {
                 defeated: false,
             }];
         }
+        if spec.boss_kind == EncounterEnemyKind::DinkTank
+            && let Some(room) = rooms.values_mut().find(|room| {
+                room.kind == RoomKind::Combat
+                    && room.template == RoomTemplate::Open
+                    && room.pod.is_none()
+                    && room.trainer.is_none()
+            })
+        {
+            room.observation = true;
+            room.gratitude = false;
+            room.encounter = vec![EncounterEnemy {
+                kind: EncounterEnemyKind::Lunger,
+                health_bonus: spec.health_bonus,
+                defeated: false,
+            }];
+        }
         Self {
             rooms,
             current: start,
@@ -423,6 +442,19 @@ impl DungeonMap {
             }
         }
         if self.rooms.values().any(|room| {
+            if room.observation
+                && (room.kind != RoomKind::Combat
+                    || room.template != RoomTemplate::Open
+                    || room.pod.is_some()
+                    || room.trainer.is_some()
+                    || room.gratitude
+                    || room
+                        .encounter
+                        .iter()
+                        .any(|enemy| enemy.kind != EncounterEnemyKind::Lunger))
+            {
+                return true;
+            }
             if room.trainer.is_some()
                 && (room.kind != RoomKind::Combat
                     || room.template != RoomTemplate::CenterBlock
@@ -1060,6 +1092,43 @@ mod tests {
             assert!(restored.is_valid());
         }
         assert_eq!(orientations, [true, true]);
+    }
+
+    #[test]
+    fn observation_courts_are_first_floor_only_seeded_and_exclude_other_gimmicks() {
+        let mut seen = false;
+        for seed in 0..128 {
+            let mut floor = spec(13);
+            floor.boss_kind = EncounterEnemyKind::DinkTank;
+            let dungeon = DungeonMap::generate(seed, floor);
+            let courts = dungeon
+                .rooms
+                .values()
+                .filter(|room| room.observation)
+                .collect::<Vec<_>>();
+            assert!(courts.len() <= 1);
+            seen |= !courts.is_empty();
+            for room in courts {
+                assert_eq!(room.kind, RoomKind::Combat);
+                assert_eq!(room.template, RoomTemplate::Open);
+                assert!(!room.gratitude && room.trainer.is_none() && room.pod.is_none());
+                assert_eq!(room.encounter.len(), 1);
+                assert_eq!(room.encounter[0].kind, EncounterEnemyKind::Lunger);
+            }
+            assert!(dungeon.is_valid());
+            assert_eq!(dungeon, DungeonMap::generate(seed, floor));
+            let restored: DungeonMap =
+                serde_json::from_str(&serde_json::to_string(&dungeon).unwrap()).unwrap();
+            assert_eq!(restored, dungeon);
+            floor.boss_kind = EncounterEnemyKind::GoonKing;
+            assert!(
+                DungeonMap::generate(seed, floor)
+                    .rooms
+                    .values()
+                    .all(|room| !room.observation)
+            );
+        }
+        assert!(seen);
     }
 
     #[test]

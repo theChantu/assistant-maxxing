@@ -23,6 +23,8 @@ mod item;
 mod item_visual;
 mod narrative;
 mod navigation;
+mod observation;
+mod observation_scene;
 mod obstacle_visual;
 mod partner;
 mod pod;
@@ -206,9 +208,14 @@ fn main() {
         .init_resource::<DeveloperHud>()
         .init_resource::<UiTransition>()
         .init_resource::<CutsceneDirector>()
-        .init_resource::<CombatLab>()
+        .insert_resource(CombatLab {
+            launch_observation: std::env::args()
+                .any(|argument| argument == "--observation-preview"),
+            ..default()
+        })
         .init_resource::<gratitude::GratitudeClock>()
         .init_resource::<trainer::Trainer>()
+        .init_resource::<observation::Observation>()
         .insert_resource(PlayerItems {
             equipment,
             inspect_open: false,
@@ -300,8 +307,12 @@ fn main() {
         .add_systems(
             Update,
             (
-                update_hit_stop,
-                spawn_combat_feedback,
+                (
+                    update_hit_stop,
+                    spawn_combat_feedback,
+                    observation::update_observation,
+                )
+                    .chain(),
                 animate_combat_feedback,
                 update_attack_visuals,
                 update_combat_feedback,
@@ -321,6 +332,7 @@ fn main() {
                     environment::update_environment,
                     environment::update_support_art,
                     trainer_scene::render_trainer,
+                    observation_scene::render_observation,
                 )
                     .chain(),
                 update_hud,
@@ -497,10 +509,12 @@ enum CombatLabEncounter {
     EnvironmentBoss,
     EnvironmentRespite,
     EnvironmentPod,
+    ObservationPreview,
+    ObservationCombat,
 }
 
 impl CombatLabEncounter {
-    const ALL: [Self; 23] = [
+    const ALL: [Self; 25] = [
         Self::LungerPack,
         Self::RangedPressure,
         Self::DinkTank,
@@ -524,6 +538,8 @@ impl CombatLabEncounter {
         Self::EnvironmentBoss,
         Self::EnvironmentRespite,
         Self::EnvironmentPod,
+        Self::ObservationPreview,
+        Self::ObservationCombat,
     ];
 
     const fn at(index: usize) -> Self {
@@ -555,12 +571,15 @@ impl CombatLabEncounter {
             Self::EnvironmentBoss => "ENVIRONMENT · PRIVATE ARENA",
             Self::EnvironmentRespite => "ENVIRONMENT · TRACKED REST",
             Self::EnvironmentPod => "ENVIRONMENT · FULFILLMENT SERVICES",
+            Self::ObservationPreview => "OBSERVATION COURT · SCENE",
+            Self::ObservationCombat => "OBSERVATION COURT · COMBAT",
         }
     }
 
     fn room(self) -> RoomState {
         if let Some((kind, template)) = self.environment_template() {
             return RoomState {
+                observation: self == Self::ObservationPreview,
                 trainer: None,
                 kind,
                 template,
@@ -584,6 +603,7 @@ impl CombatLabEncounter {
                 | Self::RecoveryPod
         ) {
             return RoomState {
+                observation: false,
                 trainer: None,
                 gratitude: false,
                 kind: RoomKind::Reward,
@@ -601,6 +621,12 @@ impl CombatLabEncounter {
             };
         }
         let (kind, template, enemies) = match self {
+            Self::ObservationCombat => (
+                RoomKind::Combat,
+                RoomTemplate::Open,
+                vec![EncounterEnemyKind::Lunger],
+            ),
+            Self::ObservationPreview => unreachable!("scene preview handled above"),
             Self::TrainerTarget | Self::TrainerLunger => (
                 RoomKind::Combat,
                 RoomTemplate::CenterBlock,
@@ -674,6 +700,7 @@ impl CombatLabEncounter {
             ),
         };
         RoomState {
+            observation: self == Self::ObservationCombat,
             trainer: matches!(
                 self,
                 Self::TrainerTarget | Self::TrainerLunger | Self::TrainerSupport
@@ -701,6 +728,7 @@ impl CombatLabEncounter {
 
     fn environment_template(self) -> Option<(RoomKind, RoomTemplate)> {
         Some(match self {
+            Self::ObservationPreview => (RoomKind::Combat, RoomTemplate::Open),
             Self::EnvironmentLobby => (RoomKind::Start, RoomTemplate::Open),
             Self::EnvironmentCourt => (RoomKind::Combat, RoomTemplate::Open),
             Self::EnvironmentPillars => (RoomKind::Combat, RoomTemplate::TwinPillars),
@@ -715,6 +743,7 @@ impl CombatLabEncounter {
 }
 
 struct CombatLabSnapshot {
+    observation: observation::Observation,
     trainer: trainer::Trainer,
     gratitude: gratitude::GratitudeClock,
     run: RunSession,
@@ -727,6 +756,7 @@ struct CombatLabSnapshot {
 
 #[derive(Resource, Default)]
 struct CombatLab {
+    launch_observation: bool,
     next_encounter: usize,
     current: Option<CombatLabEncounter>,
     snapshot: Option<CombatLabSnapshot>,
@@ -1217,6 +1247,7 @@ struct DamageSources<'w, 's> {
 
 #[derive(SystemParam)]
 struct RunMenuState<'w, 's> {
+    observation: ResMut<'w, observation::Observation>,
     trainer: ResMut<'w, trainer::Trainer>,
     gratitude: ResMut<'w, gratitude::GratitudeClock>,
     screen: ResMut<'w, GameScreen>,
@@ -2470,6 +2501,14 @@ fn update_run_menu(
 ) {
     state.menu.input_lock_remaining =
         (state.menu.input_lock_remaining - time.delta_secs()).max(0.0);
+    if std::mem::take(&mut state.combat_lab.launch_observation) {
+        state.combat_lab.next_encounter = CombatLabEncounter::ALL
+            .iter()
+            .position(|encounter| *encounter == CombatLabEncounter::ObservationPreview)
+            .expect("registered observation preview");
+        enter_combat_lab(&mut commands, &mut state, &entities);
+        return;
+    }
     if keys.just_pressed(KeyCode::F7) {
         state.audio_settings.muted = !state.audio_settings.muted;
     }
@@ -2555,6 +2594,8 @@ fn update_run_menu(
                     CombatLabEncounter::TrainerTarget
                         | CombatLabEncounter::TrainerLunger
                         | CombatLabEncounter::TrainerSupport
+                        | CombatLabEncounter::ObservationPreview
+                        | CombatLabEncounter::ObservationCombat
                 )
             })
         {
@@ -2992,6 +3033,7 @@ fn enter_combat_lab(commands: &mut Commands, state: &mut RunMenuState, entities:
         return;
     };
     state.combat_lab.snapshot = Some(CombatLabSnapshot {
+        observation: state.observation.clone(),
         trainer: state.trainer.clone(),
         gratitude: state.gratitude.clone(),
         run: state.run.0.clone(),
@@ -3012,6 +3054,7 @@ fn load_next_combat_lab_encounter(
 ) {
     despawn_floor_entities(commands, entities);
     let encounter = state.combat_lab.take_next();
+    state.observation.reset();
     state.trainer.reset();
     state.gratitude.reset();
     state.run.0 = RunSession::new(COMBAT_LAB_SEED, None);
@@ -3064,6 +3107,7 @@ fn exit_combat_lab(commands: &mut Commands, state: &mut RunMenuState, entities: 
     state.combat_lab.current = None;
     *state.gratitude = snapshot.gratitude;
     *state.trainer = snapshot.trainer;
+    *state.observation = snapshot.observation;
     state.run.0 = snapshot.run;
     *state.items = snapshot.items;
     *state.round = snapshot.round;
@@ -3091,6 +3135,7 @@ fn start_new_run(
     entities: &FloorEntities,
     seed: u64,
 ) {
+    state.observation.reset();
     state.trainer.reset();
     state.gratitude.reset();
     despawn_floor_entities(commands, entities);
@@ -3176,6 +3221,7 @@ fn restore_latest_checkpoint(
     state: &mut RunMenuState,
     entities: &FloorEntities,
 ) {
+    state.observation.reset();
     state.trainer.reset();
     state.gratitude.reset();
     match state.save.journal.load() {
@@ -6861,6 +6907,7 @@ mod tests {
         let mut players = app.world_mut().query::<(&Player, &Transform)>();
         let (player, transform) = players.single(app.world()).unwrap();
         let snapshot = CombatLabSnapshot {
+            observation: observation::Observation::default(),
             trainer: trainer::Trainer::default(),
             gratitude: gratitude::GratitudeClock::default(),
             run: app.world().resource::<RunWorld>().0.clone(),

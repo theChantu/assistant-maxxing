@@ -28,6 +28,7 @@ impl Plugin for GameAudioPlugin {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum AudioCue {
+    Observation(ObservationSound),
     MenuMove,
     MenuConfirm,
     PlayerShot,
@@ -45,6 +46,16 @@ pub(crate) enum AudioCue {
     Descend,
     Extract,
     Defeat,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ObservationSound {
+    Switch,
+    Hum,
+    Seat,
+    Presence,
+    Announcement,
+    Restore,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,6 +141,7 @@ struct MusicVoice;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum VoiceClass {
+    Environment,
     Shot,
     Impact,
     Warning,
@@ -145,6 +157,12 @@ enum AudioBus {
 
 #[derive(Resource)]
 struct AudioLibrary {
+    observation_switch: Handle<AudioSource>,
+    observation_hum: Handle<AudioSource>,
+    observation_seat: Handle<AudioSource>,
+    observation_presence: Handle<AudioSource>,
+    observation_announcement: Handle<AudioSource>,
+    observation_restore: Handle<AudioSource>,
     player_shot: Handle<AudioSource>,
     enemy_attack: Handle<AudioSource>,
     hit: Handle<AudioSource>,
@@ -178,6 +196,12 @@ fn initialize_audio_assets(mut commands: Commands, mut sources: ResMut<Assets<Au
         })
     };
     commands.insert_resource(AudioLibrary {
+        observation_switch: add(SynthSpec::noise(0.09, 0x0b51)),
+        observation_hum: add(SynthSpec::drop(96.0, 1.5)),
+        observation_seat: add(SynthSpec::rise(62.0, 0.35)),
+        observation_presence: add(SynthSpec::drop(42.0, 0.9)),
+        observation_announcement: add(SynthSpec::chime(540.0, 0.48)),
+        observation_restore: add(SynthSpec::rise(96.0, 0.6)),
         player_shot: add(SynthSpec::zap(760.0, 0.075)),
         enemy_attack: add(SynthSpec::zap(260.0, 0.11)),
         hit: add(SynthSpec::noise(0.07, 0x17)),
@@ -331,6 +355,7 @@ struct CueProfile {
 
 fn cue_profile(cue: AudioCue) -> CueProfile {
     let (class, volume, cooldown, voice_limit, pitch_variation) = match cue {
+        AudioCue::Observation(_) => (VoiceClass::Environment, 0.24, 0.08, 2, 0.0),
         AudioCue::PlayerShot => (VoiceClass::Shot, 0.34, 0.035, 4, 0.055),
         AudioCue::EnemyAttack(_) => (VoiceClass::Shot, 0.5, 0.055, 4, 0.035),
         AudioCue::Hit => (VoiceClass::Impact, 0.48, 0.025, 4, 0.07),
@@ -359,6 +384,7 @@ fn cue_profile(cue: AudioCue) -> CueProfile {
 
 fn cue_priority(cue: AudioCue) -> u8 {
     match cue {
+        AudioCue::Observation(_) => 0,
         AudioCue::Defeat | AudioCue::Extract | AudioCue::BossClear | AudioCue::BossPhase => 5,
         AudioCue::PlayerDamaged | AudioCue::Descend | AudioCue::RoomClear => 4,
         AudioCue::EnemyTelegraph(_) | AudioCue::EnemyDeath | AudioCue::Sleep => 3,
@@ -370,6 +396,14 @@ fn cue_priority(cue: AudioCue) -> u8 {
 
 fn cue_handle(library: &AudioLibrary, cue: AudioCue) -> Handle<AudioSource> {
     match cue {
+        AudioCue::Observation(sound) => match sound {
+            ObservationSound::Switch => library.observation_switch.clone(),
+            ObservationSound::Hum => library.observation_hum.clone(),
+            ObservationSound::Seat => library.observation_seat.clone(),
+            ObservationSound::Presence => library.observation_presence.clone(),
+            ObservationSound::Announcement => library.observation_announcement.clone(),
+            ObservationSound::Restore => library.observation_restore.clone(),
+        },
         AudioCue::MenuMove => library.menu_move.clone(),
         AudioCue::MenuConfirm => library.menu_confirm.clone(),
         AudioCue::PlayerShot => library.player_shot.clone(),

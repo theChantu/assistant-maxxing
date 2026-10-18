@@ -802,6 +802,33 @@ this version. F12 adds **Compulsory Gratitude**, **Supported Avoidance**, and **
 combat previews before the environment previews. These mechanics grant no extra currencies for
 shield breaks, reconnects, or hazard cycles.
 
+### Observation Court — Please Remain Visible
+
+Floor one may contain one seeded **Observation Court**, an open room with a simple Lunger
+encounter, a frosted observation window, and four empty perimeter seats. Two seconds after
+entry, its fluorescents switch off in sequence. Emergency lighting reveals vein-like upholstery
+and a dotted observation diagram pointing toward Jeremy's sampled position. The seats turn
+toward that position one by one; a huge indistinct silhouette passes behind the glass.
+
+The announcement reads **YOUR PRIVACY IS IMPORTANT TO US. PLEASE REMAIN VISIBLE.** The lights
+and ordinary court markings return after the eleven-second reveal. The seats remain turned,
+and the announcement stays readable after combat. Clearing the encounter lets the active reveal
+finish; leaving removes its scenery, and revisiting a cleared court shows a stable final tableau.
+Restarting an uncleared encounter restarts the reveal. The room excludes other hazards, Trainers,
+Dispensers, pods, and bosses, and its encounter stays within existing budgets.
+
+Lighting masks stay below actors, projectiles, and attack telegraphs. The presentation only reads
+game state and pauses with gameplay, modal dialogue, and hit-stop. The **flashes off** accessibility
+setting provides gentler dimming and immediate seat-pose changes. Environmental sounds have low
+priority and a two-voice cap so combat cues retain priority; no voice recording is required.
+
+From **F10**, cycle with **F12** through the eight existing environment previews to **Observation
+Court · Scene**, then **Observation Court · Combat**. **R** restarts either fixture, **N** advances
+to the next major beat and holds it, and **P** toggles presentation playback. In the combat fixture,
+these playback controls affect only the reveal, so enemies keep fighting. Escape restores the
+original run and presentation state. The first preview plays the entire scene without enemies.
+Launch that isolated preview directly with `cargo run -p assistant-game -- --observation-preview`.
+
 ### Personal Space Trainer
 
 Selected ordinary solo-trainer rooms now contain a **Personal Space Trainer**, a purple machine
@@ -855,7 +882,7 @@ Ordinary room clears secure one catalog credit; bosses secure five. Extraction a
 completed floor, capped at fifteen bonus credits. Total earnings cap at 100 per run. Death retains
 secured credits, but grants no extraction bonus. Credits, purchases, starter selection, and the run's
 banking receipt share the checksummed two-slot save journal, so a rollback restores both sides of a
-transaction. This is save schema 4; development saves from prior schemas are not migrated.
+transaction. This is save schema 5; development saves from prior schemas are not migrated.
 Validation Tokens, current equipment, and reflection meters reset for a new run.
 
 F12 Combat Lab now appends genuine pod, Accountability Partner, empty-wallet, full-wallet, and

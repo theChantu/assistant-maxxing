@@ -115,8 +115,9 @@ pub(super) fn update_environment(
         room.kind,
         room.gratitude,
     );
-    let visible =
-        *view.screen == GameScreen::Gameplay && (view.run.floor_number == 1 || room.gratitude);
+    let visible = !room.observation
+        && *view.screen == GameScreen::Gameplay
+        && (view.run.floor_number == 1 || room.gratitude);
     let mut found = false;
     for (entity, root) in &roots {
         if visible && root.0 == key {
