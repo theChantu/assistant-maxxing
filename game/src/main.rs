@@ -9,11 +9,13 @@ use bevy::{
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod audio;
+mod automatic_trainer;
 mod ballistics;
 mod boss_narrative;
 mod character_visual;
 mod companion;
 mod connection;
+mod connection_progress;
 mod connection_scene;
 mod cutscene;
 mod dialogue;
@@ -211,7 +213,8 @@ fn main() {
         .init_resource::<UiTransition>()
         .init_resource::<CutsceneDirector>()
         .insert_resource(CombatLab {
-            launch_connection: std::env::args().any(|argument| argument == "--connection-preview"),
+            launch_connection: std::env::args()
+                .find_map(|argument| CombatLabEncounter::connection_launch_argument(&argument)),
             launch_observation: std::env::args()
                 .any(|argument| argument == "--observation-preview"),
             ..default()
@@ -339,6 +342,7 @@ fn main() {
                     trainer_scene::render_trainer,
                     observation_scene::render_observation,
                     connection_scene::render_connection,
+                    automatic_trainer::render_automatic_trainer,
                 )
                     .chain(),
                 update_hud,
@@ -361,6 +365,7 @@ fn main() {
                 tick_item_state,
                 gratitude::tick_gratitude,
                 trainer::tick_trainer,
+                automatic_trainer::tick_automatic_trainer,
                 update_enemy,
                 support::update_support,
             )
@@ -520,10 +525,28 @@ enum CombatLabEncounter {
     ConnectionFull,
     ConnectionPreparation,
     ConnectionGate,
+    AutomaticTarget,
+    AutomaticFight,
+    ConnectionDetour,
+    ConnectionProtection,
+    ConnectionSupport,
 }
 
 impl CombatLabEncounter {
-    const ALL: [Self; 28] = [
+    fn connection_launch_argument(argument: &str) -> Option<Self> {
+        Some(match argument {
+            "--connection-preview" | "--connection-preview=full" => Self::ConnectionFull,
+            "--connection-preview=target" => Self::AutomaticTarget,
+            "--connection-preview=trainer" => Self::AutomaticFight,
+            "--connection-preview=route" => Self::ConnectionPreparation,
+            "--connection-preview=detour" => Self::ConnectionDetour,
+            "--connection-preview=protection" => Self::ConnectionProtection,
+            "--connection-preview=support" => Self::ConnectionSupport,
+            "--connection-preview=gate" => Self::ConnectionGate,
+            _ => return None,
+        })
+    }
+    const ALL: [Self; 33] = [
         Self::LungerPack,
         Self::RangedPressure,
         Self::DinkTank,
@@ -550,7 +573,12 @@ impl CombatLabEncounter {
         Self::ObservationPreview,
         Self::ObservationCombat,
         Self::ConnectionFull,
+        Self::AutomaticTarget,
+        Self::AutomaticFight,
         Self::ConnectionPreparation,
+        Self::ConnectionDetour,
+        Self::ConnectionProtection,
+        Self::ConnectionSupport,
         Self::ConnectionGate,
     ];
 
@@ -585,9 +613,14 @@ impl CombatLabEncounter {
             Self::EnvironmentPod => "ENVIRONMENT · FULFILLMENT SERVICES",
             Self::ObservationPreview => "OBSERVATION COURT · SCENE",
             Self::ObservationCombat => "OBSERVATION COURT · COMBAT",
-            Self::ConnectionFull => "CONNECTION CENTER · FULL GRAYBOX",
-            Self::ConnectionPreparation => "CONNECTION CENTER · PREPARATION",
+            Self::ConnectionFull => "CONNECTION CENTER · FULL CIRCUIT",
+            Self::ConnectionPreparation => "CONNECTION CENTER · ROUTE CHOICE",
             Self::ConnectionGate => "CONNECTION CENTER · READINESS GATE",
+            Self::AutomaticTarget => "AUTOMATIC TRAINER · STATIONARY TARGET",
+            Self::AutomaticFight => "AUTOMATIC TRAINER · LUNGER",
+            Self::ConnectionDetour => "CONNECTION CENTER · OPTIONAL DETOUR",
+            Self::ConnectionProtection => "CONNECTION CENTER · PROTECTION",
+            Self::ConnectionSupport => "CONNECTION CENTER · SUPPORTED AVOIDANCE",
         }
     }
 
@@ -644,6 +677,11 @@ impl CombatLabEncounter {
             Self::ObservationPreview
             | Self::ConnectionFull
             | Self::ConnectionPreparation
+            | Self::AutomaticTarget
+            | Self::AutomaticFight
+            | Self::ConnectionDetour
+            | Self::ConnectionProtection
+            | Self::ConnectionSupport
             | Self::ConnectionGate => unreachable!("scene preview handled above"),
             Self::TrainerTarget | Self::TrainerLunger => (
                 RoomKind::Combat,
@@ -746,9 +784,14 @@ impl CombatLabEncounter {
 
     fn environment_template(self) -> Option<(RoomKind, RoomTemplate)> {
         Some(match self {
-            Self::ConnectionFull | Self::ConnectionPreparation | Self::ConnectionGate => {
-                (RoomKind::Combat, RoomTemplate::Open)
-            }
+            Self::ConnectionFull
+            | Self::ConnectionPreparation
+            | Self::ConnectionGate
+            | Self::AutomaticTarget
+            | Self::AutomaticFight
+            | Self::ConnectionDetour
+            | Self::ConnectionProtection
+            | Self::ConnectionSupport => (RoomKind::Combat, RoomTemplate::Open),
             Self::ObservationPreview => (RoomKind::Combat, RoomTemplate::Open),
             Self::EnvironmentLobby => (RoomKind::Start, RoomTemplate::Open),
             Self::EnvironmentCourt => (RoomKind::Combat, RoomTemplate::Open),
@@ -778,7 +821,7 @@ struct CombatLabSnapshot {
 
 #[derive(Resource, Default)]
 struct CombatLab {
-    launch_connection: bool,
+    launch_connection: Option<CombatLabEncounter>,
     launch_observation: bool,
     next_encounter: usize,
     current: Option<CombatLabEncounter>,
@@ -913,6 +956,7 @@ enum FeedbackPalette {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum CombatFeedbackKind {
+    ProtectionBreak,
     Impact,
     EnemyDeath,
     PlayerDamaged,
@@ -1202,6 +1246,7 @@ struct RoomObstacle {
 
 #[derive(SystemParam)]
 struct HitTargets<'w, 's> {
+    connection_sources: Query<'w, 's, &'static connection::ConnectionEnemy>,
     projectiles: Query<'w, 's, (Entity, &'static Transform, &'static mut Projectile)>,
     enemy_projectiles: Query<'w, 's, Entity, With<EnemyProjectile>>,
     enemies: Query<'w, 's, (Entity, &'static mut TestEnemy, &'static Transform)>,
@@ -1823,6 +1868,17 @@ fn sync_audio_soundscape(
     mut mixer: ResMut<AudioMixer>,
 ) {
     let soundscape = match (*screen, run.phase) {
+        (GameScreen::Gameplay, _)
+            if matches!(
+                run.connection,
+                Some(connection::ConnectionStage::Approach | connection::ConnectionStage::Complete)
+            ) =>
+        {
+            Soundscape::Silent
+        }
+        (GameScreen::Gameplay, RunPhase::ConnectionCenter) if run.combat_active() => {
+            Soundscape::Combat
+        }
         (
             GameScreen::Title | GameScreen::Cutscene | GameScreen::Paused | GameScreen::Settings,
             _,
@@ -2079,7 +2135,7 @@ fn spawn_enemy(
     health_bonus: u8,
     position: Vec2,
     character_visuals: &CharacterVisualLibrary,
-) {
+) -> Entity {
     let (brain, health, size, color) = match kind {
         EncounterEnemyKind::AffirmationDispenser => (
             EnemyBrain::affirmation_dispenser(),
@@ -2175,6 +2231,7 @@ fn spawn_enemy(
         });
     }
     spawn_attack_visual_rig(commands, owner);
+    owner
 }
 
 fn spawn_attack_visual_rig(commands: &mut Commands, owner: Entity) {
@@ -2528,11 +2585,11 @@ fn update_run_menu(
 ) {
     state.menu.input_lock_remaining =
         (state.menu.input_lock_remaining - time.delta_secs()).max(0.0);
-    if std::mem::take(&mut state.combat_lab.launch_connection) {
+    if let Some(encounter) = state.combat_lab.launch_connection.take() {
         state.combat_lab.launch_observation = false;
         state.combat_lab.next_encounter = CombatLabEncounter::ALL
             .iter()
-            .position(|encounter| *encounter == CombatLabEncounter::ConnectionFull)
+            .position(|candidate| *candidate == encounter)
             .expect("registered connection preview");
         enter_combat_lab(&mut commands, &mut state, &entities);
         return;
@@ -2635,6 +2692,11 @@ fn update_run_menu(
                         | CombatLabEncounter::ConnectionFull
                         | CombatLabEncounter::ConnectionPreparation
                         | CombatLabEncounter::ConnectionGate
+                        | CombatLabEncounter::AutomaticTarget
+                        | CombatLabEncounter::AutomaticFight
+                        | CombatLabEncounter::ConnectionDetour
+                        | CombatLabEncounter::ConnectionProtection
+                        | CombatLabEncounter::ConnectionSupport
                 )
             })
         {
@@ -3110,10 +3172,21 @@ fn load_next_combat_lab_encounter(
         CombatLabEncounter::ConnectionFull => Some(connection::ConnectionStage::Reception),
         CombatLabEncounter::ConnectionPreparation => Some(connection::ConnectionStage::Preparation),
         CombatLabEncounter::ConnectionGate => Some(connection::ConnectionStage::Readiness),
+        CombatLabEncounter::AutomaticTarget | CombatLabEncounter::AutomaticFight => {
+            Some(connection::ConnectionStage::Diverted)
+        }
+        CombatLabEncounter::ConnectionDetour => Some(connection::ConnectionStage::Detour),
+        CombatLabEncounter::ConnectionSupport | CombatLabEncounter::ConnectionProtection => {
+            Some(connection::ConnectionStage::Support)
+        }
         _ => None,
     };
-    if state.run.connection.is_some() {
-        state.run.phase = RunPhase::ConnectionCenter;
+    if let Some(stage) = state.run.connection {
+        connection::prepare_preview(&mut state.run, stage);
+        if encounter == CombatLabEncounter::ConnectionProtection {
+            state.run.protective_charge = true;
+            state.run.connection_progress.defeated[2] = 2;
+        }
     }
     state.items.equipment = Equipment::default();
     state.items.inspect_open = false;
@@ -3373,6 +3446,7 @@ fn spawn_current_floor(
 ) {
     if let Some(stage) = run.connection {
         connection::spawn_layout(commands, stage);
+        connection::spawn_encounter(commands, run, character_visuals);
         return;
     }
     let map = &run.map;
@@ -3675,7 +3749,7 @@ fn fire_projectiles(
     mut audio: ResMut<AudioCueQueue>,
     mut players: Query<(&mut Player, &Transform)>,
 ) {
-    if run.phase != RunPhase::Playing {
+    if !run.combat_active() {
         return;
     }
     let Ok((mut player, transform)) = players.single_mut() else {
@@ -3905,7 +3979,10 @@ fn update_enemy(
                 cadence_multiplier: state.run.difficulty().cadence_multiplier,
             },
         );
-        if state.lab.current == Some(CombatLabEncounter::TrainerTarget) {
+        if matches!(
+            state.lab.current,
+            Some(CombatLabEncounter::TrainerTarget | CombatLabEncounter::AutomaticTarget)
+        ) {
             enemy.intent = EnemyIntent::IDLE;
         }
         if previous_cue != EnemyCue::Telegraph
@@ -4251,8 +4328,15 @@ fn resolve_projectile_hits(
                         seed: state.run.stats.enemies_defeated.saturating_add(1),
                     });
                     commands.entity(enemy_entity).despawn();
-                    let outcome = state.run.defeat_current_enemy(enemy.encounter_slot);
-                    if outcome.newly_cleared {
+                    let center = targets.connection_sources.get(enemy_entity).ok();
+                    let outcome = if let Some(source) = center {
+                        state
+                            .run
+                            .defeat_connection_enemy(source.0, enemy.encounter_slot)
+                    } else {
+                        state.run.defeat_current_enemy(enemy.encounter_slot)
+                    };
+                    if outcome.newly_cleared || center.is_some() {
                         state.checkpoint.active();
                     }
                     if outcome.room_cleared {
@@ -4272,6 +4356,7 @@ fn resolve_projectile_hits(
                         }
                     }
                     if outcome.room_cleared
+                        && center.is_none()
                         && let Some(kind) = state
                             .run
                             .map
@@ -4317,7 +4402,7 @@ fn damage_player(
     mut sources: DamageSources,
     obstacles: Query<&RoomObstacle>,
 ) {
-    if state.run.phase != RunPhase::Playing {
+    if !state.run.combat_active() {
         return;
     }
     let Ok((mut player, player_transform)) = players.single_mut() else {
@@ -4441,11 +4526,29 @@ fn damage_player_once(
     run: &mut RunWorld,
     checkpoint: &mut CheckpointRequest,
 ) {
+    if player.invulnerability_remaining > 0.0 || player.dash_remaining > 0.0 {
+        return;
+    }
+    if run.protective_charge {
+        run.protective_charge = false;
+        player.invulnerability_remaining = 0.75;
+        checkpoint.active();
+        feedback.push(CombatFeedback {
+            kind: CombatFeedbackKind::ProtectionBreak,
+            position,
+            direction: away,
+            palette: FeedbackPalette::Approval,
+            seed: 0x5a1e,
+        });
+        return;
+    }
     player.health = player.health.saturating_sub(1);
     run.record_damage();
     let defeated = player.health == 0 && run.defeat();
     if defeated {
         checkpoint.tombstone(run.root_seed);
+    } else if run.connection.is_some() {
+        checkpoint.active();
     }
     player.invulnerability_remaining = 0.75;
     player.knockback = away * 420.0;
@@ -4495,6 +4598,16 @@ fn spawn_combat_feedback(
         audio.emit(audio_cue_for_feedback(feedback.kind), feedback.seed);
         let hit_stop_factor = accessibility.hit_stop_factor();
         let (count, speed, lifetime, size, radial) = match feedback.kind {
+            CombatFeedbackKind::ProtectionBreak => {
+                spawn_feedback_pulse(
+                    &mut commands,
+                    feedback.position,
+                    feedback_color(FeedbackPalette::Approval),
+                    48.0,
+                    &mut budget,
+                );
+                (8, 140.0, 0.22, 5.0, true)
+            }
             CombatFeedbackKind::Impact => {
                 hit_stop.request(NORMAL_HIT_STOP * hit_stop_factor);
                 (5, 150.0, 0.16, 7.0, false)
@@ -4571,6 +4684,7 @@ fn spawn_combat_feedback(
 fn audio_cue_for_feedback(kind: CombatFeedbackKind) -> AudioCue {
     match kind {
         CombatFeedbackKind::Impact => AudioCue::Hit,
+        CombatFeedbackKind::ProtectionBreak => AudioCue::ProtectionBreak,
         CombatFeedbackKind::EnemyDeath => AudioCue::EnemyDeath,
         CombatFeedbackKind::PlayerDamaged => AudioCue::PlayerDamaged,
         CombatFeedbackKind::Defeat => AudioCue::Defeat,
@@ -5810,7 +5924,7 @@ fn update_hud(
                     )
                 } else if run.connection.is_some() {
                     format!(
-                        "CONNECTION CENTER [GRAYBOX]\nJEREMY {}/{} - WASD move - F interact - Escape pause",
+                        "CONNECTION CENTER\nJEREMY {}/{} - WASD move - F interact - Escape pause",
                         player.health, player.max_health
                     )
                 } else {
@@ -5832,6 +5946,9 @@ fn update_hud(
                         run.earned_credits,
                     )
                 };
+                if run.protective_charge {
+                    text.0.push_str("\n[+] PROTECTION: 1 HIT");
+                }
             }
         } else if item.is_some() {
             *visibility = if visible && !combat_lab.is_active() && run.connection.is_none() {
@@ -6958,6 +7075,244 @@ mod tests {
             Transform::from_translation(PLAYER_START.extend(1.0)),
         ));
         app
+    }
+
+    #[test]
+    fn protective_charge_ignores_dodges_absorbs_one_hit_and_persists_consumption() {
+        let directory = tempfile::tempdir().unwrap();
+        let journal = SaveJournal::at(directory.path());
+        let mut app = checkpoint_test_app(journal.clone());
+        app.init_resource::<CameraShake>()
+            .init_resource::<CombatFeedbackQueue>()
+            .add_systems(Update, damage_player.before(persist_requested_checkpoint));
+        app.world_mut().resource_mut::<RunWorld>().protective_charge = true;
+        let mut query = app.world_mut().query_filtered::<Entity, With<Player>>();
+        let player = query.single(app.world()).unwrap();
+        for _ in 0..2 {
+            app.world_mut().spawn((
+                EnemyProjectile {
+                    velocity: Vec2::X,
+                    remaining_seconds: 2.0,
+                },
+                Transform::from_translation(PLAYER_START.extend(0.7)),
+            ));
+        }
+        app.world_mut()
+            .get_mut::<Player>(player)
+            .unwrap()
+            .dash_remaining = 0.2;
+        app.update();
+        assert!(app.world().resource::<RunWorld>().protective_charge);
+        {
+            let mut player = app.world_mut().get_mut::<Player>(player).unwrap();
+            player.dash_remaining = 0.0;
+            player.invulnerability_remaining = 0.5;
+        }
+        app.update();
+        assert!(app.world().resource::<RunWorld>().protective_charge);
+        app.world_mut()
+            .get_mut::<Player>(player)
+            .unwrap()
+            .invulnerability_remaining = 0.0;
+        app.update();
+        assert!(!app.world().resource::<RunWorld>().protective_charge);
+        let protected = app.world().get::<Player>(player).unwrap();
+        assert_eq!(protected.health, 5);
+        assert_eq!(protected.knockback, Vec2::ZERO);
+        assert_eq!(protected.invulnerability_remaining, 0.75);
+        assert_eq!(app.world().resource::<RunWorld>().stats.damage_taken, 0);
+        let SaveRecord::Active(saved) = journal.load().unwrap().unwrap().record else {
+            panic!("active protection checkpoint");
+        };
+        assert!(!saved.run.protective_charge);
+        assert_eq!(saved.player_health, 5);
+        app.update();
+        assert_eq!(app.world().get::<Player>(player).unwrap().health, 5);
+        app.world_mut()
+            .get_mut::<Player>(player)
+            .unwrap()
+            .invulnerability_remaining = 0.0;
+        app.update();
+        assert_eq!(app.world().get::<Player>(player).unwrap().health, 4);
+        assert_eq!(app.world().resource::<RunWorld>().stats.damage_taken, 1);
+    }
+
+    #[test]
+    fn death_in_the_center_uses_the_normal_terminal_journal_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let journal = SaveJournal::at(directory.path());
+        let mut app = checkpoint_test_app(journal.clone());
+        connection::prepare_preview(
+            &mut app.world_mut().resource_mut::<RunWorld>(),
+            connection::ConnectionStage::Support,
+        );
+        app.init_resource::<CameraShake>()
+            .init_resource::<CombatFeedbackQueue>()
+            .add_systems(Update, damage_player.before(persist_requested_checkpoint));
+        let mut players = app.world_mut().query::<&mut Player>();
+        players.single_mut(app.world_mut()).unwrap().health = 1;
+        app.world_mut().spawn((
+            EnemyProjectile {
+                velocity: Vec2::X,
+                remaining_seconds: 1.0,
+            },
+            Transform::from_translation(PLAYER_START.extend(0.7)),
+        ));
+        app.update();
+        assert_eq!(app.world().resource::<RunWorld>().phase, RunPhase::Defeated);
+        assert!(matches!(
+            journal.load().unwrap().unwrap().record,
+            SaveRecord::Inactive { .. }
+        ));
+    }
+
+    #[test]
+    fn automatic_shoves_preserve_protection_and_pause_with_the_simulation() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = checkpoint_test_app(SaveJournal::at(directory.path()));
+        connection::prepare_preview(
+            &mut app.world_mut().resource_mut::<RunWorld>(),
+            connection::ConnectionStage::Diverted,
+        );
+        app.world_mut().resource_mut::<RunWorld>().protective_charge = true;
+        app.init_resource::<connection::ConnectionRuntime>()
+            .init_resource::<AudioCueQueue>()
+            .init_resource::<HitStop>()
+            .insert_resource(GameScreen::Gameplay)
+            .insert_resource(AccessibilitySettings::from_preferences(
+                &Preferences::default(),
+            ))
+            .add_systems(
+                FixedUpdate,
+                automatic_trainer::tick_automatic_trainer
+                    .run_if(gameplay_simulation_active)
+                    .run_if(combat_not_stopped),
+            );
+        let mut query = app.world_mut().query_filtered::<Entity, With<Player>>();
+        let player = query.single(app.world()).unwrap();
+        app.world_mut()
+            .get_mut::<Player>(player)
+            .unwrap()
+            .dash_remaining = 0.1;
+        for _ in 0..240 {
+            app.world_mut().run_schedule(FixedUpdate);
+        }
+        assert_eq!(
+            app.world().get::<Player>(player).unwrap().knockback,
+            Vec2::ZERO
+        );
+        app.world_mut()
+            .get_mut::<Player>(player)
+            .unwrap()
+            .dash_remaining = 0.0;
+        app.world_mut()
+            .resource_mut::<connection::ConnectionRuntime>()
+            .automatic = default();
+        let before = app
+            .world()
+            .resource::<connection::ConnectionRuntime>()
+            .clone();
+        *app.world_mut().resource_mut::<GameScreen>() = GameScreen::Paused;
+        for _ in 0..300 {
+            app.world_mut().run_schedule(FixedUpdate);
+        }
+        assert_eq!(
+            *app.world().resource::<connection::ConnectionRuntime>(),
+            before
+        );
+        *app.world_mut().resource_mut::<GameScreen>() = GameScreen::Gameplay;
+        app.world_mut().resource_mut::<HitStop>().remaining = 1.0;
+        for _ in 0..300 {
+            app.world_mut().run_schedule(FixedUpdate);
+        }
+        assert_eq!(
+            *app.world().resource::<connection::ConnectionRuntime>(),
+            before
+        );
+        app.world_mut().resource_mut::<HitStop>().remaining = 0.0;
+        for _ in 0..240 {
+            app.world_mut().run_schedule(FixedUpdate);
+        }
+        let pushed = app.world().get::<Player>(player).unwrap();
+        assert!(pushed.knockback.x < 0.0);
+        assert_eq!(pushed.health, 5);
+        assert!(app.world().resource::<RunWorld>().protective_charge);
+    }
+
+    #[test]
+    fn projectile_kills_checkpoint_the_interlude_roster_without_touching_the_boss_room() {
+        let directory = tempfile::tempdir().unwrap();
+        let journal = SaveJournal::at(directory.path());
+        let mut app = checkpoint_test_app(journal.clone());
+        {
+            let mut run = app.world_mut().resource_mut::<RunWorld>();
+            let boss = run
+                .map
+                .iter()
+                .find_map(|(position, room)| (room.kind == RoomKind::Boss).then_some(position))
+                .unwrap();
+            run.map.set_current_for_test(boss);
+            run.defeat_current_enemy(0);
+            run.resolve_boss_reflection(BossReflectionChoice::AdmitNeed);
+            connection::prepare_preview(&mut run, connection::ConnectionStage::Support);
+        }
+        let map = app.world().resource::<RunWorld>().map.clone();
+        let earnings = app.world().resource::<RunWorld>().earned_credits;
+        app.init_resource::<CombatRound>()
+            .init_resource::<CameraShake>()
+            .init_resource::<CombatFeedbackQueue>()
+            .init_resource::<BossBarkQueue>()
+            .init_resource::<ItemVisualLibrary>()
+            .init_resource::<CharacterVisualLibrary>()
+            .add_systems(
+                Startup,
+                |mut commands: Commands,
+                 run: Res<RunWorld>,
+                 characters: Res<CharacterVisualLibrary>| {
+                    connection::spawn_encounter(&mut commands, &run, &characters)
+                },
+            )
+            .add_systems(
+                Update,
+                resolve_projectile_hits.before(persist_requested_checkpoint),
+            );
+        app.update();
+        let mut enemies = app.world_mut().query::<(&mut TestEnemy, &Transform)>();
+        let position = enemies
+            .iter_mut(app.world_mut())
+            .find_map(|(mut enemy, transform)| {
+                (enemy.encounter_slot == 0).then(|| {
+                    enemy.health = 1;
+                    transform.translation
+                })
+            })
+            .unwrap();
+        app.world_mut().spawn((
+            Projectile {
+                velocity: Vec2::X,
+                remaining_seconds: 1.0,
+                ricochets: 0,
+                pierces: 0,
+                hit_enemies: [None; 2],
+                knockback_multiplier: 1.0,
+            },
+            Transform::from_translation(position),
+        ));
+        app.update();
+        assert_eq!(
+            app.world()
+                .resource::<RunWorld>()
+                .connection_progress
+                .defeated[2],
+            1
+        );
+        assert_eq!(app.world().resource::<RunWorld>().map, map);
+        assert_eq!(app.world().resource::<RunWorld>().earned_credits, earnings);
+        let SaveRecord::Active(saved) = journal.load().unwrap().unwrap().record else {
+            panic!("active encounter checkpoint");
+        };
+        assert_eq!(saved.run.connection_progress.defeated[2], 1);
+        assert!(saved.run.is_valid_checkpoint());
     }
 
     #[test]

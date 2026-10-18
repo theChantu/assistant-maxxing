@@ -85,6 +85,8 @@ pub(crate) struct RunStats {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RunSession {
     pub(crate) connection: Option<crate::connection::ConnectionStage>,
+    pub(crate) connection_progress: crate::connection_progress::ConnectionProgress,
+    pub(crate) protective_charge: bool,
     pub(crate) upgrades: Upgrades,
     pub(crate) tokens: u8,
     pub(crate) earned_credits: u32,
@@ -104,6 +106,8 @@ impl RunSession {
         let floor_number = 1;
         Self {
             connection: None,
+            connection_progress: Default::default(),
+            protective_charge: false,
             upgrades: Upgrades::default(),
             tokens: 0,
             earned_credits: 0,
@@ -130,13 +134,13 @@ impl RunSession {
     }
 
     pub(crate) fn record_damage(&mut self) {
-        if self.phase == RunPhase::Playing {
+        if self.combat_active() {
             self.stats.damage_taken = self.stats.damage_taken.saturating_add(1);
         }
     }
 
     pub(crate) fn record_hit(&mut self) {
-        if self.phase == RunPhase::Playing {
+        if self.combat_active() {
             self.stats.shots_hit = self.stats.shots_hit.saturating_add(1);
         }
     }
@@ -199,6 +203,72 @@ impl RunSession {
         outcome
     }
 
+    pub(crate) fn combat_active(&self) -> bool {
+        self.phase == RunPhase::Playing
+            || (self.phase == RunPhase::ConnectionCenter
+                && self.connection.is_some_and(|stage| {
+                    !crate::connection_progress::roster(stage).is_empty()
+                        && !self.connection_progress.clear(stage)
+                }))
+    }
+
+    pub(crate) fn defeat_connection_enemy(
+        &mut self,
+        stage: crate::connection::ConnectionStage,
+        slot: usize,
+    ) -> EncounterOutcome {
+        let accepted = self.phase == RunPhase::ConnectionCenter
+            && self.connection == Some(stage)
+            && self.connection_progress.defeat(stage, slot);
+        let cleared = self.connection == Some(stage) && self.connection_progress.clear(stage);
+        if accepted {
+            self.stats.enemies_defeated = self.stats.enemies_defeated.saturating_add(1);
+            if stage == crate::connection::ConnectionStage::Detour
+                && cleared
+                && !self.connection_progress.detour_claimed
+            {
+                self.connection_progress.detour_claimed = true;
+                self.protective_charge = true;
+            }
+        }
+        EncounterOutcome {
+            room_cleared: cleared,
+            newly_cleared: accepted && cleared,
+        }
+    }
+
+    pub(crate) fn choose_connection_route(
+        &mut self,
+        route: crate::connection_progress::RouteChoice,
+    ) -> bool {
+        use crate::{connection::ConnectionStage, connection_progress::RouteChoice};
+        if self.phase != RunPhase::ConnectionCenter
+            || self.connection != Some(ConnectionStage::Preparation)
+            || self.connection_progress.route.is_some()
+            || !self.connection_progress.clear(ConnectionStage::Diverted)
+        {
+            return false;
+        }
+        self.connection_progress.route = Some(route);
+        self.connection = Some(if route == RouteChoice::Direct {
+            ConnectionStage::Support
+        } else {
+            ConnectionStage::Detour
+        });
+        true
+    }
+
+    pub(crate) fn inspect_readiness(&mut self) -> bool {
+        if self.phase != RunPhase::ConnectionCenter
+            || self.connection != Some(crate::connection::ConnectionStage::Readiness)
+            || self.connection_progress.inspections >= 3
+        {
+            return false;
+        }
+        self.connection_progress.inspections += 1;
+        true
+    }
+
     pub(crate) fn resolve_boss_reflection(&mut self, choice: BossReflectionChoice) -> bool {
         if self.phase != RunPhase::BossReflection {
             return false;
@@ -220,6 +290,7 @@ impl RunSession {
             }
         }
         if self.floor_number == 1 {
+            self.connection_progress = Default::default();
             self.connection = Some(crate::connection::ConnectionStage::Reception);
             self.phase = RunPhase::ConnectionCenter;
         } else {
@@ -234,6 +305,12 @@ impl RunSession {
         expected: crate::connection::ConnectionStage,
     ) -> bool {
         if self.phase != RunPhase::ConnectionCenter || self.connection != Some(expected) {
+            return false;
+        }
+        if expected == crate::connection::ConnectionStage::Preparation
+            || (!crate::connection_progress::roster(expected).is_empty()
+                && !self.connection_progress.clear(expected))
+        {
             return false;
         }
         let Some(next) = expected.next() else {
@@ -264,6 +341,7 @@ impl RunSession {
         }
         self.floor_number = self.floor_number.saturating_add(1);
         self.connection = None;
+        self.connection_progress = Default::default();
         self.map = generate_floor(self.root_seed, self.floor_number, equipped);
         self.phase = RunPhase::Playing;
         true
@@ -282,7 +360,7 @@ impl RunSession {
     }
 
     pub(crate) fn defeat(&mut self) -> bool {
-        if self.phase != RunPhase::Playing {
+        if !matches!(self.phase, RunPhase::Playing | RunPhase::ConnectionCenter) {
             return false;
         }
         self.phase = RunPhase::Defeated;
@@ -302,6 +380,11 @@ impl RunSession {
             RunPhase::Extracted | RunPhase::Defeated => false,
         };
         self.floor_number > 0
+            && self
+                .connection
+                .map_or(self.connection_progress == Default::default(), |stage| {
+                    self.connection_progress.is_valid(stage)
+                })
             && match (self.phase, self.connection) {
                 (RunPhase::ConnectionCenter, Some(stage)) => {
                     self.floor_number == 1 && stage != crate::connection::ConnectionStage::Complete

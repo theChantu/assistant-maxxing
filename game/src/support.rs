@@ -110,7 +110,7 @@ pub(super) fn update_support(
             .min_by_key(|target| (Some(target.0) != enemy.support.target(), target.1))
             .map(|target| target.0);
         let broken = targets.iter().any(|target| target.4 == Some(entity));
-        let interrupted = broken || enemy.stagger_remaining > 0.0 || run.phase != RunPhase::Playing;
+        let interrupted = broken || enemy.stagger_remaining > 0.0 || !run.combat_active();
         enemy.support = enemy
             .support
             .tick(time.delta_secs(), candidate, interrupted);

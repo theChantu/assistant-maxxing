@@ -3,7 +3,7 @@ use super::*;
 const WARNING: u16 = 60;
 const COOLDOWN: u16 = 240;
 const ENEMY_IMPULSE: f32 = 1600.0;
-const PLAYER_IMPULSE: f32 = 2000.0;
+pub(super) const PLAYER_IMPULSE: f32 = 2000.0;
 const HALF_WIDTH: f32 = 48.0;
 
 /// Two mirrored, authored placements on the existing CenterBlock footprint.
@@ -137,7 +137,7 @@ pub(super) fn eligible(kind: EnemyArchetype) -> bool {
     support::eligible(kind) || kind == EnemyArchetype::AffirmationDispenser
 }
 
-fn shove_enemy(enemy: &mut TestEnemy, direction: Vec2) {
+pub(super) fn shove_enemy(enemy: &mut TestEnemy, direction: Vec2) {
     enemy.knockback = direction * ENEMY_IMPULSE;
     enemy.brain.interrupt_into_recovery(0.5);
     enemy.intent = EnemyIntent::IDLE;

@@ -1,4 +1,4 @@
-//! Milestone-one Connection Center: a bounded, saved graybox interlude.
+//! Bounded Connection Center encounters and safe, saved section transitions.
 use super::*;
 use serde::{Deserialize, Serialize};
 
@@ -7,32 +7,46 @@ pub(crate) enum ConnectionStage {
     Reception,
     Diverted,
     Preparation,
+    Detour,
+    DetourReward,
+    Support,
     Readiness,
     Approach,
     Complete,
 }
 
 impl ConnectionStage {
-    pub(crate) const ALL: [Self; 6] = [
+    #[cfg(test)]
+    pub(crate) const ALL: [Self; 9] = [
         Self::Reception,
         Self::Diverted,
         Self::Preparation,
+        Self::Detour,
+        Self::DetourReward,
+        Self::Support,
         Self::Readiness,
         Self::Approach,
         Self::Complete,
     ];
     pub(crate) fn next(self) -> Option<Self> {
-        Self::ALL
-            .iter()
-            .position(|stage| *stage == self)
-            .and_then(|index| Self::ALL.get(index + 1))
-            .copied()
+        Some(match self {
+            Self::Reception => Self::Diverted,
+            Self::Diverted => Self::Preparation,
+            Self::Preparation | Self::DetourReward => Self::Support,
+            Self::Detour => Self::DetourReward,
+            Self::Support => Self::Readiness,
+            Self::Readiness => Self::Approach,
+            Self::Approach => Self::Complete,
+            Self::Complete => return None,
+        })
     }
     pub(super) fn entry(self) -> Vec2 {
         match self {
             Self::Reception => Vec2::new(-460.0, 100.0),
-            Self::Diverted => Vec2::new(-280.0, -160.0),
-            Self::Preparation => Vec2::new(-40.0, -160.0),
+            Self::Diverted => Vec2::new(-460.0, 140.0),
+            Self::Preparation | Self::DetourReward => Vec2::new(-280.0, -160.0),
+            Self::Detour => Vec2::new(-460.0, -210.0),
+            Self::Support => Vec2::new(80.0, -180.0),
             Self::Readiness => Vec2::new(80.0, -160.0),
             Self::Approach => Vec2::new(260.0, -160.0),
             Self::Complete => EMPTY_CHAIR,
@@ -42,6 +56,94 @@ impl ConnectionStage {
 
 pub(super) const SIDE_DOOR: Vec2 = Vec2::new(140.0, -170.0);
 pub(super) const EMPTY_CHAIR: Vec2 = Vec2::new(400.0, 90.0);
+pub(super) const CONTINUE_PANEL: Vec2 = Vec2::new(80.0, -180.0);
+pub(super) const DETOUR_PANEL: Vec2 = Vec2::new(-340.0, -210.0);
+pub(super) const ASSESSMENT_PANEL: Vec2 = Vec2::new(85.0, 80.0);
+
+#[derive(Component)]
+pub(super) struct ConnectionEnemy(pub(super) ConnectionStage);
+
+pub(super) fn spawn_encounter(
+    commands: &mut Commands,
+    run: &RunSession,
+    characters: &CharacterVisualLibrary,
+) {
+    let Some(stage) = run.connection else {
+        return;
+    };
+    for (slot, kind) in crate::connection_progress::roster(stage)
+        .iter()
+        .copied()
+        .enumerate()
+    {
+        if run.connection_progress.defeated(stage, slot) {
+            continue;
+        }
+        let owner = spawn_enemy(
+            commands,
+            slot,
+            kind,
+            0,
+            enemy_position(stage, slot),
+            characters,
+        );
+        commands.entity(owner).insert(ConnectionEnemy(stage));
+    }
+}
+
+pub(super) fn enemy_position(stage: ConnectionStage, slot: usize) -> Vec2 {
+    match stage {
+        ConnectionStage::Diverted => Vec2::new(-380.0, 0.0),
+        ConnectionStage::Detour => {
+            if slot == 0 {
+                Vec2::new(-400.0, 120.0)
+            } else {
+                Vec2::new(-280.0, -40.0)
+            }
+        }
+        _ => {
+            if slot == 0 {
+                Vec2::new(-65.0, 150.0)
+            } else {
+                Vec2::new(95.0, 150.0)
+            }
+        }
+    }
+}
+
+/// Isolated fixtures establish prerequisites without invoking rewards or banking.
+pub(super) fn prepare_preview(run: &mut RunSession, stage: ConnectionStage) {
+    use crate::connection_progress::{ConnectionProgress, RouteChoice};
+    run.connection = Some(stage);
+    run.phase = if stage == ConnectionStage::Complete {
+        RunPhase::ExtractionDecision
+    } else {
+        RunPhase::ConnectionCenter
+    };
+    run.connection_progress = ConnectionProgress::default();
+    if stage != ConnectionStage::Reception && stage != ConnectionStage::Diverted {
+        run.connection_progress.defeated[0] = 1;
+    }
+    match stage {
+        ConnectionStage::Detour => run.connection_progress.route = Some(RouteChoice::Detour),
+        ConnectionStage::DetourReward => {
+            run.connection_progress.route = Some(RouteChoice::Detour);
+            run.connection_progress.defeated[1] = 3;
+            run.connection_progress.detour_claimed = true;
+            run.protective_charge = true;
+        }
+        ConnectionStage::Support
+        | ConnectionStage::Readiness
+        | ConnectionStage::Approach
+        | ConnectionStage::Complete => {
+            run.connection_progress.route = Some(RouteChoice::Direct);
+            if stage != ConnectionStage::Support {
+                run.connection_progress.defeated[2] = 3;
+            }
+        }
+        _ => {}
+    }
+}
 
 /// Stable layouts only. The first partition has a direct passage and a lower
 /// bypass; the second has a permanently closed assessment gate and a side door.
@@ -59,15 +161,34 @@ pub(super) fn layout(stage: ConnectionStage) -> Vec<RoomObstacle> {
         center: Vec2::new(180.0, 100.0),
         size: Vec2::new(24.0, 100.0),
     });
-    if stage == ConnectionStage::Reception {
+    if matches!(
+        stage,
+        ConnectionStage::Reception
+            | ConnectionStage::Diverted
+            | ConnectionStage::Detour
+            | ConnectionStage::Support
+    ) {
         result.push(RoomObstacle {
             center: Vec2::new(-160.0, -160.0),
             size: Vec2::new(24.0, 100.0),
         });
-    } else {
+    }
+    if stage != ConnectionStage::Reception {
         result.push(RoomObstacle {
             center: Vec2::new(-160.0, 100.0),
             size: Vec2::new(24.0, 100.0),
+        });
+    }
+    if matches!(stage, ConnectionStage::Support) {
+        result.push(RoomObstacle {
+            center: Vec2::new(0.0, 40.0),
+            size: Vec2::new(64.0, 80.0),
+        });
+    }
+    if stage == ConnectionStage::Detour {
+        result.push(RoomObstacle {
+            center: Vec2::new(-345.0, 40.0),
+            size: Vec2::new(48.0, 64.0),
         });
     }
     if !matches!(stage, ConnectionStage::Approach | ConnectionStage::Complete) {
@@ -92,6 +213,12 @@ fn newly_solid(from: ConnectionStage, to: ConnectionStage) -> Vec<RoomObstacle> 
 }
 
 fn safe_to_commit(from: ConnectionStage, to: ConnectionStage, actors: &[(Vec2, Vec2)]) -> bool {
+    // A dash can beat the reception warning. Keep the passage open until the
+    // player returns to the encounter side, rather than sealing them away from it.
+    if from == ConnectionStage::Reception && actors.iter().any(|(position, _)| position.x > -184.0)
+    {
+        return false;
+    }
     newly_solid(from, to).iter().all(|obstacle| {
         actors
             .iter()
@@ -110,6 +237,7 @@ pub(super) struct ConnectionRuntime {
     key: Option<(u64, u32)>,
     pub(super) pending: Option<PendingPartition>,
     pub(super) elapsed: f32,
+    pub(super) automatic: crate::automatic_trainer::AutomaticTrainer,
 }
 
 impl ConnectionRuntime {
@@ -139,6 +267,8 @@ pub(super) struct ConnectionState<'w, 's> {
     dialogue: Res<'w, GameDialogue>,
     hit_stop: Res<'w, HitStop>,
     accessibility: Res<'w, AccessibilitySettings>,
+    characters: Res<'w, CharacterVisualLibrary>,
+    audio: ResMut<'w, AudioCueQueue>,
     players: Query<'w, 's, (&'static mut Player, &'static mut Transform), Without<TestEnemy>>,
     enemies: Query<'w, 's, (&'static TestEnemy, &'static Transform), Without<Player>>,
 }
@@ -160,6 +290,7 @@ pub(super) fn update_connection(
         // Entry and crash recovery always reconstruct a stable section checkpoint.
         despawn_floor_entities(&mut commands, &entities);
         spawn_layout(&mut commands, stage);
+        spawn_encounter(&mut commands, &state.run, &state.characters);
         if let Ok((mut player, mut transform)) = state.players.single_mut() {
             transform.translation = stage.entry().extend(1.0);
             player.knockback = Vec2::ZERO;
@@ -195,11 +326,25 @@ pub(super) fn update_connection(
                 .map(|(enemy, transform)| (transform.translation.truncate(), enemy.size)),
         );
         if pending.remaining == 0.0 && safe_to_commit(stage, pending.target, &actors) {
-            if state.run.advance_connection(stage) {
-                for entity in &entities.obstacles {
-                    commands.entity(entity).despawn();
-                }
+            let committed = if stage == ConnectionStage::Preparation {
+                state
+                    .run
+                    .choose_connection_route(if pending.target == ConnectionStage::Detour {
+                        crate::connection_progress::RouteChoice::Detour
+                    } else {
+                        crate::connection_progress::RouteChoice::Direct
+                    })
+            } else {
+                state.run.advance_connection(stage)
+            };
+            if committed {
+                despawn_floor_entities(&mut commands, &entities);
                 spawn_layout(&mut commands, pending.target);
+                spawn_encounter(&mut commands, &state.run, &state.characters);
+                state.runtime.automatic = default();
+                if pending.target == ConnectionStage::Approach {
+                    state.audio.emit(AudioCue::MenuConfirm, 0xc011);
+                }
                 state.checkpoint.active();
             }
             state.runtime.pending = None;
@@ -208,19 +353,40 @@ pub(super) fn update_connection(
         }
         return;
     }
-    let advance = match stage {
-        ConnectionStage::Reception => position.x > -420.0,
-        ConnectionStage::Diverted => position.x > -60.0,
-        ConnectionStage::Preparation => position.x > 80.0,
-        ConnectionStage::Readiness => {
-            position.distance(SIDE_DOOR) < 72.0 && state.keys.just_pressed(KeyCode::KeyF)
+    let interact = state.keys.just_pressed(KeyCode::KeyF);
+    if stage == ConnectionStage::Readiness
+        && position.distance(ASSESSMENT_PANEL) < 60.0
+        && interact
+        && state.run.inspect_readiness()
+    {
+        state.checkpoint.active();
+        state.audio.emit(AudioCue::MenuConfirm, 0xc012);
+    }
+    let target = match stage {
+        ConnectionStage::Reception => (position.x > -420.0).then_some(ConnectionStage::Diverted),
+        ConnectionStage::Diverted | ConnectionStage::Detour | ConnectionStage::Support => state
+            .run
+            .connection_progress
+            .clear(stage)
+            .then(|| stage.next())
+            .flatten(),
+        ConnectionStage::Preparation if interact && position.distance(DETOUR_PANEL) < 60.0 => {
+            Some(ConnectionStage::Detour)
         }
-        ConnectionStage::Approach => {
-            position.distance(EMPTY_CHAIR) < 64.0 && state.keys.just_pressed(KeyCode::KeyF)
+        ConnectionStage::Preparation | ConnectionStage::DetourReward
+            if interact && position.distance(CONTINUE_PANEL) < 60.0 =>
+        {
+            Some(ConnectionStage::Support)
         }
-        ConnectionStage::Complete => false,
+        ConnectionStage::Readiness if interact && position.distance(SIDE_DOOR) < 60.0 => {
+            Some(ConnectionStage::Approach)
+        }
+        ConnectionStage::Approach if interact && position.distance(EMPTY_CHAIR) < 64.0 => {
+            Some(ConnectionStage::Complete)
+        }
+        _ => None,
     };
-    if advance && let Some(target) = stage.next() {
+    if let Some(target) = target {
         state.runtime.pending = Some(PendingPartition {
             target,
             remaining: match stage {
@@ -254,7 +420,7 @@ mod tests {
     fn interlude_follows_reflection_once_and_has_no_rewards_or_meter_changes() {
         let mut run = after_boss();
         let reflection = run.reflection;
-        let stats = run.stats.clone();
+        let mut stats = run.stats.clone();
         let credits = run.earned_credits;
         let score = run.score;
         assert!(!run.extract());
@@ -262,7 +428,16 @@ mod tests {
         for stage in ConnectionStage::ALL {
             assert_eq!(run.connection, Some(stage));
             assert!(run.is_valid_checkpoint());
-            let advanced = run.advance_connection(stage);
+            for slot in 0..crate::connection_progress::roster(stage).len() {
+                assert!(!run.advance_connection(stage));
+                run.defeat_connection_enemy(stage, slot);
+                stats.enemies_defeated += 1;
+            }
+            let advanced = if stage == ConnectionStage::Preparation {
+                run.choose_connection_route(crate::connection_progress::RouteChoice::Detour)
+            } else {
+                run.advance_connection(stage)
+            };
             assert_eq!(advanced, stage != ConnectionStage::Complete);
             assert!(!run.advance_connection(stage));
         }
@@ -272,6 +447,7 @@ mod tests {
         assert_eq!(run.earned_credits, credits);
         assert_eq!(run.score, score);
         assert!(run.descend(None));
+        assert!(run.protective_charge);
         assert_eq!(run.connection, None);
         let boss = run
             .map
@@ -291,6 +467,7 @@ mod tests {
         let journal = SaveJournal::at(directory.path());
         let mut run = after_boss();
         for stage in ConnectionStage::ALL {
+            assert_eq!(run.connection, Some(stage));
             let entry = stage.entry();
             let record = SaveRecord::Active(RunCheckpoint {
                 run: run.clone(),
@@ -305,7 +482,131 @@ mod tests {
                 PLAYER_SIZE,
                 *obstacle
             )));
-            run.advance_connection(stage);
+            for slot in 0..crate::connection_progress::roster(stage).len() {
+                run.defeat_connection_enemy(stage, slot);
+                let partial = SaveRecord::Active(RunCheckpoint {
+                    run: run.clone(),
+                    equipment: Equipment::default(),
+                    player_health: 5,
+                    player_position: [entry.x as i16, entry.y as i16],
+                });
+                journal.store(&partial).unwrap();
+                assert_eq!(journal.load().unwrap().unwrap().record, partial);
+            }
+            if stage == ConnectionStage::Preparation {
+                run.choose_connection_route(crate::connection_progress::RouteChoice::Detour);
+            } else {
+                run.advance_connection(stage);
+            }
+        }
+    }
+
+    #[test]
+    fn direct_route_is_irreversible_and_cannot_claim_detour_protection() {
+        use crate::connection_progress::RouteChoice;
+        let mut run = after_boss();
+        run.advance_connection(ConnectionStage::Reception);
+        assert!(!run.advance_connection(ConnectionStage::Diverted));
+        run.defeat_connection_enemy(ConnectionStage::Diverted, 0);
+        run.advance_connection(ConnectionStage::Diverted);
+        assert!(run.choose_connection_route(RouteChoice::Direct));
+        assert!(!run.choose_connection_route(RouteChoice::Detour));
+        assert!(
+            !run.defeat_connection_enemy(ConnectionStage::Detour, 0)
+                .newly_cleared
+        );
+        assert!(!run.protective_charge);
+        for slot in 0..2 {
+            run.defeat_connection_enemy(ConnectionStage::Support, slot);
+        }
+        run.advance_connection(ConnectionStage::Support);
+        let before = (run.score, run.earned_credits, run.reflection);
+        for _ in 0..30 {
+            run.inspect_readiness();
+        }
+        assert_eq!(run.connection_progress.inspections, 3);
+        assert_eq!((run.score, run.earned_credits, run.reflection), before);
+        assert!(run.advance_connection(ConnectionStage::Readiness));
+        assert!(!run.inspect_readiness());
+        assert!(run.is_valid_checkpoint());
+    }
+
+    #[test]
+    fn reward_claim_is_atomic_and_defeated_slots_cannot_restore_consumed_protection() {
+        let mut run = after_boss();
+        prepare_preview(&mut run, ConnectionStage::Detour);
+        run.defeat_connection_enemy(ConnectionStage::Detour, 0);
+        assert!(!run.protective_charge);
+        assert!(
+            !run.defeat_connection_enemy(ConnectionStage::Diverted, 0)
+                .newly_cleared
+        );
+        assert_eq!(run.connection_progress.defeated[1], 1);
+        run.defeat_connection_enemy(ConnectionStage::Detour, 1);
+        assert!(run.protective_charge && run.connection_progress.detour_claimed);
+        run.protective_charge = false;
+        let mut restored: RunSession =
+            serde_json::from_str(&serde_json::to_string(&run).unwrap()).unwrap();
+        for slot in 0..8 {
+            restored.defeat_connection_enemy(ConnectionStage::Detour, slot);
+        }
+        assert!(!restored.protective_charge);
+        assert!(restored.connection_progress.detour_claimed);
+        assert!(restored.is_valid_checkpoint());
+    }
+
+    #[test]
+    fn restart_spawns_survivors_only_and_clears_projectiles_on_transition() {
+        let (mut app, _) = app();
+        {
+            let mut run = app.world_mut().resource_mut::<RunWorld>();
+            prepare_preview(&mut run, ConnectionStage::Support);
+            run.defeat_connection_enemy(ConnectionStage::Support, 0);
+        }
+        app.world_mut().resource_mut::<ConnectionRuntime>().reset();
+        app.update();
+        let mut enemies = app.world_mut().query::<(&TestEnemy, &ConnectionEnemy)>();
+        let survivors = enemies.iter(app.world()).collect::<Vec<_>>();
+        assert_eq!(survivors.len(), 1);
+        assert_eq!(
+            survivors[0].0.brain.archetype(),
+            EnemyArchetype::AffirmationDispenser
+        );
+        assert_eq!(survivors[0].1.0, ConnectionStage::Support);
+        app.world_mut().spawn(EnemyProjectile {
+            velocity: Vec2::X,
+            remaining_seconds: 5.0,
+        });
+        app.world_mut()
+            .resource_mut::<RunWorld>()
+            .defeat_connection_enemy(ConnectionStage::Support, 1);
+        app.update();
+        app.update();
+        assert_eq!(
+            app.world().resource::<RunWorld>().connection,
+            Some(ConnectionStage::Readiness)
+        );
+        let mut hostile = app
+            .world_mut()
+            .query_filtered::<Entity, Or<(With<TestEnemy>, With<EnemyProjectile>)>>();
+        assert_eq!(hostile.iter(app.world()).count(), 0);
+    }
+
+    #[test]
+    fn encounter_spawns_and_choice_panels_are_clear_and_interactions_do_not_overlap() {
+        assert!(CONTINUE_PANEL.distance(DETOUR_PANEL) > 120.0);
+        assert!(ASSESSMENT_PANEL.distance(SIDE_DOOR) > 120.0);
+        for stage in ConnectionStage::ALL {
+            for slot in 0..crate::connection_progress::roster(stage).len() {
+                let position = enemy_position(stage, slot);
+                assert!(position.distance(stage.entry()) > 140.0);
+                for obstacle in layout(stage) {
+                    assert!(
+                        !entity_overlaps(position, ENEMY_SIZE, obstacle),
+                        "{stage:?} slot {slot}"
+                    );
+                }
+            }
         }
     }
 
@@ -321,6 +622,8 @@ mod tests {
             .init_resource::<GameDialogue>()
             .init_resource::<HitStop>()
             .init_resource::<CombatLab>()
+            .init_resource::<CharacterVisualLibrary>()
+            .init_resource::<AudioCueQueue>()
             .init_resource::<ButtonInput<KeyCode>>()
             .insert_resource(AccessibilitySettings::from_preferences(
                 &Preferences::default(),
@@ -395,7 +698,7 @@ mod tests {
                 .any(|obstacle| obstacle.center == Vec2::new(-160.0, 100.0))
         );
         assert!(
-            !solids
+            solids
                 .iter(app.world())
                 .any(|obstacle| obstacle.center == Vec2::new(-160.0, -160.0))
         );
@@ -473,15 +776,10 @@ mod tests {
     #[test]
     fn side_door_requires_nearby_interaction_then_chair_completes_exactly_once() {
         let (mut app, player) = app();
-        for stage in [
-            ConnectionStage::Reception,
-            ConnectionStage::Diverted,
-            ConnectionStage::Preparation,
-        ] {
-            app.world_mut()
-                .resource_mut::<RunWorld>()
-                .advance_connection(stage);
-        }
+        prepare_preview(
+            &mut app.world_mut().resource_mut::<RunWorld>(),
+            ConnectionStage::Readiness,
+        );
         app.world_mut().resource_mut::<ConnectionRuntime>().reset();
         app.update();
         app.world_mut()
@@ -551,6 +849,11 @@ mod tests {
     }
     #[test]
     fn closing_partition_waits_for_every_occupant_and_opening_never_crushes() {
+        assert!(!safe_to_commit(
+            ConnectionStage::Reception,
+            ConnectionStage::Diverted,
+            &[(Vec2::new(0.0, 100.0), PLAYER_SIZE)]
+        ));
         let occupied = [(Vec2::new(-160.0, 100.0), PLAYER_SIZE)];
         assert!(!safe_to_commit(
             ConnectionStage::Reception,
@@ -572,7 +875,7 @@ mod tests {
     fn each_checkpoint_has_a_walkable_route_to_its_next_objective() {
         for stage in ConnectionStage::ALL {
             let obstacles = layout(stage);
-            assert!(obstacles.len() <= 9);
+            assert!(obstacles.len() <= 11);
             assert!(obstacles.iter().all(|obstacle| !entity_overlaps(
                 stage.entry(),
                 PLAYER_SIZE,
@@ -580,8 +883,10 @@ mod tests {
             )));
             let goal = match stage {
                 ConnectionStage::Reception => Vec2::new(-300.0, 100.0),
-                ConnectionStage::Diverted => ConnectionStage::Preparation.entry(),
-                ConnectionStage::Preparation => ConnectionStage::Readiness.entry(),
+                ConnectionStage::Diverted | ConnectionStage::Detour | ConnectionStage::Support => {
+                    enemy_position(stage, 0)
+                }
+                ConnectionStage::Preparation | ConnectionStage::DetourReward => CONTINUE_PANEL,
                 ConnectionStage::Readiness => SIDE_DOOR,
                 _ => EMPTY_CHAIR,
             };

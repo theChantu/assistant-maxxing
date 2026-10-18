@@ -802,32 +802,53 @@ this version. F12 adds **Compulsory Gratitude**, **Supported Avoidance**, and **
 combat previews before the environment previews. These mechanics grant no extra currencies for
 shield breaks, reconnects, or hazard cycles.
 
-### Connection Center — milestone-one graybox
+### Connection Center — the Preparation Circuit
 
 Floor one's flow is now **Dink Tank → boss reflection → Connection Center → extraction/descent**.
-The Center is an explicitly labeled graybox: three connected areas, a visible waiting figure with
-undecided identity, and an empty chair. Walk toward the chair; the facility warns before closing
-the direct passage and opening a lower preparation route. The preparation area currently tests
-wayfinding only. At the readiness gate, approach the ordinary side door and press **F: GO ANYWAY**.
-Reach the empty chair and press **F** to finish the placeholder interlude and return to the existing
-extraction/descent choice. Later floors retain their existing flow.
+Walk toward the empty chair; the facility warns before closing the direct passage. Clear a Lunger
+with an **automatic Personal Space Trainer**, then choose **CONTINUE** or **PREPARE FURTHER** with
+**F** near the corresponding panel. Both routes converge on a Lunger + Affirmation Dispenser
+encounter. Clearing it opens the readiness area. The waiting figure's identity and meeting dialogue
+remain explicit placeholders; later floors retain their existing flow.
+
+The automatic Trainer has a countdown panel instead of an interaction button. Its fixed cycle is
+three seconds dormant, one second warning, one leftward shove, and four seconds recovery. It uses
+the manual Trainer's knockback and wall-slam rules, affects enemies too, and respects active dashes.
+Its marked lane clips at cover and its timing pauses with gameplay/hit-stop. It parks after clear
+and starts dormant after restart.
+
+**PREPARE FURTHER** commits to an optional two-Lunger detour away from the chairs. Its advertised
+reward is one **protective charge**, awarded atomically with its one-time clear receipt. The charge
+occupies no item slot, does not stack, survives descent, and absorbs the next otherwise-valid
+damaging hit. Absorption prevents health loss and damage-stat increments, adds no knockback, and
+grants the normal 0.75-second post-hit invulnerability window. Dashes, invulnerable contacts, and
+Trainer shoves do not consume it. Consumption requests a checkpoint immediately; the health HUD
+shows `[+] PROTECTION: 1 HIT` while it remains available. New runs reset protection.
+
+The direct choice permanently declines the detour for this circuit. There is no hidden relationship
+timer or meter penalty. At the readiness gate, **F** near the assessment panel reveals three finite,
+contradictory requirements. The visibly ordinary side door needs no inspection or approval:
+**F: GO ANYWAY** opens it, parks the circuit, and fades out its ambience. Reach the empty chair and
+press **F** to return to the existing extraction/descent choice.
 
 Stable stages are authoritative and checkpointed. Closing partitions wait while any actor overlaps
 their new solid footprint; collision and navigation use the same committed obstacle layout. The
-player is never crushed or relocated by a partition change. Restart recovery reconstructs the last
-stable stage at its safe section entry, discarding any in-progress warning. Stage transitions are
-idempotent and grant no currencies, score, or reflection-meter changes. Pause and hit-stop suspend
-the transition clock.
+player is never crushed or relocated by a partition change. If Jeremy beats the reception warning,
+the passage stays open until he returns to the encounter side. Restart recovery reconstructs the
+last stable stage at its safe entry and spawns only surviving encounter slots. Interlude enemies
+have their own saved roster, separate from the defeated boss room. Every Center kill is checkpointed;
+room clears and transitions remove hostile projectiles. Death uses the normal terminal-run journal.
+Stage clears grant no additional currencies, score, or reflection changes; actual combat hits,
+damage, and enemy defeats are recorded normally.
 
-Launch the isolated graybox with `cargo run -p assistant-game -- --connection-preview`.
-F12 also includes **Connection Center · Full Graybox**, **Preparation**, and **Readiness Gate**
-fixtures after the Observation Court previews. **R** restarts the current fixture; **F12** advances;
-Escape restores the original run, player, equipment, and presentation state. Lab checkpoints and
-rewards cannot persist.
+Launch the full isolated circuit with `cargo run -p assistant-game -- --connection-preview`.
+Use `--connection-preview=target`, `=trainer`, `=route`, `=detour`, `=protection`, `=support`, or
+`=gate` for individual fixtures. F12 includes all eight after the Observation Court previews.
+**R** restarts the current fixture; **F12** advances; Escape restores the original run, player,
+equipment, protective charge, circuit progress, and presentation state. Lab checkpoints and rewards
+cannot persist. The stationary automatic-Trainer target allows repeated shove/wall-slam inspection.
 
-This milestone deliberately exposes placeholder signage and the waiting figure's undecided
-identity. Automatic Trainers, tactical encounters, the optional benefit detour, spectacle, and the
-authored meeting conversation belong to the following milestones.
+The coordinated spectacle and authored meeting conversation remain subsequent milestones.
 
 ### Observation Court — Please Remain Visible
 
@@ -909,7 +930,7 @@ Ordinary room clears secure one catalog credit; bosses secure five. Extraction a
 completed floor, capped at fifteen bonus credits. Total earnings cap at 100 per run. Death retains
 secured credits, but grants no extraction bonus. Credits, purchases, starter selection, and the run's
 banking receipt share the checksummed two-slot save journal, so a rollback restores both sides of a
-transaction. This is save schema 6; development saves from prior schemas are not migrated.
+transaction. This is save schema 7; development saves from prior schemas are not migrated.
 Validation Tokens, current equipment, and reflection meters reset for a new run.
 
 F12 Combat Lab now appends genuine pod, Accountability Partner, empty-wallet, full-wallet, and

@@ -21,13 +21,20 @@ impl Plugin for GameAudioPlugin {
             .add_systems(Startup, initialize_audio_assets)
             .add_systems(
                 Update,
-                (sync_audio_volumes, update_soundscape, play_audio_cues).chain(),
+                (
+                    sync_audio_volumes,
+                    update_soundscape,
+                    fade_music,
+                    play_audio_cues,
+                )
+                    .chain(),
             );
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum AudioCue {
+    ProtectionBreak,
     Observation(ObservationSound),
     MenuMove,
     MenuConfirm,
@@ -138,6 +145,28 @@ struct AudioVoice {
 
 #[derive(Component)]
 struct MusicVoice;
+
+#[derive(Component)]
+struct MusicFade(f32);
+
+fn fade_music(
+    mut commands: Commands,
+    time: Res<Time>,
+    settings: Res<AudioSettings>,
+    mut music: Query<(Entity, &AudioVoice, &mut MusicFade, Option<&mut AudioSink>)>,
+) {
+    for (entity, voice, mut fade, sink) in &mut music {
+        fade.0 = (fade.0 - time.delta_secs()).max(0.0);
+        if let Some(mut sink) = sink {
+            sink.set_volume(Volume::Linear(
+                effective_volume(&settings, *voice) * (fade.0 / 0.7).clamp(0.0, 1.0),
+            ));
+        }
+        if fade.0 == 0.0 {
+            commands.entity(entity).despawn();
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum VoiceClass {
@@ -252,7 +281,11 @@ fn update_soundscape(
         return;
     }
     for entity in &music {
-        commands.entity(entity).despawn();
+        if mixer.desired_soundscape == Soundscape::Silent {
+            commands.entity(entity).insert(MusicFade(0.7));
+        } else {
+            commands.entity(entity).despawn();
+        }
     }
     mixer.active_soundscape = mixer.desired_soundscape;
     let Some(library) = library else {
@@ -355,6 +388,7 @@ struct CueProfile {
 
 fn cue_profile(cue: AudioCue) -> CueProfile {
     let (class, volume, cooldown, voice_limit, pitch_variation) = match cue {
+        AudioCue::ProtectionBreak => (VoiceClass::Payoff, 0.5, 0.1, 2, 0.0),
         AudioCue::Observation(_) => (VoiceClass::Environment, 0.24, 0.08, 2, 0.0),
         AudioCue::PlayerShot => (VoiceClass::Shot, 0.34, 0.035, 4, 0.055),
         AudioCue::EnemyAttack(_) => (VoiceClass::Shot, 0.5, 0.055, 4, 0.035),
@@ -384,6 +418,7 @@ fn cue_profile(cue: AudioCue) -> CueProfile {
 
 fn cue_priority(cue: AudioCue) -> u8 {
     match cue {
+        AudioCue::ProtectionBreak => 4,
         AudioCue::Observation(_) => 0,
         AudioCue::Defeat | AudioCue::Extract | AudioCue::BossClear | AudioCue::BossPhase => 5,
         AudioCue::PlayerDamaged | AudioCue::Descend | AudioCue::RoomClear => 4,
@@ -396,6 +431,7 @@ fn cue_priority(cue: AudioCue) -> u8 {
 
 fn cue_handle(library: &AudioLibrary, cue: AudioCue) -> Handle<AudioSource> {
     match cue {
+        AudioCue::ProtectionBreak => library.menu_confirm.clone(),
         AudioCue::Observation(sound) => match sound {
             ObservationSound::Switch => library.observation_switch.clone(),
             ObservationSound::Hum => library.observation_hum.clone(),
@@ -573,6 +609,42 @@ fn encode_wav(samples: &[i16]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quiet_exit_fades_then_removes_music_even_without_an_audio_device() {
+        let mut app = App::new();
+        let mut time = Time::<()>::default();
+        time.advance_by(std::time::Duration::from_millis(100));
+        app.insert_resource(time)
+            .init_resource::<AudioSettings>()
+            .insert_resource(AudioMixer {
+                desired_soundscape: Soundscape::Silent,
+                active_soundscape: Soundscape::Explore,
+                ..default()
+            })
+            .add_systems(Update, (update_soundscape, fade_music).chain());
+        let voice = app
+            .world_mut()
+            .spawn((
+                MusicVoice,
+                AudioVoice {
+                    class: VoiceClass::Menu,
+                    bus: AudioBus::Music,
+                    base_volume: 1.0,
+                },
+            ))
+            .id();
+        app.update();
+        assert!(app.world().get::<MusicFade>(voice).is_some());
+        for _ in 0..10 {
+            app.update();
+        }
+        assert!(app.world().get_entity(voice).is_err());
+        assert_eq!(
+            app.world().resource::<AudioMixer>().active_soundscape,
+            Soundscape::Silent
+        );
+    }
 
     #[test]
     fn cue_queue_is_bounded() {

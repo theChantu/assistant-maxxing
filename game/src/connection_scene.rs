@@ -1,6 +1,9 @@
 //! Graybox presentation only. Solid partition sprites are built by connection.rs.
 use super::*;
-use crate::connection::{ConnectionRuntime, ConnectionStage, EMPTY_CHAIR, SIDE_DOOR};
+use crate::connection::{
+    ASSESSMENT_PANEL, CONTINUE_PANEL, ConnectionRuntime, ConnectionStage, DETOUR_PANEL,
+    EMPTY_CHAIR, SIDE_DOOR,
+};
 
 #[derive(Component)]
 pub(super) struct CenterArt(String);
@@ -34,7 +37,10 @@ pub(super) fn render_connection(
         .iter()
         .next()
         .map_or(Vec2::ZERO, |transform| transform.translation.truncate());
-    let near_door = position.distance(SIDE_DOOR) < 72.0;
+    let near_door = position.distance(SIDE_DOOR) < 60.0;
+    let near_continue = position.distance(CONTINUE_PANEL) < 60.0;
+    let near_detour = position.distance(DETOUR_PANEL) < 60.0;
+    let near_assessment = position.distance(ASSESSMENT_PANEL) < 60.0;
     let near_chair = position.distance(EMPTY_CHAIR) < 64.0;
     let wave = stage == ConnectionStage::Reception
         && view.runtime.elapsed < 3.0
@@ -44,10 +50,12 @@ pub(super) fn render_connection(
         .pending
         .map(|pending| (pending.target, (pending.remaining * 4.0).ceil() as u8));
     let key = format!(
-        "{}:{}:{stage:?}:{pending:?}:{near_door}:{near_chair}:{wave}:{}",
+        "{}:{}:{stage:?}:{pending:?}:{near_door}:{near_chair}:{near_continue}:{near_detour}:{near_assessment}:{wave}:{}:{}:{}",
         view.run.root_seed,
         view.run.floor_number,
-        view.lab.is_active()
+        view.lab.is_active(),
+        view.run.connection_progress.inspections,
+        view.run.protective_charge
     );
     let mut found = false;
     for (entity, root) in &roots {
@@ -67,21 +75,44 @@ pub(super) fn render_connection(
         if pending.remaining > 0.0 {
             "PARTITION CHANGING - STAND CLEAR"
         } else if stage == ConnectionStage::Reception {
-            "PASSAGE OCCUPIED - WAITING FOR CLEARANCE"
+            "RETURN LEFT TO THE PREPARATION AREA - PARTITION WAITING FOR CLEARANCE"
         } else {
             "OPENING ROUTE"
         }
     } else {
         match stage {
             ConnectionStage::Reception => "Walk toward the empty chair.",
-            ConnectionStage::Diverted => "Preparation route below. The chair is still waiting.",
+            ConnectionStage::Diverted => {
+                "Clear the Lunger. Automatic assistance pushes LEFT; dash clear or bait a wall slam."
+            }
+            ConnectionStage::Preparation if near_detour => {
+                "[F] PREPARE FURTHER - optional fight; absorbs your next damaging hit."
+            }
+            ConnectionStage::Preparation if near_continue => {
+                "[F] CONTINUE - decline the detour and proceed to the support encounter."
+            }
             ConnectionStage::Preparation => {
-                "GRAYBOX: preparation circuit reserved for the next milestone."
+                "Choose: CONTINUE toward the chairs, or PREPARE FURTHER to the left."
+            }
+            ConnectionStage::Detour => {
+                "Clear both Lungers for one protective charge. No timer; they are still waiting."
+            }
+            ConnectionStage::DetourReward if near_continue => {
+                "[F] CONTINUE - protection secured until used or the run ends."
+            }
+            ConnectionStage::DetourReward => {
+                "PROTECTION SECURED - follow the route right to CONTINUE."
+            }
+            ConnectionStage::Support => {
+                "Break the support link or flank the Dispenser. The gate opens after the encounter."
             }
             ConnectionStage::Readiness if near_door => "[F] GO ANYWAY",
+            ConnectionStage::Readiness if near_assessment => {
+                "[F] INSPECT READINESS - optional; the side door needs no approval."
+            }
             ConnectionStage::Readiness => "The side door is ordinary. You can use it.",
             ConnectionStage::Approach if near_chair => {
-                "[F] REACH THE CHAIR - finish graybox interlude"
+                "[F] REACH THE CHAIR - meeting dialogue placeholder"
             }
             ConnectionStage::Approach => "Walk to the empty chair.",
             ConnectionStage::Complete => "MEETING PLACEHOLDER - narrative not yet authored.",
@@ -167,22 +198,23 @@ pub(super) fn render_connection(
             }
             let announcement =
                 if stage == ConnectionStage::Reception && view.runtime.pending.is_none() {
-                    "CONNECTION CENTER\nGRAYBOX - NARRATIVE PLACEHOLDER"
+                    "CONNECTION CENTER\nPREPARATION CIRCUIT"
+                } else if matches!(stage,ConnectionStage::Approach | ConnectionStage::Complete) {
+                    "PREPARATION SESSION CLOSED."
                 } else {
                     "YOU ARE NOT YET READY FOR\nAN UNSTRUCTURED INTERACTION."
                 };
-            let gate = if matches!(
-                stage,
-                ConnectionStage::Readiness | ConnectionStage::Approach | ConnectionStage::Complete
-            ) {
-                "READINESS GATE\nASSESSMENT INCOMPLETE"
+            let gate = if matches!(stage,ConnectionStage::Approach | ConnectionStage::Complete) {
+                "ASSESSMENT SESSION CLOSED."
+            } else if stage == ConnectionStage::Readiness {
+                crate::connection_progress::ASSESSMENTS[usize::from(view.run.connection_progress.inspections)]
             } else {
                 "READINESS ASSESSMENT"
             };
             for (text, position, size) in [
                 (announcement, Vec2::new(-340.0, 230.0), 12.0),
                 (
-                    "PREPARATION CIRCUIT\n[GRAYBOX]",
+                    "PREPARATION CIRCUIT",
                     Vec2::new(0.0, 230.0),
                     12.0,
                 ),
@@ -191,8 +223,9 @@ pub(super) fn render_connection(
                     Vec2::new(440.0, 180.0),
                     12.0,
                 ),
-                (gate, Vec2::new(75.0, 140.0), 12.0),
-                ("SIDE DOOR\nGO ANYWAY", Vec2::new(115.0, -230.0), 12.0),
+                (gate, Vec2::new(0.0, 180.0), 12.0),
+                (if matches!(stage,ConnectionStage::Preparation | ConnectionStage::DetourReward) { "CONTINUE\n[F] COMMIT TO MAIN ROUTE" } else { "SIDE DOOR\nGO ANYWAY" }, Vec2::new(65.0, -240.0), 12.0),
+                (if stage == ConnectionStage::Preparation { "[F] PREPARE FURTHER\nONE ADDITIONAL LAYER OF PROTECTION.\nNext damaging hit absorbed; lasts until used or run ends." } else { "" },Vec2::new(-340.0,-260.0),10.0),
                 (prompt, Vec2::new(0.0, -326.0), 14.0),
                 (
                     if view.lab.is_active() {
