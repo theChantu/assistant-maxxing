@@ -829,7 +829,7 @@ The direct choice permanently declines the detour for this circuit. There is no 
 timer or meter penalty. At the readiness gate, **F** near the assessment panel reveals three finite,
 contradictory requirements. The visibly ordinary side door needs no inspection or approval:
 **F: GO ANYWAY** opens it, parks the circuit, and fades out its ambience. Reach the empty chair and
-press **F** to return to the existing extraction/descent choice.
+press **F** to sit for the placeholder meeting before the existing extraction/descent choice.
 
 Stable stages are authoritative and checkpointed. Closing partitions wait while any actor overlaps
 their new solid footprint; collision and navigation use the same committed obstacle layout. The
@@ -955,6 +955,37 @@ low-motion presentation for the surrounding machinery without changing saved acc
 These previews are explicitly non-canonical; Escape restores the original run. The waiting person's
 identity, relationship, and meeting conversation remain unassigned.
 
+### Connection Center — placeholder meeting
+
+The chair now starts a saved **Meeting** stage. Jeremy aligns with the seat over 0.6 seconds,
+then uses a provisional seated pixel-cluster pose. The scene is framed as a psychological
+representation; the other person's identity and every spoken line remain explicitly unauthored.
+The existing manual cutscene director supplies three authoring slots and an untimed final seated hold.
+**Enter** advances; **Backspace** skips directly to the same extraction/descent decision.
+**Escape** pauses in a normal run. The game remains playable with these authoring placeholders.
+
+Sitting immediately settles the facility reveal. Movement, attacks, item simulation, and the floor
+timer suspend during the meeting. Completion changes only the stage and run phase: both routes,
+any inspection count, equipment, and protective-charge ownership lead to the same meeting. Skipping
+and completion are idempotent. Restart during the meeting resumes at its opening seated beat;
+restart after completion returns to extraction/descent. Reduced effects use a direct seated pose.
+
+Non-canonical previews:
+
+```powershell
+cargo run -p assistant-game -- --meeting-preview=approach
+cargo run -p assistant-game -- --meeting-preview=sitting
+cargo run -p assistant-game -- --meeting-preview=conversation
+cargo run -p assistant-game -- --meeting-preview=hold
+cargo run -p assistant-game -- --meeting-preview=handoff
+cargo run -p assistant-game -- --meeting-preview=reduced
+```
+
+The sitting preview holds a midpoint until Enter. Conversation and hold previews use the normal
+manual controls; continuing the hold or skipping displays the extraction handoff. In the meeting
+fixture, **P** pauses/resumes, **R** resets, and **Escape** restores the original run and presentation
+snapshot. Lab completion cannot persist rewards. Equipment stays represented in the existing HUD.
+
 ### Observation Court — Please Remain Visible
 
 Floor one may contain one seeded **Observation Court**, an open room with a simple Lunger
@@ -1035,7 +1066,7 @@ Ordinary room clears secure one catalog credit; bosses secure five. Extraction a
 completed floor, capped at fifteen bonus credits. Total earnings cap at 100 per run. Death retains
 secured credits, but grants no extraction bonus. Credits, purchases, starter selection, and the run's
 banking receipt share the checksummed two-slot save journal, so a rollback restores both sides of a
-transaction. This is save schema 7; development saves from prior schemas are not migrated.
+transaction. The saved meeting stage uses save schema 8; development saves from prior schemas are not migrated.
 Validation Tokens, current equipment, and reflection meters reset for a new run.
 
 F12 Combat Lab now appends genuine pod, Accountability Partner, empty-wallet, full-wallet, and

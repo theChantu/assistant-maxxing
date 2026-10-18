@@ -80,7 +80,10 @@ impl Performance {
             self.inspection = 0.0;
             self.activation = 0.0;
         }
-        if input.stage == ConnectionStage::Complete {
+        if matches!(
+            input.stage,
+            ConnectionStage::Meeting | ConnectionStage::Complete
+        ) {
             self.shutdown = 0.0;
         }
         if !quiet(input.stage) {
@@ -97,7 +100,10 @@ impl Performance {
                     _ => {}
                 }
             }
-        } else if input.stage != ConnectionStage::Complete {
+        } else if !matches!(
+            input.stage,
+            ConnectionStage::Meeting | ConnectionStage::Complete
+        ) {
             for threshold in [2.1, 1.3, 0.5] {
                 if crosses(before.shutdown, self.shutdown, threshold) {
                     cues.push(CenterSound::Vent);
@@ -148,7 +154,7 @@ impl Pose {
     fn sample(input: Input, performance: &Performance, reduced: bool) -> Self {
         use ConnectionStage::*;
         let shutdown = performance.shutdown_progress(input.stage);
-        let active_gate = matches!(input.stage, Readiness | Approach | Complete);
+        let active_gate = matches!(input.stage, Readiness | Approach | Meeting | Complete);
         let assembly = if performance.assembly > 0.0 {
             1.0 - performance.assembly / ASSEMBLY
         } else {

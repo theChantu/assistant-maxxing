@@ -27,6 +27,7 @@ mod environment;
 mod gratitude;
 mod item;
 mod item_visual;
+mod meeting;
 mod narrative;
 mod navigation;
 mod observation;
@@ -227,6 +228,7 @@ fn main() {
         .init_resource::<observation::Observation>()
         .init_resource::<connection::ConnectionRuntime>()
         .insert_resource(center_spectacle::ShowcaseConfig::from_args())
+        .insert_resource(meeting::MeetingPreview::from_args())
         .insert_resource(PlayerItems {
             equipment,
             inspect_open: false,
@@ -286,12 +288,13 @@ fn main() {
             (
                 toggle_developer_hud,
                 tune_feel,
-                track_floor_time,
+                track_floor_time.run_if(meeting_inactive),
                 manage_pods,
                 connection::update_connection,
+                meeting::update_meeting.run_if(combat_not_stopped),
                 trainer::request_activation,
-                manage_items,
-                aim_player,
+                manage_items.run_if(meeting_inactive),
+                aim_player.run_if(meeting_inactive),
             )
                 .chain()
                 .run_if(dialogue_not_modal)
@@ -315,6 +318,7 @@ fn main() {
                 .run_if(dialogue_not_modal)
                 .run_if(gameplay_simulation_active)
                 .run_if(combat_not_stopped)
+                .run_if(meeting_inactive)
                 .after(aim_player),
         )
         .add_systems(
@@ -352,6 +356,8 @@ fn main() {
                     connection_presentation::render_decor,
                     center_spectacle::render_spectacle,
                     preparation_vista::render_vista,
+                    meeting::render_meeting,
+                    meeting::render_seating,
                     automatic_trainer::render_automatic_trainer,
                 )
                     .chain(),
@@ -382,7 +388,8 @@ fn main() {
                 .chain()
                 .run_if(dialogue_not_modal)
                 .run_if(gameplay_simulation_active)
-                .run_if(combat_not_stopped),
+                .run_if(combat_not_stopped)
+                .run_if(meeting_inactive),
         )
         .run();
 }
@@ -542,6 +549,7 @@ enum CombatLabEncounter {
     ConnectionSupport,
     ConnectionReward,
     ConnectionApproach,
+    ConnectionMeeting,
 }
 
 impl CombatLabEncounter {
@@ -560,10 +568,17 @@ impl CombatLabEncounter {
             "--connection-preview=gate" => Self::ConnectionGate,
             "--connection-preview=reward" => Self::ConnectionReward,
             "--connection-preview=approach" => Self::ConnectionApproach,
+            "--meeting-preview"
+            | "--meeting-preview=conversation"
+            | "--meeting-preview=sitting"
+            | "--meeting-preview=hold"
+            | "--meeting-preview=handoff"
+            | "--meeting-preview=reduced" => Self::ConnectionMeeting,
+            "--meeting-preview=approach" => Self::ConnectionApproach,
             _ => return None,
         })
     }
-    const ALL: [Self; 35] = [
+    const ALL: [Self; 36] = [
         Self::LungerPack,
         Self::RangedPressure,
         Self::DinkTank,
@@ -599,6 +614,7 @@ impl CombatLabEncounter {
         Self::ConnectionGate,
         Self::ConnectionReward,
         Self::ConnectionApproach,
+        Self::ConnectionMeeting,
     ];
 
     const fn at(index: usize) -> Self {
@@ -642,6 +658,7 @@ impl CombatLabEncounter {
             Self::ConnectionSupport => "CONNECTION CENTER · SUPPORTED AVOIDANCE",
             Self::ConnectionReward => "CONNECTION CENTER · PROTECTION CEREMONY (N REPLAY)",
             Self::ConnectionApproach => "CONNECTION CENTER · QUIET APPROACH (N REPLAY)",
+            Self::ConnectionMeeting => "MEETING PLACEHOLDER · ENTER ADVANCE / BACKSPACE SKIP",
         }
     }
 
@@ -705,6 +722,7 @@ impl CombatLabEncounter {
             | Self::ConnectionSupport
             | Self::ConnectionReward
             | Self::ConnectionApproach
+            | Self::ConnectionMeeting
             | Self::ConnectionGate => unreachable!("scene preview handled above"),
             Self::TrainerTarget | Self::TrainerLunger => (
                 RoomKind::Combat,
@@ -816,7 +834,8 @@ impl CombatLabEncounter {
             | Self::ConnectionProtection
             | Self::ConnectionSupport
             | Self::ConnectionReward
-            | Self::ConnectionApproach => (RoomKind::Combat, RoomTemplate::Open),
+            | Self::ConnectionApproach
+            | Self::ConnectionMeeting => (RoomKind::Combat, RoomTemplate::Open),
             Self::ObservationPreview => (RoomKind::Combat, RoomTemplate::Open),
             Self::EnvironmentLobby => (RoomKind::Start, RoomTemplate::Open),
             Self::EnvironmentCourt => (RoomKind::Combat, RoomTemplate::Open),
@@ -1792,6 +1811,10 @@ fn dialogue_not_modal(dialogue: Res<GameDialogue>) -> bool {
     !dialogue.director.is_modal()
 }
 
+fn meeting_inactive(run: Res<RunWorld>) -> bool {
+    run.connection != Some(connection::ConnectionStage::Meeting)
+}
+
 fn gameplay_simulation_active(screen: Res<GameScreen>, run: Res<RunWorld>) -> bool {
     *screen == GameScreen::Gameplay
         && matches!(run.phase, RunPhase::Playing | RunPhase::ConnectionCenter)
@@ -1817,6 +1840,7 @@ fn update_cutscene(
             CutsceneCompletion::EnterGameplay => *screen = GameScreen::Gameplay,
             CutsceneCompletion::ShowExtractionSummary => *screen = GameScreen::Gameplay,
             CutsceneCompletion::ReturnToTitle => *screen = GameScreen::Title,
+            CutsceneCompletion::FinishMeeting => {}
         }
     }
 }
@@ -1901,7 +1925,11 @@ fn sync_audio_soundscape(
         (GameScreen::Gameplay, _)
             if matches!(
                 run.connection,
-                Some(connection::ConnectionStage::Approach | connection::ConnectionStage::Complete)
+                Some(
+                    connection::ConnectionStage::Approach
+                        | connection::ConnectionStage::Meeting
+                        | connection::ConnectionStage::Complete
+                )
             ) =>
         {
             Soundscape::Silent
@@ -2706,6 +2734,14 @@ fn update_run_menu(
             exit_combat_lab(&mut commands, &mut state, &entities);
         } else if keys.just_pressed(KeyCode::F12) {
             load_next_combat_lab_encounter(&mut commands, &mut state, &entities);
+        } else if keys.just_pressed(KeyCode::KeyP)
+            && state.combat_lab.current == Some(CombatLabEncounter::ConnectionMeeting)
+        {
+            *state.screen = if *state.screen == GameScreen::Paused {
+                GameScreen::Gameplay
+            } else {
+                GameScreen::Paused
+            };
         } else if keys.just_pressed(KeyCode::KeyR)
             && state.combat_lab.current.is_some_and(|encounter| {
                 matches!(
@@ -2725,6 +2761,7 @@ fn update_run_menu(
                         | CombatLabEncounter::ConnectionSupport
                         | CombatLabEncounter::ConnectionReward
                         | CombatLabEncounter::ConnectionApproach
+                        | CombatLabEncounter::ConnectionMeeting
                 )
             })
         {
@@ -3203,6 +3240,7 @@ fn load_next_combat_lab_encounter(
         CombatLabEncounter::ConnectionGate => Some(connection::ConnectionStage::Readiness),
         CombatLabEncounter::ConnectionReward => Some(connection::ConnectionStage::DetourReward),
         CombatLabEncounter::ConnectionApproach => Some(connection::ConnectionStage::Approach),
+        CombatLabEncounter::ConnectionMeeting => Some(connection::ConnectionStage::Meeting),
         CombatLabEncounter::AutomaticTarget | CombatLabEncounter::AutomaticFight => {
             Some(connection::ConnectionStage::Diverted)
         }

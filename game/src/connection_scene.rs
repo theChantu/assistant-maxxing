@@ -108,10 +108,9 @@ pub(super) fn render_connection(
                 "[F] INSPECT READINESS - optional; the side door needs no approval."
             }
             ConnectionStage::Readiness => "The side door is ordinary. You can use it.",
-            ConnectionStage::Approach if near_chair => {
-                "[F] REACH THE CHAIR - meeting dialogue placeholder"
-            }
+            ConnectionStage::Approach if near_chair => "[F] SIT - meeting dialogue placeholder",
             ConnectionStage::Approach => "Walk to the empty chair.",
+            ConnectionStage::Meeting => "",
             ConnectionStage::Complete => "MEETING PLACEHOLDER - narrative not yet authored.",
         }
     };
@@ -156,7 +155,7 @@ pub(super) fn render_connection(
             }
             // Quiet floor wayfinding follows the safe lower route. It is not collision.
             // A distinct door leaf makes the ordinary exit legible even before its prompt.
-            if !matches!(stage, ConnectionStage::Approach | ConnectionStage::Complete) {
+            if !crate::connection_presentation::quiet(stage) {
                 parent.spawn((
                     Sprite::from_color(Color::srgb(0.61, 0.55, 0.39), Vec2::new(28.0, 88.0)),
                     Transform::from_xyz(180.0, -160.0, 0.3),
@@ -190,12 +189,12 @@ pub(super) fn render_connection(
             let announcement =
                 if stage == ConnectionStage::Reception && view.runtime.pending.is_none() {
                     "CONNECTION CENTER\nPREPARATION CIRCUIT"
-                } else if matches!(stage,ConnectionStage::Approach | ConnectionStage::Complete) {
+                } else if crate::connection_presentation::quiet(stage) {
                     "PREPARATION SESSION CLOSED."
                 } else {
                     "YOU ARE NOT YET READY FOR\nAN UNSTRUCTURED INTERACTION."
                 };
-            let gate = if matches!(stage,ConnectionStage::Approach | ConnectionStage::Complete) {
+            let gate = if crate::connection_presentation::quiet(stage) {
                 "ASSESSMENT SESSION CLOSED."
             } else if stage == ConnectionStage::Readiness {
                 crate::connection_progress::ASSESSMENTS[usize::from(view.run.connection_progress.inspections)]

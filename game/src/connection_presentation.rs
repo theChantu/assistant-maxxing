@@ -26,7 +26,10 @@ pub(super) struct CenterPresentation {
 }
 
 pub(super) fn quiet(stage: ConnectionStage) -> bool {
-    matches!(stage, ConnectionStage::Approach | ConnectionStage::Complete)
+    matches!(
+        stage,
+        ConnectionStage::Approach | ConnectionStage::Meeting | ConnectionStage::Complete
+    )
 }
 
 impl CenterPresentation {

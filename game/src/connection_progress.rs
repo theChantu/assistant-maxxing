@@ -63,7 +63,7 @@ impl ConnectionProgress {
         {
             return false;
         }
-        if !matches!(stage, Readiness | Approach | Complete) && self.inspections != 0 {
+        if !matches!(stage, Readiness | Approach | Meeting | Complete) && self.inspections != 0 {
             return false;
         }
         let no_detour = self.defeated[1] == 0 && !self.detour_claimed;
@@ -84,7 +84,7 @@ impl ConnectionProgress {
                     && self.defeated == [1, 3, 0]
                     && self.detour_claimed
             }
-            Support | Readiness | Approach | Complete => {
+            Support | Readiness | Approach | Meeting | Complete => {
                 self.defeated[0] == 1
                     && (stage == Support || self.defeated[2] == 3)
                     && match self.route {

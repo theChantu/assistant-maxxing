@@ -40,7 +40,7 @@ impl VistaDirector {
             self.exposed = quiet(stage);
             return Vec::new();
         };
-        if stage == ConnectionStage::Complete {
+        if matches!(stage, ConnectionStage::Meeting | ConnectionStage::Complete) {
             self.exposed = true;
             self.remaining = 0.0;
         } else if previous == ConnectionStage::Readiness && stage == ConnectionStage::Approach {
@@ -65,7 +65,7 @@ impl VistaDirector {
             self.phase = (self.phase + delta).rem_euclid(ROUTINE_PERIOD);
         }
         let mut cues = Vec::new();
-        if stage != ConnectionStage::Complete {
+        if !matches!(stage, ConnectionStage::Meeting | ConnectionStage::Complete) {
             for (threshold, cue) in [
                 (3.2, CenterSound::VistaPane),
                 (0.4, CenterSound::VistaDistance),

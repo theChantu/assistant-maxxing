@@ -12,12 +12,13 @@ pub(crate) enum ConnectionStage {
     Support,
     Readiness,
     Approach,
+    Meeting,
     Complete,
 }
 
 impl ConnectionStage {
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 9] = [
+    pub(crate) const ALL: [Self; 10] = [
         Self::Reception,
         Self::Diverted,
         Self::Preparation,
@@ -26,6 +27,7 @@ impl ConnectionStage {
         Self::Support,
         Self::Readiness,
         Self::Approach,
+        Self::Meeting,
         Self::Complete,
     ];
     pub(crate) fn next(self) -> Option<Self> {
@@ -36,7 +38,8 @@ impl ConnectionStage {
             Self::Detour => Self::DetourReward,
             Self::Support => Self::Readiness,
             Self::Readiness => Self::Approach,
-            Self::Approach => Self::Complete,
+            Self::Approach => Self::Meeting,
+            Self::Meeting => Self::Complete,
             Self::Complete => return None,
         })
     }
@@ -49,7 +52,7 @@ impl ConnectionStage {
             Self::Support => Vec2::new(80.0, -180.0),
             Self::Readiness => Vec2::new(80.0, -160.0),
             Self::Approach => Vec2::new(260.0, -160.0),
-            Self::Complete => EMPTY_CHAIR,
+            Self::Meeting | Self::Complete => EMPTY_CHAIR,
         }
     }
 }
@@ -135,6 +138,7 @@ pub(super) fn prepare_preview(run: &mut RunSession, stage: ConnectionStage) {
         ConnectionStage::Support
         | ConnectionStage::Readiness
         | ConnectionStage::Approach
+        | ConnectionStage::Meeting
         | ConnectionStage::Complete => {
             run.connection_progress.route = Some(RouteChoice::Direct);
             if stage != ConnectionStage::Support {
@@ -191,7 +195,7 @@ pub(super) fn layout(stage: ConnectionStage) -> Vec<RoomObstacle> {
             size: Vec2::new(48.0, 64.0),
         });
     }
-    if !matches!(stage, ConnectionStage::Approach | ConnectionStage::Complete) {
+    if !crate::connection_presentation::quiet(stage) {
         result.push(RoomObstacle {
             center: Vec2::new(180.0, -160.0),
             size: Vec2::new(24.0, 100.0),
@@ -239,6 +243,7 @@ pub(super) struct ConnectionRuntime {
     pub(super) elapsed: f32,
     pub(super) automatic: crate::automatic_trainer::AutomaticTrainer,
     pub(super) presentation: crate::connection_presentation::CenterPresentation,
+    pub(super) meeting: crate::meeting::MeetingRuntime,
 }
 
 impl ConnectionRuntime {
@@ -298,6 +303,9 @@ pub(super) fn update_connection(
         }
         state.runtime.reset();
         state.runtime.key = Some(key);
+        if stage == ConnectionStage::Meeting {
+            state.runtime.meeting.resume();
+        }
         state.checkpoint.active();
     }
     if state.run.phase != RunPhase::ConnectionCenter
@@ -342,6 +350,9 @@ pub(super) fn update_connection(
                 spawn_layout(&mut commands, pending.target);
                 spawn_encounter(&mut commands, &state.run, &state.characters);
                 state.runtime.automatic = default();
+                if pending.target == ConnectionStage::Meeting {
+                    state.runtime.meeting.begin(position);
+                }
                 state.checkpoint.active();
             }
             state.runtime.pending = None;
@@ -378,7 +389,7 @@ pub(super) fn update_connection(
             Some(ConnectionStage::Approach)
         }
         ConnectionStage::Approach if interact && position.distance(EMPTY_CHAIR) < 64.0 => {
-            Some(ConnectionStage::Complete)
+            Some(ConnectionStage::Meeting)
         }
         _ => None,
     };
@@ -618,6 +629,7 @@ mod tests {
             .init_resource::<GameDialogue>()
             .init_resource::<HitStop>()
             .init_resource::<CombatLab>()
+            .init_resource::<crate::meeting::MeetingPreview>()
             .init_resource::<CharacterVisualLibrary>()
             .init_resource::<AudioCueQueue>()
             .init_resource::<ButtonInput<KeyCode>>()
@@ -626,7 +638,12 @@ mod tests {
             ))
             .add_systems(
                 Update,
-                (update_connection, connection_scene::render_connection).chain(),
+                (
+                    update_connection,
+                    crate::meeting::update_meeting,
+                    connection_scene::render_connection,
+                )
+                    .chain(),
             );
         let player = app
             .world_mut()
@@ -833,16 +850,142 @@ mod tests {
         app.update();
         assert_eq!(
             app.world().resource::<RunWorld>().phase,
-            RunPhase::ExtractionDecision
+            RunPhase::ConnectionCenter
         );
         let final_run = app.world().resource::<RunWorld>().0.clone();
         for _ in 0..50 {
             app.update();
         }
         assert_eq!(app.world().resource::<RunWorld>().0, final_run);
+        assert_eq!(final_run.connection, Some(ConnectionStage::Meeting));
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Backspace);
+        app.update();
+        let mut expected = final_run;
+        assert!(expected.advance_connection(ConnectionStage::Meeting));
+        assert_eq!(expected.phase, RunPhase::ExtractionDecision);
+        assert_eq!(app.world().resource::<RunWorld>().0, expected);
+        for _ in 0..10 {
+            app.update();
+        }
+        assert_eq!(app.world().resource::<RunWorld>().0, expected);
         let mut art = app.world_mut().query::<Entity>();
         assert!(art.iter(app.world()).count() < 120);
     }
+    #[test]
+    fn meeting_recovers_pauses_and_completes_identically_for_either_route() {
+        for detour in [false, true] {
+            let (mut app, player) = app();
+            prepare_preview(
+                &mut app.world_mut().resource_mut::<RunWorld>(),
+                ConnectionStage::Meeting,
+            );
+            if detour {
+                let mut run = app.world_mut().resource_mut::<RunWorld>();
+                run.connection_progress.route =
+                    Some(crate::connection_progress::RouteChoice::Detour);
+                run.connection_progress.defeated[1] = 3;
+                run.connection_progress.detour_claimed = true;
+                run.protective_charge = true;
+            }
+            let saved = app.world().resource::<RunWorld>().0.clone();
+            assert!(saved.is_valid_checkpoint());
+            let encoded = serde_json::to_string(&saved).unwrap();
+            app.world_mut().resource_mut::<RunWorld>().0 = serde_json::from_str(&encoded).unwrap();
+            app.world_mut().resource_mut::<ConnectionRuntime>().reset();
+            app.update();
+            assert_eq!(
+                app.world()
+                    .get::<Transform>(player)
+                    .unwrap()
+                    .translation
+                    .truncate(),
+                EMPTY_CHAIR
+            );
+            let snapshot = app.world().resource::<ConnectionRuntime>().clone();
+            *app.world_mut().resource_mut::<GameScreen>() = GameScreen::Paused;
+            app.world_mut()
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .press(KeyCode::Enter);
+            for _ in 0..20 {
+                app.update();
+            }
+            assert_eq!(*app.world().resource::<ConnectionRuntime>(), snapshot);
+            assert_eq!(app.world().resource::<RunWorld>().0, saved);
+            app.world_mut()
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .clear();
+            *app.world_mut().resource_mut::<GameScreen>() = GameScreen::Gameplay;
+            // Four manual advances include the final, untimed seated hold.
+            for _ in 0..4 {
+                app.update();
+                app.update();
+                app.world_mut()
+                    .resource_mut::<ButtonInput<KeyCode>>()
+                    .release(KeyCode::Enter);
+                app.world_mut()
+                    .resource_mut::<ButtonInput<KeyCode>>()
+                    .press(KeyCode::Enter);
+                app.update();
+                app.world_mut()
+                    .resource_mut::<ButtonInput<KeyCode>>()
+                    .clear();
+            }
+            let mut expected = saved;
+            assert!(expected.advance_connection(ConnectionStage::Meeting));
+            assert_eq!(app.world().resource::<RunWorld>().0, expected);
+            assert!(expected.is_valid_checkpoint());
+        }
+    }
+
+    #[test]
+    fn seated_art_is_bounded_and_restores_player_visibility_on_preview_exit() {
+        let (mut app, player) = app();
+        app.world_mut()
+            .entity_mut(player)
+            .insert(Visibility::Inherited);
+        app.add_systems(
+            Update,
+            crate::meeting::render_seating.after(crate::meeting::update_meeting),
+        );
+        prepare_preview(
+            &mut app.world_mut().resource_mut::<RunWorld>(),
+            ConnectionStage::Meeting,
+        );
+        app.world_mut().resource_mut::<ConnectionRuntime>().reset();
+        let mut count = 0;
+        for _ in 0..60 {
+            app.update();
+            assert_eq!(
+                *app.world().get::<Visibility>(player).unwrap(),
+                Visibility::Hidden
+            );
+            let mut query = app.world_mut().query::<Entity>();
+            let current = query.iter(app.world()).count();
+            if count == 0 {
+                count = current;
+            } else {
+                assert_eq!(current, count);
+            }
+        }
+        *app.world_mut().resource_mut::<GameScreen>() = GameScreen::Title;
+        app.update();
+        assert_eq!(
+            *app.world().get::<Visibility>(player).unwrap(),
+            Visibility::Inherited
+        );
+        assert!(
+            app.world()
+                .get::<crate::meeting::SeatedPlayer>(player)
+                .is_none()
+        );
+        let mut art = app
+            .world_mut()
+            .query_filtered::<Entity, With<crate::meeting::SeatedArt>>();
+        assert_eq!(art.iter(app.world()).count(), 0);
+    }
+
     #[test]
     fn closing_partition_waits_for_every_occupant_and_opening_never_crushes() {
         assert!(!safe_to_commit(

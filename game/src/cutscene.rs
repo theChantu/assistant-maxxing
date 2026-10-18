@@ -9,14 +9,16 @@ pub(crate) enum CutsceneId {
     ExtractionAdmission,
     ExtractionHobbyInvitation,
     ExtractionUnfinishedDraft,
+    MeetingPlaceholder,
 }
 
 impl CutsceneId {
-    const PREVIEWS: [Self; 4] = [
+    const PREVIEWS: [Self; 5] = [
         Self::OpeningPhone,
         Self::ExtractionAdmission,
         Self::ExtractionHobbyInvitation,
         Self::ExtractionUnfinishedDraft,
+        Self::MeetingPlaceholder,
     ];
 
     pub(crate) const fn preview_count() -> usize {
@@ -33,6 +35,7 @@ impl CutsceneId {
             Self::ExtractionAdmission => "admission extraction",
             Self::ExtractionHobbyInvitation => "hobby-shaped extraction",
             Self::ExtractionUnfinishedDraft => "unfinished-draft extraction",
+            Self::MeetingPlaceholder => "meeting placeholder",
         }
     }
 }
@@ -42,6 +45,7 @@ pub(crate) enum CutsceneCompletion {
     EnterGameplay,
     ShowExtractionSummary,
     ReturnToTitle,
+    FinishMeeting,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -102,7 +106,7 @@ pub(crate) struct CutscenePresentation<'a> {
     pub(crate) preview: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct ActiveCutscene {
     script: CutsceneId,
     beat: usize,
@@ -113,12 +117,15 @@ struct ActiveCutscene {
     preview: bool,
 }
 
-#[derive(Resource, Clone, Debug, Default)]
+#[derive(Resource, Clone, Debug, Default, PartialEq)]
 pub(crate) struct CutsceneDirector {
     active: Option<ActiveCutscene>,
 }
 
 impl CutsceneDirector {
+    pub(crate) fn beat_index(&self) -> Option<usize> {
+        self.active.as_ref().map(|active| active.beat)
+    }
     pub(crate) fn play(&mut self, id: CutsceneId) {
         self.start(id, script(id).completion, false);
     }
@@ -385,6 +392,27 @@ const EXTRACTION_UNFINISHED_DRAFT_SCRIPT: CutsceneScript = CutsceneScript {
     completion: CutsceneCompletion::ShowExtractionSummary,
 };
 
+// These are authoring slots, not dialogue attributed to a canonical person.
+const MEETING_BEATS: [CutsceneBeat; 4] = [
+    phone_beat(CutsceneText::Replace(
+        "PERSON [IDENTITY TBD]\n[Opening exchange not authored.]",
+    )),
+    phone_beat(CutsceneText::Replace("JEREMY\n[Response not authored.]")),
+    phone_beat(CutsceneText::Replace(
+        "PERSON [IDENTITY TBD]\n[Reply not authored.]",
+    )),
+    phone_beat(CutsceneText::Replace(
+        "SEATED HOLD\n[Conversation placeholder complete. Continue when ready.]",
+    )),
+];
+const MEETING_SCRIPT: CutsceneScript = CutsceneScript {
+    id: CutsceneId::MeetingPlaceholder,
+    heading: "MEETING PLACEHOLDER / PSYCHOLOGICAL REPRESENTATION",
+    beats: &MEETING_BEATS,
+    auto_advance: false,
+    completion: CutsceneCompletion::FinishMeeting,
+};
+
 const fn phone_beat(text: CutsceneText) -> CutsceneBeat {
     CutsceneBeat {
         duration: 1.0,
@@ -395,11 +423,12 @@ const fn phone_beat(text: CutsceneText) -> CutsceneBeat {
 }
 
 #[cfg(test)]
-const ALL_SCRIPTS: [&CutsceneScript; 4] = [
+const ALL_SCRIPTS: [&CutsceneScript; 5] = [
     &OPENING_PHONE_SCRIPT,
     &EXTRACTION_ADMISSION_SCRIPT,
     &EXTRACTION_HOBBY_INVITATION_SCRIPT,
     &EXTRACTION_UNFINISHED_DRAFT_SCRIPT,
+    &MEETING_SCRIPT,
 ];
 
 const fn script(id: CutsceneId) -> &'static CutsceneScript {
@@ -408,6 +437,7 @@ const fn script(id: CutsceneId) -> &'static CutsceneScript {
         CutsceneId::ExtractionAdmission => &EXTRACTION_ADMISSION_SCRIPT,
         CutsceneId::ExtractionHobbyInvitation => &EXTRACTION_HOBBY_INVITATION_SCRIPT,
         CutsceneId::ExtractionUnfinishedDraft => &EXTRACTION_UNFINISHED_DRAFT_SCRIPT,
+        CutsceneId::MeetingPlaceholder => &MEETING_SCRIPT,
     }
 }
 
