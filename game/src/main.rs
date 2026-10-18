@@ -32,6 +32,8 @@ mod run;
 mod save;
 mod settings;
 mod support;
+mod trainer;
+mod trainer_scene;
 mod world;
 
 use audio::{AudioCue, AudioCueQueue, AudioMixer, AudioSettings, GameAudioPlugin, Soundscape};
@@ -206,6 +208,7 @@ fn main() {
         .init_resource::<CutsceneDirector>()
         .init_resource::<CombatLab>()
         .init_resource::<gratitude::GratitudeClock>()
+        .init_resource::<trainer::Trainer>()
         .insert_resource(PlayerItems {
             equipment,
             inspect_open: false,
@@ -266,6 +269,7 @@ fn main() {
                 tune_feel,
                 track_floor_time,
                 manage_pods,
+                trainer::request_activation,
                 manage_items,
                 aim_player,
             )
@@ -316,6 +320,7 @@ fn main() {
                     update_partner_art,
                     environment::update_environment,
                     environment::update_support_art,
+                    trainer_scene::render_trainer,
                 )
                     .chain(),
                 update_hud,
@@ -337,6 +342,7 @@ fn main() {
             (
                 tick_item_state,
                 gratitude::tick_gratitude,
+                trainer::tick_trainer,
                 update_enemy,
                 support::update_support,
             )
@@ -480,6 +486,9 @@ enum CombatLabEncounter {
     GratitudeExercise,
     SupportedAvoidance,
     AdvancedGratitude,
+    TrainerTarget,
+    TrainerLunger,
+    TrainerSupport,
     EnvironmentLobby,
     EnvironmentCourt,
     EnvironmentPillars,
@@ -491,7 +500,7 @@ enum CombatLabEncounter {
 }
 
 impl CombatLabEncounter {
-    const ALL: [Self; 20] = [
+    const ALL: [Self; 23] = [
         Self::LungerPack,
         Self::RangedPressure,
         Self::DinkTank,
@@ -504,6 +513,9 @@ impl CombatLabEncounter {
         Self::GratitudeExercise,
         Self::SupportedAvoidance,
         Self::AdvancedGratitude,
+        Self::TrainerTarget,
+        Self::TrainerLunger,
+        Self::TrainerSupport,
         Self::EnvironmentLobby,
         Self::EnvironmentCourt,
         Self::EnvironmentPillars,
@@ -532,6 +544,9 @@ impl CombatLabEncounter {
             Self::GratitudeExercise => "COMPULSORY GRATITUDE",
             Self::SupportedAvoidance => "SUPPORTED AVOIDANCE",
             Self::AdvancedGratitude => "ADVANCED GRATITUDE",
+            Self::TrainerTarget => "PERSONAL SPACE · TARGET (R RESET)",
+            Self::TrainerLunger => "PERSONAL SPACE · LUNGER",
+            Self::TrainerSupport => "PERSONAL SPACE · SUPPORTED",
             Self::EnvironmentLobby => "ENVIRONMENT · LOBBY",
             Self::EnvironmentCourt => "ENVIRONMENT · PRACTICE COURT",
             Self::EnvironmentPillars => "ENVIRONMENT · CONFIDENCE MONUMENTS",
@@ -546,6 +561,7 @@ impl CombatLabEncounter {
     fn room(self) -> RoomState {
         if let Some((kind, template)) = self.environment_template() {
             return RoomState {
+                trainer: None,
                 kind,
                 template,
                 visited: true,
@@ -568,6 +584,7 @@ impl CombatLabEncounter {
                 | Self::RecoveryPod
         ) {
             return RoomState {
+                trainer: None,
                 gratitude: false,
                 kind: RoomKind::Reward,
                 template: RoomTemplate::Open,
@@ -584,6 +601,19 @@ impl CombatLabEncounter {
             };
         }
         let (kind, template, enemies) = match self {
+            Self::TrainerTarget | Self::TrainerLunger => (
+                RoomKind::Combat,
+                RoomTemplate::CenterBlock,
+                vec![EncounterEnemyKind::Lunger],
+            ),
+            Self::TrainerSupport => (
+                RoomKind::Combat,
+                RoomTemplate::CenterBlock,
+                vec![
+                    EncounterEnemyKind::Lunger,
+                    EncounterEnemyKind::AffirmationDispenser,
+                ],
+            ),
             Self::GratitudeExercise => (
                 RoomKind::Combat,
                 RoomTemplate::Open,
@@ -644,6 +674,11 @@ impl CombatLabEncounter {
             ),
         };
         RoomState {
+            trainer: matches!(
+                self,
+                Self::TrainerTarget | Self::TrainerLunger | Self::TrainerSupport
+            )
+            .then_some(trainer::TrainerPlacement::East),
             gratitude: matches!(self, Self::GratitudeExercise | Self::AdvancedGratitude),
             pod: None,
             token_drop: false,
@@ -680,6 +715,7 @@ impl CombatLabEncounter {
 }
 
 struct CombatLabSnapshot {
+    trainer: trainer::Trainer,
     gratitude: gratitude::GratitudeClock,
     run: RunSession,
     items: PlayerItems,
@@ -1140,6 +1176,7 @@ struct PlayerDamageState<'w> {
 
 #[derive(SystemParam)]
 struct EnemyUpdateState<'w> {
+    lab: Res<'w, CombatLab>,
     items: Res<'w, PlayerItems>,
     run: Res<'w, RunWorld>,
     feedback: ResMut<'w, CombatFeedbackQueue>,
@@ -1180,6 +1217,7 @@ struct DamageSources<'w, 's> {
 
 #[derive(SystemParam)]
 struct RunMenuState<'w, 's> {
+    trainer: ResMut<'w, trainer::Trainer>,
     gratitude: ResMut<'w, gratitude::GratitudeClock>,
     screen: ResMut<'w, GameScreen>,
     menu: ResMut<'w, RunMenu>,
@@ -1957,7 +1995,13 @@ fn spawn_room_encounter(
                 slot,
                 enemy.kind,
                 enemy.health_bonus,
-                if enemy.kind == EncounterEnemyKind::AccountabilityPartner {
+                if let Some(placement) = room.trainer {
+                    if enemy.kind == EncounterEnemyKind::AffirmationDispenser {
+                        placement.direction() * 360.0 + Vec2::Y * 140.0
+                    } else {
+                        placement.direction() * 400.0
+                    }
+                } else if enemy.kind == EncounterEnemyKind::AccountabilityPartner {
                     pod_scene::POD_POSITION
                 } else if enemy.kind == EncounterEnemyKind::AffirmationDispenser {
                     support::spawn_position(room.template)
@@ -2504,6 +2548,21 @@ fn update_run_menu(
             exit_combat_lab(&mut commands, &mut state, &entities);
         } else if keys.just_pressed(KeyCode::F12) {
             load_next_combat_lab_encounter(&mut commands, &mut state, &entities);
+        } else if keys.just_pressed(KeyCode::KeyR)
+            && state.combat_lab.current.is_some_and(|encounter| {
+                matches!(
+                    encounter,
+                    CombatLabEncounter::TrainerTarget
+                        | CombatLabEncounter::TrainerLunger
+                        | CombatLabEncounter::TrainerSupport
+                )
+            })
+        {
+            state.combat_lab.next_encounter = CombatLabEncounter::ALL
+                .iter()
+                .position(|encounter| Some(*encounter) == state.combat_lab.current)
+                .expect("registered lab");
+            load_next_combat_lab_encounter(&mut commands, &mut state, &entities);
         } else if keys.just_pressed(KeyCode::KeyT) {
             let next = match state.items.equipment.equipped().map(|item| item.kind) {
                 None => Some(ItemKind::UsedTampon),
@@ -2933,6 +2992,7 @@ fn enter_combat_lab(commands: &mut Commands, state: &mut RunMenuState, entities:
         return;
     };
     state.combat_lab.snapshot = Some(CombatLabSnapshot {
+        trainer: state.trainer.clone(),
         gratitude: state.gratitude.clone(),
         run: state.run.0.clone(),
         items: state.items.clone(),
@@ -2952,6 +3012,7 @@ fn load_next_combat_lab_encounter(
 ) {
     despawn_floor_entities(commands, entities);
     let encounter = state.combat_lab.take_next();
+    state.trainer.reset();
     state.gratitude.reset();
     state.run.0 = RunSession::new(COMBAT_LAB_SEED, None);
     if let Ok((mut player, _)) = state.players.single_mut() {
@@ -2979,6 +3040,11 @@ fn load_next_combat_lab_encounter(
             }
         }
     }
+    if let Some(placement) = state.run.map.current().trainer
+        && let Ok((_, mut transform)) = state.players.single_mut()
+    {
+        transform.translation = placement.panel().extend(1.0);
+    }
     *state.round = CombatRound::default();
     *state.checkpoint = CheckpointRequest::default();
     state.feedback.pending.clear();
@@ -2997,6 +3063,7 @@ fn exit_combat_lab(commands: &mut Commands, state: &mut RunMenuState, entities: 
     despawn_floor_entities(commands, entities);
     state.combat_lab.current = None;
     *state.gratitude = snapshot.gratitude;
+    *state.trainer = snapshot.trainer;
     state.run.0 = snapshot.run;
     *state.items = snapshot.items;
     *state.round = snapshot.round;
@@ -3024,6 +3091,7 @@ fn start_new_run(
     entities: &FloorEntities,
     seed: u64,
 ) {
+    state.trainer.reset();
     state.gratitude.reset();
     despawn_floor_entities(commands, entities);
     state.items.equipment = Equipment::default();
@@ -3108,6 +3176,7 @@ fn restore_latest_checkpoint(
     state: &mut RunMenuState,
     entities: &FloorEntities,
 ) {
+    state.trainer.reset();
     state.gratitude.reset();
     match state.save.journal.load() {
         Ok(Some(loaded)) => {
@@ -3730,6 +3799,9 @@ fn update_enemy(
                 cadence_multiplier: state.run.difficulty().cadence_multiplier,
             },
         );
+        if state.lab.current == Some(CombatLabEncounter::TrainerTarget) {
+            enemy.intent = EnemyIntent::IDLE;
+        }
         if previous_cue != EnemyCue::Telegraph
             && enemy.intent.cue == EnemyCue::Telegraph
             && let Some(preview) = enemy.intent.attack_preview
@@ -6789,6 +6861,7 @@ mod tests {
         let mut players = app.world_mut().query::<(&Player, &Transform)>();
         let (player, transform) = players.single(app.world()).unwrap();
         let snapshot = CombatLabSnapshot {
+            trainer: trainer::Trainer::default(),
             gratitude: gratitude::GratitudeClock::default(),
             run: app.world().resource::<RunWorld>().0.clone(),
             items: app.world().resource::<PlayerItems>().clone(),

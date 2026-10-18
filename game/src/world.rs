@@ -103,6 +103,7 @@ pub(crate) struct EncounterEnemy {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RoomState {
+    pub(crate) trainer: Option<crate::trainer::TrainerPlacement>,
     pub(crate) gratitude: bool,
     pub(crate) pod: Option<FulfillmentPod>,
     pub(crate) token_drop: bool,
@@ -194,6 +195,7 @@ impl DungeonMap {
         let mut rooms = BTreeMap::from([(
             start,
             RoomState {
+                trainer: None,
                 gratitude: false,
                 pod: None,
                 token_drop: false,
@@ -219,6 +221,7 @@ impl DungeonMap {
             rooms.insert(
                 candidate,
                 RoomState {
+                    trainer: None,
                     gratitude: false,
                     pod: None,
                     token_drop: false,
@@ -309,6 +312,25 @@ impl DungeonMap {
                 room.gratitude = false;
                 room.pod = Some(FulfillmentPod::new(spec.reward_kind, false));
             }
+        }
+        // One authored solo-trainer encounter, selected after pod placement.
+        // Keep supported trainers in the lab until their interactive review.
+        if let Some(room) = rooms.values_mut().find(|room| {
+            room.kind == RoomKind::Combat
+                && room.template == RoomTemplate::CenterBlock
+                && room.pod.is_none()
+        }) {
+            room.trainer = Some(if seed & 1 == 0 {
+                crate::trainer::TrainerPlacement::East
+            } else {
+                crate::trainer::TrainerPlacement::West
+            });
+            room.gratitude = false;
+            room.encounter = vec![EncounterEnemy {
+                kind: EncounterEnemyKind::Lunger,
+                health_bonus: spec.health_bonus,
+                defeated: false,
+            }];
         }
         Self {
             rooms,
@@ -401,6 +423,14 @@ impl DungeonMap {
             }
         }
         if self.rooms.values().any(|room| {
+            if room.trainer.is_some()
+                && (room.kind != RoomKind::Combat
+                    || room.template != RoomTemplate::CenterBlock
+                    || room.pod.is_some()
+                    || room.gratitude)
+            {
+                return true;
+            }
             let dispensers = room
                 .encounter
                 .iter()
@@ -1000,6 +1030,36 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn trainers_are_seeded_solo_encounters_and_survive_serialization() {
+        let mut orientations = [false; 2];
+        for seed in 0..128 {
+            let dungeon = DungeonMap::generate(seed, spec(13));
+            let trainers = dungeon
+                .rooms
+                .values()
+                .filter(|room| room.trainer.is_some())
+                .collect::<Vec<_>>();
+            assert!(trainers.len() <= 1);
+            for room in trainers {
+                assert_eq!(room.kind, RoomKind::Combat);
+                assert_eq!(room.template, RoomTemplate::CenterBlock);
+                assert!(!room.gratitude && room.pod.is_none());
+                assert_eq!(room.encounter.len(), 1);
+                assert_eq!(room.encounter[0].kind, EncounterEnemyKind::Lunger);
+                orientations
+                    [usize::from(room.trainer == Some(crate::trainer::TrainerPlacement::West))] =
+                    true;
+            }
+            assert_eq!(dungeon, DungeonMap::generate(seed, spec(13)));
+            let restored: DungeonMap =
+                serde_json::from_str(&serde_json::to_string(&dungeon).unwrap()).unwrap();
+            assert_eq!(restored, dungeon);
+            assert!(restored.is_valid());
+        }
+        assert_eq!(orientations, [true, true]);
     }
 
     #[test]

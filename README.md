@@ -802,6 +802,31 @@ this version. F12 adds **Compulsory Gratitude**, **Supported Avoidance**, and **
 combat previews before the environment previews. These mechanics grant no extra currencies for
 shield breaks, reconnects, or hazard cycles.
 
+### Personal Space Trainer
+
+Selected ordinary solo-trainer rooms now contain a **Personal Space Trainer**, a purple machine
+with padded flesh-colored arms and the instruction **MAKE ROOM FOR YOURSELF.** Stand near its
+floor control panel and press **F**. A one-second warning fills the directional lane markings,
+then a single pulse shoves occupants toward the room wall. The machine recovers for four seconds
+before it can be activated again, and parks after room clear.
+
+The shove causes no direct damage. It interrupts ordinary enemy attacks and uses existing
+knockback and wall-slam rules: a shield survives the shove itself, but a wall slam strips it and
+opens the normal 0.9-second vulnerability window. Shoving the Dispenser interrupts its support
+link and starts its support cooldown. Jeremy can be pushed too; an active dash avoids the pulse.
+Bosses, Accountability Partners, projectiles, and pickups are unaffected. The marked lane uses
+occupant centers and clips at intervening cover; the control panel lies outside it.
+
+Placement is seeded between two mirrored positions on the CenterBlock apparatus. There is at
+most one Trainer per floor, with a single Lunger encounter, no gratitude circle, and no pod.
+Activations cost nothing and award nothing. Fixed simulation timing pauses with gameplay and
+hit-stop; restarting an encounter resets the machine to ready. Its art never advances simulation.
+
+**F12** adds three Personal Space previews after Advanced Gratitude: a stationary target, a live
+Lunger, and a Lunger with a Dispenser. **R** resets any of these fixtures, **F** operates the panel,
+and Escape restores the original run and Trainer state. The supported setup remains lab-only
+pending interactive readability/feel review.
+
 ### Fulfillment, accountability, and permanent progression
 
 Guarded reward rooms now contain **Fulfillment Pods**. Clear the room to inspect the advertised
@@ -830,7 +855,7 @@ Ordinary room clears secure one catalog credit; bosses secure five. Extraction a
 completed floor, capped at fifteen bonus credits. Total earnings cap at 100 per run. Death retains
 secured credits, but grants no extraction bonus. Credits, purchases, starter selection, and the run's
 banking receipt share the checksummed two-slot save journal, so a rollback restores both sides of a
-transaction. This is save schema 3; development saves from prior schemas are not migrated.
+transaction. This is save schema 4; development saves from prior schemas are not migrated.
 Validation Tokens, current equipment, and reflection meters reset for a new run.
 
 F12 Combat Lab now appends genuine pod, Accountability Partner, empty-wallet, full-wallet, and
