@@ -880,12 +880,12 @@ existing controls. Center audio voices and pending Center cues are cleared when 
 ### Connection Center — coordinated facility spectacle
 
 The equipment now forms one visible institution. A segmented purple service trunk runs along the
-upper architecture, with separate Trainer, optional-treatment, support, and certification branches.
+service-window sill, with separate Trainer, optional-treatment, support, and certification branches.
 Activation travels through the network; the declined detour stays dormant. Wider machinery backing
 is drawn behind actors, while foreground certification parts remain within the existing solid gate.
 
 The Trainer has a padded opening casing and tissue-like drive bellows synchronized to its unchanged
-3/1/4-second cycle. The protection apparatus occupies an upper service alcove: four applicators,
+3/1/4-second cycle. The protection apparatus occupies a lower-left service alcove: four applicators,
 staggered bellows, and a receipt slot perform a 2.2-second treatment ceremony after the authoritative
 reward. Immediate charge consumption cancels acquisition effects and the ceremony's receipt cue.
 The shared Dispenser has moving aperture shutters, contracting bellows, and a shielding indicator.
@@ -915,6 +915,45 @@ automatically and `--center-low-motion` selects reduced presentation for those p
 does not drive combat or grant rewards; direct/detour fixtures still contain their normal combat.
 Use the existing `--connection-preview=support` fixture for live Dispenser connection/interruption.
 The pose override is inactive outside its matching lab fixture. Escape restores the original run.
+
+### Connection Center — the preparation floor beyond the glass
+
+A broad, framed service window now spans the upper wall. Its frosted panes conceal a shallow
+perspective view into a much larger preparation floor: three receding rows of paired empty chairs,
+individual preparation stations, service lanes, and anatomical drive structures. The near waiting
+figure and empty chair remain below the window in their own warmer light. Signage and presentation
+equipment have been recomposed around the vista; authoritative geometry and interactions are unchanged.
+
+Entering preparation sections briefly hints at infrastructure behind one pane. Only the committed
+**Readiness → Approach** transition begins the 3.6-second reveal, overlapping the existing equipment
+shutdown. Broad panes clear from the gate outward, successive depth layers become legible, and one
+quiet distant mechanism establishes scale. The window stays clear afterward. Reaching the chair
+early settles the reveal immediately; restarting in Approach or Complete adopts the exposed view
+without replaying sounds or ceremonies. This derives from existing stages and needs no save-schema change.
+
+Three small empty-station routines remain in the aftermath: a stamp services an empty station,
+an applicator shifts an unoccupied chair, and a privacy screen closes around nobody. At most one
+routine moves at a time, with quiet gaps; they do not continuously emit audio. Turning flashes off
+uses three steady frosting states and freezes the distant routines. Pause, modal dialogue, and
+hit-stop suspend all vista clocks. The lab snapshot includes reveal and routine state.
+
+Rendering uses **three cached 256×32 RGBA textures**, a nine-entry palette, and 4× nearest-neighbor
+scaling (96 KiB of raw texture data). The persistent vista rig stays below 36 entities. No stations
+participate in physics, navigation, combat, or progression, and no textures are rebuilt during play.
+
+Additional held-pose previews use the existing **N** step, **P** play/pause, and **R** reset controls:
+
+```powershell
+cargo run -p assistant-game -- --center-beat=vista-concealed
+cargo run -p assistant-game -- --center-beat=vista-start --center-play
+cargo run -p assistant-game -- --center-beat=vista-full
+cargo run -p assistant-game -- --center-beat=vista-reduced
+```
+
+Other vista beats are `vista-hint`, `vista-partial`, and `vista-aftermath`. `vista-reduced` also selects
+low-motion presentation for the surrounding machinery without changing saved accessibility settings.
+These previews are explicitly non-canonical; Escape restores the original run. The waiting person's
+identity, relationship, and meeting conversation remain unassigned.
 
 ### Observation Court — Please Remain Visible
 

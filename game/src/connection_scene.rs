@@ -203,18 +203,18 @@ pub(super) fn render_connection(
                 "READINESS ASSESSMENT"
             };
             for (text, position, size) in [
-                (announcement, Vec2::new(-340.0, 230.0), 12.0),
+                (announcement, Vec2::new(-340.0, 104.0), 12.0),
                 (
                     "PREPARATION CIRCUIT",
-                    Vec2::new(0.0, 230.0),
+                    Vec2::new(0.0, -72.0),
                     12.0,
                 ),
                 (
                     "WAITING FIGURE\n[IDENTITY TBD]",
-                    Vec2::new(440.0, 180.0),
+                    Vec2::new(440.0, 22.0),
                     12.0,
                 ),
-                (gate, Vec2::new(0.0, 180.0), 12.0),
+                (gate, Vec2::new(-35.0, 116.0), 12.0),
                 (if matches!(stage,ConnectionStage::Preparation | ConnectionStage::DetourReward) { "CONTINUE\n[F] COMMIT TO MAIN ROUTE" } else { "SIDE DOOR\nGO ANYWAY" }, Vec2::new(65.0, -240.0), 12.0),
                 (if stage == ConnectionStage::Preparation { "[F] PREPARE FURTHER\nONE ADDITIONAL LAYER OF PROTECTION.\nNext damaging hit absorbed; lasts until used or run ends." } else { "" },Vec2::new(-340.0,-260.0),10.0),
                 (prompt, Vec2::new(0.0, -326.0), 14.0),

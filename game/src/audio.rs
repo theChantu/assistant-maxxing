@@ -81,6 +81,8 @@ pub(crate) enum CenterSound {
     Latch,
     Receipt,
     Vent,
+    VistaPane,
+    VistaDistance,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -229,6 +231,8 @@ struct AudioLibrary {
     center_latch: Handle<AudioSource>,
     center_receipt: Handle<AudioSource>,
     center_vent: Handle<AudioSource>,
+    vista_pane: Handle<AudioSource>,
+    vista_distance: Handle<AudioSource>,
     center_drive: Handle<AudioSource>,
     center_air: Handle<AudioSource>,
     center_link_break: Handle<AudioSource>,
@@ -283,6 +287,8 @@ fn initialize_audio_assets(mut commands: Commands, mut sources: ResMut<Assets<Au
         center_latch: add(SynthSpec::noise(0.1, 0xce02)),
         center_receipt: add(SynthSpec::pulse(180.0, 0.28)),
         center_vent: add(SynthSpec::drop(65.0, 0.4)),
+        vista_pane: add(SynthSpec::drop(140.0, 0.45)),
+        vista_distance: add(SynthSpec::pulse(48.0, 0.32)),
         center_drive: add(SynthSpec::ambience(46.0, 0xce03)),
         center_air: add(SynthSpec::ambience(164.0, 0xce04)),
         center_link_break: add(SynthSpec::drop(420.0, 0.16)),
@@ -488,6 +494,9 @@ struct CueProfile {
 
 fn cue_profile(cue: AudioCue) -> CueProfile {
     let (class, volume, cooldown, voice_limit, pitch_variation) = match cue {
+        AudioCue::Center(CenterSound::VistaPane | CenterSound::VistaDistance) => {
+            (VoiceClass::Environment, 0.13, 0.3, 1, 0.0)
+        }
         AudioCue::Center(CenterSound::TrainerWarning) => (VoiceClass::Warning, 0.55, 0.1, 2, 0.0),
         AudioCue::Center(CenterSound::Protection | CenterSound::LinkBreak) => {
             (VoiceClass::Payoff, 0.38, 0.1, 2, 0.0)
@@ -552,6 +561,8 @@ fn cue_handle(library: &AudioLibrary, cue: AudioCue) -> Handle<AudioSource> {
             CenterSound::Latch => library.center_latch.clone(),
             CenterSound::Receipt => library.center_receipt.clone(),
             CenterSound::Vent => library.center_vent.clone(),
+            CenterSound::VistaPane => library.vista_pane.clone(),
+            CenterSound::VistaDistance => library.vista_distance.clone(),
         },
         AudioCue::ProtectionBreak => library.menu_confirm.clone(),
         AudioCue::Observation(sound) => match sound {

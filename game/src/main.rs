@@ -35,6 +35,7 @@ mod obstacle_visual;
 mod partner;
 mod pod;
 mod pod_scene;
+mod preparation_vista;
 mod progression;
 mod run;
 mod save;
@@ -263,6 +264,7 @@ fn main() {
         .add_plugins(CharacterVisualPlugin)
         .add_plugins(ItemVisualPlugin)
         .add_plugins(GameAudioPlugin)
+        .add_systems(Startup, preparation_vista::initialize_vista)
         .add_systems(
             Startup,
             setup
@@ -349,6 +351,7 @@ fn main() {
                     connection_presentation::update_presentation,
                     connection_presentation::render_decor,
                     center_spectacle::render_spectacle,
+                    preparation_vista::render_vista,
                     automatic_trainer::render_automatic_trainer,
                 )
                     .chain(),

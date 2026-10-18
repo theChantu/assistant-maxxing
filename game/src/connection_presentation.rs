@@ -15,6 +15,7 @@ pub(super) struct Observation {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct CenterPresentation {
+    pub(super) vista: crate::preparation_vista::VistaDirector,
     pub(super) showcase_time: f32,
     pub(super) showcase_playing: bool,
     pub(super) performance: crate::center_spectacle::Performance,
@@ -37,6 +38,7 @@ impl CenterPresentation {
                 Some(CenterSound::Protection)
             }
             Some(CombatLabEncounter::ConnectionApproach) => {
+                self.vista.rehearse();
                 self.performance.rehearse(ConnectionStage::Approach);
                 self.settling = 0.7;
                 Some(CenterSound::Release)
@@ -45,7 +47,7 @@ impl CenterPresentation {
         }
     }
     fn observe(&mut self, next: Observation, delta: f32) -> Vec<CenterSound> {
-        let spectacle_cues = self.performance.observe(
+        let mut spectacle_cues = self.performance.observe(
             crate::center_spectacle::Input {
                 stage: next.stage,
                 pending: next.pending,
@@ -56,6 +58,7 @@ impl CenterPresentation {
             },
             delta,
         );
+        spectacle_cues.extend(self.vista.observe(next.stage, delta));
         self.acquisition = (self.acquisition - delta).max(0.0);
         self.scan = (self.scan - delta).max(0.0);
         self.settling = (self.settling - delta).max(0.0);
@@ -248,29 +251,6 @@ pub(super) fn render_decor(
                         -0.66,
                         Some(part),
                     );
-                }
-                // Recessed service housing, seams, pipe clusters, solitary upholstery.
-                for x in [-500.0, -212.0, 220.0] {
-                    block(
-                        Vec2::new(x, 260.0),
-                        Vec2::new(12.0, 48.0),
-                        purple,
-                        -0.42,
-                        None,
-                    );
-                    for y in [240.0, 260.0, 280.0] {
-                        block(Vec2::new(x, y), Vec2::new(20.0, 8.0), cream, -0.41, None);
-                    }
-                }
-                for x in [-440.0, -252.0] {
-                    for (offset, size, color) in [
-                        (Vec2::ZERO, Vec2::new(36.0, 28.0), purple),
-                        (Vec2::new(0.0, 16.0), Vec2::new(36.0, 8.0), cream),
-                        (Vec2::new(-12.0, -20.0), Vec2::new(4.0, 12.0), purple),
-                        (Vec2::new(12.0, -20.0), Vec2::new(4.0, 12.0), purple),
-                    ] {
-                        block(Vec2::new(x, 184.0) + offset, size, color, -0.4, None);
-                    }
                 }
                 for index in 0..19 {
                     for (offset, size) in [

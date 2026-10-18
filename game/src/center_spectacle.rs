@@ -275,6 +275,13 @@ pub(super) enum Showcase {
     Interrupted,
     Shutdown,
     Settled,
+    VistaConcealed,
+    VistaHint,
+    VistaStart,
+    VistaPartial,
+    VistaFull,
+    VistaAftermath,
+    VistaReduced,
 }
 
 impl Showcase {
@@ -297,6 +304,13 @@ impl Showcase {
             "interrupted" => Self::Interrupted,
             "shutdown" => Self::Shutdown,
             "settled" => Self::Settled,
+            "vista-concealed" => Self::VistaConcealed,
+            "vista-hint" => Self::VistaHint,
+            "vista-start" => Self::VistaStart,
+            "vista-partial" => Self::VistaPartial,
+            "vista-full" => Self::VistaFull,
+            "vista-aftermath" => Self::VistaAftermath,
+            "vista-reduced" => Self::VistaReduced,
             _ => return None,
         })
     }
@@ -304,14 +318,21 @@ impl Showcase {
         match self {
             Self::Direct => CombatLabEncounter::ConnectionSupport,
             Self::Detour => CombatLabEncounter::ConnectionDetour,
-            Self::Reception | Self::Clearance => CombatLabEncounter::ConnectionFull,
+            Self::Reception | Self::Clearance | Self::VistaConcealed => {
+                CombatLabEncounter::ConnectionFull
+            }
             Self::Treatment | Self::Consumed => CombatLabEncounter::ConnectionReward,
             Self::Assembly | Self::InspectionOne | Self::InspectionTwo | Self::InspectionThree => {
                 CombatLabEncounter::ConnectionGate
             }
-            Self::Interrupted | Self::Shutdown | Self::Settled => {
-                CombatLabEncounter::ConnectionApproach
-            }
+            Self::Interrupted
+            | Self::Shutdown
+            | Self::Settled
+            | Self::VistaStart
+            | Self::VistaPartial
+            | Self::VistaFull
+            | Self::VistaAftermath
+            | Self::VistaReduced => CombatLabEncounter::ConnectionApproach,
             _ => CombatLabEncounter::ConnectionPreparation,
         }
     }
@@ -327,6 +348,21 @@ impl Showcase {
         };
         let mut performance = Performance::default();
         match self {
+            Self::VistaConcealed => input.stage = Reception,
+            Self::VistaHint => input.stage = Preparation,
+            Self::VistaStart
+            | Self::VistaPartial
+            | Self::VistaFull
+            | Self::VistaAftermath
+            | Self::VistaReduced => {
+                input.stage = Approach;
+                let offset = match self {
+                    Self::VistaStart => 0.0,
+                    Self::VistaPartial | Self::VistaReduced => 1.8,
+                    _ => 4.0,
+                };
+                performance.shutdown = (SHUTDOWN - offset - elapsed).max(0.0);
+            }
             Self::Reception | Self::Clearance => {
                 input.stage = Reception;
                 input.pending = true;
@@ -413,7 +449,8 @@ impl ShowcaseConfig {
     pub(super) fn from_args() -> Self {
         Self {
             beat: std::env::args().find_map(|arg| Showcase::parse(&arg)),
-            reduced: std::env::args().any(|arg| arg == "--center-low-motion"),
+            reduced: std::env::args()
+                .any(|arg| arg == "--center-low-motion" || arg == "--center-beat=vista-reduced"),
             autoplay: std::env::args().any(|arg| arg == "--center-play"),
         }
     }
@@ -469,7 +506,7 @@ const CREAM: Color = Color::srgb(0.72, 0.70, 0.57);
 const TISSUE: Color = Color::srgb(0.62, 0.36, 0.42);
 const AMBER: Color = Color::srgb(0.87, 0.66, 0.29);
 const GATE: Vec2 = Vec2::new(180.0, 100.0);
-const TREATMENT_ORIGIN: Vec2 = Vec2::new(-345.0, 152.0);
+const TREATMENT_ORIGIN: Vec2 = Vec2::new(-455.0, -176.0);
 
 struct Block {
     position: Vec2,
@@ -491,13 +528,14 @@ fn blocks() -> Vec<Block> {
     };
     // The trunk lives at the architectural perimeter, with floor-inlaid branches.
     let paths = [
-        (Vec2::new(-500.0, 252.0), Vec2::new(180.0, 252.0), 0u8),
-        (Vec2::new(-192.0, 252.0), Vec2::new(-192.0, 0.0), 0),
-        (Vec2::new(-468.0, 252.0), Vec2::new(-468.0, 152.0), 1),
-        (Vec2::new(-468.0, 152.0), Vec2::new(-405.0, 152.0), 1),
-        (Vec2::new(128.0, 252.0), Vec2::new(128.0, 128.0), 2),
-        (Vec2::new(128.0, 128.0), Vec2::new(68.0, 128.0), 2),
-        (Vec2::new(180.0, 252.0), Vec2::new(180.0, 184.0), 3),
+        (Vec2::new(-500.0, 128.0), Vec2::new(180.0, 128.0), 0u8),
+        (Vec2::new(-192.0, 128.0), Vec2::new(-192.0, 0.0), 0),
+        (Vec2::new(-500.0, 128.0), Vec2::new(-532.0, 128.0), 1),
+        (Vec2::new(-532.0, 128.0), Vec2::new(-532.0, -176.0), 1),
+        (Vec2::new(-532.0, -176.0), Vec2::new(-515.0, -176.0), 1),
+        (Vec2::new(128.0, 128.0), Vec2::new(128.0, -24.0), 2),
+        (Vec2::new(128.0, -24.0), Vec2::new(68.0, -24.0), 2),
+        (Vec2::new(180.0, 128.0), Vec2::new(180.0, 152.0), 3),
     ];
     for (start, end, branch) in paths {
         let count = ((end - start).length() / 16.0).ceil() as usize;
@@ -677,8 +715,8 @@ fn blocks() -> Vec<Block> {
         Part::Fixed,
     );
     add(
-        TREATMENT_ORIGIN + Vec2::new(0.0, -66.0),
-        Vec2::new(12.0, 20.0),
+        TREATMENT_ORIGIN + Vec2::new(0.0, -60.0),
+        Vec2::new(12.0, 12.0),
         CREAM,
         -0.14,
         Part::TreatmentReceipt,
@@ -711,7 +749,7 @@ fn blocks() -> Vec<Block> {
     }
     // Recessed support manifold above the encounter, outside its cover footprint.
     add(
-        Vec2::new(32.0, 128.0),
+        Vec2::new(32.0, -24.0),
         Vec2::new(72.0, 32.0),
         PURPLE,
         -0.3,
@@ -719,7 +757,7 @@ fn blocks() -> Vec<Block> {
     );
     for side in [-1.0, 1.0] {
         add(
-            Vec2::new(32.0 + side * 16.0, 128.0),
+            Vec2::new(32.0 + side * 16.0, -24.0),
             Vec2::new(28.0, 24.0),
             CREAM,
             -0.2,
