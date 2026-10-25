@@ -45,6 +45,8 @@ mod support;
 mod trainer;
 mod trainer_scene;
 mod volunteer;
+mod volunteer_review;
+mod volunteer_scene;
 mod world;
 
 use audio::{AudioCue, AudioCueQueue, AudioMixer, AudioSettings, GameAudioPlugin, Soundscape};
@@ -230,6 +232,8 @@ fn main() {
         .init_resource::<connection::ConnectionRuntime>()
         .init_resource::<volunteer::ConveyorClock>()
         .insert_resource(volunteer::Preview::from_args())
+        .insert_resource(volunteer_scene::Showcase::from_args())
+        .insert_resource(volunteer_review::Review::from_args())
         .insert_resource(center_spectacle::ShowcaseConfig::from_args())
         .insert_resource(meeting::MeetingPreview::from_args())
         .insert_resource(PlayerItems {
@@ -280,6 +284,7 @@ fn main() {
             Update,
             (
                 poll_companion,
+                volunteer_review::drive,
                 update_run_menu,
                 volunteer::initialize_preview,
                 update_cutscene,
@@ -352,7 +357,12 @@ fn main() {
                     update_pod_visuals,
                     update_partner_art,
                     environment::update_environment,
-                    volunteer::render_chapter,
+                    (
+                        volunteer_scene::update_factory,
+                        volunteer::render_chapter,
+                        volunteer_scene::animate_factory,
+                    )
+                        .chain(),
                     volunteer::cleanup_assignments,
                     environment::update_support_art,
                     environment::update_dispenser_mechanism,
@@ -1850,8 +1860,16 @@ fn meeting_inactive(run: Res<RunWorld>) -> bool {
     run.connection != Some(connection::ConnectionStage::Meeting)
 }
 
-fn gameplay_simulation_active(screen: Res<GameScreen>, run: Res<RunWorld>) -> bool {
+fn gameplay_simulation_active(
+    screen: Res<GameScreen>,
+    run: Res<RunWorld>,
+    showcase: Option<Res<volunteer_scene::Showcase>>,
+    lab: Option<Res<CombatLab>>,
+) -> bool {
     *screen == GameScreen::Gameplay
+        && !showcase
+            .zip(lab)
+            .is_some_and(|(showcase, lab)| showcase.active(&lab))
         && matches!(run.phase, RunPhase::Playing | RunPhase::ConnectionCenter)
 }
 
@@ -2231,7 +2249,7 @@ fn spawn_enemy(
     let (brain, health, size, color) = match kind {
         EncounterEnemyKind::SupplyCart => (
             EnemyBrain::volunteer(EnemyArchetype::SupplyCart),
-            7,
+            10,
             Vec2::new(48.0, 40.0),
             Color::srgb(0.60, 0.40, 0.16),
         ),
@@ -3898,6 +3916,7 @@ fn aim_player(
     time: Res<Time>,
     buttons: Res<ButtonInput<MouseButton>>,
     items: Res<PlayerItems>,
+    review: Option<Res<volunteer_review::Review>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     mut players: Query<(&mut Player, &mut Transform)>,
 ) {
@@ -3908,10 +3927,13 @@ fn aim_player(
     if player.sleep_remaining > 0.0 {
         return;
     }
-    let Some(cursor) = window.cursor_position() else {
+    let Some(cursor_world) = review.and_then(|review| review.aim()).or_else(|| {
+        window
+            .cursor_position()
+            .map(|cursor| cursor_to_world(cursor, window.size()))
+    }) else {
         return;
     };
-    let cursor_world = cursor_to_world(cursor, window.size());
     let direction = cursor_world - transform.translation.truncate();
     if direction.length_squared() > 0.01 {
         let delta = time.delta_secs();

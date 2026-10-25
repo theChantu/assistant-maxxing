@@ -816,7 +816,9 @@ the route and selects the branch side; encounter progression remains ordered. Fl
 the Dink Tank and Connection Center; floor three onward retains the Goon King.
 
 - **Supply cart:** a long, cardinal-direction delivery charge. Its direction locks during a
-  1.2-second warning; a 0.6-second committed run is followed by recovery. Wall slams use the existing
+  1.2-second warning; a 0.6-second committed run is followed by recovery. It now approaches at
+  190 units/second, opens after 0.55 seconds when within its 420-unit engagement range, and has
+  ten base health so the introduction can show a delivery run before it is defeated. Wall slams use the existing
   interruption and double-damage window.
 - **Coordinator:** marks Jeremy's current location, then activates a bounded dispatch zone.
   Move out, dash through, or shoot the coordinator during its warning to cancel the assignment.
@@ -860,6 +862,60 @@ Other fixtures: `cart`, `coordinator`, `belts`, `cart-belts`, `dispatch`, `respi
 equipment, player state, and conveyor clock. In the volunteer reflection preview, **1/2** choose
 the working response; the preview stops at the extraction/descent handoff. Preview rewards cannot
 persist. The ordinary run retains its existing reflection and extraction controls.
+
+#### The facility's workload performance
+
+The upper wall connects **intake → meal packing → dispatch**. Three bounded parcels travel the
+service line, changing from cardboard supplies to shallow meal trays and sealed packages. A press
+seals trays; supplies remain visibly ready for collection. The three-slot assignment board marks
+a task complete, removes its row, and unfolds replacement work: **ONE MORE THING**. This eight-second
+presentation cycle is independent of combat and adds no collision, rewards, or reflection changes.
+
+The respite room instead has a warm seating area, two chairs, two cups, and no assignment board.
+Helping produced something useful; the institution's endlessly renewed demands are the contradiction.
+
+After an observed completed boss attack, the desk performs a 1.3-second ceremony: the stamp falls,
+**COMPLETE** appears, and three paper sections unfold into **ONE MORE THING**. The existing combat
+recovery window remains authoritative. Wall-slam interruptions cancel the ceremony; loading into
+recovery does not invent a completion event. Two quiet mechanical cues accompany the stamp and paper
+release. The boss's identity remains provisional.
+
+Factory and desk clocks pause with gameplay, dialogue, and hit-stop and are included in lab snapshots.
+Reduced effects use fixed parcel stations and discrete stamp/paper poses. All transient presentation
+is bounded, and the presentation systems observe rather than modify combat. No save-schema change.
+
+Held-pose review, isolated to matching non-canonical fixtures:
+
+```powershell
+cargo run -p assistant-game -- --volunteer-beat=packing
+cargo run -p assistant-game -- --volunteer-beat=stamp --volunteer-play
+cargo run -p assistant-game -- --volunteer-beat=unfold --volunteer-low-motion
+cargo run -p assistant-game -- --volunteer-beat=break
+```
+
+Other beats: `intake`, `dispatch`, `board`, and `stacked`. **N** steps presentation 0.2 seconds,
+**P** pauses, **R** resets, and **Escape** restores the original run. Held poses suspend gameplay
+simulation; `--volunteer-play` advances only the sampled presentation, capped at eight seconds.
+
+#### Live route rehearsal
+
+```powershell
+cargo run -p assistant-game -- --volunteer-review --volunteer-review-exit
+```
+
+This opt-in lab driver sends normal movement, aiming, firing, dodge, and reflection-choice inputs
+through the actual game systems. It does not set health, kill enemies, teleport, grant items, or
+clear rooms. It includes the donation detour and respite, logs room-clear time and damage locally,
+and stops at the extraction handoff, defeat, or a bounded timeout. The exit flag closes the window
+afterward. Inputs are released on preview exit; **R** restarts the rehearsal. The driver is inactive
+outside its full-route lab fixture and cannot persist rewards.
+
+The October 25 controlled rehearsal exposed carts committing beyond their reach and dying before
+their first run. After the range/opening/speed/health adjustment, the same driver completed the route
+in **86.5 seconds**, including the detour, with two hits taken and one health recovered at respite.
+Cart introduction: **3.1 seconds**; combined logistics: **7.0 seconds**; boss: **19.5 seconds**.
+These are automated baseline measurements, not predicted first-time-player pacing. Full human
+play-feel review remains distinct from this reproducible route check.
 
 ### Connection Center — the Preparation Circuit
 

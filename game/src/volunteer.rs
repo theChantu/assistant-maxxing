@@ -7,6 +7,12 @@ const ACTIVE_SECONDS: f32 = 0.6;
 const DELIVERY_SPEED: f32 = 640.0;
 
 pub(super) fn preview_role(argument: &str) -> Option<Room> {
+    if argument == "--volunteer-review" {
+        return Some(Room::Arrival);
+    }
+    if let Some(role) = crate::volunteer_scene::showcase_role(argument) {
+        return Some(role);
+    }
     Some(match argument.strip_prefix("--volunteer-preview")? {
         "" | "=arrival" => Room::Arrival,
         "=cart" => Room::Cart,
@@ -201,7 +207,11 @@ impl Brain {
         Self {
             kind,
             step: Step::Idle,
-            remaining: WARNING_SECONDS,
+            remaining: if kind == EnemyArchetype::SupplyCart {
+                0.55
+            } else {
+                WARNING_SECONDS
+            },
             direction: Vec2::X,
             attack: 0,
             fired: false,
@@ -227,7 +237,12 @@ impl Brain {
         self.remaining = (self.remaining - delta.max(0.0)).max(0.0);
         if self.remaining == 0.0 {
             match self.step {
-                Step::Idle if observation.attacks_allowed && observation.has_line_of_sight => {
+                Step::Idle
+                    if observation.attacks_allowed
+                        && observation.has_line_of_sight
+                        && (self.kind != EnemyArchetype::SupplyCart
+                            || observation.distance_to_player <= 420.0) =>
+                {
                     self.step = Step::Warning;
                     self.remaining = WARNING_SECONDS;
                     self.fired = false;
@@ -274,7 +289,11 @@ impl Brain {
             Step::Idle => {
                 intent.movement_direction = observation.navigation_direction;
                 intent.speed = if observation.distance_to_player > 260.0 {
-                    110.0
+                    if self.kind == EnemyArchetype::SupplyCart {
+                        190.0
+                    } else {
+                        110.0
+                    }
                 } else {
                     0.0
                 };
@@ -322,6 +341,20 @@ pub(super) struct Assignment {
     owner: Entity,
     remaining: f32,
     center: Vec2,
+}
+impl Assignment {
+    pub(super) fn review_escape(&self, position: Vec2) -> Option<Vec2> {
+        let relative = position - self.center;
+        let half = (ZONE_SIZE + PLAYER_SIZE) * 0.5 + Vec2::splat(24.0);
+        if relative.x.abs() >= half.x || relative.y.abs() >= half.y {
+            return None;
+        }
+        Some(if half.x - relative.x.abs() < half.y - relative.y.abs() {
+            Vec2::X * if relative.x >= 0.0 { 1.0 } else { -1.0 }
+        } else {
+            Vec2::Y * if relative.y >= 0.0 { 1.0 } else { -1.0 }
+        })
+    }
 }
 
 pub(super) fn cleanup_assignments(
@@ -447,6 +480,7 @@ pub(super) fn tick_assignments(
 
 #[derive(Resource, Default, Clone, Debug, PartialEq)]
 pub(super) struct ConveyorClock {
+    pub(super) factory: crate::volunteer_scene::FactoryClock,
     key: Option<(u64, u32, world::GridPosition)>,
     phase: f32,
 }
@@ -507,20 +541,32 @@ pub(super) fn tick_conveyors(
 
 #[derive(Component)]
 pub(super) struct ChapterArt(ChapterKey);
-type ChapterKey = (u64, u32, GridPosition, Room, RunPhase, bool, u8);
+type ChapterKey = (
+    u64,
+    u32,
+    GridPosition,
+    Room,
+    RunPhase,
+    bool,
+    u8,
+    (bool, bool),
+);
 pub(super) fn position_preview_hud(
     lab: Res<CombatLab>,
     mut bars: Query<&mut Node, With<BossHealthReadout>>,
 ) {
     for mut node in &mut bars {
-        node.top = px(
-            if lab.is_active() && matches!(lab.current, Some(CombatLabEncounter::Volunteer(_))) {
-                84.0
-            } else {
-                16.0
-            },
-        );
+        let volunteer =
+            lab.is_active() && matches!(lab.current, Some(CombatLabEncounter::Volunteer(_)));
+        node.top = px(16.0);
+        node.left = percent(if volunteer { 64.0 } else { 31.0 });
+        node.width = percent(if volunteer { 34.0 } else { 38.0 });
     }
+}
+#[derive(SystemParam)]
+pub(super) struct ChapterPreview<'w> {
+    lab: Res<'w, CombatLab>,
+    showcase: Option<Res<'w, crate::volunteer_scene::Showcase>>,
 }
 pub(super) fn render_chapter(
     mut commands: Commands,
@@ -529,8 +575,13 @@ pub(super) fn render_chapter(
     screen: Res<GameScreen>,
     old: Query<(Entity, &ChapterArt)>,
     obstacles: Query<&RoomObstacle>,
-    lab: Res<CombatLab>,
+    preview: ChapterPreview,
 ) {
+    let lab = &preview.lab;
+    let held = preview
+        .showcase
+        .as_ref()
+        .is_some_and(|showcase| showcase.active(lab));
     let visible = matches!(*screen, GameScreen::Gameplay | GameScreen::Paused);
     let Some(role) = run.map.current().volunteer.filter(|_| visible) else {
         for (entity, _) in &old {
@@ -555,6 +606,7 @@ pub(super) fn render_chapter(
         run.phase,
         run.map.current().cleared,
         belt_state,
+        (lab.is_active(), held),
     );
     if old.iter().any(|(_, art)| art.0 == key) {
         return;
@@ -562,17 +614,8 @@ pub(super) fn render_chapter(
     for (entity, _) in &old {
         commands.entity(entity).despawn();
     }
-    commands.spawn((ChapterArt(key),Transform::default(),Visibility::Visible)).with_children(|parent| {
+    let root=commands.spawn((ChapterArt(key),Transform::default(),Visibility::Visible)).with_children(|parent| {
         parent.spawn((Sprite::from_color(Color::srgb(0.18,0.23,0.27),ROOM_HALF_SIZE*2.0),Transform::from_xyz(0.0,0.0,-0.75)));
-        for x in [-440.0,-220.0,0.0,220.0,440.0] {
-            for y in [-242.0,242.0] {
-                for (offset,size,color) in [
-                    (Vec2::ZERO,Vec2::new(96.0,28.0),Color::srgb(0.45,0.39,0.27)),
-                    (Vec2::new(-24.0,8.0),Vec2::new(24.0,24.0),Color::srgb(0.66,0.55,0.35)),
-                    (Vec2::new(16.0,4.0),Vec2::new(32.0,16.0),Color::srgb(0.64,0.68,0.64)),
-                ] {parent.spawn((Sprite::from_color(color,size),Transform::from_translation((Vec2::new(x,y)+offset).extend(-0.5))));}
-            }
-        }
         if role.belts() {
             for y in [-100.0,100.0] {
                 let active=(2.0..4.5).contains(&clock.phase) && !run.map.current().cleared;
@@ -587,7 +630,7 @@ pub(super) fn render_chapter(
         parent.spawn((Text2d::new(role.label()),TextFont {font_size:FontSize::Px(14.0),..default()},TextColor(Color::srgb(0.89,0.85,0.67)),Transform::from_xyz(0.0,-270.0,0.1)));
         parent.spawn((Text2d::new(if role==Room::Respite {"BREAKS DO NOT REQUIRE A BUSINESS CASE."}else{"SHIFT COMPLETE: PENDING ONE MORE THING."}),TextFont {font_size:FontSize::Px(12.0),..default()},TextColor(Color::srgb(0.69,0.73,0.70)),Transform::from_xyz(0.0,-210.0,0.1)));
         if lab.is_active() {
-            parent.spawn((Text2d::new("R restart / P pause / F12 next fixture / Escape restore original run"),TextFont {font_size:FontSize::Px(11.0),..default()},Transform::from_xyz(0.0,-300.0,0.1)));
+            parent.spawn((Text2d::new(if held {"N step 0.2 seconds / P pause / R reset / Escape restore original run"}else{"R restart / P pause / F12 next fixture / Escape restore original run"}),TextFont {font_size:FontSize::Px(11.0),..default()},Transform::from_xyz(0.0,-300.0,0.1)));
         }
         for obstacle in &obstacles {
             parent.spawn((Sprite::from_color(Color::srgb(0.39,0.36,0.26),obstacle.size),Transform::from_translation(obstacle.center.extend(0.40))));
@@ -599,7 +642,8 @@ pub(super) fn render_chapter(
             parent.spawn((Sprite::from_color(Color::srgb(0.07,0.10,0.12),Vec2::new(1050.0,150.0)),Transform::from_xyz(0.0,-170.0,8.0)));
             parent.spawn((Text2d::new(text),TextFont {font_size:FontSize::Px(14.0),..default()},Transform::from_xyz(0.0,-170.0,8.1)));
         }
-    });
+    }).id();
+    crate::volunteer_scene::spawn_facility(&mut commands, root, role);
 }
 
 pub(super) fn spawn_enemy_art(commands: &mut Commands, owner: Entity, kind: EncounterEnemyKind) {
@@ -615,6 +659,9 @@ pub(super) fn spawn_enemy_art(commands: &mut Commands, owner: Entity, kind: Enco
             ));
         }
     });
+    if kind == EncounterEnemyKind::VolunteerBoss {
+        crate::volunteer_scene::spawn_desk(commands, owner);
+    }
 }
 
 type Cluster = (u8, u8, u8, u8, usize);
@@ -855,6 +902,7 @@ mod tests {
         app.insert_resource(ConveyorClock {
             key: Some(key),
             phase: 2.0,
+            ..default()
         })
         .insert_resource(GameScreen::Gameplay);
         let mut fixed = Time::<Fixed>::default();
@@ -969,6 +1017,21 @@ mod tests {
         let recovery = brain.tick(0.1, moved);
         assert!(!recovery.can_damage);
         assert_eq!(recovery.speed, 0.0);
+    }
+    #[test]
+    fn cart_closes_distance_before_committing_and_teaches_its_run_early() {
+        let mut brain = Brain::new(EnemyArchetype::SupplyCart);
+        let mut input = observation();
+        input.distance_to_player = 700.0;
+        let approach = brain.tick(2.0, input);
+        assert_eq!(approach.cue, EnemyCue::Chase);
+        assert_eq!(approach.speed, 190.0);
+        assert!(approach.attack_preview.is_none());
+        input.distance_to_player = 400.0;
+        assert_eq!(brain.tick(0.01, input).cue, EnemyCue::Telegraph);
+        assert!(brain.tick(WARNING_SECONDS, input).can_damage);
+        let mut fresh = Brain::new(EnemyArchetype::SupplyCart);
+        assert_eq!(fresh.tick(0.55, input).cue, EnemyCue::Telegraph);
     }
     #[test]
     fn assignments_respect_attack_permission_and_boss_uses_all_three_attacks_in_both_phases() {
