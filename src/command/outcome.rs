@@ -142,6 +142,9 @@ impl CommandStatus {
 pub(crate) struct CommandOutcome {
     pub(crate) credential_prompt: Option<String>,
     pub(crate) model_choices: Vec<(String, String)>,
+    /// Shown instead of the full display by clients that render `model_choices` as a menu,
+    /// so the menu does not repeat a list already written in the text.
+    pub(crate) menu_text: Option<String>,
     pub(crate) display: PlainDisplay,
     pub(crate) approvals: Vec<PresentedApproval>,
     pub(crate) artifact: Option<NeutralArtifact>,

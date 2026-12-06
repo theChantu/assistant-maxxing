@@ -380,6 +380,7 @@ async fn handle_key(
             state.command_hint_index = 0;
             state.reset_history_navigation();
         }
+        KeyCode::Enter if state.accept_selected_suggestion() => {}
         KeyCode::Enter => {
             if state.input.trim().is_empty() && state.tab == Tab::Routines {
                 start_routine_operation(client, state, RoutineOperation::History);
@@ -2160,6 +2161,32 @@ impl WorkspaceState {
         self.reset_history_navigation();
         true
     }
+    /// Fills in the highlighted suggestion (the first one unless the arrow keys moved the
+    /// selection), as Tab would. Returns false when Enter should submit the input instead:
+    /// there is no suggestion, or the input already is the highlighted suggestion.
+    fn accept_selected_suggestion(&mut self) -> bool {
+        // A fully typed command name runs as typed rather than gaining an argument.
+        if let Some(name) = self.input.strip_prefix('/')
+            && !name.contains(char::is_whitespace)
+            && crate::command::catalog::find(name).is_some()
+        {
+            return false;
+        }
+        if let Some((_, start)) = argument_slot(&self.input) {
+            let typed = self.input[start..].trim();
+            let matches = self.matching_arguments();
+            if let Some(value) =
+                matches.get(self.command_hint_index.min(matches.len().saturating_sub(1)))
+            {
+                return value.value != typed && self.complete_argument();
+            }
+        }
+        match command_hints(&self.input) {
+            Some(hints) if !hints.argument_mode => self.complete_command_hint(),
+            _ => false,
+        }
+    }
+
     fn picking_model(&self) -> bool {
         self.tab == Tab::Chat
             && !self.busy
@@ -2612,6 +2639,56 @@ mod tests {
         assert!(state.move_argument(false));
         assert!(state.complete_argument());
         assert_eq!(state.input, "/model_browse Lab-9 ");
+    }
+
+    #[test]
+    fn enter_fills_the_highlighted_suggestion_unless_the_input_already_matches_it() {
+        let mut state = WorkspaceState::default();
+        state.completions.source = Some(super::CompletionSource::Providers);
+        state.completions.values = ["chatgpt", "groq"].map(|s| s.to_owned().into()).into();
+
+        state.input = "/model_browse ".into();
+        assert!(
+            state.accept_selected_suggestion(),
+            "the first suggestion is the default"
+        );
+        assert_eq!(state.input, "/model_browse chatgpt ");
+        assert!(
+            !state.accept_selected_suggestion(),
+            "a second Enter submits the completed command"
+        );
+
+        state.input = "/model_browse ".into();
+        assert!(state.move_argument(true));
+        assert!(state.accept_selected_suggestion());
+        assert_eq!(state.input, "/model_browse groq ");
+
+        state.input = "/model_browse gr".into();
+        assert!(state.accept_selected_suggestion());
+        assert_eq!(state.input, "/model_browse groq ");
+        state.input = "/model_browse groq".into();
+        assert!(
+            !state.accept_selected_suggestion(),
+            "an exact value submits"
+        );
+        state.input = "/model_browse local-lab".into();
+        assert!(!state.accept_selected_suggestion(), "no match submits");
+
+        state.input = "/model_d".into();
+        assert!(state.accept_selected_suggestion());
+        assert_eq!(state.input, "/model_default ");
+        state.input = "/model_disable".into();
+        assert!(
+            !state.accept_selected_suggestion(),
+            "a typed command name runs"
+        );
+        state.input = "/model_default ".into();
+        assert!(
+            !state.accept_selected_suggestion(),
+            "usage hints for arguments are not completions"
+        );
+        state.input = "hello there".into();
+        assert!(!state.accept_selected_suggestion(), "chat messages submit");
     }
 
     #[test]

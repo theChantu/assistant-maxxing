@@ -543,6 +543,13 @@ impl ConversationError {
             _ => None,
         }
     }
+
+    pub(crate) fn model_user_message(&self) -> Option<&'static str> {
+        match self {
+            Self::Assistant(error) => error.user_message(),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]

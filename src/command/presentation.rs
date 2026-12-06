@@ -476,41 +476,47 @@ pub(crate) fn providers(providers: &[ModelProvider]) -> String {
 }
 
 pub(crate) fn selectable_models(models: &SelectableModels) -> String {
-    let heading = if models.selection_unavailable {
+    let choices = models
+        .models
+        .iter()
+        .map(selectable_model)
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("{}\n{choices}", selectable_models_heading(models))
+}
+
+pub(crate) const fn selectable_models_heading(models: &SelectableModels) -> &'static str {
+    if models.selection_unavailable {
         "Your selected model is unavailable. Choose another with /model <alias>, or use /model_reset."
     } else if models.follows_default {
         "Available models (following administrator default):"
     } else {
         "Available models:"
+    }
+}
+
+/// One model as listed by /models: alias, capabilities, and status markers.
+pub(crate) fn selectable_model(model: &crate::model::catalog::SelectableModel) -> String {
+    let mut markers = Vec::new();
+    if model.unlisted {
+        markers.push("not in latest provider list");
+    }
+    if model.is_current {
+        markers.push("current");
+    }
+    if model.is_default {
+        markers.push("default");
+    }
+    let marker = if markers.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", markers.join(", "))
     };
-    let choices = models
-        .models
-        .iter()
-        .map(|model| {
-            let mut markers = Vec::new();
-            if model.unlisted {
-                markers.push("not in latest provider list");
-            }
-            if model.is_current {
-                markers.push("current");
-            }
-            if model.is_default {
-                markers.push("default");
-            }
-            let marker = if markers.is_empty() {
-                String::new()
-            } else {
-                format!(" ({})", markers.join(", "))
-            };
-            format!(
-                "{} [{}]{marker}",
-                model.alias,
-                model.capabilities.names().join(",")
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    format!("{heading}\n{choices}")
+    format!(
+        "{} [{}]{marker}",
+        model.alias,
+        model.capabilities.names().join(",")
+    )
 }
 
 pub(crate) fn discovered_models(
@@ -551,6 +557,8 @@ pub(crate) fn discovered_models(
         ));
     }
     let pages = matches.len().div_ceil(PAGE_SIZE);
+    // A menu shows the summary lines and lists the models itself.
+    let mut menu_lines = lines.clone();
     let mut choices = Vec::new();
     for m in matches
         .into_iter()
@@ -567,15 +575,8 @@ pub(crate) fn discovered_models(
             .iter()
             .find(|profile| profile.source == source && profile.model_id == m.id);
         let action = existing.map(|profile| format!("/model {}", profile.alias));
-        choices.push((
-            m.id.clone(),
-            action
-                .clone()
-                .unwrap_or_else(|| format!("/model_use {source} {key} ")),
-        ));
-        lines.push(format!(
-            "{}  {}{} | context={} output={} | {}{}",
-            key,
+        let details = format!(
+            "{}{} | context={} output={} | {}",
             m.id,
             m.name
                 .as_ref()
@@ -587,14 +588,28 @@ pub(crate) fn discovered_models(
             m.capabilities
                 .as_deref()
                 .unwrap_or("capabilities unreported; defaults to text"),
+        );
+        choices.push((
+            format!(
+                "{details}{}",
+                if action.is_some() { " | enabled" } else { "" }
+            ),
+            action
+                .clone()
+                .unwrap_or_else(|| format!("/model_use {source} {key} ")),
+        ));
+        lines.push(format!(
+            "{key}  {details}{}",
             action
                 .map(|cmd| format!(" | already enabled: {cmd}"))
                 .unwrap_or_default()
         ));
     }
-    lines.push(format!(
+    let usage = format!(
         "Enable and use: /model_use {source} <model-id|choice> [alias] [context=N] [output=N] [caps=...]"
-    ));
+    );
+    lines.push(usage.clone());
+    menu_lines.push(usage);
     let filter = if tools { " --tools" } else { "" };
     if page < pages {
         choices.push((
@@ -622,6 +637,7 @@ pub(crate) fn discovered_models(
         format!("/setup {source}"),
     ));
     outcome.model_choices = choices;
+    outcome.menu_text = Some(menu_lines.join("\n"));
     outcome
 }
 
@@ -1726,8 +1742,21 @@ mod tests {
             result.model_choices[0].1,
             format!("/model_use here {} ", supported.choice("here"))
         );
+        assert_eq!(
+            result.model_choices[0].0,
+            "vendor/chat (Friendly model) | context=8192 output=512 | text,tools"
+        );
+        let menu = result
+            .menu_text
+            .expect("browse results have a menu heading");
+        assert!(menu.contains("1 matches") && menu.contains("Showing cached results"));
+        assert!(
+            !menu.contains("vendor/chat"),
+            "the menu lists models itself"
+        );
         let result = super::discovered_models("elsewhere", &list, "chat", true, 1, &enabled);
         assert_eq!(result.model_choices[0].1, "/model already");
+        assert!(result.model_choices[0].0.ends_with(" | enabled"));
     }
 
     #[test]

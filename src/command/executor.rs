@@ -304,17 +304,18 @@ pub(crate) async fn execute(
                 text.push_str("\nBrowse models by source: /model_browse");
             }
             let mut outcome = display(text);
+            outcome.menu_text = Some(presentation::selectable_models_heading(&models).to_owned());
             if user.is_admin() {
                 outcome
                     .model_choices
                     .push(("Browse provider catalogs".into(), "/model_browse".into()));
             }
-            outcome.model_choices.extend(
-                models
-                    .models
-                    .into_iter()
-                    .map(|m| (m.alias.clone(), format!("/model {}", m.alias))),
-            );
+            outcome.model_choices.extend(models.models.iter().map(|m| {
+                (
+                    presentation::selectable_model(m),
+                    format!("/model {}", m.alias),
+                )
+            }));
             Ok(outcome)
         }
         Command::BrowseModels { arguments } => {
@@ -333,10 +334,16 @@ pub(crate) async fn execute(
                     .collect::<Vec<_>>();
                 let mut outcome =
                     display(format!("Choose a configured source:\n{}", lines.join("\n")));
+                outcome.menu_text = Some("Choose a configured source:".into());
                 outcome.model_choices = sources
                     .into_iter()
                     .filter(|p| p.enabled)
-                    .map(|p| (p.name.clone(), format!("/model_browse {}", p.name)))
+                    .map(|p| {
+                        (
+                            format!("{} ({})", p.name, p.kind.as_str()),
+                            format!("/model_browse {}", p.name),
+                        )
+                    })
                     .collect();
                 return Ok(outcome);
             };
@@ -461,6 +468,7 @@ pub(crate) async fn execute(
                     text.push_str("\nNo enabled providers. Add one with /provider_add.");
                 }
                 let mut outcome = display(text);
+                outcome.menu_text = Some("Choose a setup target:".into());
                 outcome.model_choices = choices;
                 return Ok(outcome);
             };
@@ -491,7 +499,11 @@ pub(crate) async fn execute(
                     .map_err(catalog_error)?;
                 let mut outcome =
                     presentation::discovered_models(&provider.name, &list, "", false, 1, &enabled);
-                outcome.display.messages.insert(0,"Connected to your ChatGPT plan. Choose a model below. Manage usage: https://chatgpt.com/settings/usage".into());
+                let connected = "Connected to your ChatGPT plan. Choose a model below. Manage usage: https://chatgpt.com/settings/usage";
+                outcome.display.messages.insert(0, connected.into());
+                if let Some(menu) = &mut outcome.menu_text {
+                    *menu = format!("{connected}\n\n{menu}");
+                }
                 return Ok(outcome);
             }
             let instructions = if provider.credential_id.is_some() {
@@ -3034,7 +3046,9 @@ fn conversation_error(error: ConversationError) -> CommandError {
         _ if error.model_failure_kind() == Some(ModelFailureKind::ModelUnavailable) => {
             "Your selected model is unavailable. Use /models to choose another, or /model_reset. Administrators can refresh the source with /model_browse <source> --refresh."
         }
-        _ => ASSISTANT_FAILURE_MESSAGE,
+        _ => error
+            .model_user_message()
+            .unwrap_or(ASSISTANT_FAILURE_MESSAGE),
     };
     if matches!(
         error,
@@ -3644,6 +3658,7 @@ mod tests {
         let (name, command) = &menu.model_choices[0];
         assert_eq!(command, &format!("/setup {name}"));
         assert!(menu.display.render().contains(command));
+        assert_eq!(menu.menu_text.as_deref(), Some("Choose a setup target:"));
         let selected = execute(
             &services,
             Command::Setup {

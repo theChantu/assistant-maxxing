@@ -92,6 +92,13 @@ struct RouterMetadata {
     architecture: Option<Architecture>,
 }
 
+/// Limit fields some OpenAI-compatible providers (such as Groq) add to model list entries.
+#[derive(Deserialize)]
+struct CompatibleMetadata {
+    context_window: Option<u32>,
+    max_completion_tokens: Option<u32>,
+}
+
 #[derive(Deserialize)]
 struct TopProvider {
     context_length: Option<u32>,
@@ -137,6 +144,13 @@ fn decode(bytes: &[u8], kind: ProviderKind) -> Result<Vec<Candidate>, &'static s
             output: None,
             capabilities: None,
         };
+        if kind == ProviderKind::OpenAiCompatible
+            && let Ok(limits) =
+                serde_json::from_value::<CompatibleMetadata>(row.metadata.clone().into())
+        {
+            model.context = limits.context_window.filter(|v| *v > 0);
+            model.output = limits.max_completion_tokens.filter(|v| *v > 0);
+        }
         if kind == ProviderKind::OpenRouter {
             let metadata: RouterMetadata = serde_json::from_value(row.metadata.into())
                 .map_err(|_| "Invalid OpenRouter model metadata.")?;
@@ -173,23 +187,31 @@ fn decode(bytes: &[u8], kind: ProviderKind) -> Result<Vec<Candidate>, &'static s
 }
 
 pub(super) async fn fetch(source: &ModelProvider) -> Result<Vec<Candidate>, &'static str> {
-    let mut url = source.base_url.clone();
-    url.path_segments_mut()
-        .map_err(|_| "Invalid provider URL.")?
-        .pop_if_empty()
-        .push("models");
     let client = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(|_| "Discovery client unavailable.")?;
+    let base = source.base_url.as_str().trim_end_matches('/');
+    if base == super::GEMINI_BASE_URL {
+        return fetch_gemini(source, &client).await;
+    }
+    let mut url = source.base_url.clone();
+    url.path_segments_mut()
+        .map_err(|_| "Invalid provider URL.")?
+        .pop_if_empty()
+        .push("models");
     let mut request = client.get(url);
     // OpenRouter's official /models endpoint is public. Chat still uses the source's own key.
-    let public_catalog =
-        source.base_url.as_str().trim_end_matches('/') == super::OPENROUTER_BASE_URL;
+    let public_catalog = base == super::OPENROUTER_BASE_URL;
     if !public_catalog && let Some(key) = source.api_key(|name| std::env::var(name).ok()).await? {
         request = request.bearer_auth(key);
     }
+    decode(&read_bounded(request).await?, source.kind)
+}
+
+/// Sends a model-list request and reads at most `MAX_BYTES` of a successful response.
+async fn read_bounded(request: reqwest::RequestBuilder) -> Result<Vec<u8>, &'static str> {
     let mut response = request.send().await.map_err(|_| "Cannot reach provider.")?;
     if !response.status().is_success() {
         return Err(match response.status().as_u16() {
@@ -212,7 +234,101 @@ pub(super) async fn fetch(source: &ModelProvider) -> Result<Vec<Candidate>, &'st
         }
         bytes.extend_from_slice(&chunk);
     }
-    decode(&bytes, source.kind)
+    Ok(bytes)
+}
+
+/// Gemini's OpenAI-compatible `/models` list omits token limits, so read Google's native list,
+/// which reports them. Chat still uses the OpenAI-compatible endpoint with the same model IDs.
+async fn fetch_gemini(
+    source: &ModelProvider,
+    client: &Client,
+) -> Result<Vec<Candidate>, &'static str> {
+    let key = source
+        .api_key(|name| std::env::var(name).ok())
+        .await?
+        .ok_or("Gemini needs an API key. Run /setup gemini in the terminal.")?;
+    let mut models = Vec::new();
+    let mut page_token: Option<String> = None;
+    loop {
+        let mut url = reqwest::Url::parse(GEMINI_NATIVE_MODELS_URL).expect("valid constant URL");
+        url.query_pairs_mut().append_pair("pageSize", "1000");
+        if let Some(token) = &page_token {
+            url.query_pairs_mut().append_pair("pageToken", token);
+        }
+        let request = client.get(url).header("x-goog-api-key", &key);
+        let page = decode_gemini(&read_bounded(request).await?)?;
+        models.extend(page.models);
+        if models.len() > MAX_MODELS {
+            return Err("Model list exceeds size limit.");
+        }
+        match page.next_page_token {
+            Some(token) if Some(&token) != page_token.as_ref() => page_token = Some(token),
+            Some(_) => return Err("Provider returned an incomplete model list."),
+            None => break,
+        }
+    }
+    let mut ids = HashSet::new();
+    models.retain(|model| ids.insert(model.id.clone()));
+    models.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(models)
+}
+
+const GEMINI_NATIVE_MODELS_URL: &str = "https://generativelanguage.googleapis.com/v1beta/models";
+
+struct GeminiPage {
+    models: Vec<Candidate>,
+    next_page_token: Option<String>,
+}
+
+/// Keeps chat-capable models from one page of Google's native model list. IDs drop the
+/// `models/` prefix, matching what the OpenAI-compatible chat endpoint expects.
+fn decode_gemini(bytes: &[u8]) -> Result<GeminiPage, &'static str> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct List {
+        #[serde(default)]
+        models: Vec<Model>,
+        next_page_token: Option<String>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Model {
+        name: String,
+        display_name: Option<String>,
+        input_token_limit: Option<u32>,
+        output_token_limit: Option<u32>,
+        #[serde(default, alias = "supportedActions")]
+        supported_generation_methods: Vec<String>,
+    }
+    let list: List = serde_json::from_slice(bytes).map_err(|_| "Invalid model list.")?;
+    let mut models = Vec::new();
+    for model in list.models {
+        if !model
+            .supported_generation_methods
+            .iter()
+            .any(|method| method == "generateContent")
+        {
+            continue;
+        }
+        let id = model.name.strip_prefix("models/").unwrap_or(&model.name);
+        if id.trim().is_empty() || id.len() > 512 || id.contains(char::is_control) {
+            return Err("Invalid or duplicate provider model ID.");
+        }
+        models.push(Candidate {
+            id: id.to_owned(),
+            name: model
+                .display_name
+                .filter(|s| s.len() <= 256 && !s.contains(char::is_control)),
+            context: model.input_token_limit.filter(|v| *v > 0),
+            output: model.output_token_limit.filter(|v| *v > 0),
+            // Google's list doesn't report tool or image support; administrators add them.
+            capabilities: None,
+        });
+    }
+    Ok(GeminiPage {
+        models,
+        next_page_token: list.next_page_token.filter(|token| !token.is_empty()),
+    })
 }
 
 #[derive(Default)]
@@ -262,6 +378,51 @@ impl BrowseResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_gemini_chat_models_and_limits_from_the_native_list() {
+        let page = decode_gemini(
+            br#"{"models":[
+                {"name":"models/gemini-3.8-flash","displayName":"Gemini 3.8 Flash",
+                 "inputTokenLimit":1048576,"outputTokenLimit":65536,
+                 "supportedGenerationMethods":["generateContent","countTokens"]},
+                {"name":"models/gemini-embedding-001","inputTokenLimit":2048,
+                 "supportedGenerationMethods":["embedContent"]},
+                {"name":"models/gemini-3.5-flash-lite","supportedActions":["generateContent"]}
+            ],"nextPageToken":"next"}"#,
+        )
+        .unwrap();
+        assert_eq!(page.next_page_token.as_deref(), Some("next"));
+        let ids: Vec<_> = page.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["gemini-3.8-flash", "gemini-3.5-flash-lite"]);
+        let flash = &page.models[0];
+        assert_eq!(flash.name.as_deref(), Some("Gemini 3.8 Flash"));
+        assert_eq!(
+            (flash.context, flash.output),
+            (Some(1_048_576), Some(65_536))
+        );
+        assert!(flash.capabilities.is_none());
+
+        let last = decode_gemini(br#"{"models":[],"nextPageToken":""}"#).unwrap();
+        assert!(last.next_page_token.is_none());
+        assert!(decode_gemini(b"not json").is_err());
+    }
+
+    #[test]
+    fn reads_limits_reported_by_compatible_sources_like_groq() {
+        let list = br#"{"object":"list","data":[{"id":"openai/gpt-oss-120b","object":"model",
+            "owned_by":"OpenAI","active":true,"context_window":131072,"max_completion_tokens":65536},
+            {"id":"odd","context_window":"large"}]}"#;
+        let models = decode(list, ProviderKind::OpenAiCompatible).unwrap();
+        let groq = models
+            .iter()
+            .find(|m| m.id == "openai/gpt-oss-120b")
+            .unwrap();
+        assert_eq!((groq.context, groq.output), (Some(131072), Some(65536)));
+        assert!(groq.capabilities.is_none());
+        let odd = models.iter().find(|m| m.id == "odd").unwrap();
+        assert_eq!((odd.context, odd.output), (None, None));
+    }
 
     #[test]
     fn normalizes_rich_and_sparse_sources_without_guessing_limits() {

@@ -158,6 +158,39 @@ impl ModelCatalogStore {
         Ok(())
     }
 
+    /// Offers Groq and Gemini as API-key setup targets.
+    pub(crate) async fn ensure_api_key_sources(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<(), CatalogError> {
+        for (name, base_url, key_env) in [
+            ("groq", super::GROQ_BASE_URL, "GROQ_API_KEY"),
+            ("gemini", super::GEMINI_BASE_URL, "GEMINI_API_KEY"),
+        ] {
+            self.ensure_compatible_source(name, base_url, key_env, now)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Adds an OpenAI-compatible source unless one with that name or endpoint already exists.
+    /// Like OpenRouter, a disabled built-in source stays disabled.
+    async fn ensure_compatible_source(
+        &self,
+        name: &str,
+        base_url: &str,
+        key_env: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), CatalogError> {
+        self.db.execute_raw(Statement::from_sql_and_values(DbBackend::Sqlite, "
+            INSERT INTO model_providers (name, kind, base_url, api_key_env, enabled, created_at_unix, updated_at_unix)
+            SELECT ?1, 'openai_compatible', ?2, ?3, 1, ?4, ?4
+            WHERE NOT EXISTS (
+                SELECT 1 FROM model_providers WHERE name = ?1 OR rtrim(base_url, '/') = ?2
+            )", [name.into(), base_url.into(), key_env.into(), now.timestamp().into()])).await?;
+        Ok(())
+    }
+
     pub(crate) async fn default_model(&self) -> Result<ModelProfile, CatalogError> {
         let settings = model_catalog_setting::Entity::find_by_id(1)
             .one(&self.db)
@@ -1216,6 +1249,38 @@ mod tests {
                 .unwrap()
                 .enabled
         );
+    }
+
+    #[tokio::test]
+    async fn api_key_sources_are_offered_once_without_duplicating_a_custom_source() {
+        let (_dir, catalog, admin, _) = test_catalog().await;
+        let custom = NewProvider::new(
+            "fast",
+            ProviderKind::OpenAiCompatible,
+            Url::parse("https://api.groq.com/openai/v1/").unwrap(),
+            None,
+        )
+        .unwrap();
+        catalog
+            .add_provider(admin.id, &custom, timestamp())
+            .await
+            .unwrap();
+        catalog.ensure_api_key_sources(timestamp()).await.unwrap();
+        let providers = catalog.list_providers(admin.id).await.unwrap();
+        assert!(providers.iter().all(|p| p.name != "groq"));
+        assert!(providers.iter().any(|p| p.name == "gemini"));
+
+        let (_dir, catalog, admin, _) = test_catalog().await;
+        catalog.ensure_api_key_sources(timestamp()).await.unwrap();
+        catalog.ensure_api_key_sources(timestamp()).await.unwrap();
+        let providers = catalog.list_providers(admin.id).await.unwrap();
+        for (name, key_env) in [("groq", "GROQ_API_KEY"), ("gemini", "GEMINI_API_KEY")] {
+            let found: Vec<_> = providers.iter().filter(|p| p.name == name).collect();
+            assert_eq!(found.len(), 1, "{name} is added once");
+            assert_eq!(found[0].kind, ProviderKind::OpenAiCompatible);
+            assert_eq!(found[0].api_key_env.as_deref(), Some(key_env));
+            assert!(found[0].enabled);
+        }
     }
 
     #[tokio::test]

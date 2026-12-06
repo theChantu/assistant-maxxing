@@ -1375,9 +1375,12 @@ impl ExecuteControlResponse {
             ok: status == CommandStatus::Success,
             mutation_performed: outcome.mutation_performed,
             credential_prompt: outcome.credential_prompt,
+            text: outcome
+                .menu_text
+                .filter(|_| !outcome.model_choices.is_empty())
+                .unwrap_or_else(|| outcome.display.render()),
             model_choices: outcome.model_choices,
             status: status.as_str().to_owned(),
-            text: outcome.display.render(),
             approvals: outcome
                 .approvals
                 .into_iter()
@@ -1578,6 +1581,24 @@ mod tests {
         RoutineRunControlItem, TodayControlItem, TodayControlResponse, has_valid_credential,
     };
 
+    #[test]
+    fn menu_clients_see_a_heading_instead_of_a_repeated_list() {
+        use crate::command::outcome::{CommandOutcome, PlainDisplay};
+        let outcome = |choices: Vec<(String, String)>| CommandOutcome {
+            display: PlainDisplay::one("Available models:\nfast [text]"),
+            menu_text: Some("Available models:".into()),
+            model_choices: choices,
+            ..CommandOutcome::default()
+        };
+        let menu = ExecuteControlResponse::from_outcome(outcome(vec![(
+            "fast [text]".into(),
+            "/model fast".into(),
+        )]));
+        assert_eq!(menu.text, "Available models:");
+        assert_eq!(menu.model_choices[0].0, "fast [text]");
+        let plain = ExecuteControlResponse::from_outcome(outcome(Vec::new()));
+        assert_eq!(plain.text, "Available models:\nfast [text]");
+    }
     #[test]
     fn attach_lease_allows_one_ui_and_can_be_released() {
         let lease = AttachmentLease::default();

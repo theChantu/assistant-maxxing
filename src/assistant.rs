@@ -164,4 +164,10 @@ impl AssistantError {
             Self::Model(error) => error.status(),
         }
     }
+
+    pub(crate) fn user_message(&self) -> Option<&'static str> {
+        match self {
+            Self::Model(error) => error.user_message(),
+        }
+    }
 }

@@ -98,9 +98,26 @@ pub(crate) async fn complete(
         .json(&payload(model, request)?)
         .send()
         .await?;
-    if !response.status().is_success() {
-        return Err(ModelError::Api {
-            status: response.status(),
+    let status = response.status();
+    if !status.is_success() {
+        // Admission errors are small JSON bodies; read a bounded prefix only to find the code.
+        let mut body = Vec::new();
+        while let Ok(Some(chunk)) = response.chunk().await {
+            body.extend_from_slice(&chunk);
+            if body.len() > 64 * 1024 {
+                break;
+            }
+        }
+        let code = serde_json::from_slice::<Value>(&body)
+            .ok()
+            .and_then(|value| error_code(&value).map(str::to_owned));
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            super::forget_access(provider, user).await;
+        }
+        return Err(match code.as_deref().and_then(plan_error) {
+            Some(message) => ModelError::ChatGpt(message),
+            None if status == reqwest::StatusCode::UNAUTHORIZED => ModelError::ChatGpt(REAUTHORIZE),
+            None => ModelError::Api { status },
         });
     }
     let mut bytes = Vec::new();
@@ -131,7 +148,9 @@ fn read_events(stream: &str) -> Result<ModelResponse, ModelError> {
             Some("response.completed") => return decode_response(&value["response"]),
             Some("response.failed" | "response.incomplete" | "error") => {
                 return Err(ModelError::ChatGpt(
-                    "ChatGPT could not complete the response. Check your plan usage and retry.",
+                    error_code(&value).and_then(plan_error).unwrap_or(
+                        "ChatGPT could not complete the response. Check your plan usage and retry.",
+                    ),
                 ));
             }
             _ => {}
@@ -141,6 +160,43 @@ fn read_events(stream: &str) -> Result<ModelResponse, ModelError> {
         "ChatGPT disconnected before completing the response.",
     ))
 }
+const REAUTHORIZE: &str =
+    "ChatGPT no longer authorizes this app. Run /setup chatgpt in the terminal to sign in again.";
+
+/// Finds an error code in an HTTP error body or a failed stream event.
+fn error_code(value: &Value) -> Option<&str> {
+    [
+        &value["error"]["code"],
+        &value["response"]["error"]["code"],
+        &value["code"],
+    ]
+    .into_iter()
+    .find_map(Value::as_str)
+}
+
+/// Maps OpenAI's documented plan-usage error codes to actionable messages.
+fn plan_error(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "subscription_sharing_usage_limit_exceeded" => {
+            "Your ChatGPT plan usage limit for this app has been reached. Check https://chatgpt.com/settings/usage or choose another model with /models."
+        }
+        "subscription_sharing_usage_unavailable" | "subscription_sharing_user_unavailable" => {
+            "ChatGPT plan usage is temporarily unavailable. Please try again shortly."
+        }
+        "subscription_sharing_user_not_eligible" => {
+            "This ChatGPT account's plan does not include usage in other apps. Choose another model with /models."
+        }
+        "subscription_sharing_unsupported_capability"
+        | "subscription_sharing_route_not_supported" => {
+            "ChatGPT plan usage does not support a feature this request needed. Choose another model with /models."
+        }
+        "subscription_sharing_invalid_user"
+        | "chatpass_v2_scope_not_authorized"
+        | "chatpass_v2_invalid_authorization_context" => REAUTHORIZE,
+        _ => return None,
+    })
+}
+
 fn decode_response(value: &Value) -> Result<ModelResponse, ModelError> {
     let mut text = String::new();
     let mut calls = Vec::new();
@@ -219,6 +275,27 @@ mod tests {
         assert_eq!(reply.tool_calls[0].arguments["project"], "Moving");
         assert_eq!(reply.finish_reason, FinishReason::ToolCalls);
     }
+    #[test]
+    fn plan_errors_explain_limits_and_reauthorization() {
+        let limit = json!({"error":{"code":"subscription_sharing_usage_limit_exceeded"}});
+        assert!(
+            error_code(&limit)
+                .and_then(plan_error)
+                .unwrap()
+                .contains("usage limit")
+        );
+        let failed = format!(
+            "data: {}\n\n",
+            json!({"type":"response.failed","response":{"error":{"code":"chatpass_v2_scope_not_authorized"}}})
+        );
+        assert!(matches!(
+            read_events(&failed),
+            Err(ModelError::ChatGpt(REAUTHORIZE))
+        ));
+        assert_eq!(plan_error("rate_limit_exceeded"), None);
+        assert_eq!(error_code(&json!({"detail":"denied"})), None);
+    }
+
     #[test]
     fn plan_request_uses_developer_and_does_not_send_unsupported_options() {
         let mut request = ModelRequest::text(vec![

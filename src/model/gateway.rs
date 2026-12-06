@@ -524,6 +524,14 @@ pub(crate) enum ModelError {
 }
 
 impl ModelError {
+    /// A safe, static explanation the user can act on, when the provider supplied one.
+    pub(crate) fn user_message(&self) -> Option<&'static str> {
+        match self {
+            Self::ChatGpt(message) => Some(message),
+            _ => None,
+        }
+    }
+
     pub(crate) fn kind(&self) -> ModelFailureKind {
         match self {
             Self::Request(error) if error.is_timeout() => ModelFailureKind::Timeout,

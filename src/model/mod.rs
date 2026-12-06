@@ -8,6 +8,8 @@ use reqwest::Url;
 use thiserror::Error;
 
 pub(super) const OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
+pub(super) const GROQ_BASE_URL: &str = "https://api.groq.com/openai/v1";
+pub(super) const GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
 const PROVIDER_KEY_SERVICE: &str = "assistant-maxxing/provider";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -2,12 +2,21 @@
 
 ## Configuration
 
-To use your ChatGPT plan, copy `.env.example` to `.env`, leave the `LLM_*` settings blank,
-and run `cargo run --`. In the terminal, enter `/setup chatgpt` and authorize **Assistant Maxxing**
+Copy `.env.example` to `.env`, leave the `LLM_*` settings blank, and run `cargo run --`. In the
+terminal, `/setup` offers three built-in sources: **Continue with ChatGPT** (your ChatGPT plan),
+`/setup openrouter`, and `/setup groq` (paste an API key into the masked prompt). Then pick a model
+with `/model_browse <source>`.
+
+To use your ChatGPT plan, enter `/setup chatgpt` and authorize **Assistant Maxxing**
 in your browser. Select a model from the returned list and press Enter to submit the filled
 command. `/model_browse chatgpt` reopens the list. ChatGPT must grant plan usage for this app;
 no API key or Codex installation is needed. The renewable session is kept in the OS credential
 store for the signed-in assistant user. Manage usage or revoke access in [ChatGPT settings](https://chatgpt.com/settings/usage).
+For Plus, the five-hour usage limit is shared with ChatGPT and other connected apps. When plan usage
+runs out, isn't available for the account, or access is revoked, chat explains what happened (for
+example, run `/setup chatgpt` again) instead of reporting a generic model failure. The plan model list
+doesn't report limits, so ChatGPT models default to a conservative 16,384-token context window;
+override it with `context=` in `/model_use`. Plan usage currently declares text and tools only.
 
 For an environment-configured model, set the corresponding variables in `.env`. It must declare its
 real `LLM_CONTEXT_WINDOW` and `LLM_MAX_OUTPUT_TOKENS`; startup rejects missing or inconsistent
@@ -73,11 +82,13 @@ existing files.
 
 Click **Docs** or run `/docs` for controls and the command index. `/docs model_use`, for example,
 shows that command's arguments. Typing `/` shows matching command names from the same catalog.
-Click a suggestion to fill the input, or use Up/Down and Tab. Enter submits it. In an approval
+Click a suggestion to fill the input, or press Tab or Enter to fill the highlighted one (the
+first, unless you move the highlight with Up/Down). Enter submits instead when there are no
+suggestions or the input already matches the highlighted one, such as a fully typed command name. In an approval
 prompt, selecting a decision and confirming it are separate steps.
 For model commands, type a space after the command to see choices for an existing provider or
 model alias (for example, `/model_browse ` or `/model `). Type a prefix to filter, use Up/Down
-to scroll and Tab to fill the argument. Enter submits. Suggestions come from the enabled local
+to scroll and Tab or Enter to fill the argument; press Enter again to submit. Suggestions come from the enabled local
 catalog; typing does not contact OpenRouter or another provider.
 In the Chat tab, Up/Down otherwise walks through the last 100 submitted messages and commands;
 moving forward past the newest entry restores the unfinished draft. Page Up/Down scrolls the chat.
@@ -667,7 +678,16 @@ Browsing its public model list needs no key. Run `/setup` to list available setu
 or go directly to `/setup openrouter` in the
 attached terminal as an administrator. Check the displayed endpoint, then enter the API key in the
 masked prompt and press Enter. The runtime saves it in its OS credential store and uses it immediately.
-Use the same command with your Groq or other configured source name to set or replace its key.
+Groq is likewise added on startup as `groq` (`https://api.groq.com/openai/v1`, or `GROQ_API_KEY`)
+unless a source already uses that endpoint; `/setup groq` saves its key. Groq and other
+OpenAI-compatible sources that report `context_window` and `max_completion_tokens` fill in those limits.
+Gemini is added the same way as `gemini` (`https://generativelanguage.googleapis.com/v1beta/openai`,
+or `GEMINI_API_KEY`); get a key from Google AI Studio and run `/setup gemini`. Its browse list reads
+Google's native model list for context and output limits, so tool and image support must be added
+when enabling a model. Free-tier keys may let Google use prompts to improve its products; use a
+paid key for private data. Use an API key only: signing in with a Google AI subscription from
+third-party tools violates Google's terms.
+Use the same command with any other configured source name to set or replace its key.
 For an OpenAI-compatible endpoint without authentication, no key is needed. Register new endpoints
 with `/provider_add <name> openai_compatible <base-url>`, then run setup if needed.
 

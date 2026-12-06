@@ -24,7 +24,11 @@ const RESOURCE: &str = "https://api.openai.com/v1";
 const TOKEN: &str = "https://auth.openai.com/api/accounts/oauth/token";
 const SCOPE: &str = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
 const SIGN_IN: &str = "Sign in with /setup chatgpt in the terminal.";
-const VAULT: &str = "Cannot access ChatGPT credentials in the OS credential store.";
+const VAULT: &str = "Cannot read or write ChatGPT credentials in the OS credential store. On Windows, run the assistant from a normal terminal so it can use Credential Manager.";
+const VAULT_FULL: &str =
+    "The ChatGPT session is too large for the OS credential store. Please report this issue.";
+const VAULT_CORRUPT: &str =
+    "The saved ChatGPT session is unreadable. Run /setup chatgpt in the terminal to sign in again.";
 
 #[derive(Deserialize, Serialize)]
 struct Registration {
@@ -62,24 +66,41 @@ fn vault_key(provider: &ModelProvider, user: UserId) -> Result<String> {
         .ok_or("Missing ChatGPT installation ID.")?;
     Ok(format!("{host}/{}", user.as_i64()))
 }
+
+/// Explains a credential-store failure without exposing any stored value.
+fn vault_error(error: &keyring::Error) -> &'static str {
+    match error {
+        keyring::Error::TooLong(..) => VAULT_FULL,
+        keyring::Error::BadEncoding(_) => VAULT_CORRUPT,
+        _ => VAULT,
+    }
+}
+
+// The session is stored as UTF-8 bytes: Windows Credential Manager allows 2,560 bytes per
+// entry, and storing text would spend two bytes per character as UTF-16.
 async fn read_registration(key: String) -> Result<Option<Registration>> {
     tokio::task::spawn_blocking(move || {
-        let entry = keyring::Entry::new("assistant-maxxing/chatgpt", &key).map_err(|_| VAULT)?;
-        match entry.get_password() {
-            Ok(value) => serde_json::from_str(&value).map(Some).map_err(|_| VAULT),
+        let entry = keyring::Entry::new("assistant-maxxing/chatgpt", &key)
+            .map_err(|error| vault_error(&error))?;
+        match entry.get_secret() {
+            Ok(value) => serde_json::from_slice(&value)
+                .map(Some)
+                .map_err(|_| VAULT_CORRUPT),
             Err(keyring::Error::NoEntry) => Ok(None),
-            Err(_) => Err(VAULT),
+            Err(error) => Err(vault_error(&error)),
         }
     })
     .await
     .map_err(|_| VAULT)?
 }
 async fn save_registration(key: String, registration: Registration) -> Result<()> {
+    let secret = serde_json::to_vec(&registration).map_err(|_| VAULT)?;
     tokio::task::spawn_blocking(move || {
-        let entry = keyring::Entry::new("assistant-maxxing/chatgpt", &key).map_err(|_| VAULT)?;
+        let entry = keyring::Entry::new("assistant-maxxing/chatgpt", &key)
+            .map_err(|error| vault_error(&error))?;
         entry
-            .set_password(&serde_json::to_string(&registration).map_err(|_| VAULT)?)
-            .map_err(|_| VAULT)
+            .set_secret(&secret)
+            .map_err(|error| vault_error(&error))
     })
     .await
     .map_err(|_| VAULT)?
@@ -156,6 +177,13 @@ pub(super) async fn token(provider: &ModelProvider, user: UserId) -> Result<Stri
     let token = value.token.clone();
     *cached = Some(value);
     Ok(token)
+}
+
+/// Drops a cached access token the API rejected, so the next request refreshes it.
+pub(super) async fn forget_access(provider: &ModelProvider, user: UserId) {
+    if let Ok(key) = vault_key(provider, user) {
+        *session(&key).await.lock().await = None;
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -355,6 +383,24 @@ mod tests {
         assert!(issued_id(None, Some("dynamic_agent_client")).is_err());
         assert_eq!(issued_id(Some("registered"), None).unwrap(), "registered");
     }
+    #[test]
+    fn credential_store_failures_explain_the_cause() {
+        assert_eq!(
+            vault_error(&keyring::Error::TooLong("secret".into(), 2560)),
+            VAULT_FULL
+        );
+        assert_eq!(
+            vault_error(&keyring::Error::BadEncoding(vec![0xff])),
+            VAULT_CORRUPT
+        );
+        assert_eq!(
+            vault_error(&keyring::Error::NoStorageAccess(
+                std::io::Error::other("locked").into()
+            )),
+            VAULT
+        );
+    }
+
     #[test]
     fn identity_scopes_alone_do_not_grant_inference() {
         assert!(!plan_scope("openid email resource.invoke"));

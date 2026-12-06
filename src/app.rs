@@ -129,6 +129,9 @@ impl App {
         model_catalog
             .ensure_chatgpt_source(chrono::Utc::now())
             .await?;
+        model_catalog
+            .ensure_api_key_sources(chrono::Utc::now())
+            .await?;
         let conversation_store = ConversationStore::from_connection(db.clone());
         conversation_store
             .recover_interrupted(chrono::Utc::now())
