@@ -26,6 +26,7 @@ mod project;
     reason = "reminder creation is staged for the natural-language scheduling milestone"
 )]
 mod reminder;
+mod skill;
 mod storage;
 mod telegram;
 mod terminal;

@@ -161,6 +161,22 @@ pub(crate) enum Command {
     },
     ShowProjectDashboard,
     ShowProjectReview,
+    ListSkills,
+    RunSkill {
+        arguments: String,
+    },
+    ShowSkill {
+        arguments: String,
+    },
+    SkillHistory {
+        name: Option<String>,
+    },
+    RollbackSkill {
+        arguments: String,
+    },
+    DeleteSkill {
+        arguments: String,
+    },
     AddCalendar {
         arguments: String,
     },
@@ -329,6 +345,12 @@ impl fmt::Debug for Command {
             Self::DetachProjectResource { .. } => "DetachProjectResource",
             Self::ShowProjectDashboard => "ShowProjectDashboard",
             Self::ShowProjectReview => "ShowProjectReview",
+            Self::ListSkills => "ListSkills",
+            Self::RunSkill { .. } => "RunSkill",
+            Self::ShowSkill { .. } => "ShowSkill",
+            Self::SkillHistory { .. } => "SkillHistory",
+            Self::RollbackSkill { .. } => "RollbackSkill",
+            Self::DeleteSkill { .. } => "DeleteSkill",
             Self::AddCalendar { .. } => "AddCalendar",
             Self::ListCalendars => "ListCalendars",
             Self::RefreshCalendar { .. } => "RefreshCalendar",
@@ -390,7 +412,7 @@ impl CommandClass {
 impl Command {
     pub(crate) fn class(&self) -> CommandClass {
         match self {
-            Self::SubmitText { .. } => CommandClass::Turn,
+            Self::SubmitText { .. } | Self::RunSkill { .. } => CommandClass::Turn,
             Self::ListApiTokens
             | Self::ListHistory
             | Self::ExportHistory { .. }
@@ -413,6 +435,9 @@ impl Command {
             | Self::ShowProject { .. }
             | Self::ShowProjectDashboard
             | Self::ShowProjectReview
+            | Self::ListSkills
+            | Self::ShowSkill { .. }
+            | Self::SkillHistory { .. }
             | Self::ListCalendars
             | Self::ShowCalendarAgenda { .. }
             | Self::ListAutomations { .. }
@@ -588,6 +613,20 @@ pub(crate) fn parse(input: &str) -> ParsedInput {
         },
         CommandKind::ProjectDashboard => Command::ShowProjectDashboard,
         CommandKind::ProjectReview => Command::ShowProjectReview,
+        CommandKind::Skills => Command::ListSkills,
+        CommandKind::Skill => Command::RunSkill {
+            arguments: arguments.to_owned(),
+        },
+        CommandKind::SkillShow => Command::ShowSkill {
+            arguments: arguments.to_owned(),
+        },
+        CommandKind::SkillHistory => Command::SkillHistory { name: first },
+        CommandKind::SkillRollback => Command::RollbackSkill {
+            arguments: arguments.to_owned(),
+        },
+        CommandKind::SkillDelete => Command::DeleteSkill {
+            arguments: arguments.to_owned(),
+        },
         CommandKind::CalendarAdd => Command::AddCalendar {
             arguments: arguments.to_owned(),
         },
@@ -1031,6 +1070,19 @@ mod tests {
             ),
             ("/project_dashboard", Command::ShowProjectDashboard),
             ("/project_review", Command::ShowProjectReview),
+            ("/skills", Command::ListSkills),
+            (
+                "/skill compare-listing 12 Oak St",
+                Command::RunSkill {
+                    arguments: "compare-listing 12 Oak St".into(),
+                },
+            ),
+            (
+                "/skill_history compare-listing",
+                Command::SkillHistory {
+                    name: Some("compare-listing".into()),
+                },
+            ),
             (
                 "/calendar_add Work | C:\\calendar.ics",
                 Command::AddCalendar {

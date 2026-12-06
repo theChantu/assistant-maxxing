@@ -8,10 +8,11 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use crate::{
     assistant::{Assistant, PreparedAssistantTurn},
-    behavior::BehaviorStore,
+    behavior::{BehaviorSettings, BehaviorStore},
     identity::UserId,
     memory::{ContextMemory, MAX_QUERY_BYTES, MemorySource, store::MemoryStore},
     model::types::{ModelMessage, ToolDefinition},
+    skill::store::SkillStore,
     tools::{PreparedToolCall, ToolContext, ToolRegistry, ToolRequestContext},
     web::public_urls_in_user_input,
 };
@@ -68,6 +69,7 @@ pub(crate) struct ConversationService {
     locks: UserLocks,
     extractor_version: Option<&'static str>,
     summaries_available: bool,
+    skills: Option<SkillStore>,
 }
 
 impl ConversationService {
@@ -89,7 +91,32 @@ impl ConversationService {
             locks: Arc::new(Mutex::new(HashMap::new())),
             extractor_version,
             summaries_available,
+            skills: None,
         }
+    }
+
+    /// Lists the owner's skills in the system prompt of tool-capable turns. The tool registry
+    /// must also have the skill tools registered.
+    pub(crate) fn with_skills(mut self, skills: SkillStore) -> Self {
+        self.skills = Some(skills);
+        self
+    }
+
+    async fn system_prompt(
+        &self,
+        user_id: UserId,
+        behavior: &BehaviorSettings,
+        tools_available: bool,
+        now: DateTime<Utc>,
+    ) -> Result<String, ConversationError> {
+        let mut prompt = behavior.system_prompt(now);
+        if let Some(skills) = self.skills.as_ref().filter(|_| tools_available)
+            && let Some(index) = crate::skill::prompt_index(&skills.list(user_id).await?)
+        {
+            prompt.push_str("\n\n");
+            prompt.push_str(&index);
+        }
+        Ok(prompt)
     }
 
     pub(crate) async fn respond(
@@ -133,12 +160,14 @@ impl ConversationService {
 
         let prepared = self.assistant.prepare(user_id).await?;
         let behavior = self.behaviors.settings(user_id).await?;
-        let system_prompt = behavior.system_prompt(now);
         let tool_definitions = if prepared.supports_tools() {
             self.tools.definitions()
         } else {
             Vec::new()
         };
+        let system_prompt = self
+            .system_prompt(user_id, &behavior, !tool_definitions.is_empty(), now)
+            .await?;
         let history = self
             .store
             .context_messages(user_id, &inbound.conversation_id, &inbound.message_id)
@@ -744,7 +773,9 @@ impl ConversationService {
             }
         };
         let behavior = self.behaviors.settings(user_id).await?;
-        let system_prompt = behavior.system_prompt(now);
+        let system_prompt = self
+            .system_prompt(user_id, &behavior, !tool_definitions.is_empty(), now)
+            .await?;
         let context = match build_context(
             &system_prompt,
             history.summary.as_ref(),
@@ -2286,6 +2317,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_taught_skill_is_saved_after_approval_then_listed_and_loaded_on_later_turns() {
+        const INSTRUCTIONS: &str =
+            "List rent, fees, and commute time. Mark any missing fee as unknown.";
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(|request: &Request| {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let messages = body["messages"].as_array().unwrap();
+                let system = messages[0]["content"].as_str().unwrap();
+                let last = messages.last().unwrap();
+                let content = last["content"].as_str().unwrap();
+                if last["role"] == "tool" {
+                    return chat_text(if content.contains("\"saved\"") {
+                        "Saved."
+                    } else {
+                        "Fees: unknown."
+                    });
+                }
+                if content == "Keep this way of comparing listings" {
+                    assert!(!system.contains("compare-listing"));
+                    return chat_call(
+                        "propose_skill",
+                        json!({
+                            "name": "compare-listing",
+                            "description": "Compare a rental listing",
+                            "instructions": INSTRUCTIONS
+                        }),
+                    );
+                }
+                assert!(system.contains(
+                    r#"{"skills":[{"description":"Compare a rental listing","name":"compare-listing"}]}"#
+                ));
+                chat_call("view_skill", json!({"name": "compare-listing"}))
+            })
+            .mount(&server)
+            .await;
+        let (service, _, _, _, owner) = service_with_application_tools(&server).await;
+
+        let text = "Keep this way of comparing listings";
+        let TurnOutcome::AwaitingApproval(approvals) = service
+            .respond(
+                owner,
+                origin("teach", text, chrono_tz::UTC, "1"),
+                text,
+                timestamp(),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("saving a skill must await approval")
+        };
+        assert!(
+            approvals[0]
+                .summary
+                .starts_with("Save new skill \"compare-listing\"")
+        );
+        assert!(approvals[0].summary.ends_with(INSTRUCTIONS));
+        let skills = crate::skill::store::SkillStore::new(service.store.pool.clone());
+        assert!(skills.list(owner).await.unwrap().is_empty());
+        service
+            .decide_approval(ApprovalRequest {
+                user_id: owner,
+                approval_id: &approvals[0].id,
+                decision: ApprovalDecision::Approve,
+                provenance: provenance(&service, owner, "1").await,
+                now: timestamp(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(skills.list(owner).await.unwrap()[0].revision, 1);
+
+        let text = "Compare 12 Oak St";
+        let answer = completed(
+            service
+                .respond(
+                    owner,
+                    origin("use", text, chrono_tz::UTC, "1"),
+                    text,
+                    timestamp(),
+                )
+                .await
+                .unwrap(),
+        );
+        assert_eq!(answer.text, "Fees: unknown.");
+    }
+
+    #[tokio::test]
     async fn ambiguous_project_rename_offers_choices_then_requires_approval_for_the_selected_project()
      {
         let server = MockServer::start().await;
@@ -3609,6 +3727,8 @@ mod tests {
         registry
             .register_snooze(reminders.clone(), Default::default())
             .unwrap();
+        let skills = crate::skill::store::SkillStore::new(pool.clone());
+        registry.register_skills(skills.clone()).unwrap();
         let assistant = Assistant::new(ModelGateway::new(catalog));
         (
             ConversationService::new(
@@ -3619,7 +3739,8 @@ mod tests {
                 registry,
                 None,
                 false,
-            ),
+            )
+            .with_skills(skills),
             reminders,
             memories,
             todos,

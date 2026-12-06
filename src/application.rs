@@ -46,6 +46,7 @@ use crate::{
         CancelReminderOutcome, Reminder, ReminderListFilter, SnoozeReminderOutcome,
         store::{ReminderStore, StoreError as ReminderStoreError},
     },
+    skill::{Skill, SkillError, SkillRevisionInfo, SkillSummary, store::SkillStore},
     terminal::{TerminalInboxError, TerminalInboxItem, TerminalInboxStore},
     today::{TODAY_SOURCE_LIMIT, TodayError, TodaySnapshot, TodaySources},
     todo::{
@@ -74,6 +75,7 @@ pub(crate) struct ApplicationServices {
     proactive_model_alias: Option<String>,
     terminal_inbox: TerminalInboxStore,
     projects: ProjectStore,
+    skills: SkillStore,
     calendars: CalendarService,
     user_data: UserDataStore,
     game_sessions: GameSessionStore,
@@ -100,6 +102,7 @@ pub(crate) struct ApplicationProductivity {
     proactive_model_alias: Option<String>,
     terminal_inbox: TerminalInboxStore,
     projects: ProjectStore,
+    skills: SkillStore,
     calendars: CalendarService,
 }
 
@@ -114,6 +117,7 @@ impl ApplicationProductivity {
         proactive_model_alias: Option<String>,
         terminal_inbox: TerminalInboxStore,
         projects: ProjectStore,
+        skills: SkillStore,
         calendars: CalendarService,
     ) -> Self {
         Self {
@@ -125,6 +129,7 @@ impl ApplicationProductivity {
             proactive_model_alias,
             terminal_inbox,
             projects,
+            skills,
             calendars,
         }
     }
@@ -178,6 +183,7 @@ impl ApplicationServices {
             proactive_model_alias: productivity.proactive_model_alias,
             terminal_inbox: productivity.terminal_inbox,
             projects: productivity.projects,
+            skills: productivity.skills,
             calendars: productivity.calendars,
             user_data: users.user_data,
             game_sessions: GameSessionStore::default(),
@@ -1204,6 +1210,41 @@ impl ApplicationServices {
         limit: u32,
     ) -> Result<Vec<Project>, ProjectError> {
         self.projects.list(user.id, filter, limit).await
+    }
+
+    pub(crate) async fn list_skills(&self, user: &User) -> Result<Vec<SkillSummary>, SkillError> {
+        self.skills.list(user.id).await
+    }
+
+    pub(crate) async fn show_skill(
+        &self,
+        user: &User,
+        name: &str,
+        revision: Option<u64>,
+    ) -> Result<Skill, SkillError> {
+        self.skills.get(user.id, name, revision).await
+    }
+
+    pub(crate) async fn skill_history(
+        &self,
+        user: &User,
+        name: &str,
+    ) -> Result<Vec<SkillRevisionInfo>, SkillError> {
+        self.skills.history(user.id, name).await
+    }
+
+    pub(crate) async fn rollback_skill(
+        &self,
+        user: &User,
+        name: &str,
+        to_revision: u64,
+        now: DateTime<Utc>,
+    ) -> Result<Skill, SkillError> {
+        self.skills.rollback(user.id, name, to_revision, now).await
+    }
+
+    pub(crate) async fn delete_skill(&self, user: &User, name: &str) -> Result<(), SkillError> {
+        self.skills.delete(user.id, name).await
     }
 
     pub(crate) async fn show_project(

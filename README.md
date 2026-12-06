@@ -350,6 +350,30 @@ The conversational assistant can use read-only `list_projects`, `get_project`,
 the exact name for approval. Project tools are not available to autonomous routines. Renaming,
 attaching, detaching, and archiving are available through slash commands.
 
+## Skills
+
+A skill is a reusable procedure you taught the assistant, such as “compare the next listing the
+same way.” Ask the assistant to keep a way of doing something and it proposes a skill with a name,
+a one-line description, and instructions. You approve the exact text before it is saved. Proposing
+a change to an existing skill shows the revision it replaces; if the skill changed in the meantime,
+the old proposal is rejected as stale instead of overwriting the newer text.
+
+Each turn's system prompt lists only your skills' names and descriptions. When a request matches
+one, the assistant loads its instructions with the read-only `view_skill` tool, so a growing
+library does not make every message larger. Skills grant no permissions: actions they describe
+still need their normal approvals. Skills are private to each user, limited to 30 per user, and
+instructions are limited to 1,600 bytes so the whole text fits in its approval.
+
+- `/skills` lists your skills.
+- `/skill <name> [request]` runs a skill on a request, such as `/skill compare-listing 12 Oak St`.
+- `/skill_show <name> [revision]` shows the current or an earlier revision.
+- `/skill_history <name>` lists revisions, newest first.
+- `/skill_rollback <name> <revision>` restores an earlier revision as a new revision.
+- `/skill_delete <name> confirm` deletes a skill and its history.
+
+The terminal autocompletes skill names. Autonomous routines cannot use skills yet, and skills are
+not yet included in portable export and restore.
+
 ## Calendars
 
 Calendars are read-only. Assistant Maxxing can import local `.ics` files or public HTTPS ICS feeds,

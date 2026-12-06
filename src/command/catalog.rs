@@ -58,6 +58,12 @@ pub(crate) enum CommandKind {
     ProjectDetach,
     ProjectDashboard,
     ProjectReview,
+    Skills,
+    Skill,
+    SkillShow,
+    SkillHistory,
+    SkillRollback,
+    SkillDelete,
     CalendarAdd,
     Calendars,
     CalendarRefresh,
@@ -141,6 +147,7 @@ pub(crate) enum CompletionSource {
     SetupTargets,
     Providers,
     ModelAliases,
+    Skills,
 }
 
 impl CommandSpec {
@@ -156,6 +163,9 @@ impl CommandSpec {
             }
             (Model | ModelDefault | ModelDisable, 0) | (RoutineModel, 1) => {
                 Some(CompletionSource::ModelAliases)
+            }
+            (Skill | SkillShow | SkillHistory | SkillRollback | SkillDelete, 0) => {
+                Some(CompletionSource::Skills)
             }
             _ => None,
         }
@@ -507,6 +517,42 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         "/project_review",
         CommandKind::ProjectReview,
         ArgumentCount::Exactly(0),
+    ),
+    spec(
+        "skills",
+        "/skills",
+        CommandKind::Skills,
+        ArgumentCount::Exactly(0),
+    ),
+    spec(
+        "skill",
+        "/skill <name> [request]",
+        CommandKind::Skill,
+        ArgumentCount::Any,
+    ),
+    spec(
+        "skill_show",
+        "/skill_show <name> [revision]",
+        CommandKind::SkillShow,
+        ArgumentCount::AtMost(2),
+    ),
+    spec(
+        "skill_history",
+        "/skill_history <name>",
+        CommandKind::SkillHistory,
+        ArgumentCount::AtMost(1),
+    ),
+    spec(
+        "skill_rollback",
+        "/skill_rollback <name> <revision>",
+        CommandKind::SkillRollback,
+        ArgumentCount::AtMost(2),
+    ),
+    spec(
+        "skill_delete",
+        "/skill_delete <name> confirm",
+        CommandKind::SkillDelete,
+        ArgumentCount::AtMost(2),
     ),
     spec(
         "calendar_add",

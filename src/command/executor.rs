@@ -30,6 +30,7 @@ use crate::{
         ProjectError, ProjectId, ProjectListFilter, ProjectMutationOutcome, ProjectResourceKind,
     },
     reminder::{CancelReminderOutcome, ReminderListFilter, SnoozeReminderOutcome},
+    skill::{Skill, SkillError},
     today::TodayError,
     todo::{
         CreateTodoRequest, NotificationUpdate, TodoDueFilter, TodoError, TodoId, TodoListFilter,
@@ -1455,6 +1456,95 @@ pub(crate) async fn execute(
                 user.timezone,
             )))
         }
+        Command::ListSkills => match services.list_skills(user).await {
+            Ok(skills) => Ok(display(presentation::skills(&skills))),
+            Err(error) => skill_failure(error),
+        },
+        Command::RunSkill { arguments } => {
+            let Some((name, request)) = split_argument(&arguments)
+                .or_else(|| (!arguments.trim().is_empty()).then_some((arguments.trim(), "")))
+            else {
+                return Ok(validation("Usage: /skill <name> [request]"));
+            };
+            let skill = match services.show_skill(user, name, None).await {
+                Ok(skill) => skill,
+                Err(error) => return skill_failure(error),
+            };
+            let turn = services
+                .submit_turn(
+                    user,
+                    context.origin,
+                    &skill_request(&skill, request),
+                    context.now,
+                )
+                .await
+                .map_err(conversation_error)?;
+            let mut outcome = CommandOutcome::default();
+            append_turn_outcome(&mut outcome, turn, user.timezone);
+            Ok(outcome)
+        }
+        Command::ShowSkill { arguments } => {
+            let fields = arguments.split_whitespace().collect::<Vec<_>>();
+            let (name, revision) = match fields.as_slice() {
+                [name] => (*name, None),
+                [name, revision] => match revision.parse::<u64>() {
+                    Ok(revision) if revision > 0 => (*name, Some(revision)),
+                    _ => return Ok(validation("Usage: /skill_show <name> [revision]")),
+                },
+                _ => return Ok(validation("Usage: /skill_show <name> [revision]")),
+            };
+            match services.show_skill(user, name, revision).await {
+                Ok(skill) => Ok(display(presentation::skill(&skill, user.timezone))),
+                Err(error) => skill_failure(error),
+            }
+        }
+        Command::SkillHistory { name } => {
+            let Some(name) = name else {
+                return Ok(validation("Usage: /skill_history <name>"));
+            };
+            match services.skill_history(user, &name).await {
+                Ok(revisions) => Ok(display(presentation::skill_history(
+                    &name.to_ascii_lowercase(),
+                    &revisions,
+                    user.timezone,
+                ))),
+                Err(error) => skill_failure(error),
+            }
+        }
+        Command::RollbackSkill { arguments } => {
+            let fields = arguments.split_whitespace().collect::<Vec<_>>();
+            let [name, revision] = fields.as_slice() else {
+                return Ok(validation("Usage: /skill_rollback <name> <revision>"));
+            };
+            let Ok(revision) = revision.parse::<u64>() else {
+                return Ok(validation("Usage: /skill_rollback <name> <revision>"));
+            };
+            match services
+                .rollback_skill(user, name, revision, context.now)
+                .await
+            {
+                Ok(skill) => Ok(mutated(format!(
+                    "Skill {} restored from revision {revision} as revision {}.",
+                    skill.name, skill.revision
+                ))),
+                Err(error) => skill_failure(error),
+            }
+        }
+        Command::DeleteSkill { arguments } => {
+            let fields = arguments.split_whitespace().collect::<Vec<_>>();
+            let [name, "confirm"] = fields.as_slice() else {
+                return Ok(validation(
+                    "Usage: /skill_delete <name> confirm. This deletes every revision.",
+                ));
+            };
+            match services.delete_skill(user, name).await {
+                Ok(()) => Ok(mutated(format!(
+                    "Skill {} and its history were deleted.",
+                    name.to_ascii_lowercase()
+                ))),
+                Err(error) => skill_failure(error),
+            }
+        }
         Command::AddCalendar { arguments } => {
             let Some((name, locator)) = arguments.split_once('|') else {
                 return Ok(calendar_add_usage());
@@ -2575,6 +2665,44 @@ fn calendar_remove_usage() -> CommandOutcome {
 
 fn calendar_agenda_usage() -> CommandOutcome {
     validation("Usage: /calendar_agenda [1-31]")
+}
+
+/// The chat message sent when the owner runs a skill. The owner approved these instructions,
+/// so they are sent as the owner's own request rather than as untrusted data.
+fn skill_request(skill: &Skill, request: &str) -> String {
+    let request = request.trim();
+    let request = if request.is_empty() {
+        "(none; follow the skill as written)"
+    } else {
+        request
+    };
+    format!(
+        "Use my saved skill \"{}\" (revision {}) for this request.\nSkill instructions:\n{}\n\nRequest: {request}",
+        skill.name, skill.revision, skill.instructions
+    )
+}
+
+fn skill_failure(error: SkillError) -> Result<CommandOutcome, CommandError> {
+    match error {
+        SkillError::InvalidName => Ok(validation(
+            "Skill names use lowercase letters, digits, and hyphens, like compare-listing.",
+        )),
+        SkillError::NotFound => Ok(not_found("Skill not found. Run /skills to list yours.")),
+        SkillError::RevisionNotFound => Ok(not_found(
+            "That skill revision doesn't exist. Run /skill_history <name> to list them.",
+        )),
+        SkillError::AlreadyCurrent => Ok(conflict("That revision is already the current one.")),
+        SkillError::Forbidden => Ok(forbidden("This skill operation is not permitted.")),
+        SkillError::InvalidDescription
+        | SkillError::InvalidInstructions
+        | SkillError::InvalidIdempotencyKey => Ok(validation("Skill input is invalid.")),
+        SkillError::Limit | SkillError::StaleRevision { .. } => Ok(conflict(
+            "The skill operation conflicts with its current state.",
+        )),
+        SkillError::Database(_) | SkillError::InvalidStoredValue(_) => {
+            Err(CommandError::internal(error))
+        }
+    }
 }
 
 fn project_failure(error: ProjectError) -> Result<CommandOutcome, CommandError> {
@@ -4280,6 +4408,122 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn skill_commands_list_show_roll_back_and_delete() {
+        let (directory, services, user, _, _) = test_services(true).await;
+        let render = |outcome: super::CommandOutcome| outcome.display.render();
+        let run = |command: Command, operation: &'static str| {
+            let services = services.clone();
+            let user = user.clone();
+            async move {
+                execute(&services, command, context(&user, operation))
+                    .await
+                    .unwrap()
+            }
+        };
+        assert!(
+            render(run(Command::ListSkills, "skills-empty").await).starts_with("No skills yet")
+        );
+
+        let pool = connect_with_options(
+            SqliteConnectOptions::new().filename(directory.path().join("assistant.db")),
+        )
+        .await
+        .unwrap();
+        let store = crate::skill::store::SkillStore::new(pool);
+        for (revision, instructions) in [(0, "Compare rent."), (1, "Compare rent and fees.")] {
+            let draft = crate::skill::SkillDraft::new(
+                "compare-listing",
+                revision,
+                "Compare a rental listing",
+                instructions,
+            )
+            .unwrap();
+            store
+                .save(user.id, &draft, &format!("seed-{revision}"), timestamp())
+                .await
+                .unwrap();
+        }
+
+        let listed = render(run(Command::ListSkills, "skills").await);
+        assert!(listed.contains("compare-listing | revision 2 | Compare a rental listing"));
+        let shown = render(
+            run(
+                Command::ShowSkill {
+                    arguments: "compare-listing 1".into(),
+                },
+                "skill-show",
+            )
+            .await,
+        );
+        assert!(shown.contains("Revision: 1") && shown.ends_with("Compare rent."));
+
+        let rolled_back = run(
+            Command::RollbackSkill {
+                arguments: "compare-listing 1".into(),
+            },
+            "skill-rollback",
+        )
+        .await;
+        assert!(rolled_back.mutation_performed);
+        let history = render(
+            run(
+                Command::SkillHistory {
+                    name: Some("compare-listing".into()),
+                },
+                "skill-history",
+            )
+            .await,
+        );
+        assert!(history.contains("revision 3 |") && history.contains("restored from 1"));
+
+        let unconfirmed = run(
+            Command::DeleteSkill {
+                arguments: "compare-listing".into(),
+            },
+            "skill-delete-unconfirmed",
+        )
+        .await;
+        assert!(!unconfirmed.mutation_performed);
+        let deleted = run(
+            Command::DeleteSkill {
+                arguments: "compare-listing confirm".into(),
+            },
+            "skill-delete",
+        )
+        .await;
+        assert!(deleted.mutation_performed);
+        let missing = render(
+            run(
+                Command::RunSkill {
+                    arguments: "compare-listing 12 Oak St".into(),
+                },
+                "skill-run-missing",
+            )
+            .await,
+        );
+        assert!(missing.starts_with("Skill not found"));
+    }
+
+    #[test]
+    fn running_a_skill_sends_its_instructions_with_the_request() {
+        let skill = crate::skill::Skill {
+            name: "compare-listing".into(),
+            revision: 2,
+            description: "Compare a rental listing".into(),
+            instructions: "List rent and fees. Mark missing fees as unknown.".into(),
+            updated_at: timestamp(),
+        };
+        assert_eq!(
+            super::skill_request(&skill, " 12 Oak St "),
+            "Use my saved skill \"compare-listing\" (revision 2) for this request.\nSkill instructions:\nList rent and fees. Mark missing fees as unknown.\n\nRequest: 12 Oak St"
+        );
+        assert!(
+            super::skill_request(&skill, "")
+                .ends_with("Request: (none; follow the skill as written)")
+        );
+    }
+
+    #[tokio::test]
     async fn executes_revisioned_project_lifecycle_and_dashboard() {
         let (_directory, services, user, _, _) = test_services(true).await;
         let created = execute(
@@ -4551,6 +4795,7 @@ mod tests {
                 Some("default".to_owned()),
                 crate::terminal::TerminalInboxStore::new(pool.clone()),
                 crate::project::store::ProjectStore::new(pool.clone()),
+                crate::skill::store::SkillStore::new(pool.clone()),
                 crate::calendar::CalendarService::from_connection(
                     sea_orm::SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone()),
                 ),

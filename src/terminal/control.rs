@@ -684,6 +684,17 @@ async fn completion_values(
             .into_iter()
             .map(|m| m.alias.into())
             .collect(),
+        CompletionSource::Skills => state
+            .services
+            .list_skills(&user)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .into_iter()
+            .map(|skill| CompletionValue {
+                label: Some(format!("{} ({})", skill.name, skill.description)),
+                value: skill.name,
+            })
+            .collect(),
     };
     Ok(Json(values))
 }
@@ -2035,6 +2046,7 @@ mod tests {
                 None,
                 crate::terminal::TerminalInboxStore::new(pool.clone()),
                 crate::project::store::ProjectStore::new(pool.clone()),
+                crate::skill::store::SkillStore::new(pool.clone()),
                 crate::calendar::CalendarService::from_connection(
                     sea_orm::SqlxSqliteConnector::from_sqlx_sqlite_pool(pool),
                 ),

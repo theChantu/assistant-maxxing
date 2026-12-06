@@ -24,6 +24,7 @@ pub(crate) mod history;
 mod memory;
 mod projects;
 mod reminders;
+mod skills;
 mod todos;
 mod web;
 
@@ -224,6 +225,15 @@ impl ToolRegistry {
         self.register(Arc::new(reminders::SnoozeReminderTool { store, locks }))
     }
 
+    /// Adds the tools that load and propose the owner's skills.
+    pub(crate) fn register_skills(
+        &mut self,
+        store: crate::skill::store::SkillStore,
+    ) -> Result<(), ToolError> {
+        self.register(Arc::new(skills::ViewSkillTool(store.clone())))?;
+        self.register(Arc::new(skills::ProposeSkillTool(store)))
+    }
+
     pub(crate) fn definitions(&self) -> Vec<ToolDefinition> {
         let mut definitions = self
             .tools
@@ -364,6 +374,8 @@ fn autonomous_tool_allowed(
             | "project_review"
             | "list_calendar_sources"
             | "calendar_agenda"
+            // Routines don't run skills until they can pin a revision.
+            | "view_skill"
     ) {
         return false;
     }

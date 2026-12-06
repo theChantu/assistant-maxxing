@@ -148,6 +148,7 @@ impl App {
         let automation_store = AutomationStore::from_connection(db.clone());
         let proactive_store = ProactiveStore::from_connection(db.clone());
         let project_store = ProjectStore::from_connection(db.clone());
+        let skill_store = crate::skill::store::SkillStore::from_connection(db.clone());
         let calendar_service = crate::calendar::CalendarService::from_connection(db.clone());
         let calendar_sync_worker = CalendarSyncWorker::new(calendar_service.clone());
         let automation_service =
@@ -202,6 +203,7 @@ impl App {
             )?
         };
         let routine_tools = tools.clone();
+        tools.register_skills(skill_store.clone())?;
         tools.register_snooze(reminder_store.clone(), delivery_operation_locks.clone())?;
         tools.register(std::sync::Arc::new(
             crate::tools::history::SearchConversations(conversation_store.clone()),
@@ -214,7 +216,8 @@ impl App {
             tools,
             inference_available.then_some(EXTRACTOR_VERSION),
             summary_alias.is_some(),
-        );
+        )
+        .with_skills(skill_store.clone());
         let services = ApplicationServices::new(
             api_tokens,
             conversations,
@@ -235,6 +238,7 @@ impl App {
                 proactive_alias,
                 terminal_inbox.clone(),
                 project_store,
+                skill_store.clone(),
                 calendar_service,
             ),
         );

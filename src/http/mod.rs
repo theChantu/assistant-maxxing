@@ -2563,6 +2563,7 @@ mod tests {
                 Some("default".to_owned()),
                 crate::terminal::TerminalInboxStore::new(pool.clone()),
                 crate::project::store::ProjectStore::new(pool.clone()),
+                crate::skill::store::SkillStore::new(pool.clone()),
                 crate::calendar::CalendarService::from_connection(
                     sea_orm::SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone()),
                 ),
