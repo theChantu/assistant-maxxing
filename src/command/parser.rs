@@ -40,6 +40,12 @@ pub(crate) enum Command {
     },
     ListProviders,
     ListModels,
+    BrowseModels {
+        arguments: String,
+    },
+    UseDiscoveredModel {
+        arguments: String,
+    },
     SelectModel {
         alias: Option<String>,
     },
@@ -274,6 +280,8 @@ impl fmt::Debug for Command {
             Self::ExportHistory { .. } => "ExportHistory",
             Self::ListProviders => "ListProviders",
             Self::ListModels => "ListModels",
+            Self::BrowseModels { .. } => "BrowseModels",
+            Self::UseDiscoveredModel { .. } => "UseDiscoveredModel",
             Self::SelectModel { .. } => "SelectModel",
             Self::ResetModelSelection => "ResetModelSelection",
             Self::ListModelCatalog => "ListModelCatalog",
@@ -472,6 +480,12 @@ pub(crate) fn parse(input: &str) -> ParsedInput {
         CommandKind::HistoryExport => Command::ExportHistory { target: first },
         CommandKind::Providers => Command::ListProviders,
         CommandKind::Models => Command::ListModels,
+        CommandKind::ModelBrowse => Command::BrowseModels {
+            arguments: arguments.to_owned(),
+        },
+        CommandKind::ModelUse => Command::UseDiscoveredModel {
+            arguments: arguments.to_owned(),
+        },
         CommandKind::Model => Command::SelectModel { alias: first },
         CommandKind::ModelReset => Command::ResetModelSelection,
         CommandKind::ModelCatalog => Command::ListModelCatalog,

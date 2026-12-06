@@ -1,4 +1,5 @@
 pub(crate) mod catalog;
+pub(crate) mod discovery;
 pub(crate) mod gateway;
 pub(crate) mod types;
 

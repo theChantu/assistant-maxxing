@@ -488,6 +488,9 @@ pub(crate) fn selectable_models(models: &SelectableModels) -> String {
         .iter()
         .map(|model| {
             let mut markers = Vec::new();
+            if model.unlisted {
+                markers.push("not in latest provider list");
+            }
             if model.is_current {
                 markers.push("current");
             }
@@ -508,6 +511,114 @@ pub(crate) fn selectable_models(models: &SelectableModels) -> String {
         .collect::<Vec<_>>()
         .join("\n");
     format!("{heading}\n{choices}")
+}
+
+pub(crate) fn discovered_models(
+    source: &str,
+    list: &crate::model::discovery::BrowseResult,
+    query: &str,
+    tools: bool,
+    page: usize,
+    enabled: &SelectableModels,
+) -> super::outcome::CommandOutcome {
+    let query = query.to_lowercase();
+    let matches: Vec<_> = list
+        .models
+        .iter()
+        .filter(|m| {
+            (!tools
+                || m.capabilities
+                    .as_deref()
+                    .is_some_and(|s| s.split(',').any(|c| c == "tools")))
+                && (m.id.to_lowercase().contains(&query)
+                    || m.name
+                        .as_ref()
+                        .is_some_and(|n| n.to_lowercase().contains(&query)))
+        })
+        .collect();
+    const PAGE_SIZE: usize = 6;
+    let date = DateTime::<Utc>::from_timestamp(list.fetched_at, 0)
+        .map(|d| d.to_rfc3339())
+        .unwrap_or_default();
+    let mut lines = vec![format!(
+        "{source} · {} matches · page {page}/{} · fetched {date}",
+        matches.len(),
+        matches.len().div_ceil(PAGE_SIZE).max(1)
+    )];
+    if let Some(warning) = list.warning {
+        lines.push(format!(
+            "Showing cached results: {warning} Retry: /model_browse {source} --refresh"
+        ));
+    }
+    let pages = matches.len().div_ceil(PAGE_SIZE);
+    let mut choices = Vec::new();
+    for m in matches
+        .into_iter()
+        .skip((page - 1).saturating_mul(PAGE_SIZE))
+        .take(PAGE_SIZE)
+    {
+        let limit = |v: Option<u32>| {
+            v.map(|n| n.to_string())
+                .unwrap_or_else(|| "required".into())
+        };
+        let key = m.choice(source);
+        let existing = enabled
+            .models
+            .iter()
+            .find(|profile| profile.source == source && profile.model_id == m.id);
+        let action = existing.map(|profile| format!("/model {}", profile.alias));
+        choices.push((
+            m.id.clone(),
+            action
+                .clone()
+                .unwrap_or_else(|| format!("/model_use {source} {key} ")),
+        ));
+        lines.push(format!(
+            "{}  {}{} | context={} output={} | {}{}",
+            key,
+            m.id,
+            m.name
+                .as_ref()
+                .filter(|n| *n != &m.id)
+                .map(|n| format!(" ({n})"))
+                .unwrap_or_default(),
+            limit(m.context),
+            limit(m.output),
+            m.capabilities
+                .as_deref()
+                .unwrap_or("capabilities unreported; defaults to text"),
+            action
+                .map(|cmd| format!(" | already enabled: {cmd}"))
+                .unwrap_or_default()
+        ));
+    }
+    lines.push(format!(
+        "Enable and use: /model_use {source} <choice> <alias> [context=N] [output=N] [caps=...]"
+    ));
+    let filter = if tools { " --tools" } else { "" };
+    if page < pages {
+        choices.push((
+            "Next page".into(),
+            format!("/model_browse {source}{filter} page={} {query}", page + 1),
+        ));
+    }
+    if page > 1 {
+        choices.push((
+            "Previous page".into(),
+            format!("/model_browse {source}{filter} page={} {query}", page - 1),
+        ));
+    }
+    choices.push((
+        "Search this source".into(),
+        format!("/model_browse {source}{filter} "),
+    ));
+    choices.push((
+        "Refresh from provider".into(),
+        format!("/model_browse {source}{filter} --refresh page={page} {query}"),
+    ));
+    let mut outcome = super::outcome::CommandOutcome::display(lines.join("\n"));
+    outcome.model_choices = choices;
+    outcome
 }
 
 pub(crate) fn model_catalog(default: &ModelProfile, models: &[ModelProfile]) -> String {
@@ -1570,10 +1681,59 @@ mod tests {
     }
 
     #[test]
+    fn model_picker_filters_by_source_metadata_and_reuses_enabled_aliases() {
+        use crate::model::discovery::{BrowseResult, Candidate};
+        let supported = Candidate {
+            id: "vendor/chat".into(),
+            name: Some("Friendly model".into()),
+            context: Some(8192),
+            output: Some(512),
+            capabilities: Some("text,tools".into()),
+        };
+        let list = BrowseResult {
+            fetched_at: 0,
+            models: vec![
+                Candidate {
+                    id: "unknown".into(),
+                    capabilities: None,
+                    ..supported.clone()
+                },
+                supported.clone(),
+            ],
+            warning: Some("Provider rate limited the request."),
+        };
+        let enabled = SelectableModels {
+            models: vec![SelectableModel {
+                source: "elsewhere".into(),
+                model_id: supported.id.clone(),
+                alias: "already".into(),
+                capabilities: Default::default(),
+                unlisted: false,
+                is_current: true,
+                is_default: true,
+            }],
+            follows_default: true,
+            selection_unavailable: false,
+        };
+        let result = super::discovered_models("here", &list, "FRIENDLY", true, 1, &enabled);
+        assert!(result.display.render().contains("1 matches"));
+        assert!(result.display.render().contains("Showing cached results"));
+        assert_eq!(
+            result.model_choices[0].1,
+            format!("/model_use here {} ", supported.choice("here"))
+        );
+        let result = super::discovered_models("elsewhere", &list, "chat", true, 1, &enabled);
+        assert_eq!(result.model_choices[0].1, "/model already");
+    }
+
+    #[test]
     fn formats_only_safe_selectable_model_details() {
         let output = selectable_models(&SelectableModels {
             models: vec![SelectableModel {
+                unlisted: false,
                 alias: "companion".into(),
+                source: "default".into(),
+                model_id: "example".into(),
                 capabilities: ModelCapabilities {
                     tools: true,
                     vision: true,

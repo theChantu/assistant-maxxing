@@ -1478,6 +1478,32 @@ impl ApplicationServices {
         self.model_catalog.select_model(user.id, alias, now).await
     }
 
+    pub(crate) async fn browse_models(
+        &self,
+        user: &User,
+        source: &str,
+        refresh: bool,
+        now: DateTime<Utc>,
+    ) -> Result<crate::model::discovery::BrowseResult, CatalogError> {
+        self.model_catalog
+            .browse(user.id, source, refresh, now)
+            .await
+    }
+
+    pub(crate) async fn enable_model_choice(
+        &self,
+        user: &User,
+        source: &str,
+        choice: &str,
+        alias: &str,
+        options: crate::model::discovery::Overrides,
+        now: DateTime<Utc>,
+    ) -> Result<(), CatalogError> {
+        self.model_catalog
+            .enable_choice(user.id, source, choice, alias, options, now)
+            .await
+    }
+
     pub(crate) async fn reset_model_selection(
         &self,
         user: &User,

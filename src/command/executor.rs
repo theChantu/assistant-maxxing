@@ -280,7 +280,111 @@ pub(crate) async fn execute(
                 .selectable_models(user)
                 .await
                 .map_err(catalog_error)?;
-            Ok(display(presentation::selectable_models(&models)))
+            let mut text = presentation::selectable_models(&models);
+            if user.is_admin() {
+                text.push_str("\nBrowse models by source: /model_browse");
+            }
+            let mut outcome = display(text);
+            if user.is_admin() {
+                outcome
+                    .model_choices
+                    .push(("Browse provider catalogs".into(), "/model_browse".into()));
+            }
+            outcome.model_choices.extend(
+                models
+                    .models
+                    .into_iter()
+                    .map(|m| (m.alias.clone(), format!("/model {}", m.alias))),
+            );
+            Ok(outcome)
+        }
+        Command::BrowseModels { arguments } => {
+            if !user.is_admin() {
+                return Ok(forbidden(
+                    "Only administrators can browse provider catalogs.",
+                ));
+            }
+            let mut fields = arguments.split_whitespace();
+            let Some(source) = fields.next() else {
+                let sources = services.list_providers(user).await.map_err(catalog_error)?;
+                let lines = sources
+                    .iter()
+                    .filter(|p| p.enabled)
+                    .map(|p| format!("/model_browse {} ({})", p.name, p.kind.as_str()))
+                    .collect::<Vec<_>>();
+                let mut outcome =
+                    display(format!("Choose a configured source:\n{}", lines.join("\n")));
+                outcome.model_choices = sources
+                    .into_iter()
+                    .filter(|p| p.enabled)
+                    .map(|p| (p.name.clone(), format!("/model_browse {}", p.name)))
+                    .collect();
+                return Ok(outcome);
+            };
+            let mut refresh = false;
+            let mut tools = false;
+            let mut page = 1usize;
+            let mut terms = Vec::new();
+            for field in fields {
+                match field {
+                    "--refresh" => refresh = true,
+                    "--tools" => tools = true,
+                    _ if field.starts_with("page=") => {
+                        let Some(n) = field[5..].parse::<usize>().ok().filter(|n| *n > 0) else {
+                            return Ok(validation("Use page=1 or higher."));
+                        };
+                        page = n;
+                    }
+                    _ => terms.push(field),
+                }
+            }
+            match services
+                .browse_models(user, source, refresh, context.now)
+                .await
+            {
+                Ok(list) => {
+                    let enabled = services
+                        .selectable_models(user)
+                        .await
+                        .map_err(catalog_error)?;
+                    Ok(presentation::discovered_models(
+                        source,
+                        &list,
+                        &terms.join(" "),
+                        tools,
+                        page,
+                        &enabled,
+                    ))
+                }
+                Err(error) => catalog_failure(error),
+            }
+        }
+        Command::UseDiscoveredModel { arguments } => {
+            if !user.is_admin() {
+                return Ok(forbidden("Only administrators can enable models."));
+            }
+            let mut fields = arguments.split_whitespace();
+            let (Some(source), Some(choice), Some(alias)) =
+                (fields.next(), fields.next(), fields.next())
+            else {
+                return Ok(validation(
+                    "/model_use <source> <choice> <alias> [context=N] [output=N] [caps=text,tools,...]",
+                ));
+            };
+            let Some(options) = crate::model::discovery::Overrides::parse(fields) else {
+                return Ok(validation(
+                    "Invalid options. Use context=N, output=N, or caps=text,tools,...",
+                ));
+            };
+            match services
+                .enable_model_choice(user, source, choice, alias, options, context.now)
+                .await
+            {
+                Ok(()) => Ok(mutated(format!(
+                    "Enabled and selected {alias} from {source}. The deployment default is unchanged."
+                ))),
+                Err(error) => catalog_failure(error),
+            }
         }
         Command::SelectModel { alias } => {
             let Some(alias) = alias else {
@@ -2155,6 +2259,8 @@ fn mutated(message: impl Into<String>) -> CommandOutcome {
 
 fn catalog_failure(error: CatalogError) -> Result<CommandOutcome, CommandError> {
     match error {
+        CatalogError::DiscoveryUnavailable(reason) => Err(CommandError::unavailable(reason, error)),
+        CatalogError::Discovery(message) => Ok(validation(message)),
         CatalogError::NotFound => Ok(not_found("Catalog entry was not found.")),
         CatalogError::CannotDisableDefault => Ok(conflict(
             "The active default model or its provider cannot be disabled.",
@@ -2823,7 +2929,7 @@ fn conversation_error(error: ConversationError) -> CommandError {
             "That message identifier conflicts with an earlier request."
         }
         _ if error.model_failure_kind() == Some(ModelFailureKind::ModelUnavailable) => {
-            "Your selected model is unavailable. Use /models to choose another, or /model_reset."
+            "Your selected model is unavailable. Use /models to choose another, or /model_reset. Administrators can refresh the source with /model_browse <source> --refresh."
         }
         _ => ASSISTANT_FAILURE_MESSAGE,
     };

@@ -173,6 +173,19 @@ async fn handle_key(
         return Ok(None);
     }
     match key.code {
+        KeyCode::Up if state.picking_model() => {
+            state.model_index = state.model_index.saturating_sub(1);
+        }
+        KeyCode::Down if state.picking_model() => {
+            state.model_index = (state.model_index + 1).min(state.model_choices.len() - 1);
+        }
+        KeyCode::Enter if state.picking_model() => {
+            state.input = state.model_choices[state.model_index].1.clone();
+            state.model_choices.clear();
+            state.retry_operation_id = None;
+            state.reset_history_navigation();
+        }
+        KeyCode::Esc if state.picking_model() => state.model_choices.clear(),
         KeyCode::Esc => {
             state.cancel_pending();
             return Ok(Some(Exit::Detach));
@@ -286,7 +299,9 @@ async fn finish_pending(
         state.pending.take().expect("pending task exists").await?;
     state.busy = false;
     let (text, render_markdown) = match response {
-        Ok(response) => {
+        Ok(mut response) => {
+            state.model_choices = std::mem::take(&mut response.model_choices);
+            state.model_index = 0;
             let render_markdown =
                 destination == Tab::Chat && response.ok && !input.trim_start().starts_with('/');
             (format_response(response), render_markdown)
@@ -1228,9 +1243,13 @@ fn command_hint_lines(hints: &CommandHints, selected: usize) -> Vec<Line<'static
 fn draw(frame: &mut ratatui::Frame<'_>, state: &WorkspaceState) {
     let area = frame.area();
     let command_hints = command_hints(&state.input);
-    let hint_height = command_hints
-        .as_ref()
-        .map_or(0, |hints| u16::try_from(hints.specs.len()).unwrap_or(6) + 2);
+    let hint_height = if state.picking_model() {
+        3
+    } else {
+        command_hints
+            .as_ref()
+            .map_or(0, |hints| u16::try_from(hints.specs.len()).unwrap_or(6) + 2)
+    };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -1271,7 +1290,18 @@ fn draw(frame: &mut ratatui::Frame<'_>, state: &WorkspaceState) {
             .scroll((state.scroll, 0)),
         chunks[1],
     );
-    if let Some(hints) = command_hints.as_ref() {
+    if state.picking_model() {
+        frame.render_widget(
+            Paragraph::new(format!(
+                "{}/{}  {}",
+                state.model_index + 1,
+                state.model_choices.len(),
+                state.model_choices[state.model_index].0
+            ))
+            .block(Block::default().borders(Borders::ALL).title("Model picker")),
+            chunks[2],
+        );
+    } else if let Some(hints) = command_hints.as_ref() {
         frame.render_widget(
             Paragraph::new(command_hint_lines(hints, state.command_hint_index)).block(
                 Block::default()
@@ -1287,7 +1317,9 @@ fn draw(frame: &mut ratatui::Frame<'_>, state: &WorkspaceState) {
             .block(Block::default().borders(Borders::ALL).title(input_title)),
         chunks[3],
     );
-    let help = if state.history_navigation_active() {
+    let help = if state.picking_model() {
+        "↑/↓: select  Enter: fill command  Esc: close picker"
+    } else if state.history_navigation_active() {
         "↑/↓: history  Tab: complete command  Enter: run  PgUp/PgDn: scroll"
     } else if command_hints.is_some() {
         "↑/↓: select  Tab: complete  Enter: run  Esc: detach"
@@ -1544,6 +1576,8 @@ impl Tab {
 }
 
 struct WorkspaceState {
+    model_choices: Vec<(String, String)>,
+    model_index: usize,
     tab: Tab,
     input: String,
     chat: Vec<ChatEntry>,
@@ -1586,6 +1620,8 @@ impl Default for WorkspaceState {
     fn default() -> Self {
         Self {
             tab: Tab::default(),
+            model_choices: Vec::new(),
+            model_index: 0,
             input: String::new(),
             chat: Vec::new(),
             today_items: Vec::new(),
@@ -1619,6 +1655,12 @@ impl Default for WorkspaceState {
 }
 
 impl WorkspaceState {
+    fn picking_model(&self) -> bool {
+        self.tab == Tab::Chat
+            && !self.busy
+            && self.input.is_empty()
+            && !self.model_choices.is_empty()
+    }
     const fn history_navigation_active(&self) -> bool {
         self.history_index.is_some()
     }
@@ -2192,6 +2234,7 @@ mod tests {
     #[test]
     fn semantic_command_failures_are_visibly_errors() {
         let text = format_response(super::super::control::ExecuteControlResponse {
+            model_choices: Vec::new(),
             ok: false,
             status: "conflict".to_owned(),
             text: "The selected item changed.".to_owned(),

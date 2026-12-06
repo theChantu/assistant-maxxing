@@ -646,6 +646,31 @@ must select another available alias or reset their selection.
 Administrators can inspect provider details with `/providers` and the detailed model catalog with
 `/model_catalog`. Provider and model mutation commands remain administrator-only.
 
+To enable a model from its source, open `/model_browse` and select a configured provider.
+In the terminal, use ↑/↓ and Enter to fill the next command; edit it and press Enter to submit.
+Selecting a model fills in its source and choice code. Add a local alias and any required limits.
+The same workflow is available as plain commands in Telegram, HTTP, and the CLI:
+
+```text
+/model_browse default
+/model_browse default --tools qwen
+/model_use default <choice> my-model
+/model_use local <choice> local-chat context=32768 output=4096 caps=text,tools
+```
+
+Use `page=2` for more results. OpenRouter supplies suggested capabilities and token limits where
+reported; the top provider's output ceiling is a suggestion, not a guarantee for every route.
+Compatible sources need only return `{"data":[{"id":"…"}]}` from `GET <configured-base>/models`.
+Unreported capabilities default to text-only until an administrator specifies them. Confirm actual
+context and output limits when missing. `/model_add` still supports manual configuration.
+Enabling and selecting commit together and never change the deployment default or another user's selection.
+
+Each configured source has its own persistent one-hour cache. Search and paging reuse it;
+`/model_browse <source> --refresh` requests a fresh complete list. If the refresh fails, the last
+successful list remains available with its timestamp and a warning. Without a cache, fix the source
+or credentials and retry. An enabled alias missing from a later complete list is marked in `/models`;
+no catalog or chat error deletes it or changes its routing.
+
 ## Evaluation Harness
 
 The repository includes a deterministic, provider-independent behavior scorer covering memory

@@ -531,6 +531,9 @@ impl ModelError {
             {
                 ModelFailureKind::Unavailable
             }
+            Self::Api {
+                status: StatusCode::NOT_FOUND,
+            } => ModelFailureKind::ModelUnavailable,
             Self::Api { .. } => ModelFailureKind::Rejected,
             Self::InvalidResponse(_) | Self::InvalidToolArguments(_) | Self::ResponseTooLarge => {
                 ModelFailureKind::InvalidResponse

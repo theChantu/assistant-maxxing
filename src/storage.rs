@@ -123,6 +123,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0026_create_game_advice_invocations",
         include_str!("../migrations/0026_create_game_advice_invocations.sql"),
     ),
+    (
+        "0027_create_model_discovery_cache",
+        include_str!("../migrations/0027_create_model_discovery_cache.sql"),
+    ),
 ];
 
 pub(crate) async fn connect(

@@ -13,6 +13,8 @@ pub(crate) enum CommandKind {
     HistoryExport,
     Providers,
     Models,
+    ModelBrowse,
+    ModelUse,
     Model,
     ModelReset,
     ModelCatalog,
@@ -212,6 +214,18 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         "/models",
         CommandKind::Models,
         ArgumentCount::Exactly(0),
+    ),
+    spec(
+        "model_browse",
+        "/model_browse [source] [--refresh] [--tools] [page=N] [search phrase]",
+        CommandKind::ModelBrowse,
+        ArgumentCount::Any,
+    ),
+    spec(
+        "model_use",
+        "/model_use <source> <choice> <alias> [context=N] [output=N] [caps=text,tools,...]",
+        CommandKind::ModelUse,
+        ArgumentCount::Any,
     ),
     spec(
         "model",

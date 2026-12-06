@@ -1145,6 +1145,8 @@ struct ExecuteControlRequest {
 
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct ExecuteControlResponse {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) model_choices: Vec<(String, String)>,
     pub(crate) ok: bool,
     pub(crate) status: String,
     pub(crate) text: String,
@@ -1169,6 +1171,7 @@ impl ExecuteControlResponse {
     fn error(message: impl Into<String>) -> Self {
         Self {
             ok: false,
+            model_choices: Vec::new(),
             status: "error".to_owned(),
             text: message.into(),
             approvals: Vec::new(),
@@ -1180,6 +1183,7 @@ impl ExecuteControlResponse {
         let status = outcome.status;
         Self {
             ok: status == CommandStatus::Success,
+            model_choices: outcome.model_choices,
             status: status.as_str().to_owned(),
             text: outcome.display.render(),
             approvals: outcome
@@ -1551,6 +1555,7 @@ mod tests {
     fn execute_response_debug_redacts_rendered_content_and_artifacts() {
         let sentinel = "private-response-content";
         let response = ExecuteControlResponse {
+            model_choices: Vec::new(),
             ok: true,
             status: "success".to_owned(),
             text: sentinel.to_owned(),

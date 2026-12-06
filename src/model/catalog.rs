@@ -4,8 +4,9 @@ use reqwest::Url;
 use sea_orm::SqlxSqliteConnector;
 use sea_orm::{
     ActiveValue::Set,
-    ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
-    SqliteTransactionMode, TransactionOptions, TransactionTrait,
+    ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait, FromQueryResult,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait, SqliteTransactionMode,
+    Statement, TransactionOptions, TransactionTrait,
     sea_query::{Expr, ExprTrait, Query, SelectStatement},
 };
 #[cfg(test)]
@@ -21,10 +22,32 @@ use crate::{
     identity::UserId,
 };
 
+use super::discovery::{self, BrowseResult, Overrides};
 use super::{
     ModelCapabilities, ModelConfigError, ModelProfile, ModelProvider, NewModelProfile, NewProvider,
     ProviderKind,
 };
+
+#[derive(FromQueryResult)]
+struct CacheRow {
+    fetched_at: i64,
+    models: String,
+}
+
+async fn cached<C: ConnectionTrait>(
+    db: &C,
+    source: &str,
+) -> Result<Option<BrowseResult>, CatalogError> {
+    CacheRow::find_by_statement(Statement::from_sql_and_values(
+        DbBackend::Sqlite,
+        "SELECT fetched_at, models FROM model_discovery_cache WHERE provider_name = ?",
+        [source.into()],
+    ))
+    .one(db)
+    .await?
+    .map(|row| BrowseResult::cached(row.fetched_at, &row.models))
+    .transpose()
+}
 
 const INITIAL_PROVIDER_NAME: &str = "default";
 const INITIAL_MODEL_ALIAS: &str = "default";
@@ -32,6 +55,7 @@ const INITIAL_MODEL_ALIAS: &str = "default";
 #[derive(Clone, Debug)]
 pub(crate) struct ModelCatalogStore {
     db: DatabaseConnection,
+    discovery: std::sync::Arc<super::discovery::Discovery>,
     #[cfg(test)]
     pool: SqlitePool,
 }
@@ -40,6 +64,7 @@ impl ModelCatalogStore {
     pub(crate) fn from_connection(db: DatabaseConnection) -> Self {
         Self {
             db,
+            discovery: Default::default(),
             #[cfg(test)]
             pool: SqlitePool::connect_lazy("sqlite::memory:")
                 .expect("test placeholder pool URL is valid"),
@@ -50,6 +75,7 @@ impl ModelCatalogStore {
     pub(crate) fn new(pool: SqlitePool) -> Self {
         Self {
             db: SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone()),
+            discovery: Default::default(),
             #[cfg(test)]
             pool,
         }
@@ -279,11 +305,15 @@ impl ModelCatalogStore {
             .order_by_asc(model_profile::Column::Alias)
             .all(&self.db)
             .await?;
+        let missing = self.unlisted_aliases().await?;
         let models = rows
             .into_iter()
-            .map(|(profile, _)| {
+            .map(|(profile, provider)| {
                 let capabilities = capabilities_for(&profile);
                 SelectableModel {
+                    source: provider.expect("query filters on enabled provider").name,
+                    model_id: profile.model_id,
+                    unlisted: missing.contains(&profile.alias),
                     is_default: profile.id == default.default_model_profile_id,
                     is_current: profile.id == current_id,
                     alias: profile.alias,
@@ -455,6 +485,200 @@ impl ModelCatalogStore {
         rows.into_iter().map(ModelProvider::try_from).collect()
     }
 
+    async fn unlisted_aliases(&self) -> Result<std::collections::HashSet<String>, CatalogError> {
+        let rows = self
+            .db
+            .query_all_raw(Statement::from_string(
+                DbBackend::Sqlite,
+                "
+            SELECT p.alias FROM model_profiles p JOIN model_providers s ON s.id=p.provider_id
+            JOIN model_discovery_cache c ON c.provider_name=s.name
+            WHERE p.enabled=1 AND s.enabled=1 AND NOT EXISTS (
+                SELECT 1 FROM json_each(c.models) m WHERE json_extract(m.value,'$.id')=p.model_id
+            )",
+            ))
+            .await?;
+        rows.iter().map(|r| Ok(r.try_get("", "alias")?)).collect()
+    }
+
+    pub(crate) async fn browse(
+        &self,
+        actor: UserId,
+        source: &str,
+        force: bool,
+        now: DateTime<Utc>,
+    ) -> Result<BrowseResult, CatalogError> {
+        self.require_admin(actor).await?;
+        let provider = model_provider::Entity::find()
+            .filter(model_provider::Column::Name.eq(source))
+            .filter(model_provider::Column::Enabled.eq(1))
+            .one(&self.db)
+            .await?
+            .ok_or(CatalogError::NotFound)?;
+        let provider = ModelProvider::try_from(provider)?;
+        let lock = self.discovery.source(source).await;
+        let started = std::time::Instant::now();
+        let mut state = lock.lock().await;
+        let previous = cached(&self.db, source).await?;
+        if let Some((when, reason)) = state.failure
+            && (when >= started || (!force && when.elapsed().as_secs() < 60))
+        {
+            return BrowseResult::stale(previous, reason);
+        }
+        if let Some(list) = previous.as_ref()
+            && (state.last_success.is_some_and(|when| when >= started)
+                || (!force
+                    && now.timestamp().saturating_sub(list.fetched_at) < discovery::FRESH_SECONDS))
+        {
+            return Ok(previous.expect("cached list checked above"));
+        }
+        let models = match discovery::fetch(&provider).await {
+            Ok(models) => models,
+            Err(reason) => {
+                state.failure = Some((std::time::Instant::now(), reason));
+                return BrowseResult::stale(previous, reason);
+            }
+        };
+        let encoded = serde_json::to_string(&models).expect("discovery record is serializable");
+        self.db.execute_raw(Statement::from_sql_and_values(DbBackend::Sqlite,
+            "INSERT INTO model_discovery_cache(provider_name,fetched_at,models) VALUES(?,?,?)
+             ON CONFLICT(provider_name) DO UPDATE SET fetched_at=excluded.fetched_at, models=excluded.models",
+             [source.into(), now.timestamp().into(), encoded.into()])).await?;
+        state.failure = None;
+        state.last_success = Some(std::time::Instant::now());
+        Ok(BrowseResult {
+            fetched_at: now.timestamp(),
+            models,
+            warning: None,
+        })
+    }
+
+    pub(crate) async fn enable_choice(
+        &self,
+        actor: UserId,
+        source: &str,
+        choice: &str,
+        alias: &str,
+        options: Overrides,
+        now: DateTime<Utc>,
+    ) -> Result<(), CatalogError> {
+        self.require_admin(actor).await?;
+        let tx = self
+            .db
+            .begin_with_options(TransactionOptions {
+                sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+                ..Default::default()
+            })
+            .await?;
+        let provider = model_provider::Entity::find()
+            .filter(model_provider::Column::Name.eq(source))
+            .filter(model_provider::Column::Enabled.eq(1))
+            .one(&tx)
+            .await?
+            .ok_or(CatalogError::NotFound)?;
+        let snapshot = cached(&tx, source)
+            .await?
+            .ok_or(CatalogError::Discovery("Browse this source first."))?;
+        let mut matches = snapshot
+            .models
+            .iter()
+            .filter(|model| model.choice(source) == choice);
+        let model =
+            matches
+                .next()
+                .filter(|_| matches.next().is_none())
+                .ok_or(CatalogError::Discovery(
+                    "Choice changed or expired. Browse this source again.",
+                ))?;
+        let context = options
+            .context
+            .or(model.context)
+            .ok_or(CatalogError::Discovery(
+                "Supply the model's verified context=<tokens>.",
+            ))?;
+        let output = options
+            .output
+            .or(model.output)
+            .ok_or(CatalogError::Discovery(
+                "Supply the model's verified output=<tokens>.",
+            ))?;
+        let caps = options.caps.unwrap_or(ModelCapabilities::parse(
+            model.capabilities.as_deref().unwrap_or("text"),
+        )?);
+        let profile = NewModelProfile::new(alias, source, &model.id, caps, context, output)?;
+        let id = match model_profile::Entity::find()
+            .filter(model_profile::Column::ProviderId.eq(provider.id))
+            .filter(model_profile::Column::ModelId.eq(&model.id))
+            .one(&tx)
+            .await?
+        {
+            Some(existing)
+                if existing.enabled != 0
+                    && existing.alias == alias
+                    && capabilities_for(&existing) == caps
+                    && existing.context_window == i64::from(context)
+                    && existing.max_output_tokens == i64::from(output) =>
+            {
+                existing.id
+            }
+            Some(_) => {
+                return Err(CatalogError::Discovery(
+                    "This source/model already has a profile. See /model_catalog and select its enabled alias with /model.",
+                ));
+            }
+            None => {
+                if model_profile::Entity::find()
+                    .filter(model_profile::Column::Alias.eq(alias))
+                    .one(&tx)
+                    .await?
+                    .is_some()
+                {
+                    return Err(CatalogError::Discovery(
+                        "Alias already exists. Choose a different alias.",
+                    ));
+                }
+                insert_profile(
+                    &tx,
+                    &profile.alias,
+                    provider.id,
+                    &profile.model_id,
+                    caps,
+                    context.into(),
+                    output.into(),
+                    now.timestamp(),
+                )
+                .await?
+            }
+        };
+        let updated = user_setting::Entity::update_many()
+            .col_expr(
+                user_setting::Column::SelectedModelProfileId,
+                Expr::value(id),
+            )
+            .col_expr(
+                user_setting::Column::UpdatedAtUnix,
+                Expr::value(now.timestamp()),
+            )
+            .filter(user_setting::Column::UserId.eq(actor.as_i64()))
+            .filter(
+                user_setting::Column::UserId.in_subquery(
+                    user::Entity::find()
+                        .select_only()
+                        .column(user::Column::Id)
+                        .filter(user::Column::Role.eq("admin"))
+                        .filter(user::Column::Status.eq("active"))
+                        .into_query(),
+                ),
+            )
+            .exec(&tx)
+            .await?;
+        if updated.rows_affected != 1 {
+            return Err(CatalogError::Forbidden);
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub(crate) async fn list_models(
         &self,
         actor: UserId,
@@ -585,6 +809,9 @@ impl TryFrom<model_provider::Model> for ModelProvider {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SelectableModel {
+    pub(crate) source: String,
+    pub(crate) model_id: String,
+    pub(crate) unlisted: bool,
     pub(crate) alias: String,
     pub(crate) capabilities: ModelCapabilities,
     pub(crate) is_default: bool,
@@ -631,6 +858,10 @@ fn required_u32(field: &'static str, value: i64) -> Result<u32, CatalogError> {
 
 #[derive(Debug, Error)]
 pub(crate) enum CatalogError {
+    #[error("{0}")]
+    DiscoveryUnavailable(&'static str),
+    #[error("{0}")]
+    Discovery(&'static str),
     #[error("model catalog database operation failed")]
     Database(#[from] sea_orm::DbErr),
 
@@ -674,6 +905,115 @@ mod tests {
         CatalogError, ModelCapabilities, ModelCatalogStore, NewModelProfile, NewProvider,
         ProviderKind,
     };
+
+    #[tokio::test]
+    async fn discovery_shares_refresh_and_keeps_approved_models_after_outage_or_removal() {
+        use super::Overrides;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wiremock::{
+            Mock, MockServer, Request, ResponseTemplate,
+            matchers::{method, path},
+        };
+        let (_dir, catalog, admin, member) = test_catalog().await;
+        let server = MockServer::start().await;
+        let calls = AtomicUsize::new(0);
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(
+                move |_: &Request| match calls.fetch_add(1, Ordering::SeqCst) {
+                    0 => ResponseTemplate::new(200)
+                        .set_delay(std::time::Duration::from_millis(70))
+                        .set_body_json(serde_json::json!({"data":[{"id":"org/example"}]})),
+                    1 => ResponseTemplate::new(429),
+                    _ => ResponseTemplate::new(200).set_body_json(serde_json::json!({"data":[]})),
+                },
+            )
+            .expect(3)
+            .mount(&server)
+            .await;
+        let provider = NewProvider::new(
+            "fixture",
+            ProviderKind::OpenAiCompatible,
+            Url::parse(&format!("{}/v1", server.uri())).unwrap(),
+            None,
+        )
+        .unwrap();
+        let now = timestamp();
+        catalog
+            .add_provider(admin.id, &provider, now)
+            .await
+            .unwrap();
+        assert!(matches!(
+            catalog.browse(member.id, "fixture", true, now).await,
+            Err(CatalogError::Forbidden)
+        ));
+        let (a, b) = tokio::join!(
+            catalog.browse(admin.id, "fixture", true, now),
+            catalog.browse(admin.id, "fixture", true, now)
+        );
+        let a = a.unwrap();
+        assert_eq!(a.models[0].id, b.unwrap().models[0].id);
+        let choice = a.models[0].choice("fixture");
+        let restarted = ModelCatalogStore::new(catalog.pool.clone());
+        assert_eq!(
+            restarted
+                .browse(admin.id, "fixture", false, now)
+                .await
+                .unwrap()
+                .fetched_at,
+            now.timestamp()
+        );
+        let enable = |actor, limits| {
+            catalog.enable_choice(actor, "fixture", &choice, "fixture-chat", limits, now)
+        };
+        let limits = || Overrides {
+            context: Some(32768),
+            output: Some(4096),
+            caps: None,
+        };
+        assert!(matches!(
+            enable(member.id, limits()).await,
+            Err(CatalogError::Forbidden)
+        ));
+        assert!(enable(admin.id, Overrides::default()).await.is_err());
+        assert_eq!(
+            catalog.model_for_user(admin.id).await.unwrap().alias,
+            "default"
+        );
+        enable(admin.id, limits()).await.unwrap();
+        enable(admin.id, limits()).await.unwrap();
+        assert_eq!(
+            catalog.model_for_user(member.id).await.unwrap().alias,
+            "default"
+        );
+        assert_eq!(catalog.default_model().await.unwrap().alias, "default");
+        let later = now + chrono::TimeDelta::hours(1);
+        let stale = catalog
+            .browse(admin.id, "fixture", false, later)
+            .await
+            .unwrap();
+        assert!(stale.warning.is_some());
+        assert_eq!(stale.fetched_at, now.timestamp());
+        assert_eq!(stale.models.len(), 1);
+        let refreshed = catalog
+            .browse(admin.id, "fixture", true, later)
+            .await
+            .unwrap();
+        assert!(refreshed.models.is_empty() && refreshed.warning.is_none());
+        assert!(enable(admin.id, limits()).await.is_err());
+        let active = catalog.model_for_user(admin.id).await.unwrap();
+        assert_eq!(active.provider.name, "fixture");
+        assert_eq!(active.model_id, "org/example");
+        assert!(
+            catalog
+                .selectable_models(admin.id)
+                .await
+                .unwrap()
+                .models
+                .iter()
+                .any(|m| m.alias == "fixture-chat" && m.unlisted && m.is_current)
+        );
+    }
 
     #[tokio::test]
     async fn initializes_empty_catalog_once() {
