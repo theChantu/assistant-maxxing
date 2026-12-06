@@ -135,6 +135,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0029_name_initial_openrouter_source",
         include_str!("../migrations/0029_name_initial_openrouter_source.sql"),
     ),
+    (
+        "0030_chatgpt_plan",
+        include_str!("../migrations/0030_chatgpt_plan.sql"),
+    ),
 ];
 
 pub(crate) async fn connect(

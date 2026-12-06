@@ -441,7 +441,16 @@ pub(crate) async fn execute(
             let mut targets = crate::model::ModelProvider::setup_targets(&providers).into_iter();
             let Some(target) = target else {
                 let choices: Vec<_> = targets
-                    .map(|(name, _)| (name.to_owned(), format!("/setup {name}")))
+                    .map(|(name, provider)| {
+                        (
+                            if provider.kind == ProviderKind::ChatGpt {
+                                "Continue with ChatGPT".into()
+                            } else {
+                                name.to_owned()
+                            },
+                            format!("/setup {name}"),
+                        )
+                    })
                     .collect();
                 let mut text = String::from("Choose a setup target:");
                 for (_, command) in &choices {
@@ -460,6 +469,31 @@ pub(crate) async fn execute(
                     "Unknown setup target. Run /setup to see available choices.",
                 ));
             };
+            if provider.kind == ProviderKind::ChatGpt {
+                if context.origin.source.transport != crate::transport::Transport::terminal() {
+                    return Ok(validation(
+                        "Open the local terminal and run /setup chatgpt to sign in.",
+                    ));
+                }
+                if let Err(message) = crate::model::chatgpt::login(provider, user.id).await {
+                    return Ok(validation(message));
+                }
+                let list = match services
+                    .browse_models(user, &provider.name, true, Utc::now())
+                    .await
+                {
+                    Ok(list) => list,
+                    Err(error) => return catalog_failure(error),
+                };
+                let enabled = services
+                    .selectable_models(user)
+                    .await
+                    .map_err(catalog_error)?;
+                let mut outcome =
+                    presentation::discovered_models(&provider.name, &list, "", false, 1, &enabled);
+                outcome.display.messages.insert(0,"Connected to your ChatGPT plan. Choose a model below. Manage usage: https://chatgpt.com/settings/usage".into());
+                return Ok(outcome);
+            }
             let instructions = if provider.credential_id.is_some() {
                 "A key is already saved. Enter a new key to replace it, or Esc to keep it."
             } else if provider.kind == ProviderKind::OpenRouter

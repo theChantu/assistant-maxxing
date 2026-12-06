@@ -1,4 +1,5 @@
 pub(crate) mod catalog;
+pub(crate) mod chatgpt;
 pub(crate) mod discovery;
 pub(crate) mod gateway;
 pub(crate) mod types;
@@ -13,6 +14,7 @@ const PROVIDER_KEY_SERVICE: &str = "assistant-maxxing/provider";
 pub(crate) enum ProviderKind {
     OpenRouter,
     OpenAiCompatible,
+    ChatGpt,
 }
 
 impl ProviderKind {
@@ -20,6 +22,7 @@ impl ProviderKind {
         match self {
             Self::OpenRouter => "openrouter",
             Self::OpenAiCompatible => "openai_compatible",
+            Self::ChatGpt => "chatgpt",
         }
     }
 }
@@ -31,6 +34,7 @@ impl TryFrom<&str> for ProviderKind {
         match value {
             "openrouter" => Ok(Self::OpenRouter),
             "openai_compatible" => Ok(Self::OpenAiCompatible),
+            "chatgpt" => Ok(Self::ChatGpt),
             _ => Err(ModelConfigError::ProviderKind),
         }
     }
@@ -183,6 +187,9 @@ impl NewProvider {
         api_key_env: Option<String>,
     ) -> Result<Self, ModelConfigError> {
         let name = name.into();
+        if kind == ProviderKind::ChatGpt {
+            return Err(ModelConfigError::ProviderKind);
+        }
         validate_name(&name)?;
         validate_base_url(kind, &base_url)?;
         if let Some(api_key_env) = &api_key_env {

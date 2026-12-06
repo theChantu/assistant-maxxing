@@ -2,7 +2,14 @@
 
 ## Configuration
 
-Copy the variable names from `.env.example` into `.env`. Every configured model must declare its
+To use your ChatGPT plan, copy `.env.example` to `.env`, leave the `LLM_*` settings blank,
+and run `cargo run --`. In the terminal, enter `/setup chatgpt` and authorize **Assistant Maxxing**
+in your browser. Select a model from the returned list and press Enter to submit the filled
+command. `/model_browse chatgpt` reopens the list. ChatGPT must grant plan usage for this app;
+no API key or Codex installation is needed. The renewable session is kept in the OS credential
+store for the signed-in assistant user. Manage usage or revoke access in [ChatGPT settings](https://chatgpt.com/settings/usage).
+
+For an environment-configured model, set the corresponding variables in `.env`. It must declare its
 real `LLM_CONTEXT_WINDOW` and `LLM_MAX_OUTPUT_TOKENS`; startup rejects missing or inconsistent
 limits. Administrator-created aliases require the same limits through `/model_add`.
 

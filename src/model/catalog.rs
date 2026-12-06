@@ -37,11 +37,13 @@ struct CacheRow {
 async fn cached<C: ConnectionTrait>(
     db: &C,
     source: &str,
+    actor: UserId,
 ) -> Result<Option<BrowseResult>, CatalogError> {
     CacheRow::find_by_statement(Statement::from_sql_and_values(
         DbBackend::Sqlite,
-        "SELECT fetched_at, models FROM model_discovery_cache JOIN model_providers ON name = provider_name WHERE provider_name = ? AND enabled = 1",
-        [source.into()],
+        "SELECT fetched_at, models FROM model_discovery_cache JOIN model_providers ON name = provider_name WHERE provider_name = ?1 AND enabled = 1 AND kind<>'chatgpt'
+         UNION ALL SELECT fetched_at,models FROM chatgpt_model_cache JOIN model_providers ON name=?1 AND enabled=1 AND kind='chatgpt' WHERE user_id=?2",
+        [source.into(),actor.as_i64().into()],
     ))
     .one(db)
     .await?
@@ -101,7 +103,11 @@ impl ModelCatalogStore {
             return Ok(());
         }
 
-        let settings = settings.ok_or(CatalogError::InitialConfigurationMissing)?;
+        let Some(settings) = settings else {
+            // A new terminal can bootstrap its first model through browser sign-in.
+            transaction.commit().await?;
+            return Ok(());
+        };
         let initial_provider = NewProvider::new(
             if settings.base_url.as_str().trim_end_matches('/') == super::OPENROUTER_BASE_URL {
                 "openrouter"
@@ -167,6 +173,17 @@ impl ModelCatalogStore {
         }
 
         Ok(profile)
+    }
+
+    pub(crate) async fn ensure_chatgpt_source(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<(), CatalogError> {
+        self.db.execute_raw(Statement::from_sql_and_values(DbBackend::Sqlite,"
+            INSERT INTO model_providers(name,kind,base_url,credential_id,created_at_unix,updated_at_unix)
+            VALUES ('chatgpt','chatgpt','https://api.openai.com/v1',?,?,?) ON CONFLICT(name) DO NOTHING",
+            [uuid::Uuid::new_v4().to_string().into(),now.timestamp().into(),now.timestamp().into()])).await?;
+        Ok(())
     }
 
     pub(crate) async fn model_for_user(
@@ -310,10 +327,8 @@ impl ModelCatalogStore {
         let default = model_catalog_setting::Entity::find_by_id(1)
             .one(&self.db)
             .await?
-            .ok_or(CatalogError::ModelUnavailable)?;
-        let current_id = settings
-            .selected_model_profile_id
-            .unwrap_or(default.default_model_profile_id);
+            .map(|row| row.default_model_profile_id);
+        let current_id = settings.selected_model_profile_id.or(default);
         let follows_default = settings.selected_model_profile_id.is_none();
         let rows = model_profile::Entity::find()
             .filter(model_profile::Column::Enabled.eq(1))
@@ -331,14 +346,14 @@ impl ModelCatalogStore {
                     source: provider.expect("query filters on enabled provider").name,
                     model_id: profile.model_id,
                     unlisted: missing.contains(&profile.alias),
-                    is_default: profile.id == default.default_model_profile_id,
-                    is_current: profile.id == current_id,
+                    is_default: Some(profile.id) == default,
+                    is_current: Some(profile.id) == current_id,
                     alias: profile.alias,
                     capabilities,
                 }
             })
             .collect::<Vec<_>>();
-        if models.is_empty() {
+        if models.is_empty() && default.is_some() {
             return Err(CatalogError::ModelUnavailable);
         }
         let selection_unavailable =
@@ -524,7 +539,7 @@ impl ModelCatalogStore {
         source: &str,
     ) -> Result<Vec<discovery::Candidate>, CatalogError> {
         self.require_admin(actor).await?;
-        Ok(cached(&self.db, source)
+        Ok(cached(&self.db, source, actor)
             .await?
             .map(|list| list.models)
             .unwrap_or_default())
@@ -545,10 +560,16 @@ impl ModelCatalogStore {
             .await?
             .ok_or(CatalogError::NotFound)?;
         let provider = ModelProvider::try_from(provider)?;
-        let lock = self.discovery.source(source).await;
+        let is_chatgpt = provider.kind == ProviderKind::ChatGpt;
+        let scope = if is_chatgpt {
+            format!("chatgpt/{}", actor.as_i64())
+        } else {
+            source.to_owned()
+        };
+        let lock = self.discovery.source(&scope).await;
         let started = std::time::Instant::now();
         let mut state = lock.lock().await;
-        let previous = cached(&self.db, source).await?;
+        let previous = cached(&self.db, source, actor).await?;
         if let Some((when, reason)) = state.failure
             && (when >= started || (!force && when.elapsed().as_secs() < 60))
         {
@@ -561,7 +582,12 @@ impl ModelCatalogStore {
         {
             return Ok(previous.expect("cached list checked above"));
         }
-        let models = match discovery::fetch(&provider).await {
+        let fetched = if is_chatgpt {
+            super::chatgpt::models(&provider, actor).await
+        } else {
+            discovery::fetch(&provider).await
+        };
+        let models = match fetched {
             Ok(models) => models,
             Err(reason) => {
                 state.failure = Some((std::time::Instant::now(), reason));
@@ -569,10 +595,23 @@ impl ModelCatalogStore {
             }
         };
         let encoded = serde_json::to_string(&models).expect("discovery record is serializable");
-        self.db.execute_raw(Statement::from_sql_and_values(DbBackend::Sqlite,
-            "INSERT INTO model_discovery_cache(provider_name,fetched_at,models) VALUES(?,?,?)
+        let (sql, key) = if is_chatgpt {
+            (
+                "INSERT INTO chatgpt_model_cache(user_id,fetched_at,models) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET fetched_at=excluded.fetched_at,models=excluded.models",
+                actor.as_i64().into(),
+            )
+        } else {
+            ("INSERT INTO model_discovery_cache(provider_name,fetched_at,models) VALUES(?,?,?)
              ON CONFLICT(provider_name) DO UPDATE SET fetched_at=excluded.fetched_at, models=excluded.models",
-             [source.into(), now.timestamp().into(), encoded.into()])).await?;
+             source.into())
+        };
+        self.db
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                sql,
+                [key, now.timestamp().into(), encoded.into()],
+            ))
+            .await?;
         state.failure = None;
         state.last_success = Some(std::time::Instant::now());
         Ok(BrowseResult {
@@ -605,7 +644,7 @@ impl ModelCatalogStore {
             .one(&tx)
             .await?
             .ok_or(CatalogError::NotFound)?;
-        let snapshot = cached(&tx, source)
+        let snapshot = cached(&tx, source, actor)
             .await?
             .ok_or(CatalogError::Discovery("Browse this source first."))?;
         let mut matches = snapshot
@@ -701,6 +740,9 @@ impl ModelCatalogStore {
                 .await?
             }
         };
+        tx.execute_raw(Statement::from_sql_and_values(DbBackend::Sqlite,
+            "INSERT INTO model_catalog_settings(id,default_model_profile_id,updated_at_unix) VALUES(1,?,?) ON CONFLICT(id) DO NOTHING",
+            [id.into(),now.timestamp().into()])).await?;
         let updated = user_setting::Entity::update_many()
             .col_expr(
                 user_setting::Column::SelectedModelProfileId,
@@ -788,6 +830,11 @@ impl ModelCatalogStore {
             .one(&tx)
             .await?
             .ok_or(CatalogError::NotFound)?;
+        if row.kind == "chatgpt" {
+            return Err(CatalogError::Discovery(
+                "Use Continue with ChatGPT instead of an API key.",
+            ));
+        }
         let id = row
             .credential_id
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
@@ -952,14 +999,7 @@ impl TryFrom<(model_profile::Model, model_provider::Model)> for ModelProfile {
         let capabilities = capabilities_for(&profile);
         Ok(Self {
             alias: profile.alias,
-            provider: ModelProvider {
-                name: provider.name,
-                kind: ProviderKind::try_from(provider.kind.as_str())?,
-                base_url: Url::parse(&provider.base_url).map_err(|_| ModelConfigError::BaseUrl)?,
-                api_key_env: provider.api_key_env,
-                credential_id: provider.credential_id,
-                enabled: provider.enabled != 0,
-            },
+            provider: provider.try_into()?,
             model_id: profile.model_id,
             capabilities,
             context_window: required_u32("context_window", profile.context_window)?,
@@ -989,9 +1029,6 @@ pub(crate) enum CatalogError {
 
     #[error("model catalog has no active default model")]
     NoDefaultModel,
-
-    #[error("model catalog is empty and initial model configuration is missing")]
-    InitialConfigurationMissing,
 
     #[error("model catalog entry was not found")]
     NotFound,
@@ -1351,7 +1388,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn requires_initial_configuration_only_for_empty_catalog() {
+    async fn new_installation_can_offer_chatgpt_before_a_default_model_is_chosen() {
+        use sea_orm::EntityTrait;
         let directory = tempfile::tempdir().expect("temp directory should be created");
         let options = SqliteConnectOptions::new()
             .filename(directory.path().join("assistant.db"))
@@ -1360,14 +1398,50 @@ mod tests {
         let pool = connect_with_options(options)
             .await
             .expect("database should connect");
+        let owner = IdentityStore::new(pool.clone())
+            .bootstrap_admin(&test_principal("owner"), chrono_tz::UTC, timestamp())
+            .await
+            .unwrap();
         let catalog = ModelCatalogStore::new(pool);
 
-        let error = catalog
-            .initialize(None, timestamp())
+        catalog.initialize(None, timestamp()).await.unwrap();
+        catalog.ensure_chatgpt_source(timestamp()).await.unwrap();
+        catalog.ensure_chatgpt_source(timestamp()).await.unwrap();
+        let row = super::model_provider::Entity::find()
+            .one(&catalog.db)
             .await
-            .expect_err("empty catalog should require initial configuration");
-
-        assert!(matches!(error, CatalogError::InitialConfigurationMissing));
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.kind, "chatgpt");
+        assert!(uuid::Uuid::parse_str(&row.credential_id.unwrap()).is_ok());
+        assert!(
+            catalog
+                .selectable_models(owner.id)
+                .await
+                .unwrap()
+                .models
+                .is_empty()
+        );
+        sqlx::query("INSERT INTO chatgpt_model_cache VALUES (?,0,?)")
+            .bind(owner.id.as_i64())
+            .bind(r#"[{"id":"test","context":16000,"output":2000,"capabilities":"text,tools"}]"#)
+            .execute(&catalog.pool)
+            .await
+            .unwrap();
+        catalog
+            .enable_choice(
+                owner.id,
+                "chatgpt",
+                "test",
+                None,
+                super::Overrides::default(),
+                timestamp(),
+            )
+            .await
+            .unwrap();
+        let selected = catalog.model_for_user(owner.id).await.unwrap();
+        assert_eq!(selected.provider.kind, ProviderKind::ChatGpt);
+        assert_eq!(selected.model_id, "test");
     }
 
     #[tokio::test]

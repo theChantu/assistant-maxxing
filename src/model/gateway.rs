@@ -123,6 +123,15 @@ impl PreparedModel {
         if let Some(capability) = request.required_capability(profile) {
             return Err(ModelError::UnsupportedCapability(capability));
         }
+        if profile.provider.kind == ProviderKind::ChatGpt {
+            return super::chatgpt::complete(
+                &profile.provider,
+                self.user_id,
+                &profile.model_id,
+                &request,
+            )
+            .await;
+        }
         let api_key = profile
             .provider
             .api_key(|key| (self.secret_lookup)(key))
@@ -475,6 +484,8 @@ fn parse_response(body: &[u8]) -> Result<ModelResponse, ModelError> {
 
 #[derive(Debug, Error)]
 pub(crate) enum ModelError {
+    #[error("{0}")]
+    ChatGpt(&'static str),
     #[error("model catalog failed")]
     Catalog(#[from] CatalogError),
 
@@ -517,6 +528,7 @@ impl ModelError {
         match self {
             Self::Request(error) if error.is_timeout() => ModelFailureKind::Timeout,
             Self::Request(_) => ModelFailureKind::Network,
+            Self::ChatGpt(_) => ModelFailureKind::Unavailable,
             Self::Api { status }
                 if matches!(
                     *status,
