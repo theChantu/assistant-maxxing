@@ -125,13 +125,9 @@ impl PreparedModel {
         }
         let api_key = profile
             .provider
-            .api_key_env
-            .as_deref()
-            .map(|key| {
-                (self.secret_lookup)(key)
-                    .ok_or_else(|| ModelError::MissingCredential(key.to_owned()))
-            })
-            .transpose()?;
+            .api_key(|key| (self.secret_lookup)(key))
+            .await
+            .map_err(|reason| ModelError::MissingCredential(reason.to_owned()))?;
         let endpoint = completion_url(&profile.provider.base_url)?;
         let payload = WireRequest::new(
             &profile.model_id,
@@ -506,7 +502,7 @@ pub(crate) enum ModelError {
     #[error("selected model does not support {0:?}")]
     UnsupportedCapability(ModelCapability),
 
-    #[error("model provider credential environment variable {0} is missing")]
+    #[error("{0}")]
     MissingCredential(String),
 
     #[error("model provider base URL is invalid")]

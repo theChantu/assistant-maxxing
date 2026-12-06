@@ -1,0 +1,552 @@
+use super::*;
+
+/// Hit rectangles are rebuilt with each frame, including after wrapping, scrolling and resizing.
+pub(super) type Hit = (Rect, Click);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Click {
+    Switcher,
+    Workspace(Tab),
+    Docs,
+    Content,
+    Dashboard(usize),
+    Model(usize),
+    Argument(usize),
+    Command(usize),
+    Approval(usize),
+    Confirm,
+    Action(KeyCode),
+}
+
+fn button(
+    frame: &mut ratatui::Frame<'_>,
+    remaining: &mut Rect,
+    label: &str,
+    click: Click,
+    style: Style,
+    hits: &mut Vec<Hit>,
+) {
+    let width = Line::from(label).width() as u16;
+    if remaining.height == 0 || remaining.width < width {
+        return;
+    }
+    let area = Rect::new(remaining.x, remaining.y, width, 1);
+    frame.render_widget(Paragraph::new(label).style(style), area);
+    hits.push((area, click));
+    let used = (width + 1).min(remaining.width);
+    remaining.x += used;
+    remaining.width -= used;
+}
+
+pub(super) fn header(
+    frame: &mut ratatui::Frame<'_>,
+    mut area: Rect,
+    state: &WorkspaceState,
+    hits: &mut Vec<Hit>,
+) {
+    let title = if area.width >= 50 {
+        format!("Assistant / {} ▾", state.tab.title())
+    } else {
+        format!("{} ▾", state.tab.title())
+    };
+    button(
+        frame,
+        &mut area,
+        &title,
+        Click::Switcher,
+        palette::selected(palette::control(), state.workspace_menu.is_some()),
+        hits,
+    );
+    let approvals = state
+        .approval_count
+        .map_or_else(|| "Approvals".into(), |n| format!("Approvals ({n})"));
+    let right_width = (approvals.len() + 6) as u16;
+    if area.width >= right_width {
+        let mut right = Rect::new(area.right() - right_width, area.y, right_width, area.height);
+        area.width -= right_width;
+        button(
+            frame,
+            &mut right,
+            &approvals,
+            Click::Workspace(Tab::Approvals),
+            if state.approval_count.unwrap_or_default() > 0 {
+                palette::attention()
+            } else {
+                Style::default()
+            },
+            hits,
+        );
+        button(
+            frame,
+            &mut right,
+            "Docs",
+            Click::Docs,
+            palette::control(),
+            hits,
+        );
+    }
+    if state.workspace_menu.is_some() || state.pending.is_some() {
+        return;
+    }
+    let actions: &[(&str, KeyCode)] = match state.tab {
+        Tab::Actions
+            if state
+                .selected_action()
+                .is_some_and(|a| a.status == "pending_decision") =>
+        {
+            &[("Approve", KeyCode::F(6)), ("Reject", KeyCode::F(7))]
+        }
+        Tab::Routines if state.selected_routine().is_some() => &[
+            ("History", KeyCode::Enter),
+            ("Run", KeyCode::F(6)),
+            ("Pause", KeyCode::F(7)),
+            ("Resume", KeyCode::F(8)),
+        ],
+        Tab::Today => match state.selected_today().map(|i| i.kind.as_str()) {
+            Some("todo") => &[("Details", KeyCode::Enter), ("Complete", KeyCode::F(6))],
+            Some("reminder") => &[("Cancel", KeyCode::F(6)), ("Snooze", KeyCode::F(7))],
+            Some("approval") => {
+                button(
+                    frame,
+                    &mut area,
+                    "Review",
+                    Click::Workspace(Tab::Approvals),
+                    palette::attention(),
+                    hits,
+                );
+                &[]
+            }
+            Some("routine_action") => {
+                button(
+                    frame,
+                    &mut area,
+                    "Actions",
+                    Click::Workspace(Tab::Actions),
+                    palette::control(),
+                    hits,
+                );
+                &[]
+            }
+            Some("routine" | "project" | "completed_todo") => &[("Details", KeyCode::Enter)],
+            _ => &[],
+        },
+        _ => &[],
+    };
+    for &(label, key) in actions {
+        let style = match (state.tab, key) {
+            (Tab::Actions, KeyCode::F(7)) => palette::danger(),
+            (Tab::Today, KeyCode::F(6))
+                if state.selected_today().is_some_and(|i| i.kind == "reminder") =>
+            {
+                palette::danger()
+            }
+            _ => palette::control(),
+        };
+        button(frame, &mut area, label, Click::Action(key), style, hits);
+    }
+}
+
+pub(super) fn approval_buttons(
+    frame: &mut ratatui::Frame<'_>,
+    area: Rect,
+    selected: usize,
+    hits: &mut Vec<Hit>,
+) {
+    let block = Block::default().borders(Borders::TOP);
+    let mut row = block.inner(area);
+    frame.render_widget(block, area);
+    for (index, label) in ["Later", "Approve", "Reject"].iter().enumerate() {
+        button(
+            frame,
+            &mut row,
+            label,
+            Click::Approval(index),
+            palette::selected(
+                if index == 2 {
+                    palette::danger()
+                } else {
+                    palette::control()
+                },
+                selected == index,
+            ),
+            hits,
+        );
+    }
+    button(
+        frame,
+        &mut row,
+        "Confirm",
+        Click::Confirm,
+        if selected == 2 {
+            palette::danger()
+        } else {
+            palette::control()
+        },
+        hits,
+    );
+}
+
+pub(super) fn choice_rows<'a>(
+    frame: &mut ratatui::Frame<'_>,
+    area: Rect,
+    labels: impl Iterator<Item = &'a str>,
+    selected: usize,
+    target: impl Fn(usize) -> Click,
+    hits: &mut Vec<Hit>,
+) {
+    let height = usize::from(area.height);
+    let first = (selected + 1).saturating_sub(height);
+    for (row, (i, label)) in labels.enumerate().skip(first).take(height).enumerate() {
+        let rect = Rect::new(area.x, area.y + row as u16, area.width, 1);
+        frame.render_widget(
+            Paragraph::new(label).style(palette::selected(
+                if i == selected {
+                    palette::control()
+                } else {
+                    Style::default()
+                },
+                i == selected,
+            )),
+            rect,
+        );
+        hits.push((rect, target(i)));
+    }
+}
+
+pub(super) fn workspace_list(
+    frame: &mut ratatui::Frame<'_>,
+    area: Rect,
+    selected: Tab,
+    hits: &mut Vec<Hit>,
+) {
+    let block = Block::default().borders(Borders::TOP).title("Workspaces");
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let tabs = std::iter::successors(Some(Tab::Chat), |tab| Some(tab.next()))
+        .take(TABS.len())
+        .collect::<Vec<_>>();
+    choice_rows(
+        frame,
+        inner,
+        tabs.iter().map(|t| t.title()),
+        selected.index(),
+        |i| Click::Workspace(tabs[i]),
+        hits,
+    );
+}
+
+pub(super) fn dashboard_rows(dashboard: &Dashboard, area: Rect, scroll: u16, hits: &mut Vec<Hit>) {
+    let mut start = 0usize;
+    let top = usize::from(scroll);
+    let bottom = top + usize::from(area.height);
+    for (text, item) in &dashboard.0 {
+        let end = start
+            + Paragraph::new(text.as_str())
+                .wrap(Wrap { trim: false })
+                .line_count(area.width);
+        if let Some(index) = item {
+            let visible = start.max(top)..end.min(bottom);
+            if !visible.is_empty() {
+                hits.push((
+                    Rect::new(
+                        area.x,
+                        area.y + (visible.start - top) as u16,
+                        area.width,
+                        visible.len() as u16,
+                    ),
+                    Click::Dashboard(*index),
+                ));
+            }
+        }
+        if end >= bottom {
+            break;
+        }
+        start = end;
+    }
+}
+
+pub(super) async fn open_tab(client: &LocalControlClient, state: &mut WorkspaceState, tab: Tab) {
+    state.workspace_menu = None;
+    state.tab = tab;
+    state.scroll = 0;
+    refresh_current(client, state).await;
+}
+
+pub(super) async fn handle_mouse(
+    client: &LocalControlClient,
+    state: &mut WorkspaceState,
+    mouse: MouseEvent,
+) -> Result<(), TuiError> {
+    if state.provider_prompt.is_some() {
+        return Ok(());
+    }
+    let target = state
+        .hits
+        .iter()
+        .rev()
+        .find(|(area, _)| area.contains((mouse.column, mouse.row).into()))
+        .map(|(_, target)| *target);
+    if matches!(
+        mouse.kind,
+        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+    ) {
+        let down = mouse.kind == MouseEventKind::ScrollDown;
+        match target {
+            Some(Click::Workspace(_)) if state.workspace_menu.is_some() => {
+                state.workspace_menu = state
+                    .workspace_menu
+                    .map(|tab| if down { tab.next() } else { tab.previous() });
+            }
+            Some(Click::Argument(_)) => {
+                state.move_argument(down);
+            }
+            Some(Click::Command(_)) => {
+                if down {
+                    state.select_next_command_hint()
+                } else {
+                    state.select_previous_command_hint()
+                }
+            }
+            Some(Click::Model(_)) => {
+                state.model_index = if down {
+                    (state.model_index + 1).min(state.model_choices.len() - 1)
+                } else {
+                    state.model_index.saturating_sub(1)
+                }
+            }
+            Some(Click::Content | Click::Dashboard(_)) => {
+                scroll_view(client, state, if down { 3 } else { -3 }).await
+            }
+            _ => {}
+        }
+        return Ok(());
+    }
+    if mouse.kind != MouseEventKind::Down(MouseButton::Left) {
+        return Ok(());
+    }
+    let key = match target {
+        Some(Click::Switcher) => {
+            state.workspace_menu = if state.workspace_menu.is_some() {
+                None
+            } else {
+                Some(state.tab)
+            };
+            None
+        }
+        Some(Click::Workspace(tab)) => {
+            open_tab(client, state, tab).await;
+            None
+        }
+        Some(Click::Docs) if state.pending.is_none() => {
+            state.workspace_menu = None;
+            state.start_command(
+                client,
+                "/docs".into(),
+                uuid::Uuid::new_v4().to_string(),
+                Tab::Chat,
+            );
+            None
+        }
+        Some(Click::Dashboard(i)) => {
+            match state.tab {
+                Tab::Today => state.selected_today = i,
+                Tab::Actions => state.selected_action = i,
+                Tab::Routines => state.selected_routine = i,
+                _ => {}
+            }
+            None
+        }
+        Some(Click::Argument(i)) => {
+            state.command_hint_index = i;
+            state.complete_argument();
+            None
+        }
+        Some(Click::Command(i)) => {
+            state.command_hint_index = i;
+            state.complete_command_hint();
+            None
+        }
+        Some(Click::Model(i)) => {
+            state.model_index = i;
+            Some(KeyCode::Enter)
+        }
+        Some(Click::Approval(i)) => {
+            state.approval_selection = i;
+            None
+        }
+        Some(Click::Confirm) => Some(KeyCode::Enter),
+        Some(Click::Action(KeyCode::Enter)) => {
+            if state.tab == Tab::Today {
+                start_today_operation(client, state, TodayOperation::Open);
+            } else if state.tab == Tab::Routines {
+                start_routine_operation(client, state, RoutineOperation::History);
+            }
+            None
+        }
+        Some(Click::Action(key)) => Some(key),
+        _ => {
+            state.workspace_menu = None;
+            None
+        }
+    };
+    if let Some(code) = key {
+        handle_key(client, state, KeyEvent::new(code, KeyModifiers::NONE)).await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+
+    async fn click(state: &mut WorkspaceState, target: Click, width: u16, height: u16) {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| draw(frame, state)).unwrap();
+        let rect = state
+            .hits
+            .iter()
+            .find(|(_, hit)| *hit == target)
+            .expect("target is visible")
+            .0;
+        let client =
+            LocalControlClient::new("127.0.0.1:1".parse().unwrap(), "test".into()).unwrap();
+        handle_mouse(
+            &client,
+            state,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: rect.x,
+                row: rect.y,
+                modifiers: KeyModifiers::NONE,
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn switcher_and_suggestions_respect_the_visible_rows_and_preserve_drafts() {
+        let mut state = WorkspaceState::default();
+        state.input = "/model_d".into();
+        click(&mut state, Click::Switcher, 60, 18).await;
+        assert_eq!(state.workspace_menu, Some(Tab::Chat));
+        click(&mut state, Click::Workspace(Tab::Chat), 38, 12).await;
+        assert_eq!(state.input, "/model_d");
+        click(&mut state, Click::Command(1), 38, 12).await;
+        assert_eq!(state.input, "/model_disable ");
+        state.input.clear();
+        state.model_choices = (0..10)
+            .map(|i| (format!("model {i}"), format!("/model m{i}")))
+            .collect();
+        state.model_index = 8;
+        click(&mut state, Click::Model(7), 50, 12).await;
+        assert_eq!(state.input, "/model m7");
+        assert!(state.pending.is_none());
+    }
+
+    #[tokio::test]
+    async fn selecting_an_approval_by_mouse_does_not_confirm_it() {
+        let mut state = WorkspaceState::default();
+        state.queue_approvals(&[crate::terminal::control::ControlApproval {
+            id: "pending".into(),
+            text: "Review this".into(),
+        }]);
+        click(&mut state, Click::Approval(1), 50, 12).await;
+        assert_eq!(state.approval_selection, 1);
+        assert!(state.pending.is_none());
+        assert!(state.active_approval().is_some());
+        click(&mut state, Click::Confirm, 50, 12).await;
+        assert!(state.pending.is_some());
+        assert!(state.approval_queue.is_empty());
+    }
+
+    #[test]
+    fn semantic_colors_preserve_light_and_dark_terminal_backgrounds() {
+        for (foreground, background) in [(Color::Black, Color::White), (Color::White, Color::Black)]
+        {
+            let mut state = WorkspaceState::default();
+            state.approval_count = Some(0);
+            state.show_chat_turn(
+                "question".into(),
+                "op",
+                "Waiting for reply…".into(),
+                ChatFormat::Pending,
+            );
+            let mut terminal = Terminal::new(TestBackend::new(70, 16)).unwrap();
+            let mut render = |state: &mut WorkspaceState| {
+                terminal
+                    .draw(|frame| {
+                        frame.render_widget(
+                            Block::default().style(Style::default().fg(foreground).bg(background)),
+                            frame.area(),
+                        );
+                        draw(frame, state);
+                    })
+                    .unwrap();
+                terminal.backend().buffer().clone()
+            };
+            let cell_for = |buffer: &ratatui::buffer::Buffer, needle: &str| {
+                for row in buffer.content.chunks(70) {
+                    let line = row.iter().map(|cell| cell.symbol()).collect::<String>();
+                    if let Some(i) = line.find(needle) {
+                        return row[line[..i].chars().count()].clone();
+                    }
+                }
+                panic!("missing text: {needle}");
+            };
+            let before = render(&mut state);
+            assert_eq!(cell_for(&before, "Approvals (0)").fg, foreground);
+            assert_eq!(cell_for(&before, "Docs").fg, Color::Cyan);
+            assert_eq!(cell_for(&before, "> question").fg, Color::Blue);
+            assert_eq!(cell_for(&before, "question").fg, foreground);
+            assert!(
+                cell_for(&before, "Waiting for reply")
+                    .modifier
+                    .contains(Modifier::DIM)
+            );
+            state.approval_count = Some(1);
+            state.show_chat_turn(
+                "question".into(),
+                "op",
+                "Error: unavailable".into(),
+                ChatFormat::Error,
+            );
+            state.append_chat(ChatEntry {
+                format: ChatFormat::Success,
+                ..ChatEntry::notice("Key saved")
+            });
+            let after = render(&mut state);
+            assert_eq!(cell_for(&after, "Approvals (1)").fg, Color::Yellow);
+            assert_eq!(cell_for(&after, "Error: unavailable").fg, Color::Red);
+            assert_eq!(cell_for(&after, "Key saved").fg, Color::Green);
+            assert_eq!(cell_for(&after, "Key saved").bg, background);
+            state.queue_approvals(&[crate::terminal::control::ControlApproval {
+                id: "test".into(),
+                text: "Review".into(),
+            }]);
+            state.approval_selection = 2;
+            let prompt = render(&mut state);
+            assert_eq!(cell_for(&prompt, "Approval requested").fg, Color::Yellow);
+            let reject = cell_for(&prompt, "Reject");
+            assert_eq!(reject.fg, Color::Red);
+            assert!(reject.modifier.contains(Modifier::REVERSED));
+        }
+    }
+
+    #[test]
+    fn dashboard_hit_regions_follow_wrapped_rows_and_exclude_the_separator() {
+        let mut dashboard = Dashboard::default();
+        dashboard.section("12345 67890".into(), Some(0));
+        dashboard.section("other".into(), Some(1));
+        let mut hits = Vec::new();
+        dashboard_rows(&dashboard, Rect::new(1, 2, 5, 3), 1, &mut hits);
+        assert_eq!(
+            hits,
+            vec![
+                (Rect::new(1, 2, 5, 1), Click::Dashboard(0)),
+                (Rect::new(1, 4, 5, 1), Click::Dashboard(1))
+            ]
+        );
+    }
+}

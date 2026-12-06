@@ -9,6 +9,7 @@ pub struct Model {
     pub kind: String,
     pub base_url: String,
     pub api_key_env: Option<String>,
+    pub credential_id: Option<String>,
     pub enabled: i64,
     pub created_at_unix: i64,
     pub updated_at_unix: i64,

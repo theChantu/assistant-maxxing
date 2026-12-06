@@ -268,12 +268,31 @@ pub(crate) async fn execute(
                 ..CommandOutcome::default()
             })
         }
+        Command::Docs { topic } => {
+            if let Some(topic) = topic {
+                return Ok(match super::catalog::find(topic.trim_start_matches('/')) {
+                    Some(spec) => display(format!("Usage: {}", spec.usage)),
+                    None => not_found("Unknown command. Open /docs for the command index."),
+                });
+            }
+            let commands = super::catalog::COMMANDS
+                .iter()
+                .map(|spec| format!("/{}", spec.name))
+                .collect::<Vec<_>>()
+                .join("  ");
+            Ok(display(format!(
+                "Workspace guide\nClick the workspace name or press F2 to switch. Tab / Shift+Tab cycles workspaces. Click a suggestion or press Tab to fill it; Enter submits. Scroll with the wheel or PgUp/PgDn. F5 refreshes. F9 opens the game. Esc detaches; Ctrl+C shuts down.\n\nToday: select an item for its available actions. Actions: F6 approve, F7 reject. Routines: Enter history, F6 run, F7 pause, F8 resume. Inbox: Ctrl+R marks items read.\n\nCommands\nUse /docs <command> for its arguments. Administrator permissions still apply.\n\n{commands}"
+            )))
+        }
         Command::ListProviders => {
             if !user.is_admin() {
                 return Ok(forbidden("Only administrators can manage models."));
             }
             let providers = services.list_providers(user).await.map_err(catalog_error)?;
-            Ok(display(presentation::providers(&providers)))
+            Ok(display(format!(
+                "{}\nSet up or replace a key in the terminal: /setup <source>",
+                presentation::providers(&providers)
+            )))
         }
         Command::ListModels => {
             let models = services
@@ -363,14 +382,13 @@ pub(crate) async fn execute(
             if !user.is_admin() {
                 return Ok(forbidden("Only administrators can enable models."));
             }
-            let mut fields = arguments.split_whitespace();
-            let (Some(source), Some(choice), Some(alias)) =
-                (fields.next(), fields.next(), fields.next())
-            else {
+            let mut fields = arguments.split_whitespace().peekable();
+            let (Some(source), Some(choice)) = (fields.next(), fields.next()) else {
                 return Ok(validation(
-                    "/model_use <source> <choice> <alias> [context=N] [output=N] [caps=text,tools,...]",
+                    "/model_use <source> <model-id|choice> [alias] [context=N] [output=N] [caps=text,tools,...]",
                 ));
             };
+            let alias = fields.next_if(|field| !field.contains('='));
             let Some(options) = crate::model::discovery::Overrides::parse(fields) else {
                 return Ok(validation(
                     "Invalid options. Use context=N, output=N, or caps=text,tools,...",
@@ -380,7 +398,7 @@ pub(crate) async fn execute(
                 .enable_model_choice(user, source, choice, alias, options, context.now)
                 .await
             {
-                Ok(()) => Ok(mutated(format!(
+                Ok(alias) => Ok(mutated(format!(
                     "Enabled and selected {alias} from {source}. The deployment default is unchanged."
                 ))),
                 Err(error) => catalog_failure(error),
@@ -414,17 +432,63 @@ pub(crate) async fn execute(
             let (default, models) = services.model_catalog(user).await.map_err(catalog_error)?;
             Ok(display(presentation::model_catalog(&default, &models)))
         }
+        Command::Setup { target } => {
+            let providers = services.list_providers(user).await;
+            let providers = match providers {
+                Ok(values) => values,
+                Err(error) => return catalog_failure(error),
+            };
+            let mut targets = crate::model::ModelProvider::setup_targets(&providers).into_iter();
+            let Some(target) = target else {
+                let choices: Vec<_> = targets
+                    .map(|(name, _)| (name.to_owned(), format!("/setup {name}")))
+                    .collect();
+                let mut text = String::from("Choose a setup target:");
+                for (_, command) in &choices {
+                    text.push('\n');
+                    text.push_str(command);
+                }
+                if choices.is_empty() {
+                    text.push_str("\nNo enabled providers. Add one with /provider_add.");
+                }
+                let mut outcome = display(text);
+                outcome.model_choices = choices;
+                return Ok(outcome);
+            };
+            let Some((_, provider)) = targets.find(|(name, _)| *name == target) else {
+                return Ok(not_found(
+                    "Unknown setup target. Run /setup to see available choices.",
+                ));
+            };
+            let instructions = if provider.credential_id.is_some() {
+                "A key is already saved. Enter a new key to replace it, or Esc to keep it."
+            } else if provider.kind == ProviderKind::OpenRouter
+                || provider.api_key_env.is_some()
+                || provider.base_url.host_str() == Some("api.groq.com")
+            {
+                "Enter the provider's API key for chat."
+            } else {
+                "If your endpoint requires a bearer API key, enter it. For a keyless endpoint, press Esc; no setup is needed."
+            };
+            let mut outcome = display(format!(
+                "Setup for {} at {}\n{instructions}\nUse the private prompt in the attached terminal. Never send a key as a command or chat message.",
+                provider.name, provider.base_url
+            ));
+            outcome.credential_prompt = Some(provider.name.clone());
+            Ok(outcome)
+        }
         Command::AddProvider { arguments } => {
             if !user.is_admin() {
                 return Ok(forbidden("Only administrators can manage models."));
             }
             let fields = arguments.split_whitespace().collect::<Vec<_>>();
-            let [name, kind, base_url, api_key_env] = fields.as_slice() else {
+            let [name, kind, base_url, rest @ ..] = fields.as_slice() else {
                 return Ok(validation(
-                    "/provider_add <name> <openrouter|openai_compatible> <base-url> <api-key-env|none>",
+                    "/provider_add <name> <openrouter|openai_compatible> <base-url> [api-key-env|none]",
                 ));
             };
-            if *api_key_env != "none" && std::env::var_os(api_key_env).is_none() {
+            let api_key_env = rest.first().copied().unwrap_or("none");
+            if api_key_env != "none" && std::env::var_os(api_key_env).is_none() {
                 return Ok(validation(
                     "The API-key environment variable is not available to this process.",
                 ));
@@ -437,7 +501,7 @@ pub(crate) async fn execute(
                         *name,
                         kind,
                         url,
-                        (*api_key_env != "none").then(|| (*api_key_env).to_owned()),
+                        (api_key_env != "none").then(|| api_key_env.to_owned()),
                     )
                     .ok()
                 });
@@ -445,7 +509,9 @@ pub(crate) async fn execute(
                 return Ok(validation("Provider configuration is invalid."));
             };
             match services.add_provider(user, &provider, context.now).await {
-                Ok(()) => Ok(mutated("Provider added.")),
+                Ok(()) => Ok(mutated(format!(
+                    "Provider added. If it requires an API key, run /setup {name} in the terminal."
+                ))),
                 Err(error) => catalog_failure(error),
             }
         }
@@ -3465,6 +3531,103 @@ mod tests {
         assert_eq!(artifact.file_name, format!("memory-{id}.json"));
         assert_eq!(artifact.media_type, "application/json");
         assert!(artifact.bytes.len() < MAX_EXPORT_BYTES);
+    }
+
+    #[tokio::test]
+    async fn setup_openrouter_uses_the_registered_sources_credential_prompt() {
+        let (_dir, services, user, _, _) = test_services(true).await;
+        let registration = crate::model::NewProvider::new(
+            "my-router",
+            ProviderKind::OpenRouter,
+            reqwest::Url::parse("https://openrouter.ai/api/v1").unwrap(),
+            None,
+        )
+        .unwrap();
+        services
+            .add_provider(&user, &registration, timestamp())
+            .await
+            .unwrap();
+        let menu = execute(
+            &services,
+            Command::Setup { target: None },
+            context(&user, "setup-list"),
+        )
+        .await
+        .unwrap();
+        assert!(
+            menu.model_choices
+                .iter()
+                .any(|(_, cmd)| cmd == "/setup openrouter")
+        );
+        let selected = execute(
+            &services,
+            Command::Setup {
+                target: Some("openrouter".into()),
+            },
+            context(&user, "setup-router"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(selected.credential_prompt.as_deref(), Some("my-router"));
+    }
+
+    #[tokio::test]
+    async fn documentation_uses_registered_commands_and_reports_unknown_topics() {
+        let (_dir, services, user, _, _) = test_services(true).await;
+        for (topic, expected) in [
+            (None, "/model_use"),
+            (Some("/model_use"), "<model-id|choice>"),
+            (Some("not_a_command"), "Unknown command"),
+        ] {
+            let result = execute(
+                &services,
+                Command::Docs {
+                    topic: topic.map(str::to_owned),
+                },
+                context(&user, "docs"),
+            )
+            .await
+            .unwrap();
+            assert!(result.display.render().contains(expected));
+            assert!(!result.mutation_performed);
+        }
+    }
+
+    #[tokio::test]
+    async fn setup_menu_opens_the_private_prompt_only_for_a_known_target() {
+        let (_directory, services, user, _, _) = test_services(true).await;
+        let menu = execute(
+            &services,
+            Command::Setup { target: None },
+            context(&user, "setup-list"),
+        )
+        .await
+        .unwrap();
+        assert!(menu.credential_prompt.is_none());
+        let (name, command) = &menu.model_choices[0];
+        assert_eq!(command, &format!("/setup {name}"));
+        assert!(menu.display.render().contains(command));
+        let selected = execute(
+            &services,
+            Command::Setup {
+                target: Some(name.clone()),
+            },
+            context(&user, "setup-selected"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(selected.credential_prompt.as_ref(), Some(name));
+        let missing = execute(
+            &services,
+            Command::Setup {
+                target: Some("unknown-fixture".into()),
+            },
+            context(&user, "setup-missing"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(missing.status, CommandStatus::NotFound);
+        assert!(missing.credential_prompt.is_none());
     }
 
     #[tokio::test]

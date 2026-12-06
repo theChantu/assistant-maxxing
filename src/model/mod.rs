@@ -6,6 +6,9 @@ pub(crate) mod types;
 use reqwest::Url;
 use thiserror::Error;
 
+pub(super) const OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
+const PROVIDER_KEY_SERVICE: &str = "assistant-maxxing/provider";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ProviderKind {
     OpenRouter,
@@ -97,11 +100,60 @@ impl ModelCapabilities {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ModelProvider {
+    pub(crate) credential_id: Option<String>,
     pub(crate) name: String,
     pub(crate) kind: ProviderKind,
     pub(crate) base_url: Url,
     pub(crate) api_key_env: Option<String>,
     pub(crate) enabled: bool,
+}
+
+impl ModelProvider {
+    /// Setup accepts configured names and, when unambiguous, the public catalog's name.
+    pub(crate) fn setup_targets(providers: &[Self]) -> Vec<(&str, &Self)> {
+        let mut targets: Vec<_> = providers
+            .iter()
+            .filter(|p| p.enabled)
+            .map(|p| (p.name.as_str(), p))
+            .collect();
+        if !providers.iter().any(|p| p.name == "openrouter") {
+            let mut routers = providers.iter().filter(|p| {
+                p.enabled && p.base_url.as_str().trim_end_matches('/') == OPENROUTER_BASE_URL
+            });
+            if let Some(provider) = routers.next()
+                && routers.next().is_none()
+            {
+                targets.push(("openrouter", provider));
+            }
+        }
+        targets
+    }
+
+    pub(crate) async fn api_key(
+        &self,
+        lookup: impl FnOnce(&str) -> Option<String>,
+    ) -> Result<Option<String>, &'static str> {
+        if let Some(id) = self.credential_id.clone() {
+            return tokio::task::spawn_blocking(move || {
+                keyring::Entry::new(PROVIDER_KEY_SERVICE, &id)?.get_password()
+            })
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .map(Some)
+            .ok_or(
+                "Cannot read the saved provider key. Unlock the OS credential store or run /setup.",
+            );
+        }
+        self.api_key_env
+            .as_deref()
+            .map(|name| {
+                lookup(name)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("Provider key missing. Run /setup in the terminal.")
+            })
+            .transpose()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -7,7 +7,10 @@ use std::{
 };
 
 use crossterm::{
-    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+    event::{
+        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+        KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    },
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
@@ -15,14 +18,18 @@ use pulldown_cmark::{Event as MarkdownEvent, HeadingLevel, Options, Parser, Tag,
 use ratatui::{
     Terminal,
     backend::CrosstermBackend,
-    layout::{Constraint, Direction, Layout},
+    layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
-    widgets::{Block, Borders, Paragraph, Tabs, Wrap},
+    widgets::{Block, Borders, Paragraph, Wrap},
 };
 use thiserror::Error;
+mod palette;
+mod workspace_ui;
+use workspace_ui::{Click, Hit, handle_mouse};
 
-use crate::command::catalog::{COMMANDS, CommandSpec};
+use super::control::CompletionValue;
+use crate::command::catalog::{COMMANDS, CommandSpec, CompletionSource};
 
 use super::control::{
     GameSessionLaunch, InboxControlItem, LocalControlClient, LocalControlError,
@@ -92,16 +99,24 @@ pub(crate) async fn run(client: LocalControlClient) -> Result<(), TuiError> {
 async fn run_attached(client: &LocalControlClient) -> Result<Exit, TuiError> {
     let mut terminal = TerminalGuard::enter()?;
     let mut state = WorkspaceState::default();
+    state.reload_transcript(client).await;
+    state.approval_count = client.approval_count().await.ok();
+    let mut count_refreshed = tokio::time::Instant::now();
     refresh_current(client, &mut state).await;
     let mut last_live_refresh = tokio::time::Instant::now();
     let mut last_heartbeat = tokio::time::Instant::now();
     loop {
         finish_pending(client, &mut state).await?;
+        state.refresh_completions(client).await;
         if last_heartbeat.elapsed() >= ATTACHMENT_HEARTBEAT {
             client.heartbeat().await?;
             last_heartbeat = tokio::time::Instant::now();
+            if count_refreshed.elapsed() >= TODAY_REFRESH {
+                state.approval_count = client.approval_count().await.ok();
+                count_refreshed = tokio::time::Instant::now();
+            }
         }
-        terminal.draw(|frame| draw(frame, &state))?;
+        terminal.draw(|frame| draw(frame, &mut state))?;
         let event = tokio::task::spawn_blocking(|| {
             if event::poll(EVENT_POLL)? {
                 event::read().map(Some)
@@ -112,6 +127,9 @@ async fn run_attached(client: &LocalControlClient) -> Result<Exit, TuiError> {
         .await
         .map_err(TuiError::Join)??;
         let Some(Event::Key(key)) = event else {
+            if let Some(Event::Mouse(mouse)) = event {
+                handle_mouse(client, &mut state, mouse).await?;
+            }
             if state
                 .tab
                 .refresh_interval()
@@ -125,14 +143,14 @@ async fn run_attached(client: &LocalControlClient) -> Result<Exit, TuiError> {
         if key.kind != KeyEventKind::Press {
             continue;
         }
-        if key.code == KeyCode::F(9) {
+        if key.code == KeyCode::F(9)
+            && state.provider_prompt.is_none()
+            && state.active_approval().is_none()
+        {
             if state.pending.is_some() {
-                state.chat.insert(
-                    0,
-                    ChatEntry::notice(
-                        "Finish or cancel the current operation before launching the game.",
-                    ),
-                );
+                state.append_chat(ChatEntry::notice(
+                    "Finish or cancel the current operation before launching the game.",
+                ));
                 state.tab = Tab::Chat;
                 continue;
             }
@@ -153,6 +171,32 @@ async fn run_attached(client: &LocalControlClient) -> Result<Exit, TuiError> {
     }
 }
 
+// Negative deltas move toward the top, including in chat where the offset is bottom-relative.
+async fn scroll_view(client: &LocalControlClient, state: &mut WorkspaceState, delta: i16) {
+    if state.provider_prompt.is_some() {
+        return;
+    }
+    if state.active_approval().is_some() {
+        state.approval_scroll = state.approval_scroll.saturating_add_signed(delta);
+    } else if state.tab == Tab::Chat {
+        state.scroll = state.scroll.saturating_add_signed(-delta);
+        if delta < 0
+            && state.scroll >= state.chat_max_scroll
+            && let Some(cursor) = state.older.clone()
+        {
+            match client.active_transcript(Some(&cursor)).await {
+                Ok(page) => state.apply_transcript(page, Some(&cursor)),
+                Err(_) => {
+                    state.transcript_error =
+                        Some("Could not load older messages. Scroll up to retry.")
+                }
+            }
+        }
+    } else {
+        state.scroll = state.scroll.saturating_add_signed(delta);
+    }
+}
+
 async fn handle_key(
     client: &LocalControlClient,
     state: &mut WorkspaceState,
@@ -161,6 +205,83 @@ async fn handle_key(
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
         state.cancel_pending();
         return Ok(Some(Exit::Shutdown));
+    }
+    if let Some(prompt) = state.provider_prompt.as_mut() {
+        match key.code {
+            KeyCode::Esc => state.provider_prompt = None,
+            KeyCode::Backspace => {
+                prompt.key.pop();
+            }
+            KeyCode::Char(c)
+                if c.is_ascii_graphic()
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                prompt.key.push(c)
+            }
+            KeyCode::Enter if !prompt.key.is_empty() => {
+                let prompt = state
+                    .provider_prompt
+                    .take()
+                    .expect("active credential prompt");
+                let (notice, format) = match client
+                    .save_provider_key(prompt.source, prompt.key)
+                    .await
+                {
+                    Ok(()) => (
+                        "Provider key saved. It is ready for new requests.",
+                        ChatFormat::Success,
+                    ),
+                    Err(_) => (
+                        "Could not save the provider key. Check the source, administrator access and OS credential store, then run /setup again.",
+                        ChatFormat::Error,
+                    ),
+                };
+                state.append_chat(ChatEntry {
+                    format,
+                    ..ChatEntry::notice(notice)
+                });
+            }
+            _ => {}
+        }
+        return Ok(None);
+    }
+    if let Some(tab) = state.workspace_menu {
+        match key.code {
+            KeyCode::Up | KeyCode::BackTab => state.workspace_menu = Some(tab.previous()),
+            KeyCode::Down | KeyCode::Tab => state.workspace_menu = Some(tab.next()),
+            KeyCode::Enter => workspace_ui::open_tab(client, state, tab).await,
+            KeyCode::Esc | KeyCode::F(2) => state.workspace_menu = None,
+            _ => {}
+        }
+        return Ok(None);
+    }
+    if state.active_approval().is_some() {
+        match key.code {
+            KeyCode::Left | KeyCode::Up => {
+                state.approval_selection = (state.approval_selection + 2) % 3
+            }
+            KeyCode::Right | KeyCode::Down => {
+                state.approval_selection = (state.approval_selection + 1) % 3
+            }
+            KeyCode::PageUp => scroll_view(client, state, -10).await,
+            KeyCode::PageDown => scroll_view(client, state, 10).await,
+            KeyCode::Esc => state.clear_approval_prompts(),
+            KeyCode::Enter => {
+                let command = state.take_approval_decision();
+                if let Some(command) = command {
+                    state.start_command(
+                        client,
+                        command,
+                        uuid::Uuid::new_v4().to_string(),
+                        Tab::Chat,
+                    );
+                }
+            }
+            _ => {}
+        }
+        return Ok(None);
     }
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('r') {
         if state.tab == Tab::Inbox {
@@ -173,6 +294,7 @@ async fn handle_key(
         return Ok(None);
     }
     match key.code {
+        KeyCode::F(2) => state.workspace_menu = Some(state.tab),
         KeyCode::Up if state.picking_model() => {
             state.model_index = state.model_index.saturating_sub(1);
         }
@@ -190,7 +312,7 @@ async fn handle_key(
             state.cancel_pending();
             return Ok(Some(Exit::Detach));
         }
-        KeyCode::Tab if state.complete_command_hint() => {}
+        KeyCode::Tab if state.complete_argument() || state.complete_command_hint() => {}
         KeyCode::BackTab if state.command_hints_active() => {
             state.select_previous_command_hint();
         }
@@ -204,7 +326,14 @@ async fn handle_key(
             state.scroll = 0;
             refresh_current(client, state).await;
         }
+        KeyCode::F(5) if state.tab == Tab::Chat => {
+            if state.pending.is_none() {
+                state.reload_transcript(client).await;
+            }
+        }
         KeyCode::F(5) => refresh_current(client, state).await,
+        KeyCode::Up if state.move_argument(false) => {}
+        KeyCode::Down if state.move_argument(true) => {}
         KeyCode::Up if state.history_navigation_active() => state.recall_previous_input(),
         KeyCode::Down if state.history_navigation_active() => state.recall_next_input(),
         KeyCode::Up if state.command_hints_active() => state.select_previous_command_hint(),
@@ -243,8 +372,8 @@ async fn handle_key(
         KeyCode::Down if state.tab == Tab::Today => state.select_next_today(),
         KeyCode::Up => state.scroll = state.scroll.saturating_sub(1),
         KeyCode::Down => state.scroll = state.scroll.saturating_add(1),
-        KeyCode::PageUp => state.scroll = state.scroll.saturating_sub(10),
-        KeyCode::PageDown => state.scroll = state.scroll.saturating_add(10),
+        KeyCode::PageUp => scroll_view(client, state, -10).await,
+        KeyCode::PageDown => scroll_view(client, state, 10).await,
         KeyCode::Backspace => {
             state.input.pop();
             state.retry_operation_id = None;
@@ -298,26 +427,61 @@ async fn finish_pending(
     let (input, operation_id, destination, response) =
         state.pending.take().expect("pending task exists").await?;
     state.busy = false;
-    let (text, render_markdown) = match response {
+    state.approval_count = client.approval_count().await.ok();
+    let (text, format) = match response {
         Ok(mut response) => {
+            if response.ok {
+                use crate::command::{Command, ParsedInput, parse};
+                if matches!(
+                    parse(&input),
+                    ParsedInput::Command(
+                        Command::NewConversation
+                            | Command::OpenHistory { .. }
+                            | Command::DeleteHistory { .. }
+                    )
+                ) {
+                    state.chat.clear();
+                    state.older = None;
+                    state.clear_approval_prompts();
+                    state.reload_transcript(client).await;
+                }
+                state.queue_approvals(&response.approvals);
+            }
+            if let Some(source) = response.credential_prompt.take() {
+                state.provider_prompt = Some(ProviderPrompt {
+                    source,
+                    key: String::new(),
+                });
+            }
             state.model_choices = std::mem::take(&mut response.model_choices);
             state.model_index = 0;
-            let render_markdown =
-                destination == Tab::Chat && response.ok && !input.trim_start().starts_with('/');
-            (format_response(response), render_markdown)
+            let format = if !response.ok {
+                ChatFormat::Error
+            } else if destination == Tab::Chat && !input.trim_start().starts_with('/') {
+                ChatFormat::Markdown
+            } else if response.mutation_performed
+                && response.text.lines().count() == 1
+                && response.approvals.is_empty()
+                && response.artifact.is_none()
+            {
+                ChatFormat::Success
+            } else {
+                ChatFormat::Plain
+            };
+            (format_response(response), format)
         }
         Err(error) => {
             if destination == Tab::Chat {
                 state.input.clone_from(&input);
-                state.retry_operation_id = Some(operation_id);
+                state.retry_operation_id = Some(operation_id.clone());
                 (
                     format!("Error: {error}\nPress Enter to retry this exact operation."),
-                    false,
+                    ChatFormat::Error,
                 )
             } else {
                 (
                     format!("Error: {error}\nRefresh this view before retrying."),
-                    false,
+                    ChatFormat::Error,
                 )
             }
         }
@@ -332,9 +496,7 @@ async fn finish_pending(
         state.today_notice = Some(text);
         refresh_today(client, state).await;
     } else {
-        state
-            .chat
-            .insert(0, ChatEntry::response(input, text, render_markdown));
+        state.show_chat_turn(input, &operation_id, text, format);
         state.tab = Tab::Chat;
     }
     state.scroll = 0;
@@ -562,10 +724,7 @@ fn format_response(response: super::control::ExecuteControlResponse) -> String {
         format!("Error ({}): {}", response.status, response.text)
     };
     for approval in response.approvals {
-        text.push_str(&format!(
-            "\n\nApproval {}\n{}\n/approve {} | /reject {}",
-            approval.id, approval.text, approval.id, approval.id
-        ));
+        text.push_str(&format!("\n\nApproval {}\n{}", approval.id, approval.text));
     }
     if let Some(artifact) = response.artifact {
         let artifact = crate::http::v1::Artifact {
@@ -600,7 +759,16 @@ async fn refresh_current(client: &LocalControlClient, state: &mut WorkspaceState
                 "CALENDAR\n\n{calendar}\n\nREMINDERS\n\n{reminders}\n\nAUTOMATIONS\n\n{automations}"
             ))
         }
-        Tab::Approvals => Some(command_text(client, "/approvals").await),
+        Tab::Approvals => Some(match client.execute("/approvals").await {
+            Ok(response) => {
+                state.clear_approval_prompts();
+                if response.ok {
+                    state.queue_approvals(&response.approvals);
+                }
+                format_response(response)
+            }
+            Err(error) => format!("Error: {error}"),
+        }),
         Tab::Actions => {
             refresh_actions(client, state).await;
             None
@@ -699,32 +867,58 @@ async fn refresh_today(client: &LocalControlClient, state: &mut WorkspaceState) 
     }
 }
 
-fn format_today(state: &WorkspaceState) -> String {
-    if let Some(error) = state.today_error.as_deref() {
-        return error.to_owned();
+#[derive(Default)]
+struct Dashboard(Vec<(String, Option<usize>)>);
+
+impl Dashboard {
+    fn section(&mut self, text: String, item: Option<usize>) {
+        if !self.0.is_empty() {
+            self.0.push((String::new(), None));
+        }
+        self.0.push((text, item));
     }
-    let mut output = format!("Today — {} ({})", state.today_date, state.today_timezone);
+    fn text(&self) -> String {
+        self.0
+            .iter()
+            .map(|(text, _)| text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+fn format_today(state: &WorkspaceState) -> Dashboard {
+    let mut output = Dashboard::default();
+    if let Some(error) = state.today_error.as_deref() {
+        output.section(error.to_owned(), None);
+        return output;
+    }
+    output.section(
+        format!("Today — {} ({})", state.today_date, state.today_timezone),
+        None,
+    );
     if !state.today_delivery_summary.is_empty() {
-        output.push_str("\n\n");
-        output.push_str(&state.today_delivery_summary);
+        output.section(state.today_delivery_summary.clone(), None);
     }
     if state.today_items.is_empty() {
-        output.push_str("\n\nNothing needs attention or is scheduled for today.");
+        output.section(
+            "Nothing needs attention or is scheduled for today.".into(),
+            None,
+        );
     } else {
         let mut section = None;
         for (index, item) in state.today_items.iter().enumerate() {
             if section != Some(item.section.as_str()) {
-                output.push_str("\n\n");
-                output.push_str(&item.section);
+                output.section(item.section.clone(), None);
                 section = Some(item.section.as_str());
             }
-            output.push('\n');
-            output.push_str(&format_today_item(item, index == state.selected_today));
+            output.0.push((
+                format_today_item(item, index == state.selected_today),
+                Some(index),
+            ));
         }
     }
     if let Some(notice) = state.today_notice.as_deref() {
-        output.push_str("\n\n");
-        output.push_str(notice);
+        output.section(notice.into(), None);
     }
     output
 }
@@ -783,32 +977,38 @@ async fn refresh_routines(client: &LocalControlClient, state: &mut WorkspaceStat
     }
 }
 
-fn format_routines(state: &WorkspaceState) -> String {
-    let mut sections = Vec::new();
+fn format_routines(state: &WorkspaceState) -> Dashboard {
+    let mut sections = Dashboard::default();
     if let Some(error) = state.routine_error.as_deref() {
-        sections.push(error.to_owned());
+        sections.section(error.to_owned(), None);
     } else if state.routines.is_empty() {
-        sections.push("No active routines.".to_owned());
+        sections.section("No active routines.".to_owned(), None);
     } else {
-        sections.extend(state.routines.iter().enumerate().map(|(index, routine)| {
-            format_routine_dashboard_item(routine, index == state.selected_routine)
-        }));
+        for (index, routine) in state.routines.iter().enumerate() {
+            sections.section(
+                format_routine_dashboard_item(routine, index == state.selected_routine),
+                Some(index),
+            );
+        }
     }
     if let Some(notice) = state.routine_notice.as_deref() {
-        sections.push(notice.to_owned());
+        sections.section(notice.to_owned(), None);
     }
     if !state.routine_runs.is_empty() {
-        sections.push(format!(
-            "RECENT RUNS\n\n{}",
-            state
-                .routine_runs
-                .iter()
-                .map(format_routine_run)
-                .collect::<Vec<_>>()
-                .join("\n\n")
-        ));
+        sections.section(
+            format!(
+                "RECENT RUNS\n\n{}",
+                state
+                    .routine_runs
+                    .iter()
+                    .map(format_routine_run)
+                    .collect::<Vec<_>>()
+                    .join("\n\n")
+            ),
+            None,
+        );
     }
-    sections.join("\n\n")
+    sections
 }
 
 fn format_routine_dashboard_item(item: &RoutineDashboardControlItem, selected: bool) -> String {
@@ -852,25 +1052,24 @@ fn format_inbox_item(item: &InboxControlItem) -> String {
     format!("[{marker}] {}\n{}", item.created_at, item.content)
 }
 
-fn format_actions(state: &WorkspaceState) -> String {
-    let mut sections = Vec::new();
+fn format_actions(state: &WorkspaceState) -> Dashboard {
+    let mut sections = Dashboard::default();
     if let Some(notice) = state.action_notice.as_deref() {
-        sections.push(notice.to_owned());
+        sections.section(notice.to_owned(), None);
     }
     if let Some(error) = state.action_error.as_deref() {
-        sections.push(error.to_owned());
+        sections.section(error.to_owned(), None);
     } else if state.actions.is_empty() {
-        sections.push("No active routine actions.".to_owned());
+        sections.section("No active routine actions.".to_owned(), None);
     } else {
-        sections.extend(
-            state
-                .actions
-                .iter()
-                .enumerate()
-                .map(|(index, action)| format_action(action, index == state.selected_action)),
-        );
+        for (index, action) in state.actions.iter().enumerate() {
+            sections.section(
+                format_action(action, index == state.selected_action),
+                Some(index),
+            );
+        }
     }
-    sections.join("\n\n")
+    sections
 }
 
 fn format_action(action: &RoutineActionControlItem, selected: bool) -> String {
@@ -888,27 +1087,39 @@ fn format_action(action: &RoutineActionControlItem, selected: bool) -> String {
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChatFormat {
+    Plain,
+    Markdown,
+    Pending,
+    Success,
+    Error,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ChatEntry {
+    operation_id: Option<String>,
     input: Option<String>,
     response: String,
-    render_markdown: bool,
+    format: ChatFormat,
 }
 
 impl ChatEntry {
-    fn response(input: String, response: String, render_markdown: bool) -> Self {
+    fn response(input: String, response: String, format: ChatFormat) -> Self {
         Self {
+            operation_id: None,
             input: Some(input),
             response,
-            render_markdown,
+            format,
         }
     }
 
     fn notice(message: impl Into<String>) -> Self {
         Self {
+            operation_id: None,
             input: None,
             response: message.into(),
-            render_markdown: false,
+            format: ChatFormat::Plain,
         }
     }
 
@@ -927,16 +1138,30 @@ fn render_chat(entries: &[ChatEntry]) -> Text<'static> {
     let mut lines = Vec::new();
     for (index, entry) in entries.iter().enumerate() {
         if let Some(input) = entry.input.as_deref() {
-            lines.push(Line::from(vec![
-                Span::styled("> ", Style::default().fg(Color::Cyan)),
-                Span::raw(input.to_owned()),
-            ]));
-            lines.push(Line::default());
+            for (n, line) in input.split('\n').enumerate() {
+                lines.push(Line::from(vec![
+                    Span::styled(if n == 0 { "> " } else { "  " }, palette::user()),
+                    Span::raw(line.to_owned()),
+                ]));
+            }
+            if !entry.response.is_empty() {
+                lines.push(Line::default());
+            }
         }
-        if entry.render_markdown {
+        if entry.format == ChatFormat::Markdown {
             lines.extend(render_markdown(&entry.response));
-        } else {
-            lines.extend(plain_lines(&entry.response));
+        } else if !entry.response.is_empty() {
+            let style = match entry.format {
+                ChatFormat::Pending => palette::muted(),
+                ChatFormat::Success => palette::success(),
+                ChatFormat::Error => palette::danger(),
+                _ => Style::default(),
+            };
+            lines.extend(
+                plain_lines(&entry.response)
+                    .into_iter()
+                    .map(|line| line.style(style)),
+            );
         }
         if index + 1 < entries.len() {
             lines.push(Line::default());
@@ -1207,145 +1432,234 @@ fn command_hints(input: &str) -> Option<CommandHints> {
     })
 }
 
-fn command_hint_lines(hints: &CommandHints, selected: usize) -> Vec<Line<'static>> {
-    if hints.argument_mode {
-        return vec![Line::from(vec![
-            Span::styled("Usage: ", Style::default().fg(Color::DarkGray)),
-            Span::styled(hints.specs[0].usage, Style::default().fg(Color::Cyan)),
-        ])];
-    }
-    hints
-        .specs
-        .iter()
-        .enumerate()
-        .map(|(index, spec)| {
-            let is_selected = index == selected.min(hints.specs.len().saturating_sub(1));
-            Line::from(vec![
-                Span::styled(
-                    if is_selected { "> " } else { "  " },
-                    Style::default().fg(Color::Cyan),
-                ),
-                Span::styled(
-                    spec.usage,
-                    if is_selected {
-                        Style::default()
-                            .fg(Color::Cyan)
-                            .add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::default().fg(Color::Gray)
-                    },
-                ),
-            ])
-        })
-        .collect()
+// The input cursor is always at the end. Keep everything preceding the current token verbatim.
+fn argument_slot(input: &str) -> Option<(CompletionSource, usize)> {
+    let Some(end) = input.rfind(char::is_whitespace) else {
+        let name = input.strip_prefix('/')?;
+        let spec = crate::command::catalog::find(name)?;
+        let source = spec.completion_source(&[])?;
+        // Keep command-name navigation for prefixes such as /model and /model_browse.
+        if COMMANDS
+            .iter()
+            .any(|other| other.name != name && other.name.starts_with(name))
+        {
+            return None;
+        }
+        return Some((source, input.len()));
+    };
+    let start = end + input[end..].chars().next()?.len_utf8();
+    let mut preceding = input[..end].strip_prefix('/')?.split_whitespace();
+    let spec = crate::command::catalog::find(preceding.next()?)?;
+    Some((
+        spec.completion_source(&preceding.collect::<Vec<_>>())?,
+        start,
+    ))
 }
 
-fn draw(frame: &mut ratatui::Frame<'_>, state: &WorkspaceState) {
+#[derive(Default)]
+struct ArgumentCompletions {
+    source: Option<CompletionSource>,
+    values: Vec<CompletionValue>,
+    pending: Option<tokio::task::JoinHandle<Result<Vec<CompletionValue>, LocalControlError>>>,
+}
+
+impl Drop for ArgumentCompletions {
+    fn drop(&mut self) {
+        if let Some(task) = self.pending.take() {
+            task.abort();
+        }
+    }
+}
+
+fn draw(frame: &mut ratatui::Frame<'_>, state: &mut WorkspaceState) {
+    let mut hits = Vec::new();
+    if let Some(approval) = state.active_approval() {
+        let areas = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(1), Constraint::Length(3)])
+            .split(frame.area());
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title(Span::styled("Approval requested", palette::attention()));
+        let inner = block.inner(areas[0]);
+        let review = Paragraph::new(format!("{}\n\nRequest: {}", approval.text, approval.id))
+            .wrap(Wrap { trim: false });
+        let max_scroll = review
+            .line_count(inner.width)
+            .saturating_sub(usize::from(inner.height));
+        state.approval_scroll = state
+            .approval_scroll
+            .min(u16::try_from(max_scroll).unwrap_or(u16::MAX));
+        frame.render_widget(
+            review.block(block).scroll((state.approval_scroll, 0)),
+            areas[0],
+        );
+        hits.push((areas[0], Click::Content));
+        workspace_ui::approval_buttons(frame, areas[1], state.approval_selection, &mut hits);
+        state.hits = hits;
+        return;
+    }
     let area = frame.area();
-    let command_hints = command_hints(&state.input);
+    let command_hints = command_hints(&state.input).filter(|h| !h.argument_mode);
+    let arguments = state.matching_arguments();
     let hint_height = if state.picking_model() {
-        3
+        state.model_choices.len().min(MAX_COMMAND_HINTS) as u16
+    } else if !arguments.is_empty() {
+        arguments.len().min(MAX_COMMAND_HINTS) as u16
+    } else if matches!(
+        &state.completions.source,
+        Some(CompletionSource::CachedModels(_))
+    ) {
+        1
     } else {
         command_hints
             .as_ref()
-            .map_or(0, |hints| u16::try_from(hints.specs.len()).unwrap_or(6) + 2)
+            .map_or(0, |hints| hints.specs.len() as u16)
     };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),
+            Constraint::Length(1),
             Constraint::Min(4),
             Constraint::Length(hint_height),
-            Constraint::Length(3),
-            Constraint::Length(1),
+            Constraint::Length(2),
         ])
         .split(area);
-    let titles = TABS
-        .iter()
-        .map(|title| Line::from(Span::styled(*title, Style::default().fg(Color::Gray))))
-        .collect::<Vec<_>>();
-    frame.render_widget(
-        Tabs::new(titles)
-            .select(state.tab.index())
-            .highlight_style(
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            )
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title("Assistant Maxxing"),
-            ),
-        chunks[0],
-    );
-    frame.render_widget(
-        Paragraph::new(state.rendered_content())
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(state.tab.title()),
-            )
-            .wrap(Wrap { trim: false })
-            .scroll((state.scroll, 0)),
-        chunks[1],
-    );
+    workspace_ui::header(frame, chunks[0], state, &mut hits);
+    if let Some(selected) = state
+        .workspace_menu
+        .filter(|_| state.provider_prompt.is_none())
+    {
+        workspace_ui::workspace_list(frame, chunks[1], selected, &mut hits);
+        state.hits = hits;
+        return;
+    }
+    let error_title = match state.tab {
+        Tab::Chat => state.transcript_error,
+        Tab::Today if state.today_error.is_some() => Some("Today unavailable"),
+        Tab::Actions if state.action_error.is_some() => Some("Actions unavailable"),
+        Tab::Routines if state.routine_error.is_some() => Some("Routines unavailable"),
+        _ => None,
+    };
+    let block = Block::default()
+        .borders(Borders::TOP)
+        .title(Span::styled(error_title.unwrap_or(""), palette::danger()));
+    let inner = block.inner(chunks[1]);
+    let dashboard = match state.tab {
+        Tab::Today => Some(format_today(state)),
+        Tab::Actions => Some(format_actions(state)),
+        Tab::Routines => Some(format_routines(state)),
+        _ => None,
+    };
+    let text = dashboard
+        .as_ref()
+        .map_or_else(|| state.rendered_content(), |d| Text::raw(d.text()));
+    let paragraph = Paragraph::new(text).wrap(Wrap { trim: false });
+    let mut scroll = state.scroll;
+    let mut chat_max_scroll = state.chat_max_scroll;
+    let offset = if state.tab == Tab::Chat || scroll > 0 {
+        let overflow = paragraph
+            .line_count(inner.width)
+            .saturating_sub(usize::from(inner.height));
+        let bottom = u16::try_from(overflow).unwrap_or(u16::MAX);
+        scroll = scroll.min(bottom);
+        if state.tab == Tab::Chat {
+            chat_max_scroll = bottom;
+            bottom - scroll
+        } else {
+            scroll
+        }
+    } else {
+        scroll
+    };
+    frame.render_widget(paragraph.block(block).scroll((offset, 0)), chunks[1]);
+    hits.push((inner, Click::Content));
+    if let Some(dashboard) = dashboard {
+        workspace_ui::dashboard_rows(&dashboard, inner, offset, &mut hits);
+    }
     if state.picking_model() {
-        frame.render_widget(
-            Paragraph::new(format!(
-                "{}/{}  {}",
-                state.model_index + 1,
-                state.model_choices.len(),
-                state.model_choices[state.model_index].0
-            ))
-            .block(Block::default().borders(Borders::ALL).title("Model picker")),
+        workspace_ui::choice_rows(
+            frame,
             chunks[2],
+            state.model_choices.iter().map(|(label, _)| label.as_str()),
+            state.model_index,
+            Click::Model,
+            &mut hits,
         );
-    } else if let Some(hints) = command_hints.as_ref() {
-        frame.render_widget(
-            Paragraph::new(command_hint_lines(hints, state.command_hint_index)).block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title("Command hints"),
-            ),
+    } else if !arguments.is_empty() {
+        let selected = state.command_hint_index.min(arguments.len() - 1);
+        workspace_ui::choice_rows(
+            frame,
             chunks[2],
+            arguments
+                .iter()
+                .map(|v| v.label.as_deref().unwrap_or(&v.value)),
+            selected,
+            Click::Argument,
+            &mut hits,
+        );
+    } else if let Some(CompletionSource::CachedModels(source)) = &state.completions.source {
+        let message = if state.completions.pending.is_some() {
+            "Reading cached models…".into()
+        } else if state.completions.values.is_empty() {
+            format!("No cached choices available. Browse with /model_browse {source}")
+        } else {
+            "No matching cached models.".into()
+        };
+        frame.render_widget(Paragraph::new(message), chunks[2]);
+    } else if let Some(hints) = command_hints.as_ref() {
+        workspace_ui::choice_rows(
+            frame,
+            chunks[2],
+            hints
+                .specs
+                .iter()
+                .map(|s| s.usage.split_whitespace().next().unwrap_or(s.name)),
+            state.command_hint_index,
+            Click::Command,
+            &mut hits,
         );
     }
-    let input_title = if state.busy { "Working..." } else { "Command" };
+    let input_title = if state.provider_prompt.is_some() {
+        "Private API key · Enter to save · Esc to cancel"
+    } else if state.busy {
+        "Working..."
+    } else {
+        ""
+    };
+    let input_display = match &state.provider_prompt {
+        Some(prompt) if !prompt.key.is_empty() => "••••••••",
+        Some(_) => "",
+        None => state.input.as_str(),
+    };
+    let composer = Block::default().borders(Borders::TOP).title(input_title);
+    let input_area = composer.inner(chunks[3]);
+    let content = if input_display.is_empty() && state.provider_prompt.is_none() {
+        Span::styled("Type a message or /command", palette::muted())
+    } else {
+        Span::raw(input_display)
+    };
     frame.render_widget(
-        Paragraph::new(state.input.as_str())
-            .block(Block::default().borders(Borders::ALL).title(input_title)),
+        Paragraph::new(Line::from(vec![
+            Span::styled("› ", palette::user()),
+            content,
+        ]))
+        .block(composer),
         chunks[3],
     );
-    let help = if state.picking_model() {
-        "↑/↓: select  Enter: fill command  Esc: close picker"
-    } else if state.history_navigation_active() {
-        "↑/↓: history  Tab: complete command  Enter: run  PgUp/PgDn: scroll"
-    } else if command_hints.is_some() {
-        "↑/↓: select  Tab: complete  Enter: run  Esc: detach"
-    } else if state.tab == Tab::Chat {
-        "↑/↓: history  PgUp/PgDn: scroll  Tab: navigate  F9: play  Esc: detach  Ctrl+C: shutdown"
-    } else if state.tab == Tab::Actions {
-        "↑/↓: select  F6: approve  F7: reject  F5: refresh  F9: play  Tab: navigate"
-    } else if state.tab == Tab::Today {
-        today_help(state)
-    } else if state.tab == Tab::Routines {
-        "↑/↓: select  Enter: history  F6: run  F7: pause  F8: resume  F9: play  Tab: navigate"
-    } else {
-        "Tab: navigate  F5: refresh  F9: play  Ctrl+R: read inbox  Esc: detach  Ctrl+C: shutdown"
-    };
-    frame.render_widget(Paragraph::new(help), chunks[4]);
-    if !state.busy {
-        let input_width = chunks[3].width.saturating_sub(2);
+    if !state.busy && input_area.width > 2 && input_area.height > 0 {
         frame.set_cursor_position((
-            chunks[3].x
-                + 1
-                + u16::try_from(state.input.chars().count())
+            input_area.x
+                + 2
+                + u16::try_from(Line::from(input_display).width())
                     .unwrap_or(u16::MAX)
-                    .min(input_width.saturating_sub(1)),
-            chunks[3].y + 1,
+                    .min(input_area.width - 3),
+            input_area.y,
         ));
     }
+    state.scroll = scroll;
+    state.chat_max_scroll = chat_max_scroll;
+    state.hits = hits;
 }
 
 async fn launch_game(client: &LocalControlClient) -> Result<ExitStatus, GameLaunchError> {
@@ -1443,27 +1757,9 @@ fn record_game_result(state: &mut WorkspaceState, result: Result<ExitStatus, Gam
         ),
         Err(error) => format!("Game launch failed: {error}"),
     };
-    state.chat.insert(0, ChatEntry::notice(message));
+    state.append_chat(ChatEntry::notice(message));
     state.tab = Tab::Chat;
     state.scroll = 0;
-}
-
-fn today_help(state: &WorkspaceState) -> &'static str {
-    match state.selected_today().map(|item| item.kind.as_str()) {
-        Some("todo") => {
-            "↑/↓: select  Enter: details  F6: complete  F8: delivery  F9: play  F5: refresh"
-        }
-        Some("reminder") => {
-            "↑/↓: select  F6: cancel  F7: snooze  F8: delivery  F9: play  F5: refresh"
-        }
-        Some("approval" | "routine_action") => {
-            "↑/↓: select  F6: approve  F7: reject  F8: delivery  F9: play  F5: refresh"
-        }
-        Some("routine" | "project" | "completed_todo") => {
-            "↑/↓: select  Enter: details  F8: delivery  F9: play  F5: refresh"
-        }
-        _ => "↑/↓: select  F8: delivery  F9: play  F5: refresh  Tab: navigate",
-    }
 }
 
 struct TerminalGuard {
@@ -1480,7 +1776,8 @@ impl TerminalGuard {
     fn enter() -> Result<Self, TuiError> {
         enable_raw_mode()?;
         let mut stdout = io::stdout();
-        if let Err(error) = execute!(stdout, EnterAlternateScreen) {
+        if let Err(error) = execute!(stdout, EnterAlternateScreen, EnableMouseCapture) {
+            let _ = execute!(stdout, DisableMouseCapture, LeaveAlternateScreen);
             let _ = disable_raw_mode();
             return Err(error.into());
         }
@@ -1488,7 +1785,7 @@ impl TerminalGuard {
             Ok(terminal) => Ok(Self { terminal }),
             Err(error) => {
                 let mut stdout = io::stdout();
-                let _ = execute!(stdout, LeaveAlternateScreen);
+                let _ = execute!(stdout, DisableMouseCapture, LeaveAlternateScreen);
                 let _ = disable_raw_mode();
                 Err(error.into())
             }
@@ -1503,8 +1800,12 @@ impl TerminalGuard {
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
+        let _ = execute!(
+            self.terminal.backend_mut(),
+            DisableMouseCapture,
+            LeaveAlternateScreen
+        );
         let _ = disable_raw_mode();
-        let _ = execute!(self.terminal.backend_mut(), LeaveAlternateScreen);
         let _ = self.terminal.show_cursor();
     }
 }
@@ -1575,7 +1876,23 @@ impl Tab {
     }
 }
 
+struct ProviderPrompt {
+    source: String,
+    key: String,
+}
+
 struct WorkspaceState {
+    hits: Vec<Hit>,
+    workspace_menu: Option<Tab>,
+    approval_count: Option<usize>,
+    older: Option<crate::conversation::TranscriptCursor>,
+    chat_max_scroll: u16,
+    transcript_error: Option<&'static str>,
+    approval_queue: std::collections::VecDeque<super::control::ControlApproval>,
+    approval_selection: usize,
+    approval_scroll: u16,
+    provider_prompt: Option<ProviderPrompt>,
+    completions: ArgumentCompletions,
     model_choices: Vec<(String, String)>,
     model_index: usize,
     tab: Tab,
@@ -1620,6 +1937,17 @@ impl Default for WorkspaceState {
     fn default() -> Self {
         Self {
             tab: Tab::default(),
+            completions: ArgumentCompletions::default(),
+            provider_prompt: None,
+            hits: Vec::new(),
+            workspace_menu: None,
+            approval_count: None,
+            older: None,
+            chat_max_scroll: 0,
+            transcript_error: None,
+            approval_queue: Default::default(),
+            approval_selection: 0,
+            approval_scroll: 0,
             model_choices: Vec::new(),
             model_index: 0,
             input: String::new(),
@@ -1655,6 +1983,183 @@ impl Default for WorkspaceState {
 }
 
 impl WorkspaceState {
+    async fn reload_transcript(&mut self, client: &LocalControlClient) {
+        match client.active_transcript(None).await {
+            Ok(page) => self.apply_transcript(page, None),
+            Err(_) => {
+                self.transcript_error = Some("Could not load conversation. Press F5 to retry.")
+            }
+        }
+    }
+
+    fn apply_transcript(
+        &mut self,
+        page: crate::conversation::TranscriptPage,
+        requested: Option<&crate::conversation::TranscriptCursor>,
+    ) {
+        let prepend =
+            requested.is_some_and(|c| Some(&c.conversation_id) == page.conversation_id.as_ref());
+        let entries = page.messages.into_iter().map(|message| {
+            if message.role == "user" {
+                ChatEntry::response(message.content, String::new(), ChatFormat::Plain)
+            } else {
+                ChatEntry {
+                    operation_id: None,
+                    input: None,
+                    response: message.content,
+                    format: ChatFormat::Markdown,
+                }
+            }
+        });
+        if prepend {
+            self.chat.splice(0..0, entries);
+        } else {
+            self.chat = entries.collect();
+            self.scroll = 0;
+        }
+        self.older = page.older;
+        self.transcript_error = None;
+    }
+    fn active_approval(&self) -> Option<&super::control::ControlApproval> {
+        if self.pending.is_some() || self.provider_prompt.is_some() {
+            return None;
+        }
+        self.approval_queue.front()
+    }
+
+    fn queue_approvals(&mut self, approvals: &[super::control::ControlApproval]) {
+        for approval in approvals {
+            if !self
+                .approval_queue
+                .iter()
+                .any(|queued| queued.id == approval.id)
+            {
+                self.approval_queue.push_back(approval.clone());
+            }
+        }
+    }
+
+    fn clear_approval_prompts(&mut self) {
+        self.approval_queue.clear();
+        self.approval_scroll = 0;
+        self.approval_selection = 0;
+    }
+
+    fn take_approval_decision(&mut self) -> Option<String> {
+        let approval = self.approval_queue.pop_front()?;
+        self.approval_scroll = 0;
+        match std::mem::take(&mut self.approval_selection) {
+            1 => Some(format!("/approve {}", approval.id)),
+            2 => Some(format!("/reject {}", approval.id)),
+            _ => None,
+        }
+    }
+    fn append_chat(&mut self, entry: ChatEntry) {
+        self.chat.push(entry);
+        self.scroll = 0;
+    }
+
+    fn show_chat_turn(
+        &mut self,
+        input: String,
+        operation_id: &str,
+        response: String,
+        format: ChatFormat,
+    ) {
+        let mut turn = ChatEntry::response(input, response, format);
+        turn.operation_id = Some(operation_id.to_owned());
+        if let Some(existing) = self
+            .chat
+            .iter_mut()
+            .rev()
+            .find(|entry| entry.operation_id.as_deref() == Some(operation_id))
+        {
+            *existing = turn;
+        } else {
+            self.append_chat(turn);
+        }
+    }
+    async fn refresh_completions(&mut self, client: &LocalControlClient) {
+        let source = argument_slot(&self.input).map(|(source, _)| source);
+        if source != self.completions.source {
+            self.completions = ArgumentCompletions::default();
+            self.completions.source = source.clone();
+            if let Some(source) = source {
+                let client = client.clone();
+                self.completions.pending = Some(tokio::spawn(async move {
+                    client.completion_values(source).await
+                }));
+            }
+        }
+        if self
+            .completions
+            .pending
+            .as_ref()
+            .is_some_and(|task| task.is_finished())
+            && let Some(task) = self.completions.pending.take()
+            && let Ok(Ok(values)) = task.await
+        {
+            self.completions.values = values;
+        }
+    }
+
+    fn matching_arguments(&self) -> Vec<&CompletionValue> {
+        let Some((source, start)) = argument_slot(&self.input) else {
+            return Vec::new();
+        };
+        if Some(source) != self.completions.source {
+            return Vec::new();
+        }
+        let prefix = self.input[start..].to_ascii_lowercase();
+        self.completions
+            .values
+            .iter()
+            .filter(|item| {
+                prefix.is_empty()
+                    || item.value.to_ascii_lowercase().starts_with(&prefix)
+                    || item
+                        .label
+                        .as_ref()
+                        .is_some_and(|label| label.to_ascii_lowercase().contains(&prefix))
+            })
+            .collect()
+    }
+
+    fn move_argument(&mut self, forward: bool) -> bool {
+        let count = self.matching_arguments().len();
+        if count == 0 {
+            return false;
+        }
+        let current = self.command_hint_index.min(count - 1);
+        self.command_hint_index = if forward {
+            (current + 1) % count
+        } else {
+            (current + count - 1) % count
+        };
+        true
+    }
+
+    fn complete_argument(&mut self) -> bool {
+        let Some((_, start)) = argument_slot(&self.input) else {
+            return false;
+        };
+        let matches = self.matching_arguments();
+        let Some(value) = matches.get(self.command_hint_index.min(matches.len().saturating_sub(1)))
+        else {
+            return false;
+        };
+        let separator = if self.input[..start].ends_with(char::is_whitespace) {
+            ""
+        } else {
+            " "
+        };
+        let replacement = format!("{separator}{} ", value.value);
+        self.input.replace_range(start.., &replacement);
+        self.command_hint_index = 0;
+        self.retry_operation_id = None;
+        self.reset_history_navigation();
+        true
+    }
     fn picking_model(&self) -> bool {
         self.tab == Tab::Chat
             && !self.busy
@@ -1769,11 +2274,11 @@ impl WorkspaceState {
                     .join("\n\n")
             }
         } else if self.tab == Tab::Actions {
-            format_actions(self)
+            format_actions(self).text()
         } else if self.tab == Tab::Today {
-            format_today(self)
+            format_today(self).text()
         } else if self.tab == Tab::Routines {
-            format_routines(self)
+            format_routines(self).text()
         } else {
             self.panels[self.tab.index()].clone()
         }
@@ -1795,6 +2300,16 @@ impl WorkspaceState {
         destination: Tab,
     ) {
         self.busy = true;
+        if destination == Tab::Chat && !input.trim_start().starts_with('/') {
+            self.tab = Tab::Chat;
+            self.scroll = 0;
+            self.show_chat_turn(
+                input.clone(),
+                &operation_id,
+                "Waiting for reply…".into(),
+                ChatFormat::Pending,
+            );
+        }
         let command_client = client.clone();
         self.pending = Some(tokio::spawn(async move {
             let response = command_client
@@ -1986,9 +2501,9 @@ mod tests {
     use super::{
         ChatEntry, RoutineActionControlItem, RoutineDashboardControlItem, RoutineOperation,
         RoutineRunControlItem, Tab, TodayControlItem, TodayOperation, WorkspaceState,
-        action_decision_command, command_hint_lines, command_hints, configured_game_command,
-        format_actions, format_response, format_routine_dashboard_item, format_routine_run,
-        format_routines, format_today, game_executable_path, render_chat, render_markdown,
+        action_decision_command, command_hints, configured_game_command, format_actions,
+        format_response, format_routine_dashboard_item, format_routine_run, format_routines,
+        format_today, game_executable_path, render_chat, render_markdown,
         routine_operation_command, today_delivery_toggle_command, today_operation_command,
     };
     use crate::terminal::control::GameSessionLaunch;
@@ -2082,6 +2597,114 @@ mod tests {
     }
 
     #[test]
+    fn argument_completion_scrolls_all_configured_values_and_fills_only_the_current_token() {
+        let mut state = WorkspaceState::default();
+        state.completions.source = Some(super::CompletionSource::Providers);
+        state.completions.values = (0..10).map(|n| format!("Lab-{n}").into()).collect();
+        state.input = "/model_add   new-alias  la".into();
+        for _ in 0..8 {
+            assert!(state.move_argument(true));
+        }
+        assert!(state.complete_argument());
+        assert_eq!(state.input, "/model_add   new-alias  Lab-8 ");
+        assert!(state.matching_arguments().is_empty());
+        state.input = "/model_browse ".into();
+        assert!(state.move_argument(false));
+        assert!(state.complete_argument());
+        assert_eq!(state.input, "/model_browse Lab-9 ");
+    }
+
+    #[test]
+    fn model_use_filters_cached_labels_and_inserts_the_source_specific_choice() {
+        let mut state = WorkspaceState::default();
+        state.input.push_str("/model_use openrouter llama");
+        state.completions.source = Some(super::CompletionSource::CachedModels("openrouter".into()));
+        state.completions.values = vec![super::CompletionValue {
+            value: "123456789abc".into(),
+            label: Some("vendor/model (Llama Chat)".into()),
+        }];
+        assert!(state.complete_argument());
+        assert_eq!(state.input, "/model_use openrouter 123456789abc ");
+        assert!(state.matching_arguments().is_empty());
+        state.input = "/model_use groq ".into();
+        assert!(!state.complete_argument());
+    }
+
+    #[test]
+    fn alias_completion_does_not_offer_provider_names_or_complete_new_aliases() {
+        let mut state = WorkspaceState::default();
+        state.completions.source = Some(super::CompletionSource::ModelAliases);
+        state.completions.values = ["Work", "Personal"].map(|s| s.to_owned().into()).into();
+        for input in [
+            "/model_browse ",
+            "/model_use lab key ",
+            "/model_add ",
+            "/model nope",
+        ] {
+            state.input = input.into();
+            assert!(!state.complete_argument());
+        }
+        state.input = "/routine_model routine-id p".into();
+        assert!(state.complete_argument());
+        assert_eq!(state.input, "/routine_model routine-id Personal ");
+    }
+
+    #[test]
+    fn completed_setup_name_immediately_offers_configured_sources() {
+        let mut state = WorkspaceState::default();
+        state.input.push_str("/setup");
+        state.completions.source = Some(super::CompletionSource::SetupTargets);
+        state.completions.values = ["groq", "openrouter"].map(|s| s.to_owned().into()).into();
+        assert_eq!(state.matching_arguments().len(), 2);
+        assert!(state.move_argument(true));
+        assert!(state.complete_argument());
+        assert_eq!(state.input, "/setup openrouter ");
+        assert!(super::argument_slot("/set").is_none());
+        assert!(super::argument_slot("/model").is_none());
+    }
+
+    #[test]
+    fn setup_and_browse_return_through_the_read_only_command_path() {
+        use crate::command::{CommandClass, ParsedInput, parse};
+        for input in ["/setup", "/setup openrouter", "/model_browse openrouter"] {
+            let ParsedInput::Command(command) = parse(input) else {
+                panic!("expected a command")
+            };
+            assert_eq!(command.class(), CommandClass::Read);
+        }
+    }
+
+    #[tokio::test]
+    async fn private_key_input_bypasses_command_editor_and_history_and_can_be_cancelled() {
+        let client =
+            super::LocalControlClient::new("127.0.0.1:1".parse().unwrap(), "test".into()).unwrap();
+        let mut state = WorkspaceState::default();
+        state.provider_prompt = Some(super::ProviderPrompt {
+            source: "fixture".into(),
+            key: String::new(),
+        });
+        for c in "fixture-key".chars() {
+            super::handle_key(
+                &client,
+                &mut state,
+                super::KeyEvent::new(super::KeyCode::Char(c), super::KeyModifiers::NONE),
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(state.provider_prompt.as_ref().unwrap().key, "fixture-key");
+        assert!(state.input.is_empty() && state.input_history.is_empty() && state.chat.is_empty());
+        super::handle_key(
+            &client,
+            &mut state,
+            super::KeyEvent::new(super::KeyCode::Esc, super::KeyModifiers::NONE),
+        )
+        .await
+        .unwrap();
+        assert!(state.provider_prompt.is_none() && state.input_history.is_empty());
+    }
+
+    #[test]
     fn command_hint_selection_wraps_and_tab_completes_names() {
         let mut state = WorkspaceState::default();
         state.input = "/model_d".to_owned();
@@ -2139,26 +2762,6 @@ mod tests {
     }
 
     #[test]
-    fn selected_command_hint_is_visually_distinct() {
-        let hints = command_hints("/model_d").unwrap();
-        let lines = command_hint_lines(&hints, 1);
-
-        assert_eq!(lines[1].spans[0].content, "> ");
-        assert!(
-            lines[1].spans[1]
-                .style
-                .add_modifier
-                .contains(Modifier::BOLD)
-        );
-        assert!(
-            !lines[0].spans[1]
-                .style
-                .add_modifier
-                .contains(Modifier::BOLD)
-        );
-    }
-
-    #[test]
     fn markdown_renderer_styles_common_chat_blocks() {
         let lines = render_markdown(
             "# Heading\n\nUse **bold**, *care*, and `code`.\n\n- first\n- second\n\n[site](https://example.com)",
@@ -2202,17 +2805,174 @@ mod tests {
     }
 
     #[test]
+    fn approval_prompt_decides_only_the_displayed_request_and_resets_to_later() {
+        use super::super::control::ControlApproval;
+        let approvals = ["first", "second", "third", "fourth"].map(|id| ControlApproval {
+            id: id.into(),
+            text: format!("Review {id}"),
+        });
+        let mut state = WorkspaceState::default();
+        state.input.push_str("unfinished draft");
+        state.queue_approvals(&approvals);
+        state.queue_approvals(&approvals);
+        assert_eq!(state.approval_queue.len(), 4);
+        assert_eq!(state.active_approval().unwrap().text, "Review first");
+        assert_eq!(state.take_approval_decision(), None);
+        state.approval_selection = 1;
+        assert_eq!(
+            state.take_approval_decision().as_deref(),
+            Some("/approve second")
+        );
+        assert_eq!(state.approval_selection, 0);
+        state.approval_selection = 2;
+        assert_eq!(
+            state.take_approval_decision().as_deref(),
+            Some("/reject third")
+        );
+        state.clear_approval_prompts();
+        assert!(state.active_approval().is_none());
+        assert_eq!(state.input, "unfinished draft");
+    }
+
+    #[test]
+    fn loading_older_transcript_messages_preserves_scroll_and_a_switch_replaces_the_chat() {
+        use crate::conversation::{TranscriptCursor, TranscriptMessage, TranscriptPage};
+        let page = |id: &str, sequence, role: &str, text: &str| TranscriptPage {
+            conversation_id: Some(id.into()),
+            older: None,
+            messages: vec![TranscriptMessage {
+                sequence,
+                role: role.into(),
+                content: text.into(),
+            }],
+        };
+        let cursor = TranscriptCursor {
+            conversation_id: "first".into(),
+            before_sequence: 2,
+        };
+        let mut state = WorkspaceState::default();
+        state.apply_transcript(page("first", 2, "assistant", "Final **reply**"), None);
+        state.scroll = 10;
+        state.apply_transcript(page("first", 1, "user", "Original question"), Some(&cursor));
+        assert_eq!(state.scroll, 10);
+        assert_eq!(state.chat[0].input.as_deref(), Some("Original question"));
+        assert!(
+            state.chat[1].format == super::ChatFormat::Markdown && state.approval_queue.is_empty()
+        );
+        state.apply_transcript(
+            page("second", 1, "user", "Another conversation"),
+            Some(&cursor),
+        );
+        assert_eq!(state.chat.len(), 1);
+        assert_eq!(state.scroll, 0);
+    }
+
+    #[tokio::test]
+    async fn wheel_scrolls_chat_from_the_bottom_and_review_from_the_top() {
+        let client =
+            super::LocalControlClient::new("127.0.0.1:1".parse().unwrap(), "test".into()).unwrap();
+        let mut state = WorkspaceState::default();
+        super::scroll_view(&client, &mut state, -3).await;
+        assert_eq!(state.scroll, 3);
+        super::scroll_view(&client, &mut state, 3).await;
+        assert_eq!(state.scroll, 0);
+        state.queue_approvals(&[super::super::control::ControlApproval {
+            id: "test".into(),
+            text: "Review".into(),
+        }]);
+        super::scroll_view(&client, &mut state, 3).await;
+        assert_eq!(state.approval_scroll, 3);
+        assert_eq!(state.scroll, 0);
+        assert_eq!(state.approval_selection, 0);
+    }
+
+    #[test]
+    fn replies_update_their_own_turn_even_with_identical_inputs() {
+        let mut state = WorkspaceState::default();
+        for id in ["one", "two"] {
+            state.show_chat_turn(
+                "same message".into(),
+                id,
+                "Waiting for reply…".into(),
+                super::ChatFormat::Pending,
+            );
+        }
+        state.show_chat_turn(
+            "same message".into(),
+            "one",
+            "first reply".into(),
+            super::ChatFormat::Markdown,
+        );
+        assert_eq!(state.chat.len(), 2);
+        assert_eq!(state.chat[0].response, "first reply");
+        assert_eq!(state.chat[0].format, super::ChatFormat::Markdown);
+        assert_eq!(state.chat[1].response, "Waiting for reply…");
+    }
+
+    #[tokio::test]
+    async fn submission_shows_message_before_request_finishes_and_retry_reuses_turn() {
+        let client =
+            super::LocalControlClient::new("127.0.0.1:1".parse().unwrap(), "test".into()).unwrap();
+        let mut state = WorkspaceState::default();
+        state.start_command(&client, "hello".into(), "op-id".into(), Tab::Chat);
+        assert_eq!(state.chat[0].input.as_deref(), Some("hello"));
+        assert_eq!(state.chat[0].response, "Waiting for reply…");
+        while !state.pending.as_ref().unwrap().is_finished() {
+            tokio::task::yield_now().await;
+        }
+        super::finish_pending(&client, &mut state).await.unwrap();
+        assert!(state.chat[0].response.contains("retry"));
+        let retry = state.retry_operation_id.take().unwrap();
+        let input = std::mem::take(&mut state.input);
+        state.start_command(&client, input, retry, Tab::Chat);
+        assert_eq!(state.chat.len(), 1);
+        assert_eq!(state.chat[0].response, "Waiting for reply…");
+    }
+
+    #[test]
+    fn chat_appends_turns_and_follows_the_bottom_after_wrapping() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut state = WorkspaceState::default();
+        state.tab = super::Tab::Chat;
+        state.append_chat(ChatEntry::notice("oldest message"));
+        state.append_chat(ChatEntry::response(
+            "question".into(),
+            format!("{}\n\nlatest reply", "wrapped words ".repeat(50)),
+            super::ChatFormat::Markdown,
+        ));
+        let history = state.content();
+        assert!(history.find("oldest message").unwrap() < history.find("question").unwrap());
+        let mut terminal = Terminal::new(TestBackend::new(36, 16)).unwrap();
+        let mut screen = |state: &mut WorkspaceState| {
+            terminal.draw(|frame| super::draw(frame, state)).unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+        };
+        assert!(screen(&mut state).contains("latest reply"));
+        state.scroll = u16::MAX;
+        let top = screen(&mut state);
+        assert!(top.contains("oldest message") && !top.contains("latest reply"));
+        state.append_chat(ChatEntry::notice("newest notice"));
+        assert!(screen(&mut state).contains("newest notice"));
+    }
+
+    #[test]
     fn chat_renders_markdown_only_for_assistant_responses() {
         let text = render_chat(&[
             ChatEntry::response(
                 "show **literally**".to_owned(),
                 "This is **styled**.".to_owned(),
-                true,
+                super::ChatFormat::Markdown,
             ),
             ChatEntry::response(
                 "/command".to_owned(),
                 "Keep **plain** markers.".to_owned(),
-                false,
+                super::ChatFormat::Plain,
             ),
         ]);
 
@@ -2234,6 +2994,8 @@ mod tests {
     #[test]
     fn semantic_command_failures_are_visibly_errors() {
         let text = format_response(super::super::control::ExecuteControlResponse {
+            mutation_performed: false,
+            credential_prompt: None,
             model_choices: Vec::new(),
             ok: false,
             status: "conflict".to_owned(),
@@ -2265,7 +3027,7 @@ mod tests {
         ]);
 
         assert_eq!(state.selected_today().unwrap().id, "second");
-        let text = format_today(&state);
+        let text = format_today(&state).text();
         assert!(text.contains("> [approval] second"));
         assert!(text.contains("Scheduled Today delivery: active"));
         assert!(!text.contains("unsafe\nline"));
@@ -2345,7 +3107,7 @@ mod tests {
         ]);
 
         assert_eq!(state.selected_action().unwrap().id, "second");
-        let text = format_actions(&state);
+        let text = format_actions(&state).text();
         assert!(text.contains("> second | running | internal_write"));
         assert!(text.contains("Review the quarterly plan"));
         assert!(!text.contains("arguments"));
@@ -2416,7 +3178,11 @@ mod tests {
         ]);
 
         assert_eq!(state.selected_routine().unwrap().routine_id, "second");
-        assert!(format_routines(&state).contains("> second | healthy | paused"));
+        assert!(
+            format_routines(&state)
+                .text()
+                .contains("> second | healthy | paused")
+        );
     }
 
     #[test]

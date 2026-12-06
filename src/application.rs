@@ -659,6 +659,14 @@ impl ApplicationServices {
         self.conversations.search_history(user.id, query).await
     }
 
+    pub(crate) async fn active_transcript(
+        &self,
+        user: &User,
+        cursor: Option<&crate::conversation::TranscriptCursor>,
+    ) -> Result<crate::conversation::TranscriptPage, ConversationError> {
+        self.conversations.active_transcript(user.id, cursor).await
+    }
+
     pub(crate) async fn list_conversations(
         &self,
         user: &User,
@@ -1478,6 +1486,14 @@ impl ApplicationServices {
         self.model_catalog.select_model(user.id, alias, now).await
     }
 
+    pub(crate) async fn cached_candidates(
+        &self,
+        user: &User,
+        source: &str,
+    ) -> Result<Vec<crate::model::discovery::Candidate>, CatalogError> {
+        self.model_catalog.cached_candidates(user.id, source).await
+    }
+
     pub(crate) async fn browse_models(
         &self,
         user: &User,
@@ -1495,10 +1511,10 @@ impl ApplicationServices {
         user: &User,
         source: &str,
         choice: &str,
-        alias: &str,
+        alias: Option<&str>,
         options: crate::model::discovery::Overrides,
         now: DateTime<Utc>,
-    ) -> Result<(), CatalogError> {
+    ) -> Result<String, CatalogError> {
         self.model_catalog
             .enable_choice(user.id, source, choice, alias, options, now)
             .await
@@ -1510,6 +1526,17 @@ impl ApplicationServices {
         now: DateTime<Utc>,
     ) -> Result<(), CatalogError> {
         self.model_catalog.reset_model_selection(user.id, now).await
+    }
+
+    pub(crate) async fn save_provider_key(
+        &self,
+        user: &User,
+        name: &str,
+        key: String,
+    ) -> Result<(), CatalogError> {
+        self.model_catalog
+            .save_provider_key(user.id, name, key, Utc::now())
+            .await
     }
 
     pub(crate) async fn list_providers(

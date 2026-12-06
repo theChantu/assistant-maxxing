@@ -1,5 +1,6 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CommandKind {
+    Docs,
     Invite,
     ApiTokenCreate,
     ApiTokens,
@@ -19,6 +20,7 @@ pub(crate) enum CommandKind {
     ModelReset,
     ModelCatalog,
     ProviderAdd,
+    Setup,
     ProviderDisable,
     ModelAdd,
     ModelDefault,
@@ -133,10 +135,43 @@ pub(crate) struct CommandSpec {
     pub(crate) arguments: ArgumentCount,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum CompletionSource {
+    CachedModels(String),
+    SetupTargets,
+    Providers,
+    ModelAliases,
+}
+
+impl CommandSpec {
+    pub(crate) fn completion_source(&self, preceding: &[&str]) -> Option<CompletionSource> {
+        use CommandKind::*;
+        if let (ModelUse, [source]) = (self.kind, preceding) {
+            return Some(CompletionSource::CachedModels((*source).into()));
+        }
+        match (self.kind, preceding.len()) {
+            (Setup, 0) => Some(CompletionSource::SetupTargets),
+            (ModelBrowse | ModelUse | ProviderDisable, 0) | (ModelAdd, 1) => {
+                Some(CompletionSource::Providers)
+            }
+            (Model | ModelDefault | ModelDisable, 0) | (RoutineModel, 1) => {
+                Some(CompletionSource::ModelAliases)
+            }
+            _ => None,
+        }
+    }
+}
+
 pub(super) const ROUTINE_CREATE_USAGE: &str =
     "/routine_create <daily HH:MM|weekly mon,wed HH:MM> [actions=<policy>] [tools=<scope>] <goal>";
 
 pub(crate) const COMMANDS: &[CommandSpec] = &[
+    spec(
+        "docs",
+        "/docs [command]",
+        CommandKind::Docs,
+        ArgumentCount::AtMost(1),
+    ),
     spec(
         "invite",
         "/invite",
@@ -223,7 +258,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
     ),
     spec(
         "model_use",
-        "/model_use <source> <choice> <alias> [context=N] [output=N] [caps=text,tools,...]",
+        "/model_use <source> <model-id|choice> [alias] [context=N] [output=N] [caps=text,tools,...]",
         CommandKind::ModelUse,
         ArgumentCount::Any,
     ),
@@ -246,8 +281,14 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         ArgumentCount::Exactly(0),
     ),
     spec(
+        "setup",
+        "/setup [target]",
+        CommandKind::Setup,
+        ArgumentCount::AtMost(1),
+    ),
+    spec(
         "provider_add",
-        "/provider_add <name> <kind> <base-url> <api-key-env|none>",
+        "/provider_add <name> <kind> <base-url> [api-key-env|none]",
         CommandKind::ProviderAdd,
         ArgumentCount::AtMost(4),
     ),

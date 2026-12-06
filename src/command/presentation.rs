@@ -593,7 +593,7 @@ pub(crate) fn discovered_models(
         ));
     }
     lines.push(format!(
-        "Enable and use: /model_use {source} <choice> <alias> [context=N] [output=N] [caps=...]"
+        "Enable and use: /model_use {source} <model-id|choice> [alias] [context=N] [output=N] [caps=...]"
     ));
     let filter = if tools { " --tools" } else { "" };
     if page < pages {
@@ -617,6 +617,10 @@ pub(crate) fn discovered_models(
         format!("/model_browse {source}{filter} --refresh page={page} {query}"),
     ));
     let mut outcome = super::outcome::CommandOutcome::display(lines.join("\n"));
+    choices.push((
+        "Set up provider credentials".into(),
+        format!("/setup {source}"),
+    ));
     outcome.model_choices = choices;
     outcome
 }

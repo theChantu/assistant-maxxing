@@ -184,14 +184,18 @@ pub(super) async fn fetch(source: &ModelProvider) -> Result<Vec<Candidate>, &'st
         .build()
         .map_err(|_| "Discovery client unavailable.")?;
     let mut request = client.get(url);
-    if let Some(key) = &source.api_key_env {
-        request = request
-            .bearer_auth(std::env::var(key).map_err(|_| "Provider credential is unavailable.")?);
+    // OpenRouter's official /models endpoint is public. Chat still uses the source's own key.
+    let public_catalog =
+        source.base_url.as_str().trim_end_matches('/') == super::OPENROUTER_BASE_URL;
+    if !public_catalog && let Some(key) = source.api_key(|name| std::env::var(name).ok()).await? {
+        request = request.bearer_auth(key);
     }
     let mut response = request.send().await.map_err(|_| "Cannot reach provider.")?;
     if !response.status().is_success() {
         return Err(match response.status().as_u16() {
-            401 | 403 => "Provider rejected the credentials.",
+            401 | 403 => {
+                "Provider rejected the credentials. Run /setup for this source in the terminal."
+            }
             429 => "Provider rate limited the request.",
             404 => "Source does not expose a model list here; manual setup is available.",
             _ => "Provider model-list request failed.",

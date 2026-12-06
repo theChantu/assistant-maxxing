@@ -1879,6 +1879,62 @@ impl ConversationStore {
         Ok(rows)
     }
 
+    pub(crate) async fn active_transcript(
+        &self,
+        owner: UserId,
+        cursor: Option<&super::TranscriptCursor>,
+    ) -> Result<super::TranscriptPage, ConversationError> {
+        const PAGE_SIZE: usize = 50;
+        let tx = self.db.begin().await?;
+        require_active_user_orm(&tx, owner).await?;
+        let active = conversation_entity::Entity::find()
+            .filter(conversation_entity::Column::UserId.eq(owner.as_i64()))
+            .filter(conversation_entity::Column::Status.eq("active"))
+            .one(&tx)
+            .await?;
+        let Some(active) = active else {
+            return Ok(Default::default());
+        };
+        // If another transport switched conversations, return the newest page of the current one.
+        let before = cursor
+            .filter(|c| c.conversation_id == active.id)
+            .map(|c| c.before_sequence)
+            .unwrap_or(i64::MAX);
+        let mut messages =
+            super::TranscriptMessage::find_by_statement(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "SELECT sequence, role, content FROM messages m
+             WHERE user_id = ? AND conversation_id = ? AND sequence < ?
+             AND role IN ('user','assistant') AND content IS NOT NULL AND content != ''
+             AND NOT EXISTS (SELECT 1 FROM message_tool_calls t WHERE t.assistant_message_id = m.id)
+             ORDER BY sequence DESC LIMIT ?",
+                [
+                    owner.as_i64().into(),
+                    active.id.clone().into(),
+                    before.into(),
+                    ((PAGE_SIZE + 1) as i64).into(),
+                ],
+            ))
+            .all(&tx)
+            .await?;
+        tx.commit().await?;
+        let has_older = messages.len() > PAGE_SIZE;
+        messages.truncate(PAGE_SIZE);
+        messages.reverse();
+        let older = messages
+            .first()
+            .filter(|_| has_older)
+            .map(|m| super::TranscriptCursor {
+                conversation_id: active.id.clone(),
+                before_sequence: m.sequence,
+            });
+        Ok(super::TranscriptPage {
+            conversation_id: Some(active.id),
+            messages,
+            older,
+        })
+    }
+
     pub(crate) async fn list_conversations(
         &self,
         user_id: UserId,
@@ -3216,6 +3272,53 @@ mod tests {
         assert_eq!(export.conversations[0].messages.len(), 2);
         assert_eq!(export.conversations[0].messages[0].sequence, 1);
         assert_eq!(export.conversations[0].messages[1].sequence, 2);
+    }
+
+    #[tokio::test]
+    async fn active_transcript_pages_visible_messages_without_crossing_users_or_conversations() {
+        let (_dir, store, _, admin, member) = test_store().await;
+        assert!(
+            store
+                .active_transcript(admin.id, None)
+                .await
+                .unwrap()
+                .conversation_id
+                .is_none()
+        );
+        for n in 1..=53 {
+            let text = format!("Message {n}");
+            store
+                .append_inbound(admin.id, &source(&n.to_string(), &text), &text, timestamp())
+                .await
+                .unwrap();
+        }
+        let newest = store.active_transcript(admin.id, None).await.unwrap();
+        assert_eq!(newest.messages.len(), 50);
+        assert_eq!(newest.messages[0].content, "Message 4");
+        assert_eq!(newest.messages[49].content, "Message 53");
+        let cursor = newest.older.as_ref();
+        let older = store.active_transcript(admin.id, cursor).await.unwrap();
+        assert_eq!(
+            older
+                .messages
+                .iter()
+                .map(|m| m.sequence)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert!(older.older.is_none());
+        assert!(
+            store
+                .active_transcript(member.id, cursor)
+                .await
+                .unwrap()
+                .messages
+                .is_empty()
+        );
+        let new_id = store.new_conversation(admin.id, timestamp()).await.unwrap();
+        let switched = store.active_transcript(admin.id, cursor).await.unwrap();
+        assert_eq!(switched.conversation_id, Some(new_id));
+        assert!(switched.messages.is_empty());
     }
 
     #[tokio::test]

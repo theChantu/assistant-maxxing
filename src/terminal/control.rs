@@ -145,6 +145,10 @@ impl LocalControlServer {
     ) -> Result<(), LocalControlError> {
         let active_session = Router::new()
             .route("/execute", post(execute_input))
+            .route("/approval-count", get(approval_count))
+            .route("/transcript", post(active_transcript))
+            .route("/completion-values", post(completion_values))
+            .route("/provider-key", post(save_provider_key))
             .route("/inbox", get(inbox))
             .route("/today", get(today))
             .route("/routine-actions", get(routine_actions))
@@ -534,6 +538,154 @@ async fn routine_dashboard(
             recent_runs: Vec::new(),
         }),
     }
+}
+
+#[derive(Serialize, Deserialize)]
+struct ProviderKeyInput {
+    source: String,
+    key: String,
+}
+
+async fn save_provider_key(
+    State(state): State<ControlState>,
+    Json(input): Json<ProviderKeyInput>,
+) -> Result<Json<()>, StatusCode> {
+    let user = state
+        .services
+        .resolve_principal(&state.principal)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::FORBIDDEN)?;
+    state
+        .services
+        .save_provider_key(&user, &input.source, input.key)
+        .await
+        .map_err(|error| match error {
+            crate::model::catalog::CatalogError::Forbidden => StatusCode::FORBIDDEN,
+            crate::model::catalog::CatalogError::NotFound => StatusCode::NOT_FOUND,
+            _ => StatusCode::BAD_REQUEST,
+        })?;
+    Ok(Json(()))
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct CompletionValue {
+    pub(crate) value: String,
+    pub(crate) label: Option<String>,
+}
+
+impl From<String> for CompletionValue {
+    fn from(value: String) -> Self {
+        Self { value, label: None }
+    }
+}
+
+async fn active_transcript(
+    State(state): State<ControlState>,
+    Json(cursor): Json<Option<crate::conversation::TranscriptCursor>>,
+) -> Result<Json<crate::conversation::TranscriptPage>, StatusCode> {
+    let user = state
+        .services
+        .resolve_principal(&state.principal)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::FORBIDDEN)?;
+    state
+        .services
+        .active_transcript(&user, cursor.as_ref())
+        .await
+        .map(Json)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+async fn approval_count(State(state): State<ControlState>) -> Result<Json<usize>, StatusCode> {
+    let user = state
+        .services
+        .resolve_principal(&state.principal)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::FORBIDDEN)?;
+    let approvals = state
+        .services
+        .pending_approvals(&user, Utc::now())
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(
+        approvals
+            .iter()
+            .filter(|a| a.status == "pending_decision")
+            .count(),
+    ))
+}
+
+async fn completion_values(
+    State(state): State<ControlState>,
+    Json(source): Json<crate::command::catalog::CompletionSource>,
+) -> Result<Json<Vec<CompletionValue>>, StatusCode> {
+    use crate::command::catalog::CompletionSource;
+    let user = state
+        .services
+        .resolve_principal(&state.principal)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::FORBIDDEN)?;
+    let values = match source {
+        CompletionSource::CachedModels(source) => {
+            if !user.is_admin() {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            state
+                .services
+                .cached_candidates(&user, &source)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                .into_iter()
+                .map(|model| {
+                    let value = model.choice(&source);
+                    let label = match model.name {
+                        Some(name) if name != model.id => format!("{} ({name})", model.id),
+                        _ => model.id,
+                    };
+                    CompletionValue {
+                        value,
+                        label: Some(label),
+                    }
+                })
+                .collect()
+        }
+        CompletionSource::Providers | CompletionSource::SetupTargets => {
+            if !user.is_admin() {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            let providers = state
+                .services
+                .list_providers(&user)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            if source == CompletionSource::SetupTargets {
+                crate::model::ModelProvider::setup_targets(&providers)
+                    .into_iter()
+                    .map(|(name, _)| name.to_owned().into())
+                    .collect()
+            } else {
+                providers
+                    .into_iter()
+                    .filter(|p| p.enabled)
+                    .map(|p| p.name.into())
+                    .collect()
+            }
+        }
+        CompletionSource::ModelAliases => state
+            .services
+            .selectable_models(&user)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .models
+            .into_iter()
+            .map(|m| m.alias.into())
+            .collect(),
+    };
+    Ok(Json(values))
 }
 
 async fn today(State(state): State<ControlState>) -> Json<TodayControlResponse> {
@@ -1003,6 +1155,38 @@ impl LocalControlClient {
         decode(response).await
     }
 
+    pub(crate) async fn save_provider_key(
+        &self,
+        source: String,
+        key: String,
+    ) -> Result<(), LocalControlError> {
+        self.post_json("provider-key", &ProviderKeyInput { source, key })
+            .await
+    }
+
+    pub(crate) async fn active_transcript(
+        &self,
+        cursor: Option<&crate::conversation::TranscriptCursor>,
+    ) -> Result<crate::conversation::TranscriptPage, LocalControlError> {
+        self.post_json("transcript", &cursor).await
+    }
+
+    pub(crate) async fn approval_count(&self) -> Result<usize, LocalControlError> {
+        decode(
+            self.authenticated(self.client.get(self.url("approval-count")?))?
+                .send()
+                .await?,
+        )
+        .await
+    }
+
+    pub(crate) async fn completion_values(
+        &self,
+        source: crate::command::catalog::CompletionSource,
+    ) -> Result<Vec<CompletionValue>, LocalControlError> {
+        self.post_json("completion-values", &source).await
+    }
+
     pub(crate) async fn create_game_session(&self) -> Result<GameSessionLaunch, LocalControlError> {
         let response: GameSessionControlResponse = self.post_json("game-session", &()).await?;
         Ok(GameSessionLaunch {
@@ -1145,6 +1329,10 @@ struct ExecuteControlRequest {
 
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct ExecuteControlResponse {
+    #[serde(default)]
+    pub(crate) mutation_performed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) credential_prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) model_choices: Vec<(String, String)>,
     pub(crate) ok: bool,
@@ -1171,6 +1359,8 @@ impl ExecuteControlResponse {
     fn error(message: impl Into<String>) -> Self {
         Self {
             ok: false,
+            mutation_performed: false,
+            credential_prompt: None,
             model_choices: Vec::new(),
             status: "error".to_owned(),
             text: message.into(),
@@ -1183,6 +1373,8 @@ impl ExecuteControlResponse {
         let status = outcome.status;
         Self {
             ok: status == CommandStatus::Success,
+            mutation_performed: outcome.mutation_performed,
+            credential_prompt: outcome.credential_prompt,
             model_choices: outcome.model_choices,
             status: status.as_str().to_owned(),
             text: outcome.display.render(),
@@ -1555,6 +1747,8 @@ mod tests {
     fn execute_response_debug_redacts_rendered_content_and_artifacts() {
         let sentinel = "private-response-content";
         let response = ExecuteControlResponse {
+            mutation_performed: false,
+            credential_prompt: None,
             model_choices: Vec::new(),
             ok: true,
             status: "success".to_owned(),

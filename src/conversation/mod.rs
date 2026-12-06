@@ -12,6 +12,26 @@ use crate::{
 use serde::Serialize;
 use std::fmt;
 
+#[derive(Clone, serde::Deserialize, Serialize)]
+pub(crate) struct TranscriptCursor {
+    pub(crate) conversation_id: String,
+    pub(crate) before_sequence: i64,
+}
+
+#[derive(serde::Deserialize, Serialize, sea_orm::FromQueryResult)]
+pub(crate) struct TranscriptMessage {
+    pub(crate) sequence: i64,
+    pub(crate) role: String,
+    pub(crate) content: String,
+}
+
+#[derive(Default, serde::Deserialize, Serialize)]
+pub(crate) struct TranscriptPage {
+    pub(crate) conversation_id: Option<String>,
+    pub(crate) messages: Vec<TranscriptMessage>,
+    pub(crate) older: Option<TranscriptCursor>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum ConversationRole {

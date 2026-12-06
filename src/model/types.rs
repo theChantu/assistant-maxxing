@@ -288,6 +288,7 @@ mod tests {
         let profile = ModelProfile {
             alias: "text".to_owned(),
             provider: ModelProvider {
+                credential_id: None,
                 name: "local".to_owned(),
                 kind: ProviderKind::OpenAiCompatible,
                 base_url: Url::parse("http://localhost:11434/v1").unwrap(),

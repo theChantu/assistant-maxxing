@@ -40,7 +40,7 @@ async fn cached<C: ConnectionTrait>(
 ) -> Result<Option<BrowseResult>, CatalogError> {
     CacheRow::find_by_statement(Statement::from_sql_and_values(
         DbBackend::Sqlite,
-        "SELECT fetched_at, models FROM model_discovery_cache WHERE provider_name = ?",
+        "SELECT fetched_at, models FROM model_discovery_cache JOIN model_providers ON name = provider_name WHERE provider_name = ? AND enabled = 1",
         [source.into()],
     ))
     .one(db)
@@ -49,7 +49,6 @@ async fn cached<C: ConnectionTrait>(
     .transpose()
 }
 
-const INITIAL_PROVIDER_NAME: &str = "default";
 const INITIAL_MODEL_ALIAS: &str = "default";
 
 #[derive(Clone, Debug)]
@@ -104,7 +103,11 @@ impl ModelCatalogStore {
 
         let settings = settings.ok_or(CatalogError::InitialConfigurationMissing)?;
         let initial_provider = NewProvider::new(
-            INITIAL_PROVIDER_NAME,
+            if settings.base_url.as_str().trim_end_matches('/') == super::OPENROUTER_BASE_URL {
+                "openrouter"
+            } else {
+                "default"
+            },
             settings.provider_kind,
             settings.base_url.clone(),
             settings.api_key_env.clone(),
@@ -132,6 +135,20 @@ impl ModelCatalogStore {
         .await?;
 
         transaction.commit().await?;
+        Ok(())
+    }
+
+    /// Offer the public catalog alongside the initial chat provider, also on existing installations.
+    pub(crate) async fn ensure_openrouter_source(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<(), CatalogError> {
+        self.db.execute_raw(Statement::from_sql_and_values(DbBackend::Sqlite, "
+            INSERT INTO model_providers (name, kind, base_url, api_key_env, enabled, created_at_unix, updated_at_unix)
+            SELECT 'openrouter', 'openrouter', ?1, 'OPENROUTER_API_KEY', 1, ?2, ?2
+            WHERE NOT EXISTS (
+                SELECT 1 FROM model_providers WHERE name = 'openrouter' OR rtrim(base_url, '/') = ?1
+            )", [super::OPENROUTER_BASE_URL.into(), now.timestamp().into()])).await?;
         Ok(())
     }
 
@@ -501,6 +518,18 @@ impl ModelCatalogStore {
         rows.iter().map(|r| Ok(r.try_get("", "alias")?)).collect()
     }
 
+    pub(crate) async fn cached_candidates(
+        &self,
+        actor: UserId,
+        source: &str,
+    ) -> Result<Vec<discovery::Candidate>, CatalogError> {
+        self.require_admin(actor).await?;
+        Ok(cached(&self.db, source)
+            .await?
+            .map(|list| list.models)
+            .unwrap_or_default())
+    }
+
     pub(crate) async fn browse(
         &self,
         actor: UserId,
@@ -558,10 +587,10 @@ impl ModelCatalogStore {
         actor: UserId,
         source: &str,
         choice: &str,
-        alias: &str,
+        alias: Option<&str>,
         options: Overrides,
         now: DateTime<Utc>,
-    ) -> Result<(), CatalogError> {
+    ) -> Result<String, CatalogError> {
         self.require_admin(actor).await?;
         let tx = self
             .db
@@ -582,7 +611,7 @@ impl ModelCatalogStore {
         let mut matches = snapshot
             .models
             .iter()
-            .filter(|model| model.choice(source) == choice);
+            .filter(|model| model.id == choice || model.choice(source) == choice);
         let model =
             matches
                 .next()
@@ -590,28 +619,50 @@ impl ModelCatalogStore {
                 .ok_or(CatalogError::Discovery(
                     "Choice changed or expired. Browse this source again.",
                 ))?;
+        let existing = model_profile::Entity::find()
+            .filter(model_profile::Column::ProviderId.eq(provider.id))
+            .filter(model_profile::Column::ModelId.eq(&model.id))
+            .one(&tx)
+            .await?;
+        let alias = alias
+            .map(str::to_owned)
+            .or_else(|| existing.as_ref().map(|p| p.alias.clone()))
+            .unwrap_or_else(|| {
+                model.id.replace(
+                    |c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-' | '.'),
+                    "-",
+                )
+            });
         let context = options
             .context
+            .or_else(|| {
+                existing
+                    .as_ref()
+                    .and_then(|p| p.context_window.try_into().ok())
+            })
             .or(model.context)
             .ok_or(CatalogError::Discovery(
                 "Supply the model's verified context=<tokens>.",
             ))?;
         let output = options
             .output
+            .or_else(|| {
+                existing
+                    .as_ref()
+                    .and_then(|p| p.max_output_tokens.try_into().ok())
+            })
             .or(model.output)
             .ok_or(CatalogError::Discovery(
                 "Supply the model's verified output=<tokens>.",
             ))?;
-        let caps = options.caps.unwrap_or(ModelCapabilities::parse(
-            model.capabilities.as_deref().unwrap_or("text"),
-        )?);
-        let profile = NewModelProfile::new(alias, source, &model.id, caps, context, output)?;
-        let id = match model_profile::Entity::find()
-            .filter(model_profile::Column::ProviderId.eq(provider.id))
-            .filter(model_profile::Column::ModelId.eq(&model.id))
-            .one(&tx)
-            .await?
-        {
+        let caps = options
+            .caps
+            .or_else(|| existing.as_ref().map(capabilities_for))
+            .unwrap_or(ModelCapabilities::parse(
+                model.capabilities.as_deref().unwrap_or("text"),
+            )?);
+        let profile = NewModelProfile::new(&alias, source, &model.id, caps, context, output)?;
+        let id = match existing {
             Some(existing)
                 if existing.enabled != 0
                     && existing.alias == alias
@@ -628,7 +679,7 @@ impl ModelCatalogStore {
             }
             None => {
                 if model_profile::Entity::find()
-                    .filter(model_profile::Column::Alias.eq(alias))
+                    .filter(model_profile::Column::Alias.eq(&alias))
                     .one(&tx)
                     .await?
                     .is_some()
@@ -676,7 +727,7 @@ impl ModelCatalogStore {
             return Err(CatalogError::Forbidden);
         }
         tx.commit().await?;
-        Ok(())
+        Ok(alias)
     }
 
     pub(crate) async fn list_models(
@@ -695,6 +746,72 @@ impl ModelCatalogStore {
                 ModelProfile::try_from((profile, provider.ok_or(CatalogError::ModelUnavailable)?))
             })
             .collect()
+    }
+
+    pub(crate) async fn save_provider_key(
+        &self,
+        actor: UserId,
+        name: &str,
+        key: String,
+        now: DateTime<Utc>,
+    ) -> Result<(), CatalogError> {
+        self.save_provider_key_with(actor, name, key, now, |id, key| {
+            keyring::Entry::new(super::PROVIDER_KEY_SERVICE, id)?.set_password(key)
+        })
+        .await
+    }
+
+    async fn save_provider_key_with(
+        &self,
+        actor: UserId,
+        name: &str,
+        key: String,
+        now: DateTime<Utc>,
+        write: impl FnOnce(&str, &str) -> keyring::Result<()> + Send + 'static,
+    ) -> Result<(), CatalogError> {
+        self.require_admin(actor).await?;
+        if key.is_empty() || key.len() > 2048 || !key.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(CatalogError::Discovery(
+                "Enter a non-empty API key without whitespace.",
+            ));
+        }
+        let tx = self
+            .db
+            .begin_with_options(TransactionOptions {
+                sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+                ..Default::default()
+            })
+            .await?;
+        let row = model_provider::Entity::find()
+            .filter(model_provider::Column::Name.eq(name))
+            .filter(model_provider::Column::Enabled.eq(1))
+            .one(&tx)
+            .await?
+            .ok_or(CatalogError::NotFound)?;
+        let id = row
+            .credential_id
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        model_provider::Entity::update_many()
+            .col_expr(
+                model_provider::Column::CredentialId,
+                Expr::value(id.clone()),
+            )
+            .col_expr(
+                model_provider::Column::UpdatedAtUnix,
+                Expr::value(now.timestamp()),
+            )
+            .filter(model_provider::Column::Id.eq(row.id))
+            .exec(&tx)
+            .await?;
+        tokio::task::spawn_blocking(move || write(&id, &key))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .ok_or(CatalogError::Discovery(
+                "Unable to save the key. Unlock the OS credential store and retry.",
+            ))?;
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn require_admin(&self, actor: UserId) -> Result<(), CatalogError> {
@@ -802,6 +919,7 @@ impl TryFrom<model_provider::Model> for ModelProvider {
             kind: ProviderKind::try_from(row.kind.as_str())?,
             base_url: Url::parse(&row.base_url).map_err(|_| ModelConfigError::BaseUrl)?,
             api_key_env: row.api_key_env,
+            credential_id: row.credential_id,
             enabled: row.enabled != 0,
         })
     }
@@ -839,6 +957,7 @@ impl TryFrom<(model_profile::Model, model_provider::Model)> for ModelProfile {
                 kind: ProviderKind::try_from(provider.kind.as_str())?,
                 base_url: Url::parse(&provider.base_url).map_err(|_| ModelConfigError::BaseUrl)?,
                 api_key_env: provider.api_key_env,
+                credential_id: provider.credential_id,
                 enabled: provider.enabled != 0,
             },
             model_id: profile.model_id,
@@ -955,6 +1074,22 @@ mod tests {
         assert_eq!(a.models[0].id, b.unwrap().models[0].id);
         let choice = a.models[0].choice("fixture");
         let restarted = ModelCatalogStore::new(catalog.pool.clone());
+        let suggestions = restarted
+            .cached_candidates(admin.id, "fixture")
+            .await
+            .unwrap();
+        assert_eq!(suggestions[0].choice("fixture"), choice);
+        assert!(
+            restarted
+                .cached_candidates(admin.id, "default")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(matches!(
+            restarted.cached_candidates(member.id, "fixture").await,
+            Err(CatalogError::Forbidden)
+        ));
         assert_eq!(
             restarted
                 .browse(admin.id, "fixture", false, now)
@@ -964,7 +1099,7 @@ mod tests {
             now.timestamp()
         );
         let enable = |actor, limits| {
-            catalog.enable_choice(actor, "fixture", &choice, "fixture-chat", limits, now)
+            catalog.enable_choice(actor, "fixture", &choice, Some("fixture-chat"), limits, now)
         };
         let limits = || Overrides {
             context: Some(32768),
@@ -1013,6 +1148,179 @@ mod tests {
                 .iter()
                 .any(|m| m.alias == "fixture-chat" && m.unlisted && m.is_current)
         );
+    }
+
+    #[tokio::test]
+    async fn openrouter_is_discoverable_without_replacing_the_initial_provider_or_reenabling_itself()
+     {
+        let (_dir, catalog, admin, _) = test_catalog().await;
+        let initial = catalog.default_model().await.unwrap();
+        catalog.ensure_openrouter_source(timestamp()).await.unwrap();
+        catalog.ensure_openrouter_source(timestamp()).await.unwrap();
+        let providers = catalog.list_providers(admin.id).await.unwrap();
+        assert_eq!(providers.len(), 2);
+        let router = providers.iter().find(|p| p.name == "openrouter").unwrap();
+        assert!(router.enabled);
+        assert_eq!(router.kind, ProviderKind::OpenRouter);
+        assert_eq!(router.api_key_env.as_deref(), Some("OPENROUTER_API_KEY"));
+        assert_eq!(catalog.model_for_user(admin.id).await.unwrap(), initial);
+        catalog
+            .disable_provider(admin.id, "openrouter", timestamp())
+            .await
+            .unwrap();
+        catalog.ensure_openrouter_source(timestamp()).await.unwrap();
+        assert!(
+            !catalog
+                .list_providers(admin.id)
+                .await
+                .unwrap()
+                .iter()
+                .find(|p| p.name == "openrouter")
+                .unwrap()
+                .enabled
+        );
+    }
+
+    #[tokio::test]
+    async fn openrouter_setup_respects_a_custom_name_and_key() {
+        let (_dir, catalog, admin, _) = test_catalog().await;
+        let existing = NewProvider::new(
+            "router",
+            ProviderKind::OpenRouter,
+            Url::parse("https://openrouter.ai/api/v1/").unwrap(),
+            Some("CUSTOM_KEY".into()),
+        )
+        .unwrap();
+        catalog
+            .add_provider(admin.id, &existing, timestamp())
+            .await
+            .unwrap();
+        catalog.ensure_openrouter_source(timestamp()).await.unwrap();
+        let providers = catalog.list_providers(admin.id).await.unwrap();
+        assert_eq!(providers.len(), 2);
+        assert!(
+            providers
+                .iter()
+                .any(|p| p.name == "router" && p.api_key_env == existing.api_key_env)
+        );
+    }
+
+    #[tokio::test]
+    async fn private_setup_authorizes_validates_and_publishes_only_a_vault_reference() {
+        let (_dir, catalog, admin, member) = test_catalog().await;
+        let now = timestamp();
+        let name = "default";
+        let rejected = |_: &str, _: &str| panic!("vault should not be called");
+        assert!(matches!(
+            catalog
+                .save_provider_key_with(member.id, name, "foo".into(), now, rejected)
+                .await,
+            Err(CatalogError::Forbidden)
+        ));
+        assert!(
+            catalog
+                .save_provider_key_with(admin.id, name, "bad key".into(), now, rejected)
+                .await
+                .is_err()
+        );
+        assert!(
+            catalog
+                .save_provider_key_with(admin.id, name, "valid".into(), now, |_, _| Err(
+                    keyring::Error::NoEntry
+                ))
+                .await
+                .is_err()
+        );
+        let provider = catalog.default_model().await.unwrap().provider;
+        assert!(provider.credential_id.is_none());
+        assert_eq!(
+            provider
+                .api_key(|_| Some("existing".into()))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("existing")
+        );
+        catalog
+            .save_provider_key_with(admin.id, name, "example".into(), now, |id, key| {
+                assert!(uuid::Uuid::parse_str(id).is_ok());
+                assert_eq!(key, "example");
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let slot = catalog
+            .default_model()
+            .await
+            .unwrap()
+            .provider
+            .credential_id
+            .unwrap();
+        catalog
+            .save_provider_key_with(admin.id, name, "replacement".into(), now, move |id, key| {
+                assert_eq!(id, slot);
+                assert_eq!(key, "replacement");
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn migrated_openrouter_name_resolves_in_browse_and_keeps_the_selected_model() {
+        use sea_orm::{ConnectionTrait, TransactionTrait};
+        let (_dir, catalog, admin, _) = test_catalog().await;
+        catalog.db.execute_unprepared("
+            UPDATE model_providers SET kind='openrouter',base_url='https://openrouter.ai/api/v1/',credential_id='saved-slot' WHERE name='default';
+            INSERT INTO model_discovery_cache VALUES ('default', 1, '[]');
+        ").await.unwrap();
+        let tx = catalog.db.begin().await.unwrap();
+        tx.execute_unprepared(include_str!(
+            "../../migrations/0029_name_initial_openrouter_source.sql"
+        ))
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let model = catalog.model_for_user(admin.id).await.unwrap();
+        assert_eq!(model.alias, "default");
+        assert_eq!(model.provider.name, "openrouter");
+        assert_eq!(model.provider.credential_id.as_deref(), Some("saved-slot"));
+        let now = chrono::DateTime::from_timestamp(2, 0).unwrap();
+        let catalog_page = catalog
+            .browse(admin.id, "openrouter", false, now)
+            .await
+            .unwrap();
+        assert_eq!(catalog_page.fetched_at, 1);
+        assert_eq!(
+            catalog.list_providers(admin.id).await.unwrap(),
+            vec![model.provider]
+        );
+    }
+
+    #[tokio::test]
+    async fn exact_cached_model_id_needs_no_alias_and_can_be_selected_again() {
+        use sea_orm::ConnectionTrait;
+        let (_dir, catalog, admin, _) = test_catalog().await;
+        catalog.ensure_openrouter_source(timestamp()).await.unwrap();
+        catalog.db.execute_unprepared(r#"INSERT INTO model_discovery_cache VALUES ('openrouter',1,
+            '[{"id":"google/gemma-4-31b-it:free","context":262144,"output":32768,"capabilities":"text"}]')"#).await.unwrap();
+        for _ in 0..2 {
+            let alias = catalog
+                .enable_choice(
+                    admin.id,
+                    "openrouter",
+                    "google/gemma-4-31b-it:free",
+                    None,
+                    Default::default(),
+                    timestamp(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(alias, "google-gemma-4-31b-it-free");
+            let selected = catalog.model_for_user(admin.id).await.unwrap();
+            assert_eq!(selected.alias, alias);
+            assert_eq!(selected.model_id, "google/gemma-4-31b-it:free");
+        }
     }
 
     #[tokio::test]

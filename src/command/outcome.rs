@@ -140,6 +140,7 @@ impl CommandStatus {
 
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct CommandOutcome {
+    pub(crate) credential_prompt: Option<String>,
     pub(crate) model_choices: Vec<(String, String)>,
     pub(crate) display: PlainDisplay,
     pub(crate) approvals: Vec<PresentedApproval>,

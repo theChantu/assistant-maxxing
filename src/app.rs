@@ -123,6 +123,9 @@ impl App {
         model_catalog
             .initialize(config.initial_model.as_ref(), chrono::Utc::now())
             .await?;
+        model_catalog
+            .ensure_openrouter_source(chrono::Utc::now())
+            .await?;
         let conversation_store = ConversationStore::from_connection(db.clone());
         conversation_store
             .recover_interrupted(chrono::Utc::now())

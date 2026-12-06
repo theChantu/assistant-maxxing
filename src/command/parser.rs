@@ -13,6 +13,9 @@ pub(crate) enum ParsedInput {
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum Command {
+    Docs {
+        topic: Option<String>,
+    },
     CreateInvite,
     CreateApiToken {
         label: String,
@@ -56,6 +59,9 @@ pub(crate) enum Command {
     },
     DisableProvider {
         name: Option<String>,
+    },
+    Setup {
+        target: Option<String>,
     },
     AddModel {
         arguments: String,
@@ -279,6 +285,7 @@ impl fmt::Debug for Command {
             Self::DeleteHistory { .. } => "DeleteHistory",
             Self::ExportHistory { .. } => "ExportHistory",
             Self::ListProviders => "ListProviders",
+            Self::Docs { .. } => "Docs",
             Self::ListModels => "ListModels",
             Self::BrowseModels { .. } => "BrowseModels",
             Self::UseDiscoveredModel { .. } => "UseDiscoveredModel",
@@ -287,6 +294,7 @@ impl fmt::Debug for Command {
             Self::ListModelCatalog => "ListModelCatalog",
             Self::AddProvider { .. } => "AddProvider",
             Self::DisableProvider { .. } => "DisableProvider",
+            Self::Setup { .. } => "Setup",
             Self::AddModel { .. } => "AddModel",
             Self::SetDefaultModel { .. } => "SetDefaultModel",
             Self::DisableModel { .. } => "DisableModel",
@@ -387,6 +395,9 @@ impl Command {
             | Self::ListHistory
             | Self::ExportHistory { .. }
             | Self::ListProviders
+            | Self::Docs { .. }
+            | Self::Setup { .. }
+            | Self::BrowseModels { .. }
             | Self::ListModels
             | Self::ListModelCatalog
             | Self::ListApprovals
@@ -493,6 +504,8 @@ pub(crate) fn parse(input: &str) -> ParsedInput {
             arguments: arguments.to_owned(),
         },
         CommandKind::ProviderDisable => Command::DisableProvider { name: first },
+        CommandKind::Docs => Command::Docs { topic: first },
+        CommandKind::Setup => Command::Setup { target: first },
         CommandKind::ModelAdd => Command::AddModel {
             arguments: arguments.to_owned(),
         },

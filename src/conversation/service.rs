@@ -781,6 +781,14 @@ impl ConversationService {
         self.store.search_history(user_id, query, None).await
     }
 
+    pub(crate) async fn active_transcript(
+        &self,
+        owner: UserId,
+        cursor: Option<&super::TranscriptCursor>,
+    ) -> Result<super::TranscriptPage, ConversationError> {
+        self.store.active_transcript(owner, cursor).await
+    }
+
     pub(crate) async fn list_conversations(
         &self,
         user_id: UserId,

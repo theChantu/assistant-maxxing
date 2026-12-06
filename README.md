@@ -58,14 +58,20 @@ budgets, proposal counts, failures, and delivery state. Select a routine with th
 `Enter` for its history, `F6` to run it now, `F7` to pause it, or `F8` to resume it. DST attention
 still requires an explicit `earlier`, `later`, or `skip` choice through `/routine_resume`. Decisions
 use the same owner-scoped command boundary as other transports and recheck state before changing
-anything. `Tab` and `Shift+Tab` change tabs, `F5` refreshes, `Ctrl+R` marks terminal inbox
+anything. Click the workspace name or press `F2` to open the workspace switcher. `Tab` and
+`Shift+Tab` cycle workspaces, `F5` refreshes, `Ctrl+R` marks terminal inbox
 notifications as read, `Esc` detaches without stopping workers, and `Ctrl+C` requests a coordinated
 runtime shutdown. Returned artifacts are saved under sanitized filenames and never overwrite
 existing files.
 
-Typing `/` in the command box shows bounded command suggestions sourced from the shared command
-catalog, including each command's argument usage. Use Up/Down to select a suggestion and Tab to
-complete it; after completion, the exact usage remains visible while arguments are entered.
+Click **Docs** or run `/docs` for controls and the command index. `/docs model_use`, for example,
+shows that command's arguments. Typing `/` shows matching command names from the same catalog.
+Click a suggestion to fill the input, or use Up/Down and Tab. Enter submits it. In an approval
+prompt, selecting a decision and confirming it are separate steps.
+For model commands, type a space after the command to see choices for an existing provider or
+model alias (for example, `/model_browse ` or `/model `). Type a prefix to filter, use Up/Down
+to scroll and Tab to fill the argument. Enter submits. Suggestions come from the enabled local
+catalog; typing does not contact OpenRouter or another provider.
 In the Chat tab, Up/Down otherwise walks through the last 100 submitted messages and commands;
 moving forward past the newest entry restores the unfinished draft. Page Up/Down scrolls the chat.
 
@@ -647,19 +653,40 @@ Administrators can inspect provider details with `/providers` and the detailed m
 `/model_catalog`. Provider and model mutation commands remain administrator-only.
 
 To enable a model from its source, open `/model_browse` and select a configured provider.
+OpenRouter is added alongside your initial provider on startup, including for existing catalogs.
+If the public OpenRouter endpoint was bootstrapped as `default`, its source name becomes
+`openrouter` unless that name is already taken. The model alias `default` is independent of the source name.
+Browsing its public model list needs no key. Run `/setup` to list available setup targets,
+or go directly to `/setup openrouter` in the
+attached terminal as an administrator. Check the displayed endpoint, then enter the API key in the
+masked prompt and press Enter. The runtime saves it in its OS credential store and uses it immediately.
+Use the same command with your Groq or other configured source name to set or replace its key.
+For an OpenAI-compatible endpoint without authentication, no key is needed. Register new endpoints
+with `/provider_add <name> openai_compatible <base-url>`, then run setup if needed.
+
+Keys entered in setup are not stored in chat history, `.env`, or SQLite backups. After restoring
+on a different machine or runtime OS account, run setup again. Linux requires an accessible Secret
+Service; Windows uses Credential Manager and macOS uses Keychain. An existing environment key is used
+until a key is saved for that provider. Initial model bootstrap and unrelated application settings
+still use the existing configuration.
 In the terminal, use ↑/↓ and Enter to fill the next command; edit it and press Enter to submit.
-Selecting a model fills in its source and choice code. Add a local alias and any required limits.
+Selecting a model fills in its source and choice code. You can also type its exact cached model ID.
+The local alias is optional: `/model_use openrouter google/gemma-4-31b-it:free` uses the existing
+alias or creates `google-gemma-4-31b-it-free`. Supply limits if the catalog doesn't report them.
 The same workflow is available as plain commands in Telegram, HTTP, and the CLI:
 
 ```text
-/model_browse default
-/model_browse default --tools qwen
-/model_use default <choice> my-model
+/model_browse openrouter
+/model_browse openrouter --tools qwen
+/model_use openrouter <choice> my-model
 /model_use local <choice> local-chat context=32768 output=4096 caps=text,tools
 ```
 
 Use `page=2` for more results. OpenRouter supplies suggested capabilities and token limits where
-reported; the top provider's output ceiling is a suggestion, not a guarantee for every route.
+reported. In the terminal, `/model_use openrouter ` offers models from that source's last cached
+list. Type part of a model ID or display name, select with ↑/↓, then Tab inserts the choice code.
+If there is no cache yet, run `/model_browse openrouter` first. Autocomplete does not refresh it.
+The top provider's output ceiling is a suggestion, not a guarantee for every route.
 Compatible sources need only return `{"data":[{"id":"…"}]}` from `GET <configured-base>/models`.
 Unreported capabilities default to text-only until an administrator specifies them. Confirm actual
 context and output limits when missing. `/model_add` still supports manual configuration.

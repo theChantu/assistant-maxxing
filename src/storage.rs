@@ -127,6 +127,14 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0027_create_model_discovery_cache",
         include_str!("../migrations/0027_create_model_discovery_cache.sql"),
     ),
+    (
+        "0028_provider_credentials",
+        include_str!("../migrations/0028_provider_credentials.sql"),
+    ),
+    (
+        "0029_name_initial_openrouter_source",
+        include_str!("../migrations/0029_name_initial_openrouter_source.sql"),
+    ),
 ];
 
 pub(crate) async fn connect(
