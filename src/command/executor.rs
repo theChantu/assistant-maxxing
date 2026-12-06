@@ -30,7 +30,10 @@ use crate::{
         ProjectError, ProjectId, ProjectListFilter, ProjectMutationOutcome, ProjectResourceKind,
     },
     reminder::{CancelReminderOutcome, ReminderListFilter, SnoozeReminderOutcome},
-    skill::{Skill, SkillError},
+    skill::{
+        MAX_DESCRIPTION_BYTES, MAX_INSTRUCTIONS_BYTES, Skill, SkillError,
+        file::{MAX_SKILL_FILE_BYTES, SkillFileError},
+    },
     today::TodayError,
     todo::{
         CreateTodoRequest, NotificationUpdate, TodoDueFilter, TodoError, TodoId, TodoListFilter,
@@ -1545,6 +1548,48 @@ pub(crate) async fn execute(
                 Err(error) => skill_failure(error),
             }
         }
+        Command::ExportSkill { name } => {
+            let Some(name) = name else {
+                return Ok(validation("Usage: /skill_export <name>"));
+            };
+            match services.export_skill(user, &name).await {
+                Ok(text) => Ok(CommandOutcome {
+                    artifact: Some(NeutralArtifact {
+                        file_name: "SKILL.md".to_owned(),
+                        media_type: "text/markdown".to_owned(),
+                        bytes: text.into_bytes(),
+                    }),
+                    ..CommandOutcome::default()
+                }),
+                Err(error) => skill_failure(error),
+            }
+        }
+        Command::ImportSkill { arguments } => {
+            let (source, code) = split_import_confirmation(&arguments);
+            if source.is_empty() {
+                return Ok(validation(
+                    "Usage: /skill_import <https-url|absolute-path> [confirm <code>]",
+                ));
+            }
+            let Some(code) = code else {
+                let preview = match services.preview_skill_import(user, source).await {
+                    Ok(preview) => preview,
+                    Err(error) => return skill_file_failure(error),
+                };
+                return Ok(display(format!(
+                    "{}\n\nTo save it, run /skill_import {source} confirm {}",
+                    preview.draft.approval_summary(),
+                    preview.code
+                )));
+            };
+            match services.import_skill(user, source, code, context.now).await {
+                Ok(skill) => Ok(mutated(format!(
+                    "Imported skill {} as revision {}.",
+                    skill.name, skill.revision
+                ))),
+                Err(error) => skill_file_failure(error),
+            }
+        }
         Command::AddCalendar { arguments } => {
             let Some((name, locator)) = arguments.split_once('|') else {
                 return Ok(calendar_add_usage());
@@ -1919,6 +1964,45 @@ pub(crate) async fn execute(
                 "Routine model set to {} (revision {}).",
                 routine.model_alias, routine.automation.revision
             )))
+        }
+        Command::SetRoutineSkill { arguments } => {
+            let usage = || validation("Usage: /routine_skill <routine-id> <skill-name|none>");
+            let fields = arguments.split_whitespace().collect::<Vec<_>>();
+            let [id, name] = fields.as_slice() else {
+                return Ok(usage());
+            };
+            let Ok(id) = id.parse::<AutomationId>() else {
+                return Ok(usage());
+            };
+            // Pin the skill's current revision; later edits don't change the routine.
+            let pin = if name.eq_ignore_ascii_case("none") {
+                None
+            } else {
+                match services.show_skill(user, name, None).await {
+                    Ok(skill) => Some(crate::automation::SkillPin {
+                        name: skill.name,
+                        revision: skill.revision,
+                    }),
+                    Err(error) => return skill_failure(error),
+                }
+            };
+            let routine = match services
+                .set_agent_routine_skill(user, id, pin.as_ref(), context.now)
+                .await
+            {
+                Ok(routine) => routine,
+                Err(error) => return automation_failure(error),
+            };
+            Ok(mutated(match routine.skill {
+                Some(pin) => format!(
+                    "Routine now follows skill {} at revision {} (routine revision {}). Later edits to the skill don't apply until you run this again.",
+                    pin.name, pin.revision, routine.automation.revision
+                ),
+                None => format!(
+                    "Routine no longer uses a skill (revision {}).",
+                    routine.automation.revision
+                ),
+            }))
         }
         Command::SetRoutinePolicy { arguments } => {
             let fields = arguments.split_whitespace().collect::<Vec<_>>();
@@ -2702,6 +2786,46 @@ fn skill_failure(error: SkillError) -> Result<CommandOutcome, CommandError> {
         SkillError::Database(_) | SkillError::InvalidStoredValue(_) => {
             Err(CommandError::internal(error))
         }
+    }
+}
+
+/// Splits `<source> confirm <code>` from the right, so sources may contain spaces.
+fn split_import_confirmation(arguments: &str) -> (&str, Option<&str>) {
+    let arguments = arguments.trim();
+    if let Some((rest, code)) = arguments.rsplit_once(char::is_whitespace)
+        && let Some(source) = rest.trim_end().strip_suffix("confirm")
+        && source.ends_with(char::is_whitespace)
+    {
+        return (source.trim_end(), Some(code));
+    }
+    (arguments, None)
+}
+
+fn skill_file_failure(error: SkillFileError) -> Result<CommandOutcome, CommandError> {
+    match error {
+        SkillFileError::Skill(SkillError::InvalidDescription) => Ok(validation(format!(
+            "The skill description must be 1 to {MAX_DESCRIPTION_BYTES} bytes."
+        ))),
+        SkillFileError::Skill(SkillError::InvalidInstructions) => Ok(validation(format!(
+            "The skill instructions must be 1 to {MAX_INSTRUCTIONS_BYTES} bytes. Shorten the file's body and try again."
+        ))),
+        SkillFileError::Skill(error) => skill_failure(error),
+        SkillFileError::InvalidSource => Ok(validation(
+            "Import from an https:// URL. The owner may also use an absolute file path.",
+        )),
+        SkillFileError::Unavailable => Ok(not_found("The skill file could not be read.")),
+        SkillFileError::TooLarge => Ok(input_too_large(format!(
+            "Skill files are limited to {MAX_SKILL_FILE_BYTES} bytes."
+        ))),
+        SkillFileError::ConfirmationMismatch => Ok(conflict(
+            "The file or the skill changed since the preview. Run /skill_import <source> again to review it.",
+        )),
+        SkillFileError::MissingFrontmatter
+        | SkillFileError::MissingField(_)
+        | SkillFileError::InvalidField(_)
+        | SkillFileError::NotUtf8 => Ok(validation(format!(
+            "That isn't a valid SKILL.md file: {error}."
+        ))),
     }
 }
 
@@ -4405,6 +4529,95 @@ mod tests {
         .await
         .unwrap();
         assert!(replayed.mutation_performed);
+    }
+
+    #[test]
+    fn import_confirmation_is_split_from_the_end_of_the_source() {
+        use super::split_import_confirmation as split;
+        assert_eq!(
+            split(r"C:\My Skills\SKILL.md confirm abc123"),
+            (r"C:\My Skills\SKILL.md", Some("abc123"))
+        );
+        assert_eq!(
+            split("https://x.test/SKILL.md"),
+            ("https://x.test/SKILL.md", None)
+        );
+        assert_eq!(
+            split("/skills/unconfirm abc"),
+            ("/skills/unconfirm abc", None)
+        );
+    }
+
+    #[tokio::test]
+    async fn skill_files_import_after_a_bound_confirmation_and_export_back() {
+        let (directory, services, user, _, _) = test_services(true).await;
+        let run = |command: Command, operation: &'static str| {
+            let services = services.clone();
+            let user = user.clone();
+            async move {
+                execute(&services, command, context(&user, operation))
+                    .await
+                    .unwrap()
+            }
+        };
+        let path = directory.path().join("SKILL.md");
+        std::fs::write(
+            &path,
+            "---\nname: compare-listing\ndescription: Compare a rental listing\nlicense: MIT\n---\n\nCompare rent and fees.\n",
+        )
+        .unwrap();
+        let source = path.to_str().unwrap().to_owned();
+
+        let preview = run(
+            Command::ImportSkill {
+                arguments: source.clone(),
+            },
+            "skill-import-preview",
+        )
+        .await;
+        assert!(!preview.mutation_performed);
+        let preview = preview.display.render();
+        assert!(preview.contains("Save new skill \"compare-listing\"."));
+        let code = preview.rsplit(' ').next().unwrap().to_owned();
+
+        let wrong = run(
+            Command::ImportSkill {
+                arguments: format!("{source} confirm 000000000000"),
+            },
+            "skill-import-wrong",
+        )
+        .await;
+        assert!(!wrong.mutation_performed);
+        assert!(wrong.display.render().contains("changed since the preview"));
+
+        let imported = run(
+            Command::ImportSkill {
+                arguments: format!("{source} confirm {code}"),
+            },
+            "skill-import",
+        )
+        .await;
+        assert!(imported.mutation_performed);
+        assert!(
+            imported
+                .display
+                .render()
+                .contains("Imported skill compare-listing as revision 1.")
+        );
+
+        let exported = run(
+            Command::ExportSkill {
+                name: Some("compare-listing".into()),
+            },
+            "skill-export",
+        )
+        .await;
+        let artifact = exported.artifact.unwrap();
+        assert_eq!(artifact.file_name, "SKILL.md");
+        assert_eq!(
+            String::from_utf8(artifact.bytes).unwrap(),
+            "---\nname: compare-listing\ndescription: \"Compare a rental listing\"\n---\n\nCompare rent and fees.\n"
+        );
     }
 
     #[tokio::test]

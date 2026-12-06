@@ -816,8 +816,12 @@ pub(crate) fn agent_routine(routine: &AgentRoutine) -> String {
             )
         },
     );
+    let skill = routine.skill.as_ref().map_or_else(
+        || "none".to_owned(),
+        |pin| format!("{} (revision {})", pin.name, pin.revision),
+    );
     format!(
-        "Autonomous routine\nModel: {}\nAction policy: {}\nAction tools: {}\n{}\n{}",
+        "Autonomous routine\nModel: {}\nAction policy: {}\nAction tools: {}\nSkill: {skill}\n{}\n{}",
         routine.model_alias,
         routine.action_policy.as_str(),
         routine.action_scope.as_str(),

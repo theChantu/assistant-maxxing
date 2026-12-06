@@ -54,3 +54,31 @@ BEFORE UPDATE ON skill_revisions
 BEGIN
     SELECT RAISE(ABORT, 'skill revisions are immutable');
 END;
+
+ALTER TABLE user_data_restore_receipts
+    ADD COLUMN skill_count INTEGER NOT NULL DEFAULT 0 CHECK (skill_count >= 0);
+
+-- A routine may pin one skill revision. Pins are by name and revision rather than ID,
+-- so they survive export and restore, which recreates the same revision numbers.
+ALTER TABLE agent_routines ADD COLUMN skill_name TEXT CHECK (
+    skill_name IS NULL OR length(skill_name) BETWEEN 1 AND 64
+);
+ALTER TABLE agent_routines ADD COLUMN skill_revision INTEGER CHECK (
+    (skill_name IS NULL AND skill_revision IS NULL)
+    OR (skill_name IS NOT NULL AND skill_revision >= 1)
+);
+
+-- Each run copies the pinned instructions when it is created, so later edits or deletion
+-- never change queued work. A pin whose revision was gone leaves instructions NULL,
+-- and the run fails as skill_unavailable instead of running without the skill.
+ALTER TABLE agent_runs ADD COLUMN skill_name TEXT CHECK (
+    skill_name IS NULL OR length(skill_name) BETWEEN 1 AND 64
+);
+ALTER TABLE agent_runs ADD COLUMN skill_revision INTEGER CHECK (
+    (skill_name IS NULL AND skill_revision IS NULL)
+    OR (skill_name IS NOT NULL AND skill_revision >= 1)
+);
+ALTER TABLE agent_runs ADD COLUMN skill_instructions TEXT CHECK (
+    skill_instructions IS NULL
+    OR (skill_name IS NOT NULL AND length(CAST(skill_instructions AS BLOB)) <= 1600)
+);

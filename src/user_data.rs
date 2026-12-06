@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::{identity::UserId, project::MAX_PROJECT_RESOURCES_PER_KIND};
 
-pub(crate) const ARCHIVE_SCHEMA: &str = "assistant-maxxing.user-data.v5";
+pub(crate) const ARCHIVE_SCHEMA: &str = "assistant-maxxing.user-data.v6";
 pub(crate) const MAX_ARCHIVE_BYTES: usize = 10 * 1024 * 1024;
 const MAX_RECORDS_PER_SECTION: usize = 10_000;
 
@@ -195,7 +195,9 @@ impl UserDataStore {
                 END AS kind,
                 agent_routines.model_alias AS agent_model_alias,
                 agent_routines.action_policy AS agent_action_policy,
-                agent_routines.action_scope AS agent_action_scope
+                agent_routines.action_scope AS agent_action_scope,
+                agent_routines.skill_name AS agent_skill_name,
+                agent_routines.skill_revision AS agent_skill_revision
             FROM automations
             LEFT JOIN agent_routines ON agent_routines.automation_id = automations.id
                 AND agent_routines.user_id = automations.user_id
@@ -278,6 +280,7 @@ impl UserDataStore {
             .all(&transaction)
             .await?;
         ensure_bounded(&calendar_sources)?;
+        let skills = export_skills(&transaction, user_id).await?;
         transaction.commit().await?;
 
         let archive = UserDataArchive {
@@ -293,6 +296,7 @@ impl UserDataStore {
                 .map(ArchivedAutomation::from)
                 .collect(),
             projects,
+            skills,
             calendar_sources: calendar_sources
                 .into_iter()
                 .map(ArchivedCalendarSource::from)
@@ -339,7 +343,8 @@ impl UserDataStore {
             DbBackend::Sqlite,
             r#"
                 SELECT archive_sha256, conversation_count, memory_count, reminder_count,
-                    todo_count, automation_count, project_count, calendar_source_count
+                    todo_count, automation_count, project_count, skill_count,
+                    calendar_source_count
                 FROM user_data_restore_receipts
                 WHERE user_id = ? AND idempotency_key_sha256 = ?
                 "#,
@@ -457,6 +462,7 @@ impl UserDataStore {
             &automation_map,
         )
         .await?;
+        restore_skills(&transaction, user_id_value, &archive.skills).await?;
         restore_calendar_sources(&transaction, user_id_value, &archive.calendar_sources).await?;
         restore_proactive(
             &transaction,
@@ -473,6 +479,7 @@ impl UserDataStore {
             todos: archive.todos.len(),
             automations: archive.automations.len(),
             projects: archive.projects.len(),
+            skills: archive.skills.len(),
             calendar_sources: archive.calendar_sources.len(),
         };
         transaction
@@ -482,8 +489,8 @@ impl UserDataStore {
             INSERT INTO user_data_restore_receipts (
                 user_id, idempotency_key_sha256, archive_sha256, conversation_count,
                 memory_count, reminder_count, todo_count, automation_count, project_count,
-                calendar_source_count, restored_at_unix
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                skill_count, calendar_source_count, restored_at_unix
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
                 [
                     user_id_value.into(),
@@ -495,6 +502,7 @@ impl UserDataStore {
                     count_value(summary.todos)?,
                     count_value(summary.automations)?,
                     count_value(summary.projects)?,
+                    count_value(summary.skills)?,
                     count_value(summary.calendar_sources)?,
                     now.timestamp().into(),
                 ],
@@ -517,6 +525,7 @@ pub(crate) struct UserDataArchive {
     pub(crate) todos: Vec<ArchivedTodo>,
     pub(crate) automations: Vec<ArchivedAutomation>,
     pub(crate) projects: Vec<ArchivedProject>,
+    pub(crate) skills: Vec<ArchivedSkill>,
     pub(crate) calendar_sources: Vec<ArchivedCalendarSource>,
 }
 
@@ -532,6 +541,7 @@ impl fmt::Debug for UserDataArchive {
             .field("todo_count", &self.todos.len())
             .field("automation_count", &self.automations.len())
             .field("project_count", &self.projects.len())
+            .field("skill_count", &self.skills.len())
             .field("calendar_source_count", &self.calendar_sources.len())
             .finish()
     }
@@ -553,6 +563,17 @@ impl UserDataArchive {
         ] {
             if count > MAX_RECORDS_PER_SECTION {
                 return Err(UserDataError::ArchiveTooLarge);
+            }
+        }
+        if u64::try_from(self.skills.len()).unwrap_or(u64::MAX) > crate::skill::MAX_SKILLS_PER_USER
+        {
+            return Err(UserDataError::ArchiveTooLarge);
+        }
+        let mut skill_names = std::collections::HashSet::new();
+        for skill in &self.skills {
+            skill.validate()?;
+            if !skill_names.insert(skill.name.as_str()) {
+                return Err(UserDataError::InvalidArchive("duplicate skill"));
             }
         }
         let active = self
@@ -722,6 +743,7 @@ pub(crate) struct RestoreSummary {
     pub(crate) todos: usize,
     pub(crate) automations: usize,
     pub(crate) projects: usize,
+    pub(crate) skills: usize,
     pub(crate) calendar_sources: usize,
 }
 
@@ -1207,6 +1229,8 @@ pub(crate) struct ArchivedAutomation {
     pub(crate) agent_model_alias: Option<String>,
     pub(crate) agent_action_policy: Option<String>,
     pub(crate) agent_action_scope: Option<String>,
+    pub(crate) agent_skill_name: Option<String>,
+    pub(crate) agent_skill_revision: Option<u64>,
 }
 
 impl fmt::Debug for ArchivedAutomation {
@@ -1235,6 +1259,16 @@ impl ArchivedAutomation {
             .is_some_and(|alias| alias.trim().is_empty() || alias.len() > 128)
         {
             return Err(UserDataError::InvalidArchive("automation model alias"));
+        }
+        if self.agent_skill_name.is_some() != self.agent_skill_revision.is_some()
+            || (self.agent_skill_name.is_some() && self.agent_model_alias.is_none())
+            || self.agent_skill_revision == Some(0)
+            || self
+                .agent_skill_name
+                .as_deref()
+                .is_some_and(|name| crate::skill::validate_name(name).ok().as_deref() != Some(name))
+        {
+            return Err(UserDataError::InvalidArchive("routine skill pin"));
         }
         if self.agent_model_alias.is_some() != self.agent_action_policy.is_some()
             || self.agent_model_alias.is_some() != self.agent_action_scope.is_some()
@@ -1345,6 +1379,71 @@ pub(crate) struct ArchivedProject {
     pub(crate) reminder_ids: Vec<String>,
     pub(crate) memory_ids: Vec<String>,
     pub(crate) routine_ids: Vec<String>,
+}
+
+/// A skill with its full revision history, oldest first. The last revision is current.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ArchivedSkill {
+    pub(crate) name: String,
+    pub(crate) created_at_unix: i64,
+    pub(crate) updated_at_unix: i64,
+    pub(crate) revisions: Vec<ArchivedSkillRevision>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ArchivedSkillRevision {
+    pub(crate) revision: u64,
+    pub(crate) description: String,
+    pub(crate) instructions: String,
+    pub(crate) restored_from: Option<u64>,
+    pub(crate) created_at_unix: i64,
+}
+
+impl fmt::Debug for ArchivedSkill {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ArchivedSkill")
+            .field("name", &self.name)
+            .field("revision_count", &self.revisions.len())
+            .finish()
+    }
+}
+
+impl ArchivedSkill {
+    /// Revisions must be numbered 1, 2, 3, … and each must pass the same checks as a new save.
+    fn validate(&self) -> Result<(), UserDataError> {
+        let invalid = || UserDataError::InvalidArchive("skill");
+        if crate::skill::validate_name(&self.name).ok().as_deref() != Some(self.name.as_str())
+            || self.revisions.is_empty()
+            || self.created_at_unix < 0
+            || self.updated_at_unix < self.created_at_unix
+        {
+            return Err(invalid());
+        }
+        for (index, revision) in self.revisions.iter().enumerate() {
+            let expected = u64::try_from(index + 1).map_err(|_| invalid())?;
+            let draft = crate::skill::SkillDraft::new(
+                &self.name,
+                0,
+                &revision.description,
+                &revision.instructions,
+            )
+            .map_err(|_| invalid())?;
+            if revision.revision != expected
+                || draft.description != revision.description
+                || draft.instructions != revision.instructions
+                || revision
+                    .restored_from
+                    .is_some_and(|from| from == 0 || from >= expected)
+                || revision.created_at_unix < 0
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(())
+    }
 }
 
 impl fmt::Debug for ArchivedProject {
@@ -1678,6 +1777,8 @@ struct AutomationRow {
     agent_model_alias: Option<String>,
     agent_action_policy: Option<String>,
     agent_action_scope: Option<String>,
+    agent_skill_name: Option<String>,
+    agent_skill_revision: Option<i64>,
 }
 
 #[derive(FromQueryResult)]
@@ -1752,6 +1853,10 @@ impl From<AutomationRow> for ArchivedAutomation {
             agent_model_alias: row.agent_model_alias,
             agent_action_policy: row.agent_action_policy,
             agent_action_scope: row.agent_action_scope,
+            agent_skill_name: row.agent_skill_name,
+            agent_skill_revision: row
+                .agent_skill_revision
+                .and_then(|revision| u64::try_from(revision).ok()),
         }
     }
 }
@@ -1775,6 +1880,7 @@ struct RestoreReceiptRow {
     todo_count: i64,
     automation_count: i64,
     project_count: i64,
+    skill_count: i64,
     calendar_source_count: i64,
 }
 
@@ -1794,6 +1900,8 @@ impl TryFrom<RestoreReceiptRow> for RestoreSummary {
             automations: usize::try_from(row.automation_count)
                 .map_err(|_| UserDataError::InvalidArchive("restore receipt"))?,
             projects: usize::try_from(row.project_count)
+                .map_err(|_| UserDataError::InvalidArchive("restore receipt"))?,
+            skills: usize::try_from(row.skill_count)
                 .map_err(|_| UserDataError::InvalidArchive("restore receipt"))?,
             calendar_sources: usize::try_from(row.calendar_source_count)
                 .map_err(|_| UserDataError::InvalidArchive("restore receipt"))?,
@@ -1844,6 +1952,7 @@ async fn clear_portable_state<C: ConnectionTrait>(
     user_id: i64,
 ) -> Result<(), UserDataError> {
     for table in [
+        "skills",
         "calendar_sources",
         "projects",
         "automations",
@@ -2278,7 +2387,7 @@ async fn restore_automations<C: ConnectionTrait>(
             connection
                 .execute_raw(Statement::from_sql_and_values(
                     DbBackend::Sqlite,
-                    "INSERT INTO agent_routines (automation_id, user_id, model_alias, action_policy, action_scope, created_at_unix) VALUES (?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO agent_routines (automation_id, user_id, model_alias, action_policy, action_scope, created_at_unix, skill_name, skill_revision) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                     [
                         automation_id.into(),
                         user_id.into(),
@@ -2294,6 +2403,13 @@ async fn restore_automations<C: ConnectionTrait>(
                             .expect("validated routine action scope")
                             .into(),
                         automation.created_at_unix.into(),
+                        automation.agent_skill_name.clone().into(),
+                        automation
+                            .agent_skill_revision
+                            .map(i64::try_from)
+                            .transpose()
+                            .map_err(|_| UserDataError::InvalidArchive("routine skill pin"))?
+                            .into(),
                     ],
                 ))
                 .await?;
@@ -2315,6 +2431,122 @@ async fn restore_automations<C: ConnectionTrait>(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[derive(FromQueryResult)]
+struct SkillExportRow {
+    name: String,
+    skill_created_at_unix: i64,
+    skill_updated_at_unix: i64,
+    revision: i64,
+    description: String,
+    instructions: String,
+    restored_from: Option<i64>,
+    created_at_unix: i64,
+}
+
+async fn export_skills<C: ConnectionTrait>(
+    connection: &C,
+    user_id: i64,
+) -> Result<Vec<ArchivedSkill>, UserDataError> {
+    let rows = SkillExportRow::find_by_statement(Statement::from_sql_and_values(
+        DbBackend::Sqlite,
+        r#"
+        SELECT s.name, s.created_at_unix AS skill_created_at_unix,
+            s.updated_at_unix AS skill_updated_at_unix, r.revision, r.description,
+            r.instructions, r.restored_from, r.created_at_unix
+        FROM skills s JOIN skill_revisions r ON r.skill_id = s.id AND r.user_id = s.user_id
+        WHERE s.user_id = ? ORDER BY s.name, r.revision
+        "#,
+        [user_id.into()],
+    ))
+    .all(connection)
+    .await?;
+    let invalid = || UserDataError::InvalidArchive("skill revision");
+    let mut skills: Vec<ArchivedSkill> = Vec::new();
+    for row in rows {
+        let revision = ArchivedSkillRevision {
+            revision: u64::try_from(row.revision).map_err(|_| invalid())?,
+            description: row.description,
+            instructions: row.instructions,
+            restored_from: row
+                .restored_from
+                .map(|value| u64::try_from(value).map_err(|_| invalid()))
+                .transpose()?,
+            created_at_unix: row.created_at_unix,
+        };
+        match skills.last_mut() {
+            Some(skill) if skill.name == row.name => skill.revisions.push(revision),
+            _ => skills.push(ArchivedSkill {
+                name: row.name,
+                created_at_unix: row.skill_created_at_unix,
+                updated_at_unix: row.skill_updated_at_unix,
+                revisions: vec![revision],
+            }),
+        }
+    }
+    Ok(skills)
+}
+
+/// Recreates skills with their full history. Restored revisions get fresh idempotency
+/// receipts, so a save replayed after a restore cannot match an archived revision.
+async fn restore_skills<C: ConnectionTrait>(
+    connection: &C,
+    user_id: i64,
+    skills: &[ArchivedSkill],
+) -> Result<(), UserDataError> {
+    let invalid = || UserDataError::InvalidArchive("skill revision");
+    for skill in skills {
+        let skill_id = Uuid::new_v4().to_string();
+        let current = i64::try_from(skill.revisions.len()).map_err(|_| invalid())?;
+        connection
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "INSERT INTO skills (id, user_id, name, revision, created_at_unix, updated_at_unix) VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                    skill_id.clone().into(),
+                    user_id.into(),
+                    skill.name.clone().into(),
+                    current.into(),
+                    skill.created_at_unix.into(),
+                    skill.updated_at_unix.into(),
+                ],
+            ))
+            .await?;
+        for revision in &skill.revisions {
+            let receipt = hash_hex(Uuid::new_v4().as_bytes());
+            connection
+                .execute_raw(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    r#"
+                    INSERT INTO skill_revisions (skill_id, user_id, revision, description,
+                        instructions, restored_from, idempotency_key_sha256, payload_sha256,
+                        created_at_unix)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    "#,
+                    [
+                        skill_id.clone().into(),
+                        user_id.into(),
+                        i64::try_from(revision.revision)
+                            .map_err(|_| invalid())?
+                            .into(),
+                        revision.description.clone().into(),
+                        revision.instructions.clone().into(),
+                        revision
+                            .restored_from
+                            .map(i64::try_from)
+                            .transpose()
+                            .map_err(|_| invalid())?
+                            .into(),
+                        receipt.clone().into(),
+                        receipt.into(),
+                        revision.created_at_unix.into(),
+                    ],
+                ))
+                .await?;
+        }
+    }
+    Ok(())
+}
+
 async fn restore_projects<C: ConnectionTrait>(
     connection: &C,
     user_id: i64,
@@ -2509,8 +2741,9 @@ mod tests {
 
     use super::{
         ARCHIVE_SCHEMA, ArchivedAutomation, ArchivedCalendarSource, ArchivedConversation,
-        ArchivedMemory, ArchivedMessage, ArchivedProject, ArchivedReminder, ArchivedSummary,
-        ArchivedTodo, ArchivedTodoTransition, UserDataError, UserDataStore,
+        ArchivedMemory, ArchivedMessage, ArchivedProject, ArchivedReminder, ArchivedSkill,
+        ArchivedSkillRevision, ArchivedSummary, ArchivedTodo, ArchivedTodoTransition,
+        UserDataError, UserDataStore,
     };
 
     #[tokio::test]
@@ -2558,6 +2791,29 @@ mod tests {
         assert_eq!(exported.projects[0].routine_ids.len(), 1);
         assert_eq!(exported.calendar_sources.len(), 1);
         assert_eq!(exported.calendar_sources[0].name, "private calendar");
+        assert_eq!(summary.skills, 1);
+        let skill = &exported.skills[0];
+        let history: Vec<_> = skill
+            .revisions
+            .iter()
+            .map(|r| (r.revision, r.instructions.as_str(), r.restored_from))
+            .collect();
+        assert_eq!(
+            history,
+            [
+                (1, "Compare rent.", None),
+                (2, "Compare rent and fees.", None),
+                (3, "Compare rent.", Some(1))
+            ]
+        );
+        let current = crate::skill::store::SkillStore::from_connection(store.db.clone())
+            .get(user.id, "compare-listing", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            (current.revision, current.instructions.as_str()),
+            (3, "Compare rent.")
+        );
         assert_eq!(
             exported.automations[0].agent_model_alias.as_deref(),
             Some("companion")
@@ -2570,6 +2826,56 @@ mod tests {
             exported.automations[0].agent_action_scope.as_deref(),
             Some("todos,reminders")
         );
+        assert_eq!(
+            (
+                exported.automations[0].agent_skill_name.as_deref(),
+                exported.automations[0].agent_skill_revision
+            ),
+            (Some("compare-listing"), Some(3))
+        );
+    }
+
+    #[test]
+    fn archived_skills_need_numbered_history_and_valid_text() {
+        let revision = |revision, restored_from| ArchivedSkillRevision {
+            revision,
+            description: "Compare a rental listing".to_owned(),
+            instructions: "Compare rent.".to_owned(),
+            restored_from,
+            created_at_unix: 0,
+        };
+        let skill = |name: &str, revisions| ArchivedSkill {
+            name: name.to_owned(),
+            created_at_unix: 0,
+            updated_at_unix: 0,
+            revisions,
+        };
+        assert!(
+            skill(
+                "compare-listing",
+                vec![revision(1, None), revision(2, Some(1))]
+            )
+            .validate()
+            .is_ok()
+        );
+        for invalid in [
+            skill("compare-listing", vec![]),
+            skill("Compare-Listing", vec![revision(1, None)]),
+            skill("compare-listing", vec![revision(2, None)]),
+            skill(
+                "compare-listing",
+                vec![revision(1, None), revision(2, Some(2))],
+            ),
+            skill(
+                "compare-listing",
+                vec![ArchivedSkillRevision {
+                    instructions: " padded ".to_owned(),
+                    ..revision(1, None)
+                }],
+            ),
+        ] {
+            assert!(invalid.validate().is_err(), "{invalid:?}");
+        }
     }
 
     #[tokio::test]
@@ -2582,6 +2888,8 @@ mod tests {
         automation.agent_model_alias = None;
         automation.agent_action_policy = None;
         automation.agent_action_scope = None;
+        automation.agent_skill_name = None;
+        automation.agent_skill_revision = None;
         archive.projects[0].routine_ids.clear();
 
         store
@@ -2930,6 +3238,8 @@ mod tests {
             agent_model_alias: Some("companion".to_owned()),
             agent_action_policy: Some("external_write".to_owned()),
             agent_action_scope: Some("todos,reminders".to_owned()),
+            agent_skill_name: Some("compare-listing".to_owned()),
+            agent_skill_revision: Some(3),
         });
         archive.projects.push(ArchivedProject {
             archive_id: Uuid::new_v4().to_string(),
@@ -2943,6 +3253,27 @@ mod tests {
             reminder_ids: vec![reminder_id],
             memory_ids: vec![memory_id],
             routine_ids: vec![routine_id],
+        });
+        archive.skills.push(ArchivedSkill {
+            name: "compare-listing".to_owned(),
+            created_at_unix: now.timestamp(),
+            updated_at_unix: now.timestamp(),
+            revisions: [
+                (1, "Compare rent.", None),
+                (2, "Compare rent and fees.", None),
+                (3, "Compare rent.", Some(1)),
+            ]
+            .into_iter()
+            .map(
+                |(revision, instructions, restored_from)| ArchivedSkillRevision {
+                    revision,
+                    description: "Compare a rental listing".to_owned(),
+                    instructions: instructions.to_owned(),
+                    restored_from,
+                    created_at_unix: now.timestamp(),
+                },
+            )
+            .collect(),
         });
         archive.calendar_sources.push(ArchivedCalendarSource {
             archive_id: Uuid::new_v4().to_string(),

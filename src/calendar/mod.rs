@@ -1,7 +1,6 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fmt,
-    net::SocketAddr,
     path::{Path, PathBuf},
     str::FromStr,
     time::Duration,
@@ -12,7 +11,6 @@ use chrono::{
     TimeZone, Utc, Weekday,
 };
 use chrono_tz::Tz;
-use reqwest::{Client, StatusCode};
 use sea_orm::{
     ConnectionTrait, DatabaseConnection, DbBackend, FromQueryResult, SqliteTransactionMode,
     Statement, TransactionOptions, TransactionTrait,
@@ -21,7 +19,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::{identity::UserId, web::is_public_ip};
+use crate::{identity::UserId, web::PublicFetchError};
 
 pub(crate) mod worker;
 
@@ -1188,53 +1186,13 @@ async fn read_file(path: PathBuf) -> Result<Vec<u8>, CalendarError> {
 }
 
 async fn read_https(value: &str) -> Result<Vec<u8>, CalendarError> {
-    let url = crate::web::validate_public_url(value).map_err(|_| CalendarError::InvalidLocator)?;
-    if url.scheme() != "https" {
-        return Err(CalendarError::InvalidLocator);
-    }
-    let host = url.host_str().ok_or(CalendarError::InvalidLocator)?;
-    let port = url
-        .port_or_known_default()
-        .ok_or(CalendarError::InvalidLocator)?;
-    let addresses = tokio::net::lookup_host((host, port))
+    crate::web::fetch_public_https(value, MAX_CALENDAR_BYTES, HTTPS_TIMEOUT)
         .await
-        .map_err(|_| CalendarError::SourceUnavailable)?
-        .collect::<Vec<SocketAddr>>();
-    if addresses.is_empty() || addresses.iter().any(|address| !is_public_ip(address.ip())) {
-        return Err(CalendarError::InvalidLocator);
-    }
-    let client = Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .resolve_to_addrs(host, &addresses)
-        .build()
-        .map_err(|_| CalendarError::SourceUnavailable)?;
-    let mut response = client
-        .get(url)
-        .timeout(HTTPS_TIMEOUT)
-        .send()
-        .await
-        .map_err(|_| CalendarError::SourceUnavailable)?;
-    if response.status() != StatusCode::OK {
-        return Err(CalendarError::SourceUnavailable);
-    }
-    if response
-        .content_length()
-        .is_some_and(|length| length > MAX_CALENDAR_BYTES as u64)
-    {
-        return Err(CalendarError::FeedTooLarge);
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| CalendarError::SourceUnavailable)?
-    {
-        if bytes.len().saturating_add(chunk.len()) > MAX_CALENDAR_BYTES {
-            return Err(CalendarError::FeedTooLarge);
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
+        .map_err(|error| match error {
+            PublicFetchError::InvalidUrl => CalendarError::InvalidLocator,
+            PublicFetchError::Unavailable => CalendarError::SourceUnavailable,
+            PublicFetchError::TooLarge => CalendarError::FeedTooLarge,
+        })
 }
 
 fn parse_ics(

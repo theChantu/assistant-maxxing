@@ -64,6 +64,8 @@ pub(crate) enum CommandKind {
     SkillHistory,
     SkillRollback,
     SkillDelete,
+    SkillExport,
+    SkillImport,
     CalendarAdd,
     Calendars,
     CalendarRefresh,
@@ -86,6 +88,7 @@ pub(crate) enum CommandKind {
     RoutineGoal,
     RoutineSchedule,
     RoutineModel,
+    RoutineSkill,
     RoutinePolicy,
     RoutineScope,
     RoutinePause,
@@ -164,9 +167,8 @@ impl CommandSpec {
             (Model | ModelDefault | ModelDisable, 0) | (RoutineModel, 1) => {
                 Some(CompletionSource::ModelAliases)
             }
-            (Skill | SkillShow | SkillHistory | SkillRollback | SkillDelete, 0) => {
-                Some(CompletionSource::Skills)
-            }
+            (Skill | SkillShow | SkillHistory | SkillRollback | SkillDelete | SkillExport, 0)
+            | (RoutineSkill, 1) => Some(CompletionSource::Skills),
             _ => None,
         }
     }
@@ -555,6 +557,18 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         ArgumentCount::AtMost(2),
     ),
     spec(
+        "skill_export",
+        "/skill_export <name>",
+        CommandKind::SkillExport,
+        ArgumentCount::Exactly(1),
+    ),
+    spec(
+        "skill_import",
+        "/skill_import <https-url|absolute-path> [confirm <code>]",
+        CommandKind::SkillImport,
+        ArgumentCount::Any,
+    ),
+    spec(
         "calendar_add",
         "/calendar_add <name> | <absolute-path-or-https-url>",
         CommandKind::CalendarAdd,
@@ -697,6 +711,12 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         "/routine_model <routine-id> <model-alias>",
         CommandKind::RoutineModel,
         ArgumentCount::Exactly(2),
+    ),
+    spec(
+        "routine_skill",
+        "/routine_skill <routine-id> <skill-name|none>",
+        CommandKind::RoutineSkill,
+        ArgumentCount::AtMost(2),
     ),
     spec(
         "routine_scope",

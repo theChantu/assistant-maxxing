@@ -34,7 +34,7 @@ use super::{
     MAX_ACTIVE_AGENT_ROUTINES, MAX_ACTIVE_AUTOMATIONS, MAX_AGENT_ACTION_ATTEMPTS,
     MAX_AGENT_RUN_ATTEMPTS, MAX_AGENT_RUN_LIST_LIMIT, MAX_LIST_LIMIT, MAX_PENDING_AGENT_ACTIONS,
     RecurrenceKind, RecurrenceRule, ResumeResolution, RoutineActionPolicy, RoutineActionScope,
-    agent_routine_health,
+    RunSkill, SkillPin, agent_routine_health,
     recurrence::{
         LocalResolution, NextSchedule, ResolvedOccurrence, advance_due, first_after, resolve,
         schedule_after_date,
@@ -159,6 +159,8 @@ impl AutomationStore {
                 action_policy: Set(action_policy.as_str().to_owned()),
                 action_scope: Set(action_scope.as_str().to_owned()),
                 created_at_unix: Set(now.timestamp()),
+                skill_name: Set(None),
+                skill_revision: Set(None),
             })
             .exec_without_returning(&transaction)
             .await?;
@@ -447,6 +449,7 @@ impl AutomationStore {
                     .action_scope
                     .parse()
                     .map_err(|_| AutomationError::InvalidStoredValue("routine action scope"))?,
+                skill: skill_pin(row.skill_name, row.skill_revision)?,
                 latest_run: fetch_latest_agent_run(&self.db, user_id, &row.automation_id).await?,
             });
         }
@@ -498,6 +501,7 @@ impl AutomationStore {
                 .action_scope
                 .parse()
                 .map_err(|_| AutomationError::InvalidStoredValue("routine action scope"))?,
+            skill: skill_pin(row.skill_name.clone(), row.skill_revision)?,
             latest_run: fetch_latest_agent_run(&self.db, user_id, &row.automation_id).await?,
         })
     }
@@ -905,6 +909,60 @@ impl AutomationStore {
             .exec(&transaction)
             .await?;
         if revision.rows_affected != 1 {
+            return Err(AutomationError::InvalidTransition);
+        }
+        transaction.commit().await?;
+        self.show_agent_routine(user_id, id).await
+    }
+
+    /// Pins a skill revision to a routine, or clears the pin. Runs created afterwards use it;
+    /// runs already queued keep the instructions they copied.
+    pub(crate) async fn set_agent_routine_skill(
+        &self,
+        user_id: UserId,
+        id: AutomationId,
+        pin: Option<&SkillPin>,
+        now: DateTime<Utc>,
+    ) -> Result<AgentRoutine, AutomationError> {
+        let transaction = self.begin_immediate().await?;
+        require_active_user(&transaction, user_id).await?;
+        let existing = editable_agent_routine(&transaction, user_id, &id.to_string()).await?;
+        let revision = match pin {
+            Some(pin) => Some(
+                i64::try_from(pin.revision)
+                    .map_err(|_| AutomationError::InvalidStoredValue("routine skill revision"))?,
+            ),
+            None => None,
+        };
+        let updated = agent_routine::Entity::update_many()
+            .col_expr(
+                agent_routine::Column::SkillName,
+                Expr::value(pin.map(|pin| pin.name.clone())),
+            )
+            .col_expr(agent_routine::Column::SkillRevision, Expr::value(revision))
+            .filter(agent_routine::Column::AutomationId.eq(id.to_string()))
+            .filter(agent_routine::Column::UserId.eq(user_id.as_i64()))
+            .exec(&transaction)
+            .await?;
+        if updated.rows_affected != 1 {
+            return Err(AutomationError::InvalidTransition);
+        }
+        let advanced = automation_entity::Entity::update_many()
+            .col_expr(
+                automation_entity::Column::Revision,
+                Expr::col(automation_entity::Column::Revision).add(1),
+            )
+            .col_expr(
+                automation_entity::Column::UpdatedAtUnix,
+                max_updated_at(now.timestamp()),
+            )
+            .filter(automation_entity::Column::Id.eq(id.to_string()))
+            .filter(automation_entity::Column::UserId.eq(user_id.as_i64()))
+            .filter(automation_entity::Column::Revision.eq(revision_i64(existing.revision)?))
+            .filter(automation_entity::Column::Status.ne("cancelled"))
+            .exec(&transaction)
+            .await?;
+        if advanced.rows_affected != 1 {
             return Err(AutomationError::InvalidTransition);
         }
         transaction.commit().await?;
@@ -1484,7 +1542,8 @@ impl AutomationStore {
                 runs.action_policy, runs.action_scope, runs.goal_snapshot AS goal,
                 runs.context_json, runs.scheduled_for_unix,
                 runs.timezone, automations.delivery_transport, automations.delivery_address,
-                runs.attempt_count
+                runs.attempt_count, runs.skill_name, runs.skill_revision,
+                runs.skill_instructions
             FROM agent_runs AS runs
             JOIN users ON users.id = runs.user_id AND users.status = 'active'
             JOIN automations ON automations.id = runs.automation_id
@@ -2006,6 +2065,9 @@ struct AgentRunClaimRow {
     delivery_transport: String,
     delivery_address: String,
     attempt_count: i64,
+    skill_name: Option<String>,
+    skill_revision: Option<i64>,
+    skill_instructions: Option<String>,
 }
 
 #[derive(FromQueryResult)]
@@ -2065,6 +2127,17 @@ impl AgentRunClaimRow {
             attempt: (self.attempt_count + 1)
                 .try_into()
                 .map_err(|_| AutomationError::InvalidStoredValue("agent run attempt"))?,
+            skill: match (self.skill_name, self.skill_revision) {
+                (Some(name), Some(revision)) => Some(RunSkill {
+                    pin: SkillPin {
+                        name,
+                        revision: u64::try_from(revision)
+                            .map_err(|_| AutomationError::InvalidStoredValue("skill revision"))?,
+                    },
+                    instructions: self.skill_instructions,
+                }),
+                _ => None,
+            },
         })
     }
 }
@@ -2763,6 +2836,12 @@ async fn insert_agent_run<C: ConnectionTrait>(
     now: DateTime<Utc>,
 ) -> Result<(), AutomationError> {
     let context_json = routine_context_json(connection, automation.user_id).await?;
+    let skill_instructions = match (&routine.skill_name, routine.skill_revision) {
+        (Some(name), Some(revision)) => {
+            pinned_skill_instructions(connection, automation.user_id, name, revision).await?
+        }
+        _ => None,
+    };
     agent_run::Entity::insert(agent_run::ActiveModel {
         id: Set(Uuid::new_v4().to_string()),
         user_id: Set(automation.user_id.as_i64()),
@@ -2788,10 +2867,55 @@ async fn insert_agent_run<C: ConnectionTrait>(
         terminal_at_unix: Set(None),
         model_request_count: Set(0),
         tool_call_count: Set(0),
+        skill_name: Set(routine.skill_name.clone()),
+        skill_revision: Set(routine.skill_revision),
+        skill_instructions: Set(skill_instructions),
     })
     .exec_without_returning(connection)
     .await?;
     Ok(())
+}
+
+fn skill_pin(
+    name: Option<String>,
+    revision: Option<i64>,
+) -> Result<Option<SkillPin>, AutomationError> {
+    match (name, revision) {
+        (Some(name), Some(revision)) => Ok(Some(SkillPin {
+            name,
+            revision: u64::try_from(revision)
+                .map_err(|_| AutomationError::InvalidStoredValue("routine skill revision"))?,
+        })),
+        (None, None) => Ok(None),
+        _ => Err(AutomationError::InvalidStoredValue("routine skill pin")),
+    }
+}
+
+/// The pinned revision's instructions, or `None` if that revision no longer exists.
+async fn pinned_skill_instructions<C: ConnectionTrait>(
+    connection: &C,
+    user_id: UserId,
+    name: &str,
+    revision: i64,
+) -> Result<Option<String>, AutomationError> {
+    #[derive(FromQueryResult)]
+    struct Instructions {
+        instructions: String,
+    }
+    Ok(
+        Instructions::find_by_statement(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            r#"
+        SELECT r.instructions FROM skills s
+        JOIN skill_revisions r ON r.skill_id = s.id AND r.user_id = s.user_id
+        WHERE s.user_id = ? AND s.name = ? AND r.revision = ?
+        "#,
+            [user_id.as_i64().into(), name.into(), revision.into()],
+        ))
+        .one(connection)
+        .await?
+        .map(|row| row.instructions),
+    )
 }
 
 async fn routine_context_json<C: ConnectionTrait>(
@@ -3811,6 +3935,76 @@ mod tests {
                 .await,
             Err(AutomationError::NotFound)
         ));
+    }
+
+    #[tokio::test]
+    async fn runs_copy_the_pinned_skill_revision_not_the_current_one() {
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+        let (pool, owner) = test_database_at(now()).await;
+        let skills = crate::skill::store::SkillStore::new(pool.clone());
+        for (expected, instructions) in [(0, "Compare rent."), (1, "Compare rent and fees.")] {
+            let draft = crate::skill::SkillDraft::new(
+                "compare-listing",
+                expected,
+                "Compare a rental listing",
+                instructions,
+            )
+            .unwrap();
+            skills
+                .save(owner, &draft, &format!("skill-{expected}"), now())
+                .await
+                .unwrap();
+        }
+        let store = AutomationStore::new(pool.clone());
+        let mut request = daily_request("owner", 13, 0);
+        request.agent_model_alias = Some("companion".to_owned());
+        request.agent_action_policy = Some(RoutineActionPolicy::ReadOnly);
+        request.agent_action_scope = Some("todos".parse().unwrap());
+        let routine = applied(
+            store
+                .create(owner, &request, "skill-routine", now())
+                .await
+                .unwrap(),
+        );
+        let pin = crate::automation::SkillPin {
+            name: "compare-listing".to_owned(),
+            revision: 1,
+        };
+        let pinned = store
+            .set_agent_routine_skill(owner, routine.id, Some(&pin), now())
+            .await
+            .unwrap();
+        assert_eq!(pinned.skill, Some(pin));
+        assert_eq!(pinned.automation.revision, routine.revision + 1);
+
+        store
+            .run_agent_routine_now(owner, routine.id, now() + TimeDelta::minutes(5))
+            .await
+            .unwrap();
+        let run = crate::entity::agent_run::Entity::find()
+            .filter(crate::entity::agent_run::Column::AutomationId.eq(routine.id.to_string()))
+            .one(&store.db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (run.skill_name.as_deref(), run.skill_revision),
+            (Some("compare-listing"), Some(1))
+        );
+        assert_eq!(run.skill_instructions.as_deref(), Some("Compare rent."));
+
+        skills.delete(owner, "compare-listing").await.unwrap();
+        assert_eq!(
+            super::pinned_skill_instructions(&store.db, owner, "compare-listing", 1)
+                .await
+                .unwrap(),
+            None
+        );
+        let cleared = store
+            .set_agent_routine_skill(owner, routine.id, None, now())
+            .await
+            .unwrap();
+        assert_eq!(cleared.skill, None);
     }
 
     #[tokio::test]

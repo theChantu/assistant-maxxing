@@ -371,8 +371,25 @@ instructions are limited to 1,600 bytes so the whole text fits in its approval.
 - `/skill_rollback <name> <revision>` restores an earlier revision as a new revision.
 - `/skill_delete <name> confirm` deletes a skill and its history.
 
-The terminal autocompletes skill names. Autonomous routines cannot use skills yet, and skills are
-not yet included in portable export and restore.
+- `/skill_export <name>` downloads the skill as a `SKILL.md` file.
+- `/skill_import <https-url|absolute-path>` previews a `SKILL.md` file, then
+  `/skill_import <source> confirm <code>` saves it. The code is tied to the file's exact bytes and
+  to the revision it replaces, so a changed file or skill needs a new preview. Only the owner can
+  import from a local path.
+
+`SKILL.md` files use the [Agent Skills](https://agentskills.io) layout: YAML frontmatter with
+`name` and `description`, then Markdown instructions. Other frontmatter keys and any bundled
+scripts or reference files are ignored, and imports must fit the same limits as taught skills.
+
+A routine can follow a skill: `/routine_skill <routine-id> <skill-name>` pins the skill's current
+revision, and `/routine_skill <routine-id> none` removes it. Each run copies the pinned
+instructions when it is queued, so editing the skill later never changes a queued run, and a new
+revision only applies after you pin it again. If the pinned revision was deleted, runs fail as
+`skill_unavailable` instead of running without it. Routines still cannot load other skills on
+their own.
+
+Skills, their full revision history, and routine pins are included in portable export and
+restore. The terminal autocompletes skill names.
 
 ## Calendars
 
@@ -517,6 +534,8 @@ routine never has more than one nonterminal run.
 - `/routine_goal <routine-id> <goal>` changes the goal for future runs.
 - `/routine_schedule <routine-id> daily <HH:MM>` or `/routine_schedule <routine-id> weekly
   <mon,wed> <HH:MM>` changes the future schedule.
+- `/routine_skill <routine-id> <skill-name|none>` pins a skill revision for future runs (see
+  [Skills](#skills)).
 - `/routine_model <routine-id> <model-alias>` changes the model used by future runs after verifying
   that the alias is currently available.
 - `/routine_policy <routine-id> <read_only|internal_write|external_write|destructive>` changes which

@@ -46,7 +46,11 @@ use crate::{
         CancelReminderOutcome, Reminder, ReminderListFilter, SnoozeReminderOutcome,
         store::{ReminderStore, StoreError as ReminderStoreError},
     },
-    skill::{Skill, SkillError, SkillRevisionInfo, SkillSummary, store::SkillStore},
+    skill::{
+        Skill, SkillError, SkillRevisionInfo, SkillSaveOutcome, SkillSummary,
+        file::{SkillFileError, SkillImportPreview},
+        store::SkillStore,
+    },
     terminal::{TerminalInboxError, TerminalInboxItem, TerminalInboxStore},
     today::{TODAY_SOURCE_LIMIT, TodayError, TodaySnapshot, TodaySources},
     todo::{
@@ -1017,6 +1021,18 @@ impl ApplicationServices {
             .await
     }
 
+    pub(crate) async fn set_agent_routine_skill(
+        &self,
+        user: &User,
+        id: AutomationId,
+        pin: Option<&crate::automation::SkillPin>,
+        now: DateTime<Utc>,
+    ) -> Result<AgentRoutine, AutomationError> {
+        self.automations
+            .set_agent_routine_skill(user.id, id, pin, now)
+            .await
+    }
+
     pub(crate) async fn run_agent_routine_now(
         &self,
         user: &User,
@@ -1241,6 +1257,51 @@ impl ApplicationServices {
         now: DateTime<Utc>,
     ) -> Result<Skill, SkillError> {
         self.skills.rollback(user.id, name, to_revision, now).await
+    }
+
+    pub(crate) async fn export_skill(&self, user: &User, name: &str) -> Result<String, SkillError> {
+        Ok(crate::skill::file::render(
+            &self.skills.get(user.id, name, None).await?,
+        ))
+    }
+
+    /// Reads and validates a `SKILL.md` file without saving it. Local paths are only
+    /// readable by the owner, since they expose the host's files.
+    pub(crate) async fn preview_skill_import(
+        &self,
+        user: &User,
+        source: &str,
+    ) -> Result<SkillImportPreview, SkillFileError> {
+        let bytes = crate::skill::file::read_source(source, user.is_admin()).await?;
+        let file = crate::skill::file::parse(&bytes)?;
+        let current = match self.skills.get(user.id, &file.name, None).await {
+            Ok(skill) => skill.revision,
+            Err(SkillError::NotFound) => 0,
+            Err(error) => return Err(error.into()),
+        };
+        Ok(SkillImportPreview {
+            draft: file.draft(current)?,
+            code: crate::skill::file::confirmation_code(&bytes, current),
+        })
+    }
+
+    /// Saves a previewed import if the file and the skill are unchanged since `code` was shown.
+    pub(crate) async fn import_skill(
+        &self,
+        user: &User,
+        source: &str,
+        code: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Skill, SkillFileError> {
+        let preview = self.preview_skill_import(user, source).await?;
+        if preview.code != code.to_ascii_lowercase() {
+            return Err(SkillFileError::ConfirmationMismatch);
+        }
+        let key = format!("skill-import:{}", preview.code);
+        match self.skills.save(user.id, &preview.draft, &key, now).await? {
+            SkillSaveOutcome::Applied(skill) | SkillSaveOutcome::Replayed(skill) => Ok(skill),
+            SkillSaveOutcome::IdempotencyConflict => Err(SkillFileError::ConfirmationMismatch),
+        }
     }
 
     pub(crate) async fn delete_skill(&self, user: &User, name: &str) -> Result<(), SkillError> {

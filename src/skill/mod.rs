@@ -7,6 +7,7 @@ use std::fmt;
 use chrono::{DateTime, Utc};
 use thiserror::Error;
 
+pub(crate) mod file;
 pub(crate) mod store;
 
 pub(crate) const MAX_NAME_BYTES: usize = 64;

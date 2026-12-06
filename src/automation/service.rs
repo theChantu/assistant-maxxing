@@ -186,6 +186,19 @@ impl AutomationService {
             .await
     }
 
+    pub(crate) async fn set_agent_routine_skill(
+        &self,
+        user_id: UserId,
+        id: AutomationId,
+        pin: Option<&super::SkillPin>,
+        now: DateTime<Utc>,
+    ) -> Result<AgentRoutine, AutomationError> {
+        let _guard = self.delivery_operation_locks.guard(user_id).await;
+        self.store
+            .set_agent_routine_skill(user_id, id, pin, now)
+            .await
+    }
+
     pub(crate) async fn run_agent_routine_now(
         &self,
         user_id: UserId,

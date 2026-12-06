@@ -483,6 +483,69 @@ pub(crate) fn public_urls_in_user_input(user_input: &str) -> Vec<String> {
     urls
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PublicFetchError {
+    InvalidUrl,
+    Unavailable,
+    TooLarge,
+}
+
+/// Downloads a public `https://` resource for user-supplied URLs. Every resolved address must
+/// be public, redirects are refused, and the body is capped at `max_bytes`.
+pub(crate) async fn fetch_public_https(
+    value: &str,
+    max_bytes: usize,
+    timeout: std::time::Duration,
+) -> Result<Vec<u8>, PublicFetchError> {
+    let url = validate_public_url(value).map_err(|_| PublicFetchError::InvalidUrl)?;
+    if url.scheme() != "https" {
+        return Err(PublicFetchError::InvalidUrl);
+    }
+    let host = url.host_str().ok_or(PublicFetchError::InvalidUrl)?;
+    let port = url
+        .port_or_known_default()
+        .ok_or(PublicFetchError::InvalidUrl)?;
+    let addresses = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|_| PublicFetchError::Unavailable)?
+        .collect::<Vec<std::net::SocketAddr>>();
+    if addresses.is_empty() || addresses.iter().any(|address| !is_public_ip(address.ip())) {
+        return Err(PublicFetchError::InvalidUrl);
+    }
+    let client = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve_to_addrs(host, &addresses)
+        .build()
+        .map_err(|_| PublicFetchError::Unavailable)?;
+    let mut response = client
+        .get(url)
+        .timeout(timeout)
+        .send()
+        .await
+        .map_err(|_| PublicFetchError::Unavailable)?;
+    if response.status() != StatusCode::OK {
+        return Err(PublicFetchError::Unavailable);
+    }
+    if response
+        .content_length()
+        .is_some_and(|length| length > max_bytes as u64)
+    {
+        return Err(PublicFetchError::TooLarge);
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| PublicFetchError::Unavailable)?
+    {
+        if bytes.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(PublicFetchError::TooLarge);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
 pub(crate) fn is_public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => is_public_ipv4(ip),

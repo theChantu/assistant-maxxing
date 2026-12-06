@@ -79,6 +79,7 @@ pub struct UserDataRestoreResponse {
     pub todos: usize,
     pub automations: usize,
     pub projects: usize,
+    pub skills: usize,
     pub calendar_sources: usize,
 }
 

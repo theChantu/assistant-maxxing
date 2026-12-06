@@ -28,6 +28,9 @@ pub struct Model {
     pub terminal_at_unix: Option<i64>,
     pub model_request_count: i64,
     pub tool_call_count: i64,
+    pub skill_name: Option<String>,
+    pub skill_revision: Option<i64>,
+    pub skill_instructions: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

@@ -400,6 +400,7 @@ pub(crate) struct AgentRoutine {
     pub(crate) model_alias: String,
     pub(crate) action_policy: RoutineActionPolicy,
     pub(crate) action_scope: RoutineActionScope,
+    pub(crate) skill: Option<SkillPin>,
     pub(crate) latest_run: Option<AgentRunSummary>,
 }
 
@@ -578,6 +579,32 @@ pub(crate) struct AgentRunClaim {
     pub(crate) delivery_target: DeliveryTarget,
     pub(crate) claim_token: String,
     pub(crate) attempt: u32,
+    pub(crate) skill: Option<RunSkill>,
+}
+
+/// A skill revision pinned to a routine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SkillPin {
+    pub(crate) name: String,
+    pub(crate) revision: u64,
+}
+
+/// The pinned skill copied into a run. `instructions` is `None` when the revision was
+/// deleted before the run was created.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct RunSkill {
+    pub(crate) pin: SkillPin,
+    pub(crate) instructions: Option<String>,
+}
+
+impl fmt::Debug for RunSkill {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RunSkill")
+            .field("pin", &self.pin)
+            .field("available", &self.instructions.is_some())
+            .finish()
+    }
 }
 
 #[derive(Clone)]

@@ -10,6 +10,8 @@ pub struct Model {
     pub action_policy: String,
     pub action_scope: String,
     pub created_at_unix: i64,
+    pub skill_name: Option<String>,
+    pub skill_revision: Option<i64>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

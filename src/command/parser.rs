@@ -177,6 +177,12 @@ pub(crate) enum Command {
     DeleteSkill {
         arguments: String,
     },
+    ExportSkill {
+        name: Option<String>,
+    },
+    ImportSkill {
+        arguments: String,
+    },
     AddCalendar {
         arguments: String,
     },
@@ -237,6 +243,9 @@ pub(crate) enum Command {
         arguments: String,
     },
     SetRoutineModel {
+        arguments: String,
+    },
+    SetRoutineSkill {
         arguments: String,
     },
     SetRoutinePolicy {
@@ -351,6 +360,8 @@ impl fmt::Debug for Command {
             Self::SkillHistory { .. } => "SkillHistory",
             Self::RollbackSkill { .. } => "RollbackSkill",
             Self::DeleteSkill { .. } => "DeleteSkill",
+            Self::ExportSkill { .. } => "ExportSkill",
+            Self::ImportSkill { .. } => "ImportSkill",
             Self::AddCalendar { .. } => "AddCalendar",
             Self::ListCalendars => "ListCalendars",
             Self::RefreshCalendar { .. } => "RefreshCalendar",
@@ -373,6 +384,7 @@ impl fmt::Debug for Command {
             Self::SetRoutineGoal { .. } => "SetRoutineGoal",
             Self::SetRoutineSchedule { .. } => "SetRoutineSchedule",
             Self::SetRoutineModel { .. } => "SetRoutineModel",
+            Self::SetRoutineSkill { .. } => "SetRoutineSkill",
             Self::SetRoutinePolicy { .. } => "SetRoutinePolicy",
             Self::SetRoutineScope { .. } => "SetRoutineScope",
             Self::PauseRoutine { .. } => "PauseRoutine",
@@ -438,6 +450,7 @@ impl Command {
             | Self::ListSkills
             | Self::ShowSkill { .. }
             | Self::SkillHistory { .. }
+            | Self::ExportSkill { .. }
             | Self::ListCalendars
             | Self::ShowCalendarAgenda { .. }
             | Self::ListAutomations { .. }
@@ -627,6 +640,10 @@ pub(crate) fn parse(input: &str) -> ParsedInput {
         CommandKind::SkillDelete => Command::DeleteSkill {
             arguments: arguments.to_owned(),
         },
+        CommandKind::SkillExport => Command::ExportSkill { name: first },
+        CommandKind::SkillImport => Command::ImportSkill {
+            arguments: arguments.to_owned(),
+        },
         CommandKind::CalendarAdd => Command::AddCalendar {
             arguments: arguments.to_owned(),
         },
@@ -669,6 +686,9 @@ pub(crate) fn parse(input: &str) -> ParsedInput {
             arguments: arguments.to_owned(),
         },
         CommandKind::RoutineModel => Command::SetRoutineModel {
+            arguments: arguments.to_owned(),
+        },
+        CommandKind::RoutineSkill => Command::SetRoutineSkill {
             arguments: arguments.to_owned(),
         },
         CommandKind::RoutinePolicy => Command::SetRoutinePolicy {
