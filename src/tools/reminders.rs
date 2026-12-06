@@ -180,6 +180,7 @@ impl Tool for ListRemindersTool {
             parameters: json!({
                 "type": "object",
                 "properties": {
+                    "phrase": {"type":"string","minLength":1,"maxLength":100,"description":"Optional literal text to find within the owner's reminders. Ask which reminder if several fit."},
                     "status": {
                         "type": "string",
                         "enum": ["active", "all"],
@@ -214,7 +215,12 @@ impl Tool for ListRemindersTool {
             };
             let reminders = self
                 .store
-                .list(context.user_id, filter, arguments.limit)
+                .list_matching(
+                    context.user_id,
+                    filter,
+                    arguments.limit,
+                    arguments.phrase.as_deref(),
+                )
                 .await
                 .map_err(|_| ToolError::Execution)?;
             let reminders = reminders
@@ -370,9 +376,160 @@ struct ScheduleArguments {
     utc_offset: Option<String>,
 }
 
+pub(super) struct SnoozeReminderTool {
+    pub(super) store: ReminderStore,
+    pub(super) locks: crate::delivery::DeliveryOperationLocks,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SnoozeArguments {
+    reminder_id: String,
+    due_at_local: String,
+    timezone: String,
+    utc_offset: Option<String>,
+}
+
+fn parse_snooze(value: &Value) -> Result<(Uuid, SnoozeArguments), ToolError> {
+    let args: SnoozeArguments =
+        serde_json::from_value(value.clone()).map_err(|_| ToolError::InvalidArguments)?;
+    let id = Uuid::parse_str(&args.reminder_id).map_err(|_| ToolError::InvalidArguments)?;
+    Ok((id, args))
+}
+
+impl SnoozeArguments {
+    fn until(
+        &self,
+        timezone: Tz,
+        now: chrono::DateTime<Utc>,
+    ) -> Result<chrono::DateTime<Utc>, Value> {
+        let until = resolve_local_time(
+            &self.due_at_local,
+            &self.timezone,
+            self.utc_offset.as_deref(),
+            timezone,
+            now,
+        )?;
+        if until.timestamp() - now.timestamp() > chrono::TimeDelta::days(30).num_seconds() {
+            return Err(error_result("snooze_exceeds_30_days"));
+        }
+        Ok(until)
+    }
+}
+
+impl Tool for SnoozeReminderTool {
+    fn name(&self) -> &'static str {
+        "snooze_reminder"
+    }
+    fn version(&self) -> u32 {
+        1
+    }
+    fn risk(&self) -> ToolRisk {
+        ToolRisk::InternalWrite
+    }
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: self.name().into(),
+            description: "Propose snoozing one owned reminder. Use list_reminders to identify it; if multiple reminders fit, ask which one instead of guessing. For relative times use current_time and supply the fixed local timestamp. Ask for clarification for ambiguous or nonexistent times.".into(),
+            parameters: json!({"type":"object","properties":{
+                "reminder_id":{"type":"string","format":"uuid"},
+                "due_at_local":{"type":"string","description":"YYYY-MM-DDTHH:MM:SS; within the next 30 days"},
+                "timezone":{"type":"string","description":"Owner's configured IANA timezone"},
+                "utc_offset":{"type":"string","description":"User-selected offset for an ambiguous local time"}
+            },"required":["reminder_id","due_at_local","timezone"],"additionalProperties":false}),
+        }
+    }
+    fn validate(&self, arguments: &Value) -> Result<(), ToolError> {
+        parse_snooze(arguments).map(|_| ())
+    }
+    fn approval_summary(&self, _: &Value) -> Result<String, ToolError> {
+        Err(ToolError::InvalidCall)
+    }
+    fn prepare<'a>(
+        &'a self,
+        context: ToolRequestContext,
+        arguments: &'a Value,
+    ) -> ToolPrepareFuture<'a> {
+        Box::pin(async move {
+            let (id, args) = parse_snooze(arguments)?;
+            let until = match args.until(context.timezone, context.now) {
+                Ok(time) => time.with_timezone(&context.timezone),
+                Err(result) => return Ok(ToolPreparation::ImmediateResult(result)),
+            };
+            let Some(reminder) = self
+                .store
+                .find(context.user_id, id)
+                .await
+                .map_err(|_| ToolError::Execution)?
+            else {
+                return Ok(ToolPreparation::ImmediateResult(error_result(
+                    "reminder_not_found",
+                )));
+            };
+            let error = match reminder.status {
+                ReminderStatus::Pending | ReminderStatus::Queued => {
+                    return Ok(ToolPreparation::Ready {
+                        approval_summary: Some(format!(
+                            "Snooze reminder {:?} ({id}) from {} to {} in {}.",
+                            truncate(&reminder.content, RESULT_CONTENT_BYTES),
+                            reminder
+                                .due_at
+                                .with_timezone(&context.timezone)
+                                .to_rfc3339(),
+                            until.to_rfc3339(),
+                            context.timezone
+                        )),
+                    });
+                }
+                ReminderStatus::Delivered => "reminder_already_delivered",
+                ReminderStatus::Failed => "reminder_delivery_failed",
+                ReminderStatus::Cancelled => "reminder_already_cancelled",
+            };
+            Ok(ToolPreparation::ImmediateResult(error_result(error)))
+        })
+    }
+    fn execute<'a>(&'a self, context: ToolContext, arguments: &'a Value) -> ToolFuture<'a> {
+        use crate::reminder::SnoozeReminderOutcome;
+        Box::pin(async move {
+            let (id, args) = parse_snooze(arguments)?;
+            let until = match args.until(context.timezone, context.now) {
+                Ok(time) => time,
+                Err(result) => return Ok(result),
+            };
+            let _guard = self.locks.guard(context.user_id).await;
+            let outcome = self
+                .store
+                .snooze(
+                    context.user_id,
+                    id,
+                    until,
+                    &context.idempotency_key,
+                    context.now,
+                )
+                .await
+                .map_err(|_| ToolError::Execution)?;
+            Ok(match outcome {
+                SnoozeReminderOutcome::Snoozed(r) | SnoozeReminderOutcome::Replayed(r) => {
+                    json!({"reminder": reminder_value(&r, context.timezone)})
+                }
+                SnoozeReminderOutcome::Processing => error_result("reminder_delivery_in_progress"),
+                SnoozeReminderOutcome::Delivered => error_result("reminder_already_delivered"),
+                SnoozeReminderOutcome::Cancelled => error_result("reminder_already_cancelled"),
+                SnoozeReminderOutcome::Failed => error_result("reminder_delivery_failed"),
+                SnoozeReminderOutcome::NotFound => error_result("reminder_not_found"),
+                SnoozeReminderOutcome::LinkedTodo => {
+                    error_result("linked_todo_update_due_time_instead")
+                }
+                SnoozeReminderOutcome::IdempotencyConflict => error_result("idempotency_conflict"),
+            })
+        })
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ListArguments {
+    phrase: Option<String>,
     #[serde(default)]
     status: ListStatus,
     #[serde(default = "default_list_limit")]
@@ -412,7 +569,12 @@ fn parse_schedule(arguments: &Value) -> Result<ScheduleArguments, ToolError> {
 fn parse_list(arguments: &Value) -> Result<ListArguments, ToolError> {
     let arguments: ListArguments =
         serde_json::from_value(arguments.clone()).map_err(|_| ToolError::InvalidArguments)?;
-    if arguments.limit == 0 || arguments.limit > MAX_LIST_LIMIT {
+    if arguments.limit == 0
+        || arguments.limit > MAX_LIST_LIMIT
+        || arguments.phrase.as_deref().is_some_and(|phrase| {
+            phrase.trim().is_empty() || phrase.chars().count() > 100 || phrase.contains('\0')
+        })
+    {
         return Err(ToolError::InvalidArguments);
     }
     Ok(arguments)
@@ -432,31 +594,43 @@ fn resolve_due_at(
     user_timezone: Tz,
     now: chrono::DateTime<Utc>,
 ) -> Result<chrono::DateTime<Utc>, Value> {
-    if arguments.timezone != user_timezone.name() {
+    resolve_local_time(
+        &arguments.due_at_local,
+        &arguments.timezone,
+        arguments.utc_offset.as_deref(),
+        user_timezone,
+        now,
+    )
+}
+
+fn resolve_local_time(
+    due_at_local: &str,
+    timezone: &str,
+    utc_offset: Option<&str>,
+    user_timezone: Tz,
+    now: chrono::DateTime<Utc>,
+) -> Result<chrono::DateTime<Utc>, Value> {
+    if timezone != user_timezone.name() {
         return Err(error_result("timezone_mismatch"));
     }
-    let local = match NaiveDateTime::parse_from_str(&arguments.due_at_local, "%Y-%m-%dT%H:%M:%S") {
+    let local = match NaiveDateTime::parse_from_str(due_at_local, "%Y-%m-%dT%H:%M:%S") {
         Ok(local) => local,
         Err(_) => return Err(error_result("invalid_local_time")),
     };
     let due_at = match user_timezone.from_local_datetime(&local) {
         LocalResult::Single(value) => {
-            if arguments
-                .utc_offset
-                .as_deref()
-                .is_some_and(|offset| offset != value.format("%:z").to_string())
-            {
+            if utc_offset.is_some_and(|offset| offset != value.format("%:z").to_string()) {
                 return Err(error_result("invalid_utc_offset"));
             }
             value.with_timezone(&Utc)
         }
         LocalResult::Ambiguous(first, second) => {
-            let Some(offset) = arguments.utc_offset.as_deref() else {
+            let Some(offset) = utc_offset else {
                 return Err(json!({
                     "error": {
                         "code": "ambiguous_local_time",
                         "timezone": user_timezone.name(),
-                        "local_time": arguments.due_at_local,
+                        "local_time": due_at_local,
                         "choices": [
                             {"utc_offset": first.format("%:z").to_string(), "instant": first.with_timezone(&Utc).to_rfc3339()},
                             {"utc_offset": second.format("%:z").to_string(), "instant": second.with_timezone(&Utc).to_rfc3339()}
@@ -477,7 +651,7 @@ fn resolve_due_at(
                 "error": {
                     "code": "nonexistent_local_time",
                     "timezone": user_timezone.name(),
-                    "local_time": arguments.due_at_local
+                    "local_time": due_at_local
                 }
             }));
         }

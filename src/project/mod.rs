@@ -255,7 +255,7 @@ pub(crate) enum ProjectMutationOutcome {
     IdempotencyConflict,
 }
 
-pub(super) fn validate_name(value: &str) -> Result<String, ProjectError> {
+pub(crate) fn validate_name(value: &str) -> Result<String, ProjectError> {
     let value = value.trim();
     if value.is_empty() || value.len() > MAX_PROJECT_NAME_BYTES {
         Err(ProjectError::InvalidName)

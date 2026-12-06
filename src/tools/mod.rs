@@ -20,6 +20,7 @@ use crate::{
 
 mod automations;
 mod calendars;
+pub(crate) mod history;
 mod memory;
 mod projects;
 mod reminders;
@@ -195,16 +196,30 @@ impl ToolRegistry {
     }
 
     pub(crate) fn new(tools: Vec<Arc<dyn Tool>>) -> Result<Self, ToolError> {
-        let mut registered = HashMap::new();
+        let mut registry = Self {
+            tools: Arc::new(HashMap::new()),
+        };
         for tool in tools {
-            validate_tool_name(tool.name())?;
-            if tool.version() == 0 || registered.insert(tool.name().to_owned(), tool).is_some() {
-                return Err(ToolError::InvalidRegistry);
-            }
+            registry.register(tool)?;
         }
-        Ok(Self {
-            tools: Arc::new(registered),
-        })
+        Ok(registry)
+    }
+
+    pub(crate) fn register(&mut self, tool: Arc<dyn Tool>) -> Result<(), ToolError> {
+        validate_tool_name(tool.name())?;
+        if tool.version() == 0 || self.tools.contains_key(tool.name()) {
+            return Err(ToolError::InvalidRegistry);
+        }
+        Arc::make_mut(&mut self.tools).insert(tool.name().to_owned(), tool);
+        Ok(())
+    }
+
+    pub(crate) fn register_snooze(
+        &mut self,
+        store: ReminderStore,
+        locks: crate::delivery::DeliveryOperationLocks,
+    ) -> Result<(), ToolError> {
+        self.register(Arc::new(reminders::SnoozeReminderTool { store, locks }))
     }
 
     pub(crate) fn definitions(&self) -> Vec<ToolDefinition> {
@@ -323,6 +338,7 @@ fn autonomous_tool_allowed(
     if matches!(
         tool.name(),
         "remember_memory"
+            | "search_conversations"
             | "list_projects"
             | "get_project"
             | "project_dashboard"
@@ -399,6 +415,7 @@ fn application_tools(
             automation_service,
         )),
         Arc::new(projects::ListProjectsTool::new(project_store.clone())),
+        Arc::new(projects::CreateProjectTool(project_store.clone())),
         Arc::new(projects::GetProjectTool::new(project_store.clone())),
         Arc::new(projects::ProjectDashboardTool::new(project_store.clone())),
         Arc::new(projects::ProjectReviewTool::new(project_store)),

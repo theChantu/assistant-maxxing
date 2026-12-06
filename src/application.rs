@@ -651,6 +651,14 @@ impl ApplicationServices {
         self.conversations.new_conversation(user.id, now).await
     }
 
+    pub(crate) async fn search_history(
+        &self,
+        user: &User,
+        query: crate::conversation::search::HistoryQuery<'_>,
+    ) -> Result<Vec<crate::conversation::search::HistoryMatch>, ConversationError> {
+        self.conversations.search_history(user.id, query).await
+    }
+
     pub(crate) async fn list_conversations(
         &self,
         user: &User,

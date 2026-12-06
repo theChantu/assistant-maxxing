@@ -15,6 +15,71 @@ const DEFAULT_LIST_LIMIT: u32 = 10;
 const MAX_TOOL_LIST_LIMIT: u32 = 20;
 const MAX_RESOURCE_IDS_PER_KIND: usize = 100;
 
+pub(super) struct CreateProjectTool(pub(super) ProjectStore);
+
+fn project_name(arguments: &Value) -> Result<String, ToolError> {
+    let name = arguments
+        .as_object()
+        .filter(|fields| fields.len() == 1)
+        .and_then(|fields| fields.get("name"))
+        .and_then(Value::as_str)
+        .ok_or(ToolError::InvalidArguments)?;
+    crate::project::validate_name(name).map_err(map_project_error)
+}
+
+impl Tool for CreateProjectTool {
+    fn name(&self) -> &'static str {
+        "create_project"
+    }
+    fn version(&self) -> u32 {
+        1
+    }
+    fn risk(&self) -> ToolRisk {
+        ToolRisk::InternalWrite
+    }
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: self.name().to_owned(),
+            description: "Propose creating an empty project with the owner's chosen name.".into(),
+            parameters: json!({"type":"object","properties":{"name":{"type":"string","minLength":1,"maxLength":crate::project::MAX_PROJECT_NAME_BYTES}},"required":["name"],"additionalProperties":false}),
+        }
+    }
+    fn validate(&self, arguments: &Value) -> Result<(), ToolError> {
+        project_name(arguments).map(|_| ())
+    }
+    fn approval_summary(&self, arguments: &Value) -> Result<String, ToolError> {
+        Ok(format!("Create project {:?}.", project_name(arguments)?))
+    }
+    fn execute<'a>(&'a self, context: ToolContext, arguments: &'a Value) -> ToolFuture<'a> {
+        use crate::project::ProjectMutationOutcome;
+        Box::pin(async move {
+            let name = project_name(arguments)?;
+            match self
+                .0
+                .create(
+                    context.user_id,
+                    &name,
+                    &context.idempotency_key,
+                    context.now,
+                )
+                .await
+            {
+                Ok(ProjectMutationOutcome::Applied(project)) => {
+                    Ok(json!({"project_id":project.id.to_string(),"revision":project.revision}))
+                }
+                Ok(ProjectMutationOutcome::Replayed(receipt)) => Ok(
+                    json!({"project_id":receipt.project_id.to_string(),"revision":receipt.resulting_revision}),
+                ),
+                Ok(ProjectMutationOutcome::IdempotencyConflict) => {
+                    Ok(error_result("idempotency_conflict"))
+                }
+                Err(ProjectError::ActiveLimit) => Ok(error_result("active_project_limit")),
+                Err(error) => Err(map_project_error(error)),
+            }
+        })
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct ListProjectsTool {
     store: ProjectStore,

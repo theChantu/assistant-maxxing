@@ -1850,6 +1850,35 @@ impl ConversationStore {
         Ok(conversation_id)
     }
 
+    pub(crate) async fn search_history(
+        &self,
+        user_id: UserId,
+        query: super::search::HistoryQuery<'_>,
+        exclude_message_id: Option<&str>,
+    ) -> Result<Vec<super::search::HistoryMatch>, ConversationError> {
+        let rows = super::search::HistoryMatch::find_by_statement(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            r#"
+            SELECT conversation_id, datetime(created_at_unix, 'unixepoch') AS date_utc, role,
+                   substr(content, max(1, instr(lower(content), lower(?1)) - 40), 180) AS excerpt
+            FROM messages
+            WHERE user_id = ?2 AND EXISTS (SELECT 1 FROM users WHERE id = ?2 AND status = 'active')
+              AND role IN ('user', 'assistant') AND id IS NOT ?3
+              AND instr(lower(content), lower(?1)) > 0
+            ORDER BY created_at_unix DESC, conversation_id, sequence DESC
+            LIMIT 8
+            "#,
+            [
+                query.text().into(),
+                user_id.as_i64().into(),
+                exclude_message_id.into(),
+            ],
+        ))
+        .all(&self.db)
+        .await?;
+        Ok(rows)
+    }
+
     pub(crate) async fn list_conversations(
         &self,
         user_id: UserId,
@@ -2770,6 +2799,63 @@ mod tests {
 
     use super::{ConversationStore, InvocationPlan, RoundSuccess};
     use crate::conversation::{ConversationError, ConversationRole, ConversationStatus};
+
+    #[tokio::test]
+    async fn history_search_follows_owner_history_across_archive_and_deletion() {
+        use crate::conversation::search::HistoryQuery;
+        let (_directory, store, _, admin, member) = test_store().await;
+        let first_text = format!("{} Parking is required.", "前".repeat(240));
+        let first = store
+            .append_inbound(
+                admin.id,
+                &source("1", &first_text),
+                &first_text,
+                timestamp(),
+            )
+            .await
+            .unwrap();
+        let second_id = store.new_conversation(admin.id, timestamp()).await.unwrap();
+        let later = timestamp() + chrono::Duration::seconds(1);
+        let second_text = "Parking is optional.";
+        let second = store
+            .append_inbound(admin.id, &source("2", second_text), second_text, later)
+            .await
+            .unwrap();
+        let phrase = || HistoryQuery::parse(" parking IS ").unwrap();
+        let hits = store
+            .search_history(admin.id, phrase(), None)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].conversation_id, second_id);
+        assert_eq!(hits[0].excerpt, second_text);
+        assert_eq!(hits[1].role, "user");
+        assert!(hits[1].excerpt.ends_with("Parking is required."));
+        assert!(hits[1].excerpt.chars().count() <= 180);
+        assert!(
+            store
+                .search_history(member.id, phrase(), None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let prior = store
+            .search_history(admin.id, phrase(), Some(&second.message_id))
+            .await
+            .unwrap();
+        assert_eq!(prior.len(), 1);
+        assert_eq!(prior[0].conversation_id, first.conversation_id);
+        store
+            .delete_conversation(admin.id, Some(&first.conversation_id), later)
+            .await
+            .unwrap();
+        let remaining = store
+            .search_history(admin.id, phrase(), None)
+            .await
+            .unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].conversation_id, second_id);
+    }
 
     #[tokio::test]
     async fn persists_isolated_conversation_lifecycle() {

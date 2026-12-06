@@ -379,9 +379,9 @@ the exact todo revision are rechecked before durable enqueue.
 ### Google Calendar
 
 - Per-user OAuth
-- Read-only scopes first
+- Read-only scopes for interactive use
 - Refresh tokens encrypted with a deployment master key
-- Event creation and modification require approval
+- Calendar data is unavailable to autonomous routines and the game companion
 - Added after HTTPS deployment supports a reliable OAuth callback
 
 ## Runtime
@@ -543,7 +543,7 @@ deferred until their common shape is demonstrated.
 
 - Add always-on deployment, HTTPS, backups, and health checks.
 - Add Google OAuth and encrypted per-user credentials.
-- Add calendar reads, followed by approval-gated writes.
+- Support interactive calendar reads only.
 
 ### Phase 12: Operational Interfaces
 
@@ -551,6 +551,127 @@ deferred until their common shape is demonstrated.
   a durable terminal notification inbox.
 - Support headless operation and authenticated single-client local TUI reattachment.
 - Add metrics, audit views, retention controls, and account administration.
+
+## Planned Assistant Work: Projects You Can Return To
+
+After a week away, an owner should be able to open a project, see what was decided, inspect the
+evidence, and pick up unfinished work. The following phases are planned capabilities. They apply
+to the personal assistant; the game companion has no access to tools, memories, history, calendar
+data, or arbitrary gameplay mutations.
+
+### Phase 13: Search Conversations and Resume Projects
+
+- Search owned conversations by phrase, project, and date. Return bounded, dated excerpts that open
+  the original exchange. Treat retrieved messages as quoted evidence rather than instructions.
+- Add “Where did we leave off?” to Projects. Distinguish confirmed decisions, suggestions,
+  disagreements, and open questions. Read current todo status from the todo record itself.
+- **Acceptance:** for an apartment shortlist with a rejected suggestion and a changed decision,
+  cite both exchanges and identify the current decision. Deleted sources disappear from search and
+  cannot substantiate a later catch-up. Another owner cannot find or open either exchange.
+
+### Phase 14: Correct the Assistant in Context
+
+- Let the owner apply a correction to **this answer**, **this project**, or **general preferences**.
+  Preview its scope before saving. A one-answer correction creates no reusable preference.
+- Reuse memory provenance, supersession, inspection, export, and deletion. Let the owner see why a
+  preference applied and undo a mistaken durable correction.
+- **Acceptance:** “Parking matters only for this move” affects future comparisons in the apartment
+  project, including after reopening it, without affecting another project or general preferences.
+
+### Phase 15: Teach a Procedure by Example
+
+- Turn “compare the next listing the same way” into a draft skill showing inputs, steps, expected
+  output, and required capabilities. Exclude private examples unless the owner selects them.
+- Support owner-approved revisions, on-demand invocation, diffs, rollback, and reviewed import and
+  export. Load relevant instructions within the context budget. Skills grant no permissions.
+- **Acceptance:** a taught rent, fees, and commute comparison marks missing fees as unknown.
+  Editing the skill does not change the revision pinned to already queued work.
+
+### Phase 16: Schedule Useful Work and Explain Silence
+
+- Offer **Preview / Edit / Save / Discard** after a useful review. Show the validated schedule, time
+  zone, next occurrence, destination, data scope, and notification condition. Preview has no side effects.
+- Start with Friday overdue reviews. Check eligibility across all owned todos before limiting results.
+  Distinguish “nothing overdue,” “sent,” “delivery pending,” and “could not check.” Add explicit
+  downtime handling, bounded failure notices, and authenticated, rate-limited, idempotent webhook triggers.
+- Answer “What needs me?” across projects: show outstanding decisions, failed work, and work completed
+  since the selected time. Link to the underlying records, including successful quiet runs.
+- **Acceptance — count and display:** with 21 overdue todos and a display limit of 20, report
+  “21 overdue; showing 20.” A successful check with zero matches stays quiet.
+- **Acceptance — failure:** a failed check never reports “nothing overdue.” Duplicate confirmation
+  creates one routine. Preserve restart and DST handling.
+
+### Phase 17: Connect Tools with Owner-Controlled Permissions
+
+- Add administrator-registered MCP integrations with owner opt-in, namespaced tools, reviewed
+  capabilities, bounded calls, and per-owner credentials. Unknown tools get no automatic execution
+  privileges. Treat remote results as untrusted.
+- Keep individual approvals as the default. Support explicit, revocable interactive grants such as
+  “add todos in this project.” Bind grants to owner, project, operation, constraints, and expiry;
+  recheck at execution. Model classifications cannot authorize writes. Destructive and financial
+  actions never inherit grants. Unattended writes still need individual owner approval.
+- **Acceptance:** a project todo grant cannot authorize a reminder, another project, another owner,
+  or a routine. Expiry or revocation before dispatch prevents execution.
+
+### Phase 18: Inspect Files and Delegate Research
+
+- For spreadsheet questions, run approved computation in a disposable sandbox with only the selected
+  files, no credentials, no network by default, and bounded time, memory, output, and artifact size.
+  Never fall back to host execution. Return the calculation, relevant rows, and assumptions. Scheduled
+  scripts must be reviewed, pinned, and subject to the same unattended policy as routines.
+- For “compare these three options,” assign bounded, read-only questions to child workers. Share a
+  total budget, cap concurrency, persist progress, propagate cancellation, and prohibit recursive
+  delegation or broader access. Return one comparison with dated sources, disagreements, missing
+  evidence, and costs where known.
+- **Acceptance:** reproduce a spreadsheet fee calculation with missing values. Cancel a research run
+  and restart: completed evidence remains attributable, missing work stays visible, and no side
+  effect is replayed.
+
+### Phase 19: Onboarding and Additional Ways to Use the Assistant
+
+- Make terminal-only setup a complete first-run experience. Verify a model and guide the owner through
+  one project, one decision lookup, and an optional routine without requiring messaging credentials.
+- Extend shared services to voice input and additional requested transports. Show uncertain
+  transcriptions before confirming actions. Imported memories and skills require owner review and
+  retain provenance, scope, and deletion controls.
+- **Acceptance:** a new owner completes the first project locally and resumes it through a linked
+  transport. Unlinked identities cannot resume it. Imported instructions cannot execute or grant access.
+
+### Milestone: Everyday commands in chat
+
+**Status: paused after release 1.** Use typed tools over the same owner-scoped domain
+operations as slash commands. Interactive writes show the resolved target and effect for approval;
+lookups and clarifications do not mutate state. Do not expose a generic command runner.
+
+- [x] **Release 1 — Snooze reminders and create projects.** Find an owned reminder by text and
+  preview its fixed local snooze time, or preview a new project's name. Both writes require approval.
+- [ ] **Release 2 — Manage project work.** Resume here: start with “Rename Apartment search to
+  Moving.” Resolve the owned project by name, clarify ambiguous matches, and pin its ID and revision
+  so approval cannot overwrite a newer edit. Then cover attaching/detaching resources and reading Today.
+- [ ] **Release 3 — Manage routines.** Inspect, pause, and create routines in chat. Preview the
+  effective schedule, scope, destination, and supported delivery conditions before saving changes.
+
+Approval decisions, credential issuance, and administrator policy changes remain direct user actions.
+
+### Delivery and Verification
+
+**Budgets:** Interactive turns allow at most four model rounds and eight tool calls. Routine runs
+retain their separate limits of two model requests and two tool calls. Skills and MCP tools inherit
+the invoking task’s limits: a tool-based skill lookup or MCP call counts as a tool call; skill
+instructions supplied directly consume context space without counting as a call. Delegated workers
+share the parent’s remaining budget. Reserve capacity before dispatch so concurrent workers cannot
+spend the same allowance. On exhaustion, return the evidence gathered and mark the result incomplete,
+never as an all-clear. Evaluate any proposed increase against a concrete task before changing a limit.
+
+Search provides evidence for catch-up. Scoped corrections and skills can develop alongside routine
+previews. Enforce integration permissions before enabling side effects. Read-only research workers
+can use existing tools independently of sandboxed computation. Test onboarding throughout.
+
+Use shared authenticated services and preserve owner isolation, atomic transitions, idempotency,
+bounded retries, restart recovery, terminal unknown outcomes, export/deletion, and content-free
+telemetry. Cover non-trivial logic with unit tests; exercise duplicate requests, cancellation,
+partial failure, and cross-owner access with synthetic fixtures. Measure whether an owner can recover
+a decision, correct its scope, repeat a taught workflow, and explain a quiet run without opening logs.
 
 ## Deferred Decisions
 

@@ -189,6 +189,18 @@ pub(crate) async fn execute(
                 .map_err(conversation_error)?;
             Ok(display(presentation::history(&history)))
         }
+        Command::SearchHistory { query } => {
+            let Some(query) = crate::conversation::search::HistoryQuery::parse(&query) else {
+                return Ok(validation(
+                    "Usage: /history_search <phrase> (1–100 characters)",
+                ));
+            };
+            let matches = services
+                .search_history(user, query)
+                .await
+                .map_err(conversation_error)?;
+            Ok(display(presentation::history_matches(&matches)))
+        }
         Command::OpenHistory { conversation_id } => {
             let Some(id) = conversation_id.filter(|id| valid_uuid(id)) else {
                 return Ok(validation("/history_open <conversation-id>"));
@@ -2642,9 +2654,7 @@ fn parse_routine_create(
 }
 
 fn routine_create_usage() -> CommandOutcome {
-    validation(
-        "Usage: /routine_create <daily HH:MM|weekly mon,wed HH:MM> [actions=<policy>] [tools=<scope>] <goal>",
-    )
+    validation(format!("Usage: {}", super::catalog::ROUTINE_CREATE_USAGE))
 }
 
 fn routine_goal_usage() -> CommandOutcome {

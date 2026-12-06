@@ -405,6 +405,23 @@ pub(crate) fn api_tokens(tokens: &[ApiTokenMetadata], now: DateTime<Utc>) -> Str
         .join("\n")
 }
 
+pub(crate) fn history_matches(matches: &[crate::conversation::search::HistoryMatch]) -> String {
+    if matches.is_empty() {
+        return "No matching conversation messages.".to_owned();
+    }
+    matches
+        .iter()
+        .map(|hit| {
+            let excerpt = hit.excerpt.replace(char::is_control, " ");
+            format!(
+                "{} UTC | {}\n“{}”\n/history_open {}",
+                hit.date_utc, hit.role, excerpt, hit.conversation_id
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
 pub(crate) fn history(conversations: &[ConversationSummary]) -> String {
     if conversations.is_empty() {
         return "No conversation history yet.".to_owned();

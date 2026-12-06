@@ -773,6 +773,14 @@ impl ConversationService {
         self.store.new_conversation(user_id, now).await
     }
 
+    pub(crate) async fn search_history(
+        &self,
+        user_id: UserId,
+        query: super::search::HistoryQuery<'_>,
+    ) -> Result<Vec<super::search::HistoryMatch>, ConversationError> {
+        self.store.search_history(user_id, query, None).await
+    }
+
     pub(crate) async fn list_conversations(
         &self,
         user_id: UserId,
@@ -2188,6 +2196,216 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn project_creation_through_chat_requires_owner_decision() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(|request: &Request| {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let last = body["messages"].as_array().unwrap().last().unwrap();
+                if last["role"] == "tool" {
+                    chat_text("Decision recorded.")
+                } else {
+                    chat_call("create_project", json!({"name":"Apartment search"}))
+                }
+            })
+            .mount(&server)
+            .await;
+        let (service, _, _, _, user_id) = service_with_application_tools(&server).await;
+        let projects = crate::project::store::ProjectStore::new(service.store.pool.clone());
+        let filter = crate::project::ProjectListFilter::Active;
+        for (event, decision) in [
+            ("reject-project", ApprovalDecision::Reject),
+            ("approve-project", ApprovalDecision::Approve),
+        ] {
+            let text = "Create a project called Apartment search";
+            let TurnOutcome::AwaitingApproval(approvals) = service
+                .respond(
+                    user_id,
+                    origin(event, text, chrono_tz::UTC, "1"),
+                    text,
+                    timestamp(),
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("project creation must require approval")
+            };
+            assert!(approvals[0].summary.contains("Apartment search"));
+            assert!(projects.list(user_id, filter, 10).await.unwrap().is_empty());
+            service
+                .decide_approval(ApprovalRequest {
+                    user_id,
+                    approval_id: &approvals[0].id,
+                    decision,
+                    provenance: provenance(&service, user_id, "1").await,
+                    now: timestamp(),
+                })
+                .await
+                .unwrap();
+        }
+        let stored = projects.list(user_id, filter, 10).await.unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].name, "Apartment search");
+    }
+
+    fn chat_text(text: &str) -> ResponseTemplate {
+        ResponseTemplate::new(200)
+            .set_body_json(json!({"choices":[{"finish_reason":"stop","message":{"content":text}}]}))
+    }
+
+    fn chat_call(name: &str, arguments: serde_json::Value) -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(json!({"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[{
+            "id":format!("{name}-{}",uuid::Uuid::new_v4()),"type":"function","function":{"name":name,"arguments":arguments.to_string()}
+        }]}}]}))
+    }
+
+    #[tokio::test]
+    async fn snoozes_a_reminder_by_name_through_lookup_and_approval() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).respond_with(|request: &Request| {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            let last = body["messages"].as_array().unwrap().last().unwrap();
+            if last["role"] != "tool" {
+                return chat_call("list_reminders", json!({"phrase":"Dentist"}));
+            }
+            if last["tool_call_id"].as_str().unwrap().starts_with("list_reminders-") {
+                let listed: serde_json::Value = serde_json::from_str(last["content"].as_str().unwrap()).unwrap();
+                let matches = listed["reminders"].as_array().unwrap();
+                assert_eq!(matches.len(), 1);
+                return chat_call("snooze_reminder", json!({"reminder_id":matches[0]["id"],"due_at_local":"2026-08-07T09:00:00","timezone":"UTC"}));
+            }
+            chat_text("Snoozed.")
+        }).expect(3).mount(&server).await;
+        let (service, reminders, _, _, user_id) = service_with_application_tools(&server).await;
+        for content in ["dentist appointment", "buy milk"] {
+            let reminder = crate::reminder::NewReminder::new(
+                user_id,
+                test_delivery_target("original"),
+                content,
+                timestamp() + chrono::TimeDelta::days(1),
+                timestamp(),
+                content,
+            )
+            .unwrap();
+            reminders.create_idempotent(&reminder).await.unwrap();
+        }
+        let text = "Snooze my dentist reminder until Friday at nine";
+        let TurnOutcome::AwaitingApproval(approvals) = service
+            .respond(
+                user_id,
+                origin("snooze", text, chrono_tz::UTC, "1"),
+                text,
+                timestamp(),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("snooze must require approval")
+        };
+        assert!(approvals[0].summary.contains("dentist appointment"));
+        assert!(approvals[0].summary.contains("2026-08-07T09:00:00"));
+        let decide_at = timestamp() + chrono::TimeDelta::minutes(2);
+        for attempt in 0..2 {
+            let result = service
+                .decide_approval(ApprovalRequest {
+                    user_id,
+                    approval_id: &approvals[0].id,
+                    decision: ApprovalDecision::Approve,
+                    provenance: provenance(&service, user_id, "1").await,
+                    now: decide_at,
+                })
+                .await;
+            if attempt == 0 {
+                assert_eq!(completed(result.unwrap().outcome.unwrap()).text, "Snoozed.");
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(ConversationError::ApprovalUnavailable)
+                ));
+            }
+        }
+        let active = reminders
+            .list(user_id, ReminderListFilter::Active, 10)
+            .await
+            .unwrap();
+        assert_eq!(active.len(), 2);
+        let replacement = active
+            .iter()
+            .find(|r| r.content == "dentist appointment")
+            .unwrap();
+        assert_eq!(replacement.due_at.to_rfc3339(), "2026-08-07T09:00:00+00:00");
+        assert_eq!(
+            replacement.delivery_target,
+            test_delivery_target("original")
+        );
+    }
+
+    #[tokio::test]
+    async fn ambiguous_reminder_lookup_can_clarify_without_creating_an_approval() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(|request: &Request| {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let last = body["messages"].as_array().unwrap().last().unwrap();
+                if last["role"] == "tool" {
+                    let listed: serde_json::Value =
+                        serde_json::from_str(last["content"].as_str().unwrap()).unwrap();
+                    assert_eq!(listed["reminders"].as_array().unwrap().len(), 2);
+                    chat_text("Which dentist reminder: call or visit?")
+                } else {
+                    chat_call("list_reminders", json!({"phrase":"dentist"}))
+                }
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+        let (service, reminders, _, _, user_id) = service_with_application_tools(&server).await;
+        for content in ["Call dentist", "Visit dentist"] {
+            reminders
+                .create_idempotent(
+                    &crate::reminder::NewReminder::new(
+                        user_id,
+                        test_delivery_target("1"),
+                        content,
+                        timestamp() + chrono::TimeDelta::hours(1),
+                        timestamp(),
+                        content,
+                    )
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+        }
+        let text = "Snooze my dentist reminder until Friday";
+        let outcome = service
+            .respond(
+                user_id,
+                origin("ambiguous", text, chrono_tz::UTC, "1"),
+                text,
+                timestamp(),
+            )
+            .await
+            .unwrap();
+        assert!(completed(outcome).text.starts_with("Which dentist"));
+        assert!(
+            service
+                .pending_approvals(user_id, timestamp())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let routine_tools = service.tools.autonomous_definitions(
+            crate::automation::RoutineActionPolicy::Destructive,
+            crate::automation::RoutineActionScope::ALL,
+        );
+        assert!(
+            !routine_tools
+                .iter()
+                .any(|tool| matches!(tool.name.as_str(), "snooze_reminder" | "create_project"))
+        );
+    }
+
+    #[tokio::test]
     async fn schedules_reminder_only_after_approval_and_resumes_model() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -3214,7 +3432,7 @@ mod tests {
         let reminders = ReminderStore::new(pool.clone());
         let memories = MemoryStore::new(pool.clone());
         let todos = TodoService::new(TodoStore::new(pool.clone()));
-        let registry = ToolRegistry::with_application_tools(
+        let mut registry = ToolRegistry::with_application_tools(
             reminders.clone(),
             memories.clone(),
             todos.clone(),
@@ -3225,6 +3443,9 @@ mod tests {
             ),
         )
         .unwrap();
+        registry
+            .register_snooze(reminders.clone(), Default::default())
+            .unwrap();
         let assistant = Assistant::new(ModelGateway::new(catalog));
         (
             ConversationService::new(

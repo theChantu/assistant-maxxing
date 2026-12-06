@@ -142,6 +142,16 @@ impl ReminderStore {
         filter: ReminderListFilter,
         limit: u32,
     ) -> Result<Vec<Reminder>, StoreError> {
+        self.list_matching(user_id, filter, limit, None).await
+    }
+
+    pub(crate) async fn list_matching(
+        &self,
+        user_id: UserId,
+        filter: ReminderListFilter,
+        limit: u32,
+        phrase: Option<&str>,
+    ) -> Result<Vec<Reminder>, StoreError> {
         if limit == 0 || limit > MAX_LIST_LIMIT {
             return Err(StoreError::InvalidListLimit(limit));
         }
@@ -162,6 +172,12 @@ impl ReminderStore {
             .limit(u64::from(limit));
         if matches!(filter, ReminderListFilter::Active) {
             query = query.filter(reminder_entity::Column::Status.is_in(["pending", "queued"]));
+        }
+        if let Some(phrase) = phrase {
+            query = query.filter(Expr::cust_with_values(
+                "instr(lower(content), lower(?)) > 0",
+                [phrase],
+            ));
         }
         let rows = query.all(&self.db).await?;
 

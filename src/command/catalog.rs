@@ -8,6 +8,7 @@ pub(crate) enum CommandKind {
     NewConversation,
     History,
     HistoryOpen,
+    HistorySearch,
     HistoryDelete,
     HistoryExport,
     Providers,
@@ -130,6 +131,9 @@ pub(crate) struct CommandSpec {
     pub(crate) arguments: ArgumentCount,
 }
 
+pub(super) const ROUTINE_CREATE_USAGE: &str =
+    "/routine_create <daily HH:MM|weekly mon,wed HH:MM> [actions=<policy>] [tools=<scope>] <goal>";
+
 pub(crate) const COMMANDS: &[CommandSpec] = &[
     spec(
         "invite",
@@ -172,6 +176,12 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         "/history",
         CommandKind::History,
         ArgumentCount::Exactly(0),
+    ),
+    spec(
+        "history_search",
+        "/history_search <phrase>",
+        CommandKind::HistorySearch,
+        ArgumentCount::Any,
     ),
     spec(
         "history_open",
@@ -517,7 +527,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
     ),
     spec(
         "routine_create",
-        "/routine_create <daily HH:MM|weekly mon,wed HH:MM> [actions=<policy>] <goal>",
+        ROUTINE_CREATE_USAGE,
         CommandKind::RoutineCreate,
         ArgumentCount::Any,
     ),
@@ -712,6 +722,12 @@ mod tests {
             assert!(!command.name.starts_with('/'));
             assert!(!command.name.contains('@'));
         }
+    }
+
+    #[test]
+    fn routine_create_hint_includes_optional_tool_scope() {
+        let command = find("routine_create").expect("routine_create should be cataloged");
+        assert!(command.usage.contains("[tools=<scope>]"));
     }
 
     #[test]

@@ -172,7 +172,7 @@ impl App {
         });
         let inference_available = memory_alias.is_some();
         let assistant = Assistant::new(model_gateway.clone());
-        let tools = if let Some(web_settings) = config.web {
+        let mut tools = if let Some(web_settings) = config.web {
             ToolRegistry::with_web_application_tools(
                 reminder_store.clone(),
                 memory_store.clone(),
@@ -193,6 +193,10 @@ impl App {
             )?
         };
         let routine_tools = tools.clone();
+        tools.register_snooze(reminder_store.clone(), delivery_operation_locks.clone())?;
+        tools.register(std::sync::Arc::new(
+            crate::tools::history::SearchConversations(conversation_store.clone()),
+        ))?;
         let conversations = ConversationService::new(
             conversation_store,
             memory_store.clone(),

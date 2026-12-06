@@ -89,6 +89,11 @@ Conversation commands are:
 
 - `/new` archives the current conversation and starts a new one.
 - `/history` lists the ten most recent conversations.
+- `/history_search <phrase>` searches your active and archived conversations without a model call.
+  It returns up to eight recent matching messages with UTC dates, speakers, short excerpts, and
+  `/history_open` commands. Matching is literal, with case-insensitive ASCII letters; phrases can
+  be up to 100 characters. In interactive chat, a tool-capable model can call `search_conversations`
+  to retrieve these excerpts (excluding the current question). Routines cannot use this tool.
 - `/history_open <conversation-id>` resumes an owned conversation.
 - `/history_delete <conversation-id|current> confirm` permanently deletes history.
 - `/history_export [conversation-id|all]` sends a size-bounded JSON export; no target exports all.
@@ -317,8 +322,9 @@ Projects and membership are included in
 portable export/restore; mutation receipts remain operational-only.
 
 The conversational assistant can use read-only `list_projects`, `get_project`,
-`project_dashboard`, and `project_review` tools. These tools are not available to autonomous routines. Creating,
-renaming, attaching, detaching, and archiving remain explicit slash-command operations.
+`project_dashboard`, and `project_review` tools. “Create a project called Apartment search” proposes
+the exact name for approval. Project tools are not available to autonomous routines. Renaming,
+attaching, detaching, and archiving are available through slash commands.
 
 ## Calendars
 
@@ -379,6 +385,11 @@ queued message. Generation and delivery each allow at most five attempts. Delive
 under the same duplicate caveat documented for reminders.
 
 ## Reminders
+
+In interactive chat, ask “Snooze my dentist reminder until Friday at nine.” The assistant can look
+up owned reminders by text, clarify which reminder or time you meant, and propose a fixed local
+date/time. Approving runs the same atomic snooze as the command; rejecting leaves the reminder alone.
+The replacement retains the original delivery destination. Routines cannot request this tool.
 
 Reminder times use the user's configured IANA timezone. Ambiguous daylight-saving transitions must
 be clarified with an explicit UTC offset; nonexistent local times are never shifted automatically.
