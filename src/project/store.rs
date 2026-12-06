@@ -21,8 +21,8 @@ use crate::{
 use super::{
     MAX_ACTIVE_PROJECTS, MAX_LIST_LIMIT, MAX_PROJECT_RESOURCES_PER_KIND, PROJECT_STALLED_DAYS,
     Project, ProjectDetails, ProjectError, ProjectHealth, ProjectId, ProjectListFilter,
-    ProjectMutationOutcome, ProjectMutationReceipt, ProjectNextAction, ProjectResourceKind,
-    ProjectResources, ProjectReviewItem, ProjectReviewStatus, ProjectStatus,
+    ProjectMutationOutcome, ProjectMutationReceipt, ProjectNextAction, ProjectResourceInfo,
+    ProjectResourceKind, ProjectResources, ProjectReviewItem, ProjectReviewStatus, ProjectStatus,
     validate_idempotency_key, validate_name,
 };
 
@@ -294,6 +294,69 @@ impl ProjectStore {
             true,
         )
         .await
+    }
+
+    /// Describes one of the owner's resources for a confirmation: a short label and the project
+    /// it is attached to, if any. `None` when the owner has no such resource.
+    pub(crate) async fn resource(
+        &self,
+        user_id: UserId,
+        kind: ProjectResourceKind,
+        resource_id: &str,
+    ) -> Result<Option<ProjectResourceInfo>, ProjectError> {
+        let resource_id = resource_id.trim();
+        if uuid::Uuid::parse_str(resource_id).is_err() {
+            return Ok(None);
+        }
+        let label_sql = match kind {
+            ProjectResourceKind::Todo => {
+                "SELECT title AS value FROM todos WHERE user_id = ? AND id = ?"
+            }
+            ProjectResourceKind::Reminder => {
+                "SELECT content AS value FROM reminders WHERE user_id = ? AND id = ?"
+            }
+            ProjectResourceKind::Memory => {
+                "SELECT content AS value FROM memories WHERE user_id = ? AND id = ?"
+            }
+            ProjectResourceKind::Routine => {
+                "SELECT automations.content AS value FROM agent_routines \
+                 JOIN automations ON automations.id = agent_routines.automation_id \
+                 AND automations.user_id = agent_routines.user_id \
+                 WHERE agent_routines.user_id = ? AND agent_routines.automation_id = ?"
+            }
+        };
+        let values = [user_id.as_i64().into(), resource_id.into()];
+        let Some(label) = ScalarString::find_by_statement(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            label_sql,
+            values.clone(),
+        ))
+        .one(&self.db)
+        .await?
+        else {
+            return Ok(None);
+        };
+        let project_id = ScalarString::find_by_statement(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            format!(
+                "SELECT project_id AS value FROM {} WHERE user_id = ? AND {} = ?",
+                kind.table(),
+                kind.resource_column()
+            ),
+            values,
+        ))
+        .one(&self.db)
+        .await?
+        .map(|row| {
+            row.value
+                .parse()
+                .map_err(|_| ProjectError::InvalidStoredValue("project resource project"))
+        })
+        .transpose()?;
+        Ok(Some(ProjectResourceInfo {
+            label: short_label(&label.value),
+            project_id,
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -622,6 +685,17 @@ fn health_values(
 #[derive(FromQueryResult)]
 struct ScalarI64 {
     value: i64,
+}
+
+/// The first line of a resource's text, cut to fit a one-line confirmation.
+fn short_label(text: &str) -> String {
+    const MAX_CHARS: usize = 80;
+    let line = text.lines().next().unwrap_or_default().trim();
+    if line.chars().count() <= MAX_CHARS && !text.trim().contains('\n') {
+        line.to_owned()
+    } else {
+        format!("{}…", line.chars().take(MAX_CHARS).collect::<String>())
+    }
 }
 
 #[derive(FromQueryResult)]

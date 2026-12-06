@@ -160,6 +160,13 @@ impl FromStr for ProjectResourceKind {
     }
 }
 
+/// A resource as shown in a confirmation, and the project it currently belongs to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProjectResourceInfo {
+    pub(crate) label: String,
+    pub(crate) project_id: Option<ProjectId>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ProjectResources {
     pub(crate) todo_ids: Vec<String>,

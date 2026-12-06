@@ -583,6 +583,11 @@ impl ConversationService {
             .await
     }
 
+    /// The underlying store, for read paths that must not take the per-user turn lock.
+    pub(crate) fn store(&self) -> &ConversationStore {
+        &self.store
+    }
+
     pub(crate) async fn pending_approvals(
         &self,
         user_id: UserId,
@@ -2415,6 +2420,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn today_can_be_read_in_chat_without_waiting_on_the_turn() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(|request: &Request| {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let last = body["messages"].as_array().unwrap().last().unwrap();
+                if last["role"] == "tool" {
+                    let content = last["content"].as_str().unwrap();
+                    assert!(content.contains("Sign the lease"));
+                    return chat_text("Sign the lease is due today.");
+                }
+                chat_call("get_today", json!({}))
+            })
+            .mount(&server)
+            .await;
+        let (service, _, _, todos, owner) = service_with_application_tools(&server).await;
+        let mut todo = crate::todo::CreateTodoRequest::new("Sign the lease");
+        todo.due_at = Some(timestamp());
+        todos
+            .create(owner, &todo, "lease", timestamp())
+            .await
+            .unwrap();
+
+        let text = "What's on today?";
+        // The tool reads pending approvals while this turn holds the owner's lock.
+        let answer = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            service.respond(
+                owner,
+                origin("today", text, chrono_tz::UTC, "1"),
+                text,
+                timestamp(),
+            ),
+        )
+        .await
+        .expect("reading Today must not wait on the turn's own lock")
+        .unwrap();
+
+        assert_eq!(completed(answer).text, "Sign the lease is due today.");
+    }
+
+    #[tokio::test]
     async fn ambiguous_project_rename_offers_choices_then_requires_approval_for_the_selected_project()
      {
         let server = MockServer::start().await;
@@ -3740,6 +3787,22 @@ mod tests {
             .unwrap();
         let skills = crate::skill::store::SkillStore::new(pool.clone());
         registry.register_skills(skills.clone()).unwrap();
+        let projects = crate::project::store::ProjectStore::new(pool.clone());
+        registry
+            .register_project_chat(
+                projects.clone(),
+                crate::today::TodayLoader {
+                    todos: todos.clone(),
+                    reminders: reminders.clone(),
+                    conversations: ConversationStore::new(pool.clone()),
+                    automations: crate::tools::test_automation_service(&pool),
+                    projects,
+                    calendars: crate::calendar::CalendarService::from_connection(
+                        sea_orm::SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone()),
+                    ),
+                },
+            )
+            .unwrap();
         let assistant = Assistant::new(ModelGateway::new(catalog));
         (
             ConversationService::new(

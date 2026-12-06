@@ -22,9 +22,11 @@ mod automations;
 mod calendars;
 pub(crate) mod history;
 mod memory;
+mod project_resources;
 mod projects;
 mod reminders;
 mod skills;
+mod today;
 mod todos;
 mod web;
 
@@ -225,6 +227,19 @@ impl ToolRegistry {
         self.register(Arc::new(reminders::SnoozeReminderTool { store, locks }))
     }
 
+    /// Adds the interactive project and Today tools. Routines don't get them: Today includes
+    /// pending approvals, and routine action scopes don't cover project changes.
+    pub(crate) fn register_project_chat(
+        &mut self,
+        projects: crate::project::store::ProjectStore,
+        today: crate::today::TodayLoader,
+    ) -> Result<(), ToolError> {
+        self.register(Arc::new(project_resources::ChangeProjectResourceTool(
+            projects,
+        )))?;
+        self.register(Arc::new(today::GetTodayTool(today)))
+    }
+
     /// Adds the tools that load and propose the owner's skills.
     pub(crate) fn register_skills(
         &mut self,
@@ -376,8 +391,10 @@ fn autonomous_tool_allowed(
             | "project_review"
             | "list_calendar_sources"
             | "calendar_agenda"
-            // Routines don't run skills until they can pin a revision.
+            // Routines follow only the revision pinned with /routine_skill.
             | "view_skill"
+            | "get_today"
+            | "change_project_resource"
     ) {
         return false;
     }

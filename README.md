@@ -277,7 +277,8 @@ its invocation metadata.
 pending approvals and routine actions, unhealthy routines, overdue and due-today todos,
 high-priority undated work, calendar events and conflicts, active reminders already due or due within
 24 hours, and todos completed during the current local calendar day. It makes no model request.
-Interactive briefings are not persisted.
+Interactive briefings are not persisted. In chat, “what's on today?” reads the same briefing
+through the read-only `get_today` tool, which autonomous routines cannot use.
 
 Scheduled delivery is optional and off by default:
 
@@ -346,9 +347,17 @@ Projects and membership are included in
 portable export/restore; mutation receipts remain operational-only.
 
 The conversational assistant can use read-only `list_projects`, `get_project`,
-`project_dashboard`, and `project_review` tools. “Create a project called Apartment search” proposes
-the exact name for approval. Project tools are not available to autonomous routines. Renaming,
-attaching, detaching, and archiving are available through slash commands.
+`project_dashboard`, and `project_review` tools. In chat, you can also create, rename, attach to,
+and detach from projects; each change needs your approval:
+
+- “Create a project called Apartment search” proposes the exact name.
+- “Rename Apartment search to Moving” and “Add the landlord todo to Apartment search” find the
+  project by its name or part of it. If several projects match, the assistant asks which one you
+  meant. The approval names the project and, for attach or detach, the todo, reminder, memory, or
+  routine, and it is bound to the project's revision, so a project changed in the meantime needs a
+  fresh proposal.
+
+Project tools are not available to autonomous routines. Archiving remains a slash command.
 
 ## Skills
 

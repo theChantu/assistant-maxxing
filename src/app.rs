@@ -205,6 +205,17 @@ impl App {
         let routine_tools = tools.clone();
         tools.register_skills(skill_store.clone())?;
         tools.register_snooze(reminder_store.clone(), delivery_operation_locks.clone())?;
+        tools.register_project_chat(
+            project_store.clone(),
+            crate::today::TodayLoader {
+                todos: todo_service.clone(),
+                reminders: reminder_store.clone(),
+                conversations: conversation_store.clone(),
+                automations: automation_service.clone(),
+                projects: project_store.clone(),
+                calendars: calendar_service.clone(),
+            },
+        )?;
         tools.register(std::sync::Arc::new(
             crate::tools::history::SearchConversations(conversation_store.clone()),
         ))?;

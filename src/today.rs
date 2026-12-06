@@ -5,17 +5,69 @@ use thiserror::Error;
 use crate::{
     automation::{
         AgentActionSummary, AgentRoutineDashboardItem, AgentRoutineHealth, AutomationError,
+        service::AutomationService,
     },
-    calendar::{CalendarAgenda, CalendarError},
-    conversation::{ApprovalSummary, ConversationError},
+    calendar::{CalendarAgenda, CalendarError, CalendarService},
+    conversation::{ApprovalSummary, ConversationError, store::ConversationStore},
     identity::UserId,
-    project::{ProjectError, ProjectReviewItem},
-    reminder::{Reminder, store::StoreError as ReminderStoreError},
-    todo::{CompletedTodo, Todo, TodoError, TodoPriority},
+    project::{ProjectError, ProjectReviewItem, store::ProjectStore},
+    reminder::{
+        Reminder, ReminderListFilter,
+        store::{ReminderStore, StoreError as ReminderStoreError},
+    },
+    todo::{CompletedTodo, Todo, TodoError, TodoListFilter, TodoPriority, service::TodoService},
     transport::DeliveryTarget,
 };
 
 pub(crate) const TODAY_SOURCE_LIMIT: u32 = 100;
+
+/// Reads everything Today summarizes. Shared by `/today` and the chat tool, and reads the
+/// conversation store directly so a tool call inside a turn never waits on that turn's lock.
+#[derive(Clone)]
+pub(crate) struct TodayLoader {
+    pub(crate) todos: TodoService,
+    pub(crate) reminders: ReminderStore,
+    pub(crate) conversations: ConversationStore,
+    pub(crate) automations: AutomationService,
+    pub(crate) projects: ProjectStore,
+    pub(crate) calendars: CalendarService,
+}
+
+impl TodayLoader {
+    pub(crate) async fn load(
+        &self,
+        user_id: UserId,
+        timezone: Tz,
+        now: DateTime<Utc>,
+    ) -> Result<TodaySnapshot, TodayError> {
+        let sources = TodaySources {
+            todos: self
+                .todos
+                .list(user_id, TodoListFilter::default(), TODAY_SOURCE_LIMIT, now)
+                .await?,
+            completed: self
+                .todos
+                .recent_completed(user_id, TODAY_SOURCE_LIMIT)
+                .await?,
+            reminders: self
+                .reminders
+                .list(user_id, ReminderListFilter::Active, TODAY_SOURCE_LIMIT)
+                .await?,
+            approvals: self.conversations.pending_approvals(user_id, now).await?,
+            routine_actions: self
+                .automations
+                .list_agent_actions(user_id, true, TODAY_SOURCE_LIMIT, now)
+                .await?,
+            routines: self
+                .automations
+                .agent_routine_dashboard(user_id, now)
+                .await?,
+            projects: self.projects.review(user_id, now).await?,
+            calendar: self.calendars.agenda(user_id, timezone, now, 1).await?,
+        };
+        Ok(TodaySnapshot::build(sources, timezone, now))
+    }
+}
 
 pub(crate) enum TodayAttention {
     Approval(ApprovalSummary),

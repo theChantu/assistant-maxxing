@@ -72,38 +72,14 @@ impl Tool for RenameProjectTool {
         use super::ToolPreparation;
         Box::pin(async move {
             let args = rename_arguments(arguments)?;
-            let projects = self
-                .0
-                .list(
-                    context.user_id,
-                    ProjectListFilter::Active,
-                    crate::project::MAX_LIST_LIMIT,
-                )
-                .await
-                .map_err(map_project_error)?;
-            let id = args.project.parse::<ProjectId>().ok();
-            let query = args.project.to_lowercase();
-            let mut matches: Vec<_> = projects
-                .iter()
-                .filter(|p| {
-                    if let Some(id) = id {
-                        p.id == id
-                    } else {
-                        p.name.to_lowercase().contains(&query)
-                    }
-                })
-                .collect();
-            if id.is_none() && matches.iter().any(|p| p.name.to_lowercase() == query) {
-                matches.retain(|p| p.name.to_lowercase() == query);
-            }
-            match matches.as_slice() {
-                [] => Ok(ToolPreparation::ImmediateResult(error_result(
+            match find_active_project(&self.0, context.user_id, &args.project).await? {
+                ProjectMatch::NotFound => Ok(ToolPreparation::ImmediateResult(error_result(
                     "project_not_found",
                 ))),
-                [p] => {
+                ProjectMatch::One { project: p, by_id } => {
                     if args
                         .expected_revision
-                        .is_some_and(|revision| id != Some(p.id) || revision != p.revision)
+                        .is_some_and(|revision| !by_id || revision != p.revision)
                     {
                         return Ok(ToolPreparation::ImmediateResult(error_result(
                             "stale_revision",
@@ -117,7 +93,7 @@ impl Tool for RenameProjectTool {
                         ),
                     })
                 }
-                candidates => {
+                ProjectMatch::Several(candidates) => {
                     let choices: Vec<_> = candidates
                         .iter()
                         .map(|p| {
@@ -174,6 +150,54 @@ impl Tool for RenameProjectTool {
             }
         })
     }
+}
+
+/// The result of finding an active project by the owner's words.
+pub(super) enum ProjectMatch {
+    NotFound,
+    /// `by_id` is set when the query was the project's ID, which a bound approval requires.
+    One {
+        project: Project,
+        by_id: bool,
+    },
+    Several(Vec<Project>),
+}
+
+/// Finds an active project by ID, exact name, or partial name (case-insensitive). An exact
+/// name wins over partial matches.
+pub(super) async fn find_active_project(
+    store: &ProjectStore,
+    user_id: crate::identity::UserId,
+    query: &str,
+) -> Result<ProjectMatch, ToolError> {
+    let projects = store
+        .list(
+            user_id,
+            ProjectListFilter::Active,
+            crate::project::MAX_LIST_LIMIT,
+        )
+        .await
+        .map_err(map_project_error)?;
+    let id = query.trim().parse::<ProjectId>().ok();
+    let query = query.trim().to_lowercase();
+    let mut matches: Vec<_> = projects
+        .into_iter()
+        .filter(|project| match id {
+            Some(id) => project.id == id,
+            None => project.name.to_lowercase().contains(&query),
+        })
+        .collect();
+    if id.is_none() && matches.iter().any(|p| p.name.to_lowercase() == query) {
+        matches.retain(|p| p.name.to_lowercase() == query);
+    }
+    Ok(match matches.len() {
+        0 => ProjectMatch::NotFound,
+        1 => ProjectMatch::One {
+            project: matches.remove(0),
+            by_id: id.is_some(),
+        },
+        _ => ProjectMatch::Several(matches),
+    })
 }
 
 fn project_name(arguments: &Value) -> Result<String, ToolError> {
@@ -642,7 +666,7 @@ fn bounded_ids(values: &[String]) -> Vec<&str> {
         .collect()
 }
 
-fn map_project_error(error: ProjectError) -> ToolError {
+pub(super) fn map_project_error(error: ProjectError) -> ToolError {
     match error {
         ProjectError::InvalidListLimit
         | ProjectError::InvalidName
@@ -663,7 +687,7 @@ fn map_project_error(error: ProjectError) -> ToolError {
     }
 }
 
-fn error_result(code: &str) -> Value {
+pub(super) fn error_result(code: &str) -> Value {
     json!({"error": code})
 }
 

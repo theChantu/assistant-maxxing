@@ -52,9 +52,9 @@ use crate::{
         store::SkillStore,
     },
     terminal::{TerminalInboxError, TerminalInboxItem, TerminalInboxStore},
-    today::{TODAY_SOURCE_LIMIT, TodayError, TodaySnapshot, TodaySources},
+    today::{TodayError, TodayLoader, TodaySnapshot},
     todo::{
-        CompletedTodo, CreateTodoRequest, Todo, TodoDetails, TodoError, TodoId, TodoListFilter,
+        CreateTodoRequest, Todo, TodoDetails, TodoError, TodoId, TodoListFilter,
         TodoMutationOutcome, TodoPatch, service::TodoService,
     },
     transport::{DeliveryTarget, Principal, SourceEvent, Transport},
@@ -1199,14 +1199,6 @@ impl ApplicationServices {
         self.todos.show(user.id, id).await
     }
 
-    pub(crate) async fn recent_completed_todos(
-        &self,
-        user: &User,
-        limit: u32,
-    ) -> Result<Vec<CompletedTodo>, TodoError> {
-        self.todos.recent_completed(user.id, limit).await
-    }
-
     pub(crate) async fn create_project(
         &self,
         user: &User,
@@ -1497,36 +1489,18 @@ impl ApplicationServices {
         user: &User,
         now: DateTime<Utc>,
     ) -> Result<TodaySnapshot, TodayError> {
-        let todos = self
-            .list_todos(user, TodoListFilter::default(), TODAY_SOURCE_LIMIT, now)
-            .await?;
-        let completed = self
-            .recent_completed_todos(user, TODAY_SOURCE_LIMIT)
-            .await?;
-        let reminders = self
-            .list_reminders(user, ReminderListFilter::Active, TODAY_SOURCE_LIMIT)
-            .await?;
-        let approvals = self.pending_approvals(user, now).await?;
-        let routine_actions = self
-            .list_agent_actions(user, true, TODAY_SOURCE_LIMIT, now)
-            .await?;
-        let routines = self.agent_routine_dashboard(user, now).await?;
-        let projects = self.project_review(user, now).await?;
-        let calendar = self.calendar_agenda(user, 1, now).await?;
-        Ok(TodaySnapshot::build(
-            TodaySources {
-                todos,
-                completed,
-                reminders,
-                approvals,
-                routine_actions,
-                routines,
-                projects,
-                calendar,
-            },
-            user.timezone,
-            now,
-        ))
+        self.today_loader().load(user.id, user.timezone, now).await
+    }
+
+    pub(crate) fn today_loader(&self) -> TodayLoader {
+        TodayLoader {
+            todos: self.todos.clone(),
+            reminders: self.reminders.clone(),
+            conversations: self.conversations.store().clone(),
+            automations: self.automations.clone(),
+            projects: self.projects.clone(),
+            calendars: self.calendars.clone(),
+        }
     }
 
     pub(crate) async fn update_todo(

@@ -644,15 +644,16 @@ case is covered by tests against a scripted model; it has not yet been checked w
 
 ### Milestone: Everyday commands in chat
 
-**Status: release 2 in progress.** Use typed tools over the same owner-scoped domain
+**Status: release 3 next.** Use typed tools over the same owner-scoped domain
 operations as slash commands. Interactive writes show the resolved target and effect for approval;
 lookups and clarifications do not mutate state. Do not expose a generic command runner.
 
 - [x] **Release 1 — Snooze reminders and create projects.** Find an owned reminder by text and
   preview its fixed local snooze time, or preview a new project's name. Both writes require approval.
-- [ ] **Release 2 - Manage project work.** Chat project rename is implemented: ambiguous names
-  prompt for selection, and approval pins the owned project ID and revision. Remaining: attach
-  and detach project resources, and read Today in chat.
+- [x] **Release 2 — Manage project work.** Rename a project, or attach and detach its todos,
+  reminders, memories, and routines, by naming the project in your own words. Ambiguous names
+  prompt for selection; the approval names both targets and pins the owned project ID and revision.
+  Today can be read in chat.
 - [ ] **Release 3 — Manage routines.** Inspect, pause, and create routines in chat. Preview the
   effective schedule, scope, destination, and supported delivery conditions before saving changes.
 
