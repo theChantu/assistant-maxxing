@@ -361,8 +361,10 @@ the old proposal is rejected as stale instead of overwriting the newer text.
 Each turn's system prompt lists only your skills' names and descriptions. When a request matches
 one, the assistant loads its instructions with the read-only `view_skill` tool, so a growing
 library does not make every message larger. Skills grant no permissions: actions they describe
-still need their normal approvals. Skills are private to each user, limited to 30 per user, and
-instructions are limited to 1,600 bytes so the whole text fits in its approval.
+still need their normal approvals. Skills are private to each user and limited to 30 per user.
+Descriptions may be up to 1,024 bytes and instructions up to 12 KiB. When a proposal is too long
+for an approval card, the card shows the description, the start of the instructions, the total
+size, and a SHA-256 fingerprint of the full text; approving still binds that exact text.
 
 - `/skills` lists your skills.
 - `/skill <name> [request]` runs a skill on a request, such as `/skill compare-listing 12 Oak St`.
@@ -379,7 +381,8 @@ instructions are limited to 1,600 bytes so the whole text fits in its approval.
 
 `SKILL.md` files use the [Agent Skills](https://agentskills.io) layout: YAML frontmatter with
 `name` and `description`, then Markdown instructions. Other frontmatter keys and any bundled
-scripts or reference files are ignored, and imports must fit the same limits as taught skills.
+scripts or reference files are ignored, and imports must fit the same limits as taught skills. The import preview
+always shows the complete text.
 
 A routine can follow a skill: `/routine_skill <routine-id> <skill-name>` pins the skill's current
 revision, and `/routine_skill <routine-id> none` removes it. Each run copies the pinned

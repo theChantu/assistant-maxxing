@@ -13,7 +13,7 @@ use super::{Skill, SkillDraft, SkillError};
 
 /// Real skill files are often longer than the stored instruction limit; reading a little more
 /// lets the error say the instructions are too long rather than that the file is.
-pub(crate) const MAX_SKILL_FILE_BYTES: usize = 16 * 1024;
+pub(crate) const MAX_SKILL_FILE_BYTES: usize = 64 * 1024;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 const CONFIRMATION_CODE_LEN: usize = 12;
 
@@ -111,7 +111,7 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<SkillFile, SkillFileError> {
             _ => continue,
         };
         let value = value.trim();
-        let parsed = if let Some(style) = value.chars().next().filter(|c| matches!(c, '|' | '>')) {
+        let parsed = if value.starts_with(['|', '>']) {
             let mut block = Vec::new();
             while index < lines.len()
                 && (lines[index].trim().is_empty() || lines[index].starts_with([' ', '\t']))
@@ -119,8 +119,8 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<SkillFile, SkillFileError> {
                 block.push(lines[index].trim());
                 index += 1;
             }
-            let separator = if style == '|' { "\n" } else { " " };
-            block.join(separator).trim().to_owned()
+            // Both stored fields are single lines, so literal blocks fold like folded ones.
+            block.join(" ").trim().to_owned()
         } else {
             scalar(value).ok_or(SkillFileError::InvalidField(field))?
         };
@@ -258,7 +258,10 @@ mod tests {
             parse(&vec![b'a'; MAX_SKILL_FILE_BYTES + 1]),
             Err(SkillFileError::TooLarge)
         ));
-        let long = format!("---\nname: long\ndescription: d\n---\n{}", "a".repeat(1601));
+        let long = format!(
+            "---\nname: long\ndescription: d\n---\n{}",
+            "a".repeat(crate::skill::MAX_INSTRUCTIONS_BYTES + 1)
+        );
         assert!(matches!(
             parse(long.as_bytes()).unwrap().draft(0),
             Err(SkillError::InvalidInstructions)

@@ -1578,7 +1578,7 @@ pub(crate) async fn execute(
                 };
                 return Ok(display(format!(
                     "{}\n\nTo save it, run /skill_import {source} confirm {}",
-                    preview.draft.approval_summary(),
+                    preview.draft.review_text(),
                     preview.code
                 )));
             };

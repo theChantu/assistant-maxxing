@@ -35,10 +35,10 @@ CREATE TABLE skill_revisions (
     user_id INTEGER NOT NULL,
     revision INTEGER NOT NULL CHECK (revision >= 1),
     description TEXT NOT NULL CHECK (
-        length(trim(description)) > 0 AND length(CAST(description AS BLOB)) <= 200
+        length(trim(description)) > 0 AND length(CAST(description AS BLOB)) <= 1024
     ),
     instructions TEXT NOT NULL CHECK (
-        length(trim(instructions)) > 0 AND length(CAST(instructions AS BLOB)) <= 1600
+        length(trim(instructions)) > 0 AND length(CAST(instructions AS BLOB)) <= 12288
     ),
     restored_from INTEGER CHECK (restored_from IS NULL OR restored_from BETWEEN 1 AND revision - 1),
     idempotency_key_sha256 TEXT NOT NULL CHECK (length(idempotency_key_sha256) = 64),
@@ -80,5 +80,5 @@ ALTER TABLE agent_runs ADD COLUMN skill_revision INTEGER CHECK (
 );
 ALTER TABLE agent_runs ADD COLUMN skill_instructions TEXT CHECK (
     skill_instructions IS NULL
-    OR (skill_name IS NOT NULL AND length(CAST(skill_instructions AS BLOB)) <= 1600)
+    OR (skill_name IS NOT NULL AND length(CAST(skill_instructions AS BLOB)) <= 12288)
 );

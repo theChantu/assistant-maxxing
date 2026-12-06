@@ -5,15 +5,19 @@
 use std::fmt;
 
 use chrono::{DateTime, Utc};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 pub(crate) mod file;
 pub(crate) mod store;
 
 pub(crate) const MAX_NAME_BYTES: usize = 64;
-pub(crate) const MAX_DESCRIPTION_BYTES: usize = 200;
-/// Keeps a whole proposal readable inside the 2 KB approval summary.
-pub(crate) const MAX_INSTRUCTIONS_BYTES: usize = 1_600;
+/// The Agent Skills format's own description limit.
+pub(crate) const MAX_DESCRIPTION_BYTES: usize = 1_024;
+/// Leaves room for a model to propose the whole text within the 16 KiB tool-argument limit.
+pub(crate) const MAX_INSTRUCTIONS_BYTES: usize = 12 * 1024;
+/// Matches the approval summary column limit.
+const MAX_APPROVAL_SUMMARY_BYTES: usize = 2_048;
 pub(crate) const MAX_SKILLS_PER_USER: u64 = 30;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -77,16 +81,44 @@ impl SkillDraft {
         })
     }
 
-    /// The full text an owner approves. Always fits the approval summary limit.
+    /// The complete proposal, for previews that have no size limit.
+    pub(crate) fn review_text(&self) -> String {
+        format!("{}\n{}", self.heading(), self.instructions)
+    }
+
+    /// The proposal as an approval card, within the 2 KB summary limit. Long instructions are
+    /// cut at a character boundary; the byte count and SHA-256 identify the full text, which
+    /// the approval binds exactly either way.
     pub(crate) fn approval_summary(&self) -> String {
+        let full = self.review_text();
+        if full.len() <= MAX_APPROVAL_SUMMARY_BYTES {
+            return full;
+        }
+        let heading = self.heading();
+        let digest = format!("{:x}", Sha256::digest(self.instructions.as_bytes()));
+        let footer = format!(
+            "\n[Preview only: {} bytes in total, SHA-256 {}.]",
+            self.instructions.len(),
+            &digest[..16]
+        );
+        let budget =
+            MAX_APPROVAL_SUMMARY_BYTES.saturating_sub(heading.len() + "\n…".len() + footer.len());
+        let mut end = budget.min(self.instructions.len());
+        while !self.instructions.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{heading}\n{}…{footer}", &self.instructions[..end])
+    }
+
+    fn heading(&self) -> String {
         let action = if self.expected_revision == 0 {
             "Save new skill".to_owned()
         } else {
             format!("Replace skill revision {} of", self.expected_revision)
         };
         format!(
-            "{action} {:?}.\nDescription: {}\nInstructions:\n{}",
-            self.name, self.description, self.instructions
+            "{action} {:?}.\nDescription: {}\nInstructions:",
+            self.name, self.description
         )
     }
 }
@@ -237,19 +269,32 @@ mod tests {
     }
 
     #[test]
-    fn the_largest_draft_fits_in_an_approval_summary() {
+    fn short_drafts_are_approved_in_full() {
+        let draft = SkillDraft::new("compare-listing", 2, "Compare", "Read it.").unwrap();
+        assert_eq!(
+            draft.approval_summary(),
+            "Replace skill revision 2 of \"compare-listing\".\nDescription: Compare\nInstructions:\nRead it."
+        );
+        assert_eq!(draft.approval_summary(), draft.review_text());
+    }
+
+    #[test]
+    fn long_drafts_show_a_preview_that_fits_and_identifies_the_full_text() {
+        // Two-byte characters check that the cut lands on a character boundary.
+        let instructions = "é".repeat(MAX_INSTRUCTIONS_BYTES / 2);
         let draft = SkillDraft::new(
             &"a".repeat(MAX_NAME_BYTES),
             u64::MAX,
             &"d".repeat(MAX_DESCRIPTION_BYTES),
-            &"i".repeat(MAX_INSTRUCTIONS_BYTES),
+            &instructions,
         )
         .unwrap();
-        assert!(draft.approval_summary().len() <= 2_048);
-        assert!(
-            draft
-                .approval_summary()
-                .ends_with(&"i".repeat(MAX_INSTRUCTIONS_BYTES))
-        );
+
+        let summary = draft.approval_summary();
+
+        assert!(summary.len() <= MAX_APPROVAL_SUMMARY_BYTES);
+        assert!(summary.contains(&"d".repeat(MAX_DESCRIPTION_BYTES)));
+        assert!(summary.contains("éé…\n[Preview only: 12288 bytes in total, SHA-256 "));
+        assert!(draft.review_text().ends_with(&instructions));
     }
 }
