@@ -230,8 +230,10 @@ impl ToolRegistry {
         &mut self,
         store: crate::skill::store::SkillStore,
     ) -> Result<(), ToolError> {
+        // Capabilities name the tools registered so far; skill tools themselves are not listed.
+        let known_tools = self.tools.keys().cloned().collect();
         self.register(Arc::new(skills::ViewSkillTool(store.clone())))?;
-        self.register(Arc::new(skills::ProposeSkillTool(store)))
+        self.register(Arc::new(skills::ProposeSkillTool { store, known_tools }))
     }
 
     pub(crate) fn definitions(&self) -> Vec<ToolDefinition> {

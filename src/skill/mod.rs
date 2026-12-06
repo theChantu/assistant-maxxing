@@ -8,7 +8,9 @@ use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+pub(crate) mod diff;
 pub(crate) mod file;
+pub(crate) mod procedure;
 pub(crate) mod store;
 
 pub(crate) const MAX_NAME_BYTES: usize = 64;
@@ -94,6 +96,34 @@ impl SkillDraft {
         if full.len() <= MAX_APPROVAL_SUMMARY_BYTES {
             return full;
         }
+        self.truncated_summary()
+    }
+
+    /// The approval card for replacing `current`: what changed when that fits the card,
+    /// otherwise the same preview as [`Self::approval_summary`].
+    pub(crate) fn approval_summary_replacing(&self, current: &Skill) -> String {
+        let mut summary = format!(
+            "Replace skill revision {} of {:?}.\nDescription: {}",
+            current.revision, self.name, self.description
+        );
+        if current.description != self.description {
+            summary.push_str(&format!("\nPrevious description: {}", current.description));
+        }
+        match diff::line_diff(&current.instructions, &self.instructions) {
+            None => summary.push_str("\nInstructions: unchanged"),
+            Some(changes) => summary.push_str(&format!(
+                "\nInstruction changes from revision {}:\n{changes}",
+                current.revision
+            )),
+        }
+        if summary.len() <= MAX_APPROVAL_SUMMARY_BYTES {
+            summary
+        } else {
+            self.truncated_summary()
+        }
+    }
+
+    fn truncated_summary(&self) -> String {
         let heading = self.heading();
         let digest = format!("{:x}", Sha256::digest(self.instructions.as_bytes()));
         let footer = format!(

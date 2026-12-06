@@ -1548,6 +1548,26 @@ pub(crate) async fn execute(
                 Err(error) => skill_failure(error),
             }
         }
+        Command::DiffSkill { arguments } => {
+            let usage = || validation("Usage: /skill_diff <name> <from-revision> [to-revision]");
+            let fields = arguments.split_whitespace().collect::<Vec<_>>();
+            let (name, from, to) = match fields.as_slice() {
+                [name, from] => (*name, from.parse::<u64>(), Ok(None)),
+                [name, from, to] => (*name, from.parse::<u64>(), to.parse::<u64>().map(Some)),
+                _ => return Ok(usage()),
+            };
+            let (Ok(from), Ok(to)) = (from, to) else {
+                return Ok(usage());
+            };
+            let (old, new) = match (
+                services.show_skill(user, name, Some(from)).await,
+                services.show_skill(user, name, to).await,
+            ) {
+                (Ok(old), Ok(new)) => (old, new),
+                (Err(error), _) | (_, Err(error)) => return skill_failure(error),
+            };
+            Ok(display(presentation::skill_diff(&old, &new)))
+        }
         Command::ExportSkill { name } => {
             let Some(name) = name else {
                 return Ok(validation("Usage: /skill_export <name>"));
@@ -4688,6 +4708,19 @@ mod tests {
             .await,
         );
         assert!(history.contains("revision 3 |") && history.contains("restored from 1"));
+        let diff = render(
+            run(
+                Command::DiffSkill {
+                    arguments: "compare-listing 1 2".into(),
+                },
+                "skill-diff",
+            )
+            .await,
+        );
+        assert_eq!(
+            diff,
+            "Skill compare-listing: revision 1 → 2\n- Compare rent.\n+ Compare rent and fees."
+        );
 
         let unconfirmed = run(
             Command::DeleteSkill {

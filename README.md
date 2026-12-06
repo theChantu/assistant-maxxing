@@ -353,10 +353,15 @@ attaching, detaching, and archiving are available through slash commands.
 ## Skills
 
 A skill is a reusable procedure you taught the assistant, such as “compare the next listing the
-same way.” Ask the assistant to keep a way of doing something and it proposes a skill with a name,
-a one-line description, and instructions. You approve the exact text before it is saved. Proposing
-a change to an existing skill shows the revision it replaces; if the skill changed in the meantime,
-the old proposal is rejected as stale instead of overwriting the newer text.
+same way.” Ask the assistant to keep a way of doing something and it proposes a skill: a name, a
+one-line description, the inputs it needs, numbered steps, the expected output, and the tools it
+relies on. Listing a tool documents the skill and grants nothing; only tools that exist can be
+listed. Details from the conversation, such as an address or a price, stay out of the skill
+unless you ask to keep them as examples. You approve the exact text before it is saved.
+
+Proposing a change to an existing skill shows a line diff against the revision it replaces. If
+the skill changed in the meantime, the old proposal is rejected as stale instead of overwriting
+the newer text.
 
 Each turn's system prompt lists only your skills' names and descriptions. When a request matches
 one, the assistant loads its instructions with the read-only `view_skill` tool, so a growing
@@ -370,6 +375,8 @@ size, and a SHA-256 fingerprint of the full text; approving still binds that exa
 - `/skill <name> [request]` runs a skill on a request, such as `/skill compare-listing 12 Oak St`.
 - `/skill_show <name> [revision]` shows the current or an earlier revision.
 - `/skill_history <name>` lists revisions, newest first.
+- `/skill_diff <name> <from-revision> [to-revision]` shows what changed between two revisions,
+  or from one revision to the current text.
 - `/skill_rollback <name> <revision>` restores an earlier revision as a new revision.
 - `/skill_delete <name> confirm` deletes a skill and its history.
 

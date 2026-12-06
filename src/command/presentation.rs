@@ -1195,6 +1195,24 @@ pub(crate) fn skill(skill: &Skill, timezone: Tz) -> String {
     )
 }
 
+pub(crate) fn skill_diff(old: &Skill, new: &Skill) -> String {
+    let mut text = format!(
+        "Skill {}: revision {} → {}",
+        new.name, old.revision, new.revision
+    );
+    if old.description != new.description {
+        text.push_str(&format!(
+            "\nDescription: {} → {}",
+            old.description, new.description
+        ));
+    }
+    match crate::skill::diff::line_diff(&old.instructions, &new.instructions) {
+        Some(changes) => text.push_str(&format!("\n{changes}")),
+        None => text.push_str("\nInstructions are identical."),
+    }
+    text
+}
+
 pub(crate) fn skill_history(name: &str, revisions: &[SkillRevisionInfo], timezone: Tz) -> String {
     let mut output = format!("Skill {name} history (newest first):");
     for revision in revisions {

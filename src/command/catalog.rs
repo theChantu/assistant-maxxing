@@ -62,6 +62,7 @@ pub(crate) enum CommandKind {
     Skill,
     SkillShow,
     SkillHistory,
+    SkillDiff,
     SkillRollback,
     SkillDelete,
     SkillExport,
@@ -167,7 +168,11 @@ impl CommandSpec {
             (Model | ModelDefault | ModelDisable, 0) | (RoutineModel, 1) => {
                 Some(CompletionSource::ModelAliases)
             }
-            (Skill | SkillShow | SkillHistory | SkillRollback | SkillDelete | SkillExport, 0)
+            (
+                Skill | SkillShow | SkillHistory | SkillDiff | SkillRollback | SkillDelete
+                | SkillExport,
+                0,
+            )
             | (RoutineSkill, 1) => Some(CompletionSource::Skills),
             _ => None,
         }
@@ -549,6 +554,12 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         "/skill_rollback <name> <revision>",
         CommandKind::SkillRollback,
         ArgumentCount::AtMost(2),
+    ),
+    spec(
+        "skill_diff",
+        "/skill_diff <name> <from-revision> [to-revision]",
+        CommandKind::SkillDiff,
+        ArgumentCount::AtMost(3),
     ),
     spec(
         "skill_delete",

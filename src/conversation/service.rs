@@ -2318,8 +2318,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_taught_skill_is_saved_after_approval_then_listed_and_loaded_on_later_turns() {
-        const INSTRUCTIONS: &str =
-            "List rent, fees, and commute time. Mark any missing fee as unknown.";
+        // Phase 15 acceptance: a taught rent, fees, and commute comparison marks missing fees
+        // as unknown when it is used on a later listing.
+        const FEES_STEP: &str = "Mark any missing fee as unknown, never as zero.";
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .respond_with(|request: &Request| {
@@ -2329,11 +2330,13 @@ mod tests {
                 let last = messages.last().unwrap();
                 let content = last["content"].as_str().unwrap();
                 if last["role"] == "tool" {
-                    return chat_text(if content.contains("\"saved\"") {
-                        "Saved."
-                    } else {
-                        "Fees: unknown."
-                    });
+                    if content.contains("\"saved\"") {
+                        return chat_text("Saved.");
+                    }
+                    let skill: serde_json::Value = serde_json::from_str(content).unwrap();
+                    assert_eq!(skill["revision"], 1);
+                    assert!(skill["instructions"].as_str().unwrap().contains(FEES_STEP));
+                    return chat_text("Rent: $1,800. Fees: unknown. Commute: 25 minutes.");
                 }
                 if content == "Keep this way of comparing listings" {
                     assert!(!system.contains("compare-listing"));
@@ -2342,7 +2345,10 @@ mod tests {
                         json!({
                             "name": "compare-listing",
                             "description": "Compare a rental listing",
-                            "instructions": INSTRUCTIONS
+                            "inputs": ["A rental listing"],
+                            "steps": ["Read the monthly rent.", FEES_STEP, "Estimate the commute to work."],
+                            "expected_output": "Rent, fees, and commute for the listing.",
+                            "capabilities": []
                         }),
                     );
                 }
@@ -2373,7 +2379,9 @@ mod tests {
                 .summary
                 .starts_with("Save new skill \"compare-listing\"")
         );
-        assert!(approvals[0].summary.ends_with(INSTRUCTIONS));
+        assert!(approvals[0].summary.contains(&format!(
+            "## Steps\n1. Read the monthly rent.\n2. {FEES_STEP}"
+        )));
         let skills = crate::skill::store::SkillStore::new(service.store.pool.clone());
         assert!(skills.list(owner).await.unwrap().is_empty());
         service
@@ -2400,7 +2408,10 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        assert_eq!(answer.text, "Fees: unknown.");
+        assert_eq!(
+            answer.text,
+            "Rent: $1,800. Fees: unknown. Commute: 25 minutes."
+        );
     }
 
     #[tokio::test]

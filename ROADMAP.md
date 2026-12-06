@@ -580,6 +580,11 @@ data, or arbitrary gameplay mutations.
 
 ### Phase 15: Teach a Procedure by Example
 
+**Status: implemented.** Structured proposals (inputs, steps, expected output, and capabilities
+that must name existing tools), revision diffs, rollback, `SKILL.md` import and export, portable
+export and restore, and routine pins that copy a revision into each queued run. The acceptance
+case is covered by tests against a scripted model; it has not yet been checked with a live model.
+
 - Turn “compare the next listing the same way” into a draft skill showing inputs, steps, expected
   output, and required capabilities. Exclude private examples unless the owner selects them.
 - Support owner-approved revisions, on-demand invocation, diffs, rollback, and reviewed import and

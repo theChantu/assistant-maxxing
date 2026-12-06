@@ -171,6 +171,9 @@ pub(crate) enum Command {
     SkillHistory {
         name: Option<String>,
     },
+    DiffSkill {
+        arguments: String,
+    },
     RollbackSkill {
         arguments: String,
     },
@@ -360,6 +363,7 @@ impl fmt::Debug for Command {
             Self::SkillHistory { .. } => "SkillHistory",
             Self::RollbackSkill { .. } => "RollbackSkill",
             Self::DeleteSkill { .. } => "DeleteSkill",
+            Self::DiffSkill { .. } => "DiffSkill",
             Self::ExportSkill { .. } => "ExportSkill",
             Self::ImportSkill { .. } => "ImportSkill",
             Self::AddCalendar { .. } => "AddCalendar",
@@ -451,6 +455,7 @@ impl Command {
             | Self::ShowSkill { .. }
             | Self::SkillHistory { .. }
             | Self::ExportSkill { .. }
+            | Self::DiffSkill { .. }
             | Self::ListCalendars
             | Self::ShowCalendarAgenda { .. }
             | Self::ListAutomations { .. }
@@ -634,6 +639,9 @@ pub(crate) fn parse(input: &str) -> ParsedInput {
             arguments: arguments.to_owned(),
         },
         CommandKind::SkillHistory => Command::SkillHistory { name: first },
+        CommandKind::SkillDiff => Command::DiffSkill {
+            arguments: arguments.to_owned(),
+        },
         CommandKind::SkillRollback => Command::RollbackSkill {
             arguments: arguments.to_owned(),
         },
