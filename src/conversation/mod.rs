@@ -99,6 +99,7 @@ impl fmt::Debug for ContextMessage {
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct StoredInbound {
+    pub(crate) existing_invocation_id: Option<String>,
     pub(crate) conversation_id: String,
     pub(crate) message_id: String,
     pub(crate) existing_response: Option<String>,
@@ -122,6 +123,7 @@ impl fmt::Debug for StoredInbound {
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct TurnResult {
+    pub(crate) choices: Vec<(String, String)>,
     pub(crate) text: String,
     pub(crate) reused: bool,
 }

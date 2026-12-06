@@ -17,6 +17,165 @@ const MAX_RESOURCE_IDS_PER_KIND: usize = 100;
 
 pub(super) struct CreateProjectTool(pub(super) ProjectStore);
 
+pub(super) struct RenameProjectTool(pub(super) ProjectStore);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RenameArguments {
+    project: String,
+    new_name: String,
+    // Added by preparation when the target is bound to a specific revision.
+    expected_revision: Option<u64>,
+}
+
+fn rename_arguments(value: &Value) -> Result<RenameArguments, ToolError> {
+    let mut args: RenameArguments =
+        serde_json::from_value(value.clone()).map_err(|_| ToolError::InvalidArguments)?;
+    args.project = crate::project::validate_name(&args.project).map_err(map_project_error)?;
+    args.new_name = crate::project::validate_name(&args.new_name).map_err(map_project_error)?;
+    Ok(args)
+}
+
+impl Tool for RenameProjectTool {
+    fn name(&self) -> &'static str {
+        "rename_project"
+    }
+    fn version(&self) -> u32 {
+        1
+    }
+    fn risk(&self) -> ToolRisk {
+        ToolRisk::InternalWrite
+    }
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: self.name().into(),
+            description: "Propose renaming an active project. Pass the owner's project name or partial name verbatim; pass an ID only when the owner selected it. If selection is required, ask which project they meant.".into(),
+            parameters:json!({
+                "type":"object",
+                "properties":{"project":{"type":"string"},"new_name":{"type":"string"}},
+                "required":["project","new_name"],
+                "additionalProperties":false
+            }),
+        }
+    }
+    fn validate(&self, arguments: &Value) -> Result<(), ToolError> {
+        rename_arguments(arguments).map(|_| ())
+    }
+    fn approval_summary(&self, _: &Value) -> Result<String, ToolError> {
+        Err(ToolError::InvalidCall)
+    }
+    fn prepare<'a>(
+        &'a self,
+        context: super::ToolRequestContext,
+        arguments: &'a Value,
+    ) -> super::ToolPrepareFuture<'a> {
+        use super::ToolPreparation;
+        Box::pin(async move {
+            let args = rename_arguments(arguments)?;
+            let projects = self
+                .0
+                .list(
+                    context.user_id,
+                    ProjectListFilter::Active,
+                    crate::project::MAX_LIST_LIMIT,
+                )
+                .await
+                .map_err(map_project_error)?;
+            let id = args.project.parse::<ProjectId>().ok();
+            let query = args.project.to_lowercase();
+            let mut matches: Vec<_> = projects
+                .iter()
+                .filter(|p| {
+                    if let Some(id) = id {
+                        p.id == id
+                    } else {
+                        p.name.to_lowercase().contains(&query)
+                    }
+                })
+                .collect();
+            if id.is_none() && matches.iter().any(|p| p.name.to_lowercase() == query) {
+                matches.retain(|p| p.name.to_lowercase() == query);
+            }
+            match matches.as_slice() {
+                [] => Ok(ToolPreparation::ImmediateResult(error_result(
+                    "project_not_found",
+                ))),
+                [p] => {
+                    if args
+                        .expected_revision
+                        .is_some_and(|revision| id != Some(p.id) || revision != p.revision)
+                    {
+                        return Ok(ToolPreparation::ImmediateResult(error_result(
+                            "stale_revision",
+                        )));
+                    }
+                    Ok(ToolPreparation::Bound {
+                        arguments: json!({"project":p.id.to_string(),"new_name":args.new_name,"expected_revision":p.revision}),
+                        summary: format!(
+                            "Rename project {:?} → {:?} ({}; revision {}).",
+                            p.name, args.new_name, p.id, p.revision
+                        ),
+                    })
+                }
+                candidates => {
+                    let choices: Vec<_> = candidates
+                        .iter()
+                        .map(|p| {
+                            (
+                                format!("{} ({})", p.name, p.id),
+                                format!("Rename project {} to {:?}", p.id, args.new_name),
+                            )
+                        })
+                        .collect();
+                    Ok(ToolPreparation::ImmediateResult(json!({
+                        "status":"selection_required",
+                        "new_name":args.new_name,
+                        "choices":choices
+                    })))
+                }
+            }
+        })
+    }
+    fn execute<'a>(&'a self, context: ToolContext, arguments: &'a Value) -> ToolFuture<'a> {
+        use crate::project::ProjectMutationOutcome;
+        Box::pin(async move {
+            let args = rename_arguments(arguments)?;
+            let id = args
+                .project
+                .parse()
+                .map_err(|_| ToolError::InvalidArguments)?;
+            let revision = args.expected_revision.ok_or(ToolError::InvalidArguments)?;
+            match self
+                .0
+                .rename(
+                    context.user_id,
+                    id,
+                    revision,
+                    &args.new_name,
+                    &context.idempotency_key,
+                    context.now,
+                )
+                .await
+            {
+                Ok(ProjectMutationOutcome::Applied(p)) => {
+                    Ok(json!({"project_id":p.id.to_string(),"revision":p.revision,"name":p.name}))
+                }
+                Ok(ProjectMutationOutcome::Replayed(r)) => Ok(
+                    json!({"project_id":r.project_id.to_string(),"revision":r.resulting_revision,"name":args.new_name}),
+                ),
+                Ok(ProjectMutationOutcome::IdempotencyConflict) => {
+                    Ok(error_result("idempotency_conflict"))
+                }
+                Err(ProjectError::StaleRevision { .. }) => Ok(error_result("stale_revision")),
+                Err(ProjectError::NotFound | ProjectError::Archived) => {
+                    Ok(error_result("project_not_found"))
+                }
+                Err(e) => Err(map_project_error(e)),
+            }
+        })
+    }
+}
+
 fn project_name(arguments: &Value) -> Result<String, ToolError> {
     let name = arguments
         .as_object()
@@ -606,6 +765,73 @@ mod tests {
         assert!(parse_empty(&json!({})).is_ok());
         assert!(parse_empty(&json!({"extra": true})).is_err());
         assert!(parse_empty(&Value::Null).is_err());
+    }
+
+    #[tokio::test]
+    async fn rename_binds_the_exact_owned_match_and_cannot_overwrite_a_newer_revision() {
+        use crate::tools::{ToolPreparation, ToolRequestContext};
+        let (_dir, pool, owner) = database().await;
+        let other = add_user(&pool, "other").await;
+        let store = ProjectStore::new(pool);
+        let project = applied(
+            store
+                .create(owner, "Apartment search", "one", now())
+                .await
+                .unwrap(),
+        );
+        store
+            .create(owner, "Apartment search notes", "two", now())
+            .await
+            .unwrap();
+        store
+            .create(other, "Apartment search", "three", now())
+            .await
+            .unwrap();
+        let tool = super::RenameProjectTool(store.clone());
+        let request = ToolRequestContext {
+            user_id: owner,
+            timezone: chrono_tz::UTC,
+            now: now(),
+        };
+        let ToolPreparation::Bound { arguments, .. } = tool
+            .prepare(
+                request,
+                &json!({"project":"apartment SEARCH","new_name":"Moving"}),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected one exact owned match")
+        };
+        assert_eq!(arguments["project"], project.id.to_string());
+        assert_eq!(arguments["expected_revision"], project.revision);
+        store
+            .rename(
+                owner,
+                project.id,
+                project.revision,
+                "Newer name",
+                "edit",
+                now(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            tool.execute(context(owner), &arguments).await.unwrap()["error"],
+            "stale_revision"
+        );
+        assert_eq!(
+            store.show(owner, project.id).await.unwrap().project.name,
+            "Newer name"
+        );
+        let result = tool
+            .prepare(request, &json!({"project":"missing","new_name":"Moving"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            result,
+            ToolPreparation::ImmediateResult(json!({"error":"project_not_found"}))
+        );
     }
 
     #[tokio::test]

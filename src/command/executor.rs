@@ -2286,7 +2286,10 @@ fn behavior_failure(error: BehaviorError) -> Result<CommandOutcome, CommandError
 
 fn append_turn_outcome(outcome: &mut CommandOutcome, turn: TurnOutcome, timezone: chrono_tz::Tz) {
     match turn {
-        TurnOutcome::Completed(response) => outcome.display.messages.push(response.text),
+        TurnOutcome::Completed(response) => {
+            outcome.display.messages.push(response.text);
+            outcome.model_choices.extend(response.choices);
+        }
         TurnOutcome::AwaitingApproval(approvals) => {
             outcome
                 .approvals

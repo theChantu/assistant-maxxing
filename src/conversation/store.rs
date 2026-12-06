@@ -90,6 +90,7 @@ impl ConversationStore {
                 input.conversation_id,
                 input.source_payload_sha256,
                 output.content AS existing_response,
+                model_invocations.id AS existing_invocation_id,
                 model_invocations.status AS existing_attempt_status
             FROM messages AS input
             LEFT JOIN model_invocations ON model_invocations.id = (
@@ -124,6 +125,7 @@ impl ConversationStore {
                 conversation_id: existing.conversation_id,
                 message_id: existing.message_id,
                 existing_response: existing.existing_response,
+                existing_invocation_id: existing.existing_invocation_id,
                 existing_attempt_status: existing.existing_attempt_status,
             });
         }
@@ -184,6 +186,7 @@ impl ConversationStore {
             conversation_id,
             message_id,
             existing_response: None,
+            existing_invocation_id: None,
             existing_attempt_status: None,
         })
     }
@@ -1772,6 +1775,31 @@ impl ConversationStore {
         }))
     }
 
+    /// Reconstruct selectable replies from the persisted, owner-scoped tool
+    /// result, including on transport retries and approval resumption.
+    pub(crate) async fn rename_choices(
+        &self,
+        user_id: UserId,
+        invocation_id: &str,
+    ) -> Result<Vec<(String, String)>, ConversationError> {
+        #[derive(serde::Deserialize)]
+        struct Selection {
+            choices: Vec<(String, String)>,
+        }
+        let runs = tool_run::Entity::find()
+            .filter(tool_run::Column::UserId.eq(user_id.as_i64()))
+            .filter(tool_run::Column::ModelInvocationId.eq(invocation_id))
+            .filter(tool_run::Column::ToolName.eq("rename_project"))
+            .order_by_asc(tool_run::Column::Ordinal)
+            .all(&self.db)
+            .await?;
+        Ok(runs
+            .into_iter()
+            .filter_map(|run| serde_json::from_str::<Selection>(&run.result_json?).ok())
+            .flat_map(|result| result.choices)
+            .collect())
+    }
+
     pub(crate) async fn invocation_context_messages(
         &self,
         user_id: UserId,
@@ -2221,6 +2249,7 @@ impl ConversationStore {
 
 #[derive(FromQueryResult)]
 struct ExistingInboundRow {
+    existing_invocation_id: Option<String>,
     message_id: String,
     conversation_id: String,
     source_payload_sha256: String,

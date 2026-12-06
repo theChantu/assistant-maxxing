@@ -105,7 +105,19 @@ impl ConversationService {
             .append_inbound(user_id, &origin.source, content, now)
             .await?;
         if let Some(text) = inbound.existing_response {
-            return Ok(TurnOutcome::Completed(TurnResult { text, reused: true }));
+            return Ok(TurnOutcome::Completed(TurnResult {
+                text,
+                reused: true,
+                choices: self
+                    .store
+                    .rename_choices(
+                        user_id,
+                        inbound.existing_invocation_id.as_deref().ok_or(
+                            ConversationError::InvalidStoredValue("completed invocation"),
+                        )?,
+                    )
+                    .await?,
+            }));
         }
         match inbound.existing_attempt_status.as_deref() {
             Some("running") => return Err(ConversationError::TurnInProgress),
@@ -232,9 +244,24 @@ impl ConversationService {
             user_web_urls,
         } = execution;
         loop {
+            let choices = if messages
+                .last()
+                .is_some_and(|m| m.role == crate::model::types::MessageRole::Tool)
+            {
+                self.store.rename_choices(user_id, &invocation_id).await?
+            } else {
+                Vec::new()
+            };
+            // Asking which project the owner meant ends this turn. Do not let the
+            // model choose one itself in a subsequent tool call.
+            let available_tools = if choices.is_empty() {
+                tool_definitions.as_slice()
+            } else {
+                &[]
+            };
             if validate_model_request(
                 &messages,
-                &tool_definitions,
+                available_tools,
                 prepared.context_window(),
                 requested_output_tokens,
                 SAFETY_MARGIN_TOKENS,
@@ -253,7 +280,7 @@ impl ConversationService {
             let step = match prepared
                 .respond(
                     messages.clone(),
-                    tool_definitions.clone(),
+                    available_tools.to_vec(),
                     requested_output_tokens,
                 )
                 .await
@@ -272,6 +299,7 @@ impl ConversationService {
                 }
             };
             if step.tool_calls.len() > 4
+                || (!choices.is_empty() && !step.tool_calls.is_empty())
                 || (!prepared.supports_parallel_tools() && step.tool_calls.len() > 1)
                 || (round_number == 4 && !step.tool_calls.is_empty())
             {
@@ -384,6 +412,7 @@ impl ConversationService {
                     .await?;
                 return Ok(TurnOutcome::Completed(TurnResult {
                     text,
+                    choices,
                     reused: false,
                 }));
             }
@@ -2254,6 +2283,132 @@ mod tests {
         let stored = projects.list(user_id, filter, 10).await.unwrap();
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].name, "Apartment search");
+    }
+
+    #[tokio::test]
+    async fn ambiguous_project_rename_offers_choices_then_requires_approval_for_the_selected_project()
+     {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(|request: &Request| {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let last = body["messages"].as_array().unwrap().last().unwrap();
+                let content = last["content"].as_str().unwrap();
+                if last["role"] == "tool" {
+                    if content.contains("selection_required") {
+                        assert!(
+                            body.get("tools")
+                                .is_none_or(|t| t.as_array().is_some_and(Vec::is_empty))
+                        );
+                        return chat_text("Which apartment project?");
+                    }
+                    return chat_text("Decision recorded.");
+                }
+                let target = content
+                    .strip_prefix("Rename project ")
+                    .and_then(|s| s.split_once(" to "))
+                    .map_or("Apartment", |(id, _)| id);
+                chat_call(
+                    "rename_project",
+                    json!({"project":target,"new_name":"Moving"}),
+                )
+            })
+            .mount(&server)
+            .await;
+        let (service, _, _, _, owner) = service_with_application_tools(&server).await;
+        let projects = crate::project::store::ProjectStore::new(service.store.pool.clone());
+        for name in ["Apartment search", "Apartment repairs"] {
+            projects
+                .create(owner, name, name, timestamp())
+                .await
+                .unwrap();
+        }
+        let text = "Rename Apartment to Moving";
+        let question = completed(
+            service
+                .respond(
+                    owner,
+                    origin("question", text, chrono_tz::UTC, "1"),
+                    text,
+                    timestamp(),
+                )
+                .await
+                .unwrap(),
+        );
+        assert_eq!(question.choices.len(), 2);
+        let replay = completed(
+            service
+                .respond(
+                    owner,
+                    origin("question", text, chrono_tz::UTC, "1"),
+                    text,
+                    timestamp(),
+                )
+                .await
+                .unwrap(),
+        );
+        assert!(replay.reused);
+        assert_eq!(replay.choices, question.choices);
+        assert!(
+            service
+                .store
+                .pending_approvals(owner, timestamp())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let (_, selection) = question
+            .choices
+            .iter()
+            .find(|(label, _)| label.starts_with("Apartment search"))
+            .unwrap();
+        for (event, decision) in [
+            ("reject", ApprovalDecision::Reject),
+            ("confirm", ApprovalDecision::Approve),
+        ] {
+            let TurnOutcome::AwaitingApproval(approvals) = service
+                .respond(
+                    owner,
+                    origin(event, selection, chrono_tz::UTC, "1"),
+                    selection,
+                    timestamp(),
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("rename must await approval")
+            };
+            assert!(
+                approvals[0]
+                    .summary
+                    .contains("\"Apartment search\" → \"Moving\"")
+            );
+            let before = projects
+                .list(owner, crate::project::ProjectListFilter::Active, 10)
+                .await
+                .unwrap();
+            assert!(before.iter().all(|p| p.name != "Moving"));
+            service
+                .decide_approval(ApprovalRequest {
+                    user_id: owner,
+                    approval_id: &approvals[0].id,
+                    decision,
+                    provenance: provenance(&service, owner, "1").await,
+                    now: timestamp(),
+                })
+                .await
+                .unwrap();
+        }
+        let after = projects
+            .list(owner, crate::project::ProjectListFilter::Active, 10)
+            .await
+            .unwrap();
+        assert!(after.iter().any(|p| p.name == "Moving" && p.revision == 2));
+        assert!(
+            after
+                .iter()
+                .any(|p| p.name == "Apartment repairs" && p.revision == 1)
+        );
     }
 
     fn chat_text(text: &str) -> ResponseTemplate {

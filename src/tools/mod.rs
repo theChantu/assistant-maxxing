@@ -104,6 +104,7 @@ pub(crate) struct ToolRequestContext {
 #[derive(Clone, PartialEq)]
 pub(crate) enum ToolPreparation {
     Ready { approval_summary: Option<String> },
+    Bound { arguments: Value, summary: String },
     ImmediateResult(Value),
 }
 
@@ -115,6 +116,7 @@ impl std::fmt::Debug for ToolPreparation {
                 .field("has_approval_summary", &approval_summary.is_some())
                 .finish(),
             Self::ImmediateResult(_) => formatter.write_str("ImmediateResult([REDACTED])"),
+            Self::Bound { .. } => formatter.write_str("Bound([REDACTED])"),
         }
     }
 }
@@ -270,25 +272,42 @@ impl ToolRegistry {
             return Err(ToolError::InvalidCall);
         }
         let tool = Arc::clone(self.tools.get(&call.name).ok_or(ToolError::UnknownTool)?);
-        let canonical_arguments =
+        let mut canonical_arguments =
             serde_json::to_string(&call.arguments).map_err(|_| ToolError::InvalidArguments)?;
         if canonical_arguments.len() > MAX_ARGUMENT_BYTES {
             return Err(ToolError::ArgumentsTooLarge);
         }
         let declared_risk = tool.risk();
-        let (risk, approval_summary, execution) =
-            match tool.prepare(context, &call.arguments).await? {
-                ToolPreparation::Ready { approval_summary } => (
+        let preparation = tool.prepare(context, &call.arguments).await?;
+        let mut arguments = call.arguments;
+        let (risk, approval_summary, execution) = match preparation {
+            ToolPreparation::Bound {
+                arguments: bound,
+                summary,
+            } => {
+                canonical_arguments =
+                    serde_json::to_string(&bound).map_err(|_| ToolError::InvalidArguments)?;
+                if canonical_arguments.len() > MAX_ARGUMENT_BYTES {
+                    return Err(ToolError::ArgumentsTooLarge);
+                }
+                arguments = bound;
+                (
                     declared_risk,
-                    approval_summary,
+                    Some(summary),
                     PreparedExecution::Tool(Arc::clone(&tool)),
-                ),
-                ToolPreparation::ImmediateResult(result) => (
-                    ToolRisk::ReadOnly,
-                    None,
-                    PreparedExecution::Immediate(result),
-                ),
-            };
+                )
+            }
+            ToolPreparation::Ready { approval_summary } => (
+                declared_risk,
+                approval_summary,
+                PreparedExecution::Tool(Arc::clone(&tool)),
+            ),
+            ToolPreparation::ImmediateResult(result) => (
+                ToolRisk::ReadOnly,
+                None,
+                PreparedExecution::Immediate(result),
+            ),
+        };
         if let Some(summary) = approval_summary.as_deref()
             && (summary.trim().is_empty() || summary.len() > MAX_APPROVAL_SUMMARY_BYTES)
         {
@@ -301,7 +320,7 @@ impl ToolRegistry {
             version: tool.version(),
             risk,
             declared_risk,
-            arguments: call.arguments,
+            arguments,
             arguments_hash: sha256_hex(canonical_arguments.as_bytes()),
             canonical_arguments,
             approval_summary,
@@ -416,6 +435,7 @@ fn application_tools(
         )),
         Arc::new(projects::ListProjectsTool::new(project_store.clone())),
         Arc::new(projects::CreateProjectTool(project_store.clone())),
+        Arc::new(projects::RenameProjectTool(project_store.clone())),
         Arc::new(projects::GetProjectTool::new(project_store.clone())),
         Arc::new(projects::ProjectDashboardTool::new(project_store.clone())),
         Arc::new(projects::ProjectReviewTool::new(project_store)),
