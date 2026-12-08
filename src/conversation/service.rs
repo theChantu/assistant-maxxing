@@ -2587,6 +2587,104 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_routine_created_in_chat_is_previewed_saved_after_approval_and_listed() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(|request: &Request| {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let last = body["messages"].as_array().unwrap().last().unwrap();
+                let content = last["content"].as_str().unwrap();
+                if last["role"] == "tool" {
+                    if content.contains("\"routines\"") {
+                        assert!(content.contains("Review overdue todos"));
+                        assert!(content.contains("Fri at 09:00 UTC"));
+                        return chat_text("One routine: Friday overdue review.");
+                    }
+                    return chat_text("Routine saved.");
+                }
+                if content.starts_with("Which routines") {
+                    return chat_call("list_routines", json!({}));
+                }
+                chat_call(
+                    "create_routine",
+                    json!({
+                        "goal": "Review overdue todos",
+                        "cadence": "weekly",
+                        "local_time": "09:00:00",
+                        "weekdays": ["friday"],
+                        "actions": "read_only"
+                    }),
+                )
+            })
+            .mount(&server)
+            .await;
+        let (service, _, _, _, owner) = service_with_application_tools(&server).await;
+        let routines = crate::tools::test_automation_service(&service.store.pool);
+
+        let text = "Every Friday at 9, review my overdue todos";
+        let TurnOutcome::AwaitingApproval(approvals) = service
+            .respond(
+                owner,
+                origin("create", text, chrono_tz::UTC, "1"),
+                text,
+                timestamp(),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("creating a routine must await approval");
+        };
+        let summary = &approvals[0].summary;
+        assert!(summary.starts_with("Create routine: \"Review overdue todos\""));
+        assert!(summary.contains("Next run: Fri 7 Aug 2026 09:00 UTC."));
+        assert!(summary.contains("Actions: read only"));
+        assert!(summary.contains("Delivery: every run sends its result here."));
+        assert!(
+            routines
+                .list_agent_routines(owner, crate::automation::AutomationListFilter::All, 10)
+                .await
+                .unwrap()
+                .is_empty(),
+            "nothing is saved before approval"
+        );
+
+        service
+            .decide_approval(ApprovalRequest {
+                user_id: owner,
+                approval_id: &approvals[0].id,
+                decision: ApprovalDecision::Approve,
+                provenance: provenance(&service, owner, "1").await,
+                now: timestamp(),
+            })
+            .await
+            .unwrap();
+        let saved = routines
+            .list_agent_routines(owner, crate::automation::AutomationListFilter::Active, 10)
+            .await
+            .unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(
+            saved[0].action_policy,
+            crate::automation::RoutineActionPolicy::ReadOnly
+        );
+
+        let text = "Which routines do I have?";
+        let answer = service
+            .respond(
+                owner,
+                origin("list", text, chrono_tz::UTC, "1"),
+                text,
+                timestamp(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            completed(answer).text,
+            "One routine: Friday overdue review."
+        );
+    }
+
     fn chat_text(text: &str) -> ResponseTemplate {
         ResponseTemplate::new(200)
             .set_body_json(json!({"choices":[{"finish_reason":"stop","message":{"content":text}}]}))
@@ -3801,6 +3899,12 @@ mod tests {
                         sea_orm::SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone()),
                     ),
                 },
+            )
+            .unwrap();
+        registry
+            .register_routine_chat(
+                crate::tools::test_automation_service(&pool),
+                catalog.clone(),
             )
             .unwrap();
         let assistant = Assistant::new(ModelGateway::new(catalog));

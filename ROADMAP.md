@@ -644,7 +644,7 @@ case is covered by tests against a scripted model; it has not yet been checked w
 
 ### Milestone: Everyday commands in chat
 
-**Status: release 3 next.** Use typed tools over the same owner-scoped domain
+**Status: implemented.** Use typed tools over the same owner-scoped domain
 operations as slash commands. Interactive writes show the resolved target and effect for approval;
 lookups and clarifications do not mutate state. Do not expose a generic command runner.
 
@@ -654,8 +654,10 @@ lookups and clarifications do not mutate state. Do not expose a generic command 
   reminders, memories, and routines, by naming the project in your own words. Ambiguous names
   prompt for selection; the approval names both targets and pins the owned project ID and revision.
   Today can be read in chat.
-- [ ] **Release 3 — Manage routines.** Inspect, pause, and create routines in chat. Preview the
+- [x] **Release 3 — Manage routines.** Inspect, pause, and create routines in chat. Preview the
   effective schedule, scope, destination, and supported delivery conditions before saving changes.
+  Creation is limited to `read_only` and `internal_write` policies; every run currently reports,
+  and quiet-when-empty conditions arrive with Phase 16.
 
 Approval decisions, credential issuance, and administrator policy changes remain direct user actions.
 

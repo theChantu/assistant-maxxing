@@ -25,6 +25,7 @@ mod memory;
 mod project_resources;
 mod projects;
 mod reminders;
+mod routines;
 mod skills;
 mod today;
 mod todos;
@@ -240,6 +241,24 @@ impl ToolRegistry {
         self.register(Arc::new(today::GetTodayTool(today)))
     }
 
+    /// Adds the interactive routine tools. Routines don't get them: a routine must not create,
+    /// pause, or resume routines, and changes to routines stay with the owner.
+    pub(crate) fn register_routine_chat(
+        &mut self,
+        automations: AutomationService,
+        models: crate::model::catalog::ModelCatalogStore,
+    ) -> Result<(), ToolError> {
+        self.register(Arc::new(routines::ListRoutinesTool(automations.clone())))?;
+        self.register(Arc::new(routines::GetRoutineTool(automations.clone())))?;
+        self.register(Arc::new(routines::ChangeRoutineStateTool(
+            automations.clone(),
+        )))?;
+        self.register(Arc::new(routines::CreateRoutineTool {
+            service: automations,
+            models,
+        }))
+    }
+
     /// Adds the tools that load and propose the owner's skills.
     pub(crate) fn register_skills(
         &mut self,
@@ -395,6 +414,10 @@ fn autonomous_tool_allowed(
             | "view_skill"
             | "get_today"
             | "change_project_resource"
+            | "list_routines"
+            | "get_routine"
+            | "change_routine_state"
+            | "create_routine"
     ) {
         return false;
     }

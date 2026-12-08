@@ -1,5 +1,5 @@
 use chrono::NaiveTime;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
@@ -61,22 +61,9 @@ impl Tool for CreateAutomationTool {
                         "minLength": 1,
                         "maxLength": MAX_AUTOMATION_CONTENT_BYTES
                     },
-                    "cadence": {"type": "string", "enum": ["daily", "weekly"]},
-                    "local_time": {
-                        "type": "string",
-                        "description": "Local wall time as HH:MM:SS."
-                    },
-                    "weekdays": {
-                        "type": "array",
-                        "items": {
-                            "type": "string",
-                            "enum": ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
-                        },
-                        "minItems": 1,
-                        "maxItems": 7,
-                        "uniqueItems": true,
-                        "description": "Required for weekly cadence and forbidden for daily cadence."
-                    },
+                    "cadence": schedule_properties()["cadence"],
+                    "local_time": schedule_properties()["local_time"],
+                    "weekdays": schedule_properties()["weekdays"],
                     "timezone": {
                         "type": "string",
                         "description": "The IANA timezone returned by current_time."
@@ -286,7 +273,7 @@ impl Tool for GetAutomationTool {
 }
 
 #[derive(Clone, Copy)]
-enum MutationKind {
+pub(super) enum MutationKind {
     Pause,
     Resume,
     Cancel,
@@ -469,18 +456,7 @@ struct CreateArguments {
 
 impl CreateArguments {
     fn recurrence(&self) -> Result<RecurrenceRule, ToolError> {
-        let local_time = NaiveTime::parse_from_str(&self.local_time, "%H:%M:%S")
-            .map_err(|_| ToolError::InvalidArguments)?;
-        match (&self.cadence, &self.weekdays) {
-            (Cadence::Daily, None) => Ok(RecurrenceRule::daily(local_time)),
-            (Cadence::Weekly, Some(weekdays)) if !weekdays.is_empty() => {
-                let mask = weekdays
-                    .iter()
-                    .fold(0_u8, |mask, weekday| mask | weekday.bit());
-                RecurrenceRule::weekly(local_time, mask).map_err(|_| ToolError::InvalidArguments)
-            }
-            _ => Err(ToolError::InvalidArguments),
-        }
+        recurrence(self.cadence, &self.local_time, self.weekdays.as_deref())
     }
 
     fn schedule_description(&self) -> String {
@@ -495,16 +471,62 @@ impl CreateArguments {
     }
 }
 
-#[derive(Deserialize)]
+/// JSON schemas for the `cadence`, `local_time`, and `weekdays` arguments of the tools that
+/// create recurring work.
+pub(super) fn schedule_properties() -> Value {
+    json!({
+        "cadence": {"type": "string", "enum": ["daily", "weekly"]},
+        "local_time": {
+            "type": "string",
+            "description": "Local wall time as HH:MM:SS."
+        },
+        "weekdays": {
+            "type": "array",
+            "items": {
+                "type": "string",
+                "enum": ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+            },
+            "minItems": 1,
+            "maxItems": 7,
+            "uniqueItems": true,
+            "description": "Required for weekly cadence and forbidden for daily cadence."
+        }
+    })
+}
+
+/// Builds the recurrence rule from the schedule arguments described by `schedule_properties`.
+pub(super) fn recurrence(
+    cadence: Cadence,
+    local_time: &str,
+    weekdays: Option<&[WeekdayName]>,
+) -> Result<RecurrenceRule, ToolError> {
+    let local_time = NaiveTime::parse_from_str(local_time, "%H:%M:%S")
+        .map_err(|_| ToolError::InvalidArguments)?;
+    match (cadence, weekdays) {
+        (Cadence::Daily, None) => Ok(RecurrenceRule::daily(local_time)),
+        (Cadence::Weekly, Some(weekdays)) if !weekdays.is_empty() => {
+            let mask = weekdays
+                .iter()
+                .fold(0_u8, |mask, weekday| mask | weekday.bit());
+            if mask.count_ones() as usize != weekdays.len() {
+                return Err(ToolError::InvalidArguments);
+            }
+            RecurrenceRule::weekly(local_time, mask).map_err(|_| ToolError::InvalidArguments)
+        }
+        _ => Err(ToolError::InvalidArguments),
+    }
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
-enum Cadence {
+pub(super) enum Cadence {
     Daily,
     Weekly,
 }
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
-enum WeekdayName {
+pub(super) enum WeekdayName {
     Monday,
     Tuesday,
     Wednesday,
@@ -627,7 +649,7 @@ fn parse_mutation(arguments: &Value, kind: MutationKind) -> Result<MutationArgum
     })
 }
 
-fn valid_transition(
+pub(super) fn valid_transition(
     automation: &Automation,
     kind: MutationKind,
     resolution: Option<ResumeResolution>,
@@ -656,7 +678,7 @@ fn valid_transition(
     }
 }
 
-fn mutation_result(
+pub(super) fn mutation_result(
     outcome: Result<AutomationMutationOutcome, AutomationError>,
 ) -> Result<Value, ToolError> {
     match outcome {
@@ -769,11 +791,11 @@ fn id_definition(name: &str, description: &str, schema: IdSchema) -> ToolDefinit
     }
 }
 
-fn error_result(code: &'static str) -> Value {
+pub(super) fn error_result(code: &'static str) -> Value {
     json!({"error": {"code": code}})
 }
 
-fn summary_text(value: &str) -> String {
+pub(super) fn summary_text(value: &str) -> String {
     let value = truncate(value, RESULT_CONTENT_BYTES);
     let mut safe = String::with_capacity(value.len());
     for character in value.chars() {
@@ -787,7 +809,7 @@ fn summary_text(value: &str) -> String {
     safe
 }
 
-fn bounded_summary(mut value: String) -> String {
+pub(super) fn bounded_summary(mut value: String) -> String {
     const MAX_BYTES: usize = 2_048;
     if value.len() <= MAX_BYTES {
         return value;
@@ -805,7 +827,7 @@ const fn default_list_limit() -> u32 {
     DEFAULT_LIST_LIMIT
 }
 
-fn truncate(value: &str, max_bytes: usize) -> String {
+pub(super) fn truncate(value: &str, max_bytes: usize) -> String {
     if value.len() <= max_bytes {
         return value.to_owned();
     }

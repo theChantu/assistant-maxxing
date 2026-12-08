@@ -6,6 +6,7 @@ use crate::{
     automation::{
         AgentActionSummary, AgentRoutine, AgentRoutineDashboardItem, AgentRoutineHealth,
         AgentRunActivity, AgentRunActivityDetail, Automation, AutomationStatus, RecurrenceKind,
+        RecurrenceRule,
     },
     behavior::BehaviorSettings,
     calendar::{CalendarAgenda, CalendarEvent, CalendarSource},
@@ -978,18 +979,23 @@ pub(crate) fn agent_action(action: &AgentActionSummary, timezone: Tz) -> String 
 }
 
 fn recurrence(automation: &Automation) -> String {
-    let time = automation.recurrence.local_time.format("%H:%M");
-    match automation.recurrence.kind {
-        RecurrenceKind::Daily => format!("daily at {time} {}", automation.timezone.name()),
+    schedule(automation.recurrence, automation.timezone)
+}
+
+/// A schedule as the owner reads it, such as "daily at 09:00 UTC" or "Mon,Fri at 09:00 UTC".
+pub(crate) fn schedule(rule: RecurrenceRule, timezone: Tz) -> String {
+    let time = rule.local_time.format("%H:%M");
+    match rule.kind {
+        RecurrenceKind::Daily => format!("daily at {time} {}", timezone.name()),
         RecurrenceKind::Weekly => {
             let names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
                 .into_iter()
                 .enumerate()
-                .filter(|(index, _)| automation.recurrence.weekdays_mask & (1 << index) != 0)
+                .filter(|(index, _)| rule.weekdays_mask & (1 << index) != 0)
                 .map(|(_, name)| name)
                 .collect::<Vec<_>>()
                 .join(",");
-            format!("{names} at {time} {}", automation.timezone.name())
+            format!("{names} at {time} {}", timezone.name())
         }
     }
 }

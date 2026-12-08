@@ -569,6 +569,22 @@ routine never has more than one nonterminal run.
 - `/routine_action_approve <action-id>` approves one proposal for durable execution.
 - `/routine_action_reject <action-id>` permanently rejects one proposal.
 
+Routines can also be managed in chat. "Which routines do I have?" uses the read-only
+`list_routines` and `get_routine` tools, which show each routine's schedule, next run, model,
+action limits, pinned skill, and recent runs. "Pause the Friday review" and "Every Friday at 9,
+review my overdue todos" become approval cards:
+
+- `change_routine_state` pauses or resumes a routine. The card names the routine and is bound to
+  its revision; resuming shows the next run, and a routine that needs attention resumes only with
+  an explicit `earlier`, `later`, or `skip` resolution.
+- `create_routine` previews the goal, schedule, time zone, next run, model, action limits, skill,
+  destination (this conversation), and delivery (every run reports here) before anything is saved.
+  The model shown on the card is the one used; if the selected model changes before approval, the
+  proposal is rejected. Chat can create `read_only` or `internal_write` routines; broader policies,
+  skill pins, and cancelling remain slash commands.
+
+Routines cannot use any of these tools.
+
 The scheduled occurrence, goal, model alias, todo snapshot, action policy, tool scope, and budgets
 are immutable for a queued run. Configuration edits affect only future runs. Claim tokens prevent
 duplicate completion;
