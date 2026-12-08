@@ -737,7 +737,7 @@ mod tests {
     #[test]
     fn strips_only_the_matching_target_before_shared_parsing() {
         let stripped =
-            strip_matching_command_target(" /model@Assistant_Bot companion", "assistant_bot")
+            strip_matching_command_target(" /model@Assistant_Bot set companion", "assistant_bot")
                 .unwrap();
         assert!(matches!(
             parse(&stripped),

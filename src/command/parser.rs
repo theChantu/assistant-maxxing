@@ -2,7 +2,7 @@ use std::fmt;
 
 use crate::conversation::ApprovalDecision;
 
-use super::catalog::{CommandKind, find};
+use super::catalog::{CommandKind, resolve};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ParsedInput {
@@ -522,6 +522,16 @@ impl Command {
     }
 }
 
+/// The text after the first `count` whitespace-separated words, with its spacing kept.
+fn after_words(text: &str, count: usize) -> &str {
+    let mut rest = text;
+    for _ in 0..count {
+        rest = rest.trim_start();
+        rest = &rest[rest.find(char::is_whitespace).unwrap_or(rest.len())..];
+    }
+    rest.trim()
+}
+
 pub(crate) fn parse(input: &str) -> ParsedInput {
     let trimmed = input.trim();
     if !trimmed.starts_with('/') {
@@ -530,17 +540,21 @@ pub(crate) fn parse(input: &str) -> ParsedInput {
         });
     }
 
-    let split_at = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
-    let token = &trimmed[1..split_at];
-    if token.contains('@') {
+    let words = trimmed[1..].split_whitespace().collect::<Vec<_>>();
+    if words.first().is_none_or(|word| word.contains('@')) {
         return ParsedInput::UnknownCommand;
     }
-    let name = token;
-    let arguments = trimmed[split_at..].trim();
-    let fields = arguments.split_whitespace().collect::<Vec<_>>();
-    let Some(spec) = find(name).filter(|spec| spec.arguments.accepts(fields.len())) else {
+    let Some((spec, used)) = resolve(&words) else {
         return ParsedInput::UnknownCommand;
     };
+    let arguments = after_words(&trimmed[1..], used);
+    let fields = arguments.split_whitespace().collect::<Vec<_>>();
+    if !spec.arguments.accepts(fields.len()) {
+        // A known command or group with arguments it doesn't take: show how to use it.
+        return ParsedInput::Command(Command::Docs {
+            topic: Some(spec.name.to_owned()),
+        });
+    }
     let first = fields.first().map(|value| (*value).to_owned());
 
     let command = match spec.kind {
@@ -581,7 +595,9 @@ pub(crate) fn parse(input: &str) -> ParsedInput {
             arguments: arguments.to_owned(),
         },
         CommandKind::ProviderDisable => Command::DisableProvider { name: first },
-        CommandKind::Docs => Command::Docs { topic: first },
+        CommandKind::Docs => Command::Docs {
+            topic: (!arguments.is_empty()).then(|| arguments.to_owned()),
+        },
         CommandKind::Setup => Command::Setup { target: first },
         CommandKind::ModelAdd => Command::AddModel {
             arguments: arguments.to_owned(),
@@ -884,14 +900,14 @@ mod tests {
         let cases = [
             ("/invite", Command::CreateInvite),
             (
-                "/api_token_create work laptop",
+                "/token create work laptop",
                 Command::CreateApiToken {
                     label: "work laptop".into(),
                 },
             ),
-            ("/api_tokens", Command::ListApiTokens),
+            ("/token", Command::ListApiTokens),
             (
-                "/api_token_revoke 550e8400-e29b-41d4-a716-446655440000 confirm",
+                "/token revoke 550e8400-e29b-41d4-a716-446655440000 confirm",
                 Command::RevokeApiToken {
                     arguments: "550e8400-e29b-41d4-a716-446655440000 confirm".into(),
                 },
@@ -905,98 +921,98 @@ mod tests {
             ("/new", Command::NewConversation),
             ("/history", Command::ListHistory),
             (
-                "/history_search parking is",
+                "/history search parking is",
                 Command::SearchHistory {
                     query: "parking is".into(),
                 },
             ),
             (
-                "/history_open id",
+                "/history open id",
                 Command::OpenHistory {
                     conversation_id: Some("id".into()),
                 },
             ),
             (
-                "/history_delete current confirm",
+                "/history delete current confirm",
                 Command::DeleteHistory {
                     arguments: "current confirm".into(),
                 },
             ),
             (
-                "/history_export all",
+                "/history export all",
                 Command::ExportHistory {
                     target: Some("all".into()),
                 },
             ),
-            ("/providers", Command::ListProviders),
-            ("/models", Command::ListModels),
+            ("/provider", Command::ListProviders),
+            ("/model", Command::ListModels),
             (
-                "/model companion",
+                "/model set companion",
                 Command::SelectModel {
                     alias: Some("companion".into()),
                 },
             ),
-            ("/model_reset", Command::ResetModelSelection),
-            ("/model_catalog", Command::ListModelCatalog),
+            ("/model reset", Command::ResetModelSelection),
+            ("/model catalog", Command::ListModelCatalog),
             (
-                "/provider_add args",
+                "/provider add args",
                 Command::AddProvider {
                     arguments: "args".into(),
                 },
             ),
             (
-                "/provider_disable local",
+                "/provider disable local",
                 Command::DisableProvider {
                     name: Some("local".into()),
                 },
             ),
             (
-                "/model_add args",
+                "/model add args",
                 Command::AddModel {
                     arguments: "args".into(),
                 },
             ),
             (
-                "/model_default fast",
+                "/model default fast",
                 Command::SetDefaultModel {
                     alias: Some("fast".into()),
                 },
             ),
             (
-                "/model_disable old",
+                "/model disable old",
                 Command::DisableModel {
                     alias: Some("old".into()),
                 },
             ),
-            ("/approvals", Command::ListApprovals),
+            ("/approval", Command::ListApprovals),
             (
-                "/approval_audit 24h",
+                "/approval audit 24h",
                 Command::ApprovalAudit {
                     window: Some("24h".into()),
                     all_users: false,
                 },
             ),
             (
-                "/approval_status 30d",
+                "/approval status 30d",
                 Command::ApprovalAudit {
                     window: Some("30d".into()),
                     all_users: true,
                 },
             ),
             (
-                "/reminders all",
+                "/reminder all",
                 Command::ListReminders {
                     filter: Some("all".into()),
                 },
             ),
             (
-                "/reminder_cancel id confirm",
+                "/reminder cancel id confirm",
                 Command::CancelReminder {
                     arguments: "id confirm".into(),
                 },
             ),
             (
-                "/reminder_snooze id 1h",
+                "/reminder snooze id 1h",
                 Command::SnoozeReminder {
                     arguments: "id 1h".into(),
                 },
@@ -1008,253 +1024,253 @@ mod tests {
                 },
             ),
             (
-                "/memories inferred",
+                "/memory inferred",
                 Command::ListMemories {
                     filter: Some("inferred".into()),
                 },
             ),
             (
-                "/memory_show id",
+                "/memory show id",
                 Command::ShowMemory {
                     id: Some("id".into()),
                 },
             ),
             (
-                "/memory_edit id replacement with spaces",
+                "/memory edit id replacement with spaces",
                 Command::EditMemory {
                     arguments: "id replacement with spaces".into(),
                 },
             ),
             (
-                "/memory_supersede id replacement with spaces",
+                "/memory supersede id replacement with spaces",
                 Command::SupersedeMemory {
                     arguments: "id replacement with spaces".into(),
                 },
             ),
             (
-                "/memory_expire id 30",
+                "/memory expire id 30",
                 Command::ExpireMemory {
                     arguments: "id 30".into(),
                 },
             ),
             (
-                "/memory_forget id confirm",
+                "/memory forget id confirm",
                 Command::ForgetMemory {
                     arguments: "id confirm".into(),
                 },
             ),
             (
-                "/memory_export all",
+                "/memory export all",
                 Command::ExportMemory {
                     target: Some("all".into()),
                 },
             ),
             (
-                "/memory_inference on",
+                "/memory inference on",
                 Command::MemoryInference {
                     value: Some("on".into()),
                 },
             ),
             (
-                "/todo_create Write a release summary",
+                "/todo create Write a release summary",
                 Command::CreateTodo {
                     title: "Write a release summary".into(),
                 },
             ),
             (
-                "/todos completed high overdue",
+                "/todo completed high overdue",
                 Command::ListTodos {
                     arguments: "completed high overdue".into(),
                 },
             ),
             (
-                "/todo_show id",
+                "/todo show id",
                 Command::ShowTodo {
                     id: Some("id".into()),
                 },
             ),
             (
-                "/todo_update id notes replacement with spaces",
+                "/todo update id notes replacement with spaces",
                 Command::UpdateTodo {
                     arguments: "id notes replacement with spaces".into(),
                 },
             ),
             (
-                "/todo_complete id",
+                "/todo complete id",
                 Command::CompleteTodo {
                     id: Some("id".into()),
                 },
             ),
             (
-                "/todo_reopen id",
+                "/todo reopen id",
                 Command::ReopenTodo {
                     id: Some("id".into()),
                 },
             ),
             (
-                "/todo_cancel id confirm",
+                "/todo cancel id confirm",
                 Command::CancelTodo {
                     arguments: "id confirm".into(),
                 },
             ),
             (
-                "/project_create Release launch",
+                "/project create Release launch",
                 Command::CreateProject {
                     name: "Release launch".into(),
                 },
             ),
             (
-                "/projects archived",
+                "/project archived",
                 Command::ListProjects {
                     filter: Some("archived".into()),
                 },
             ),
             (
-                "/project_show id",
+                "/project show id",
                 Command::ShowProject {
                     id: Some("id".into()),
                 },
             ),
             (
-                "/project_rename id 2 New name",
+                "/project rename id 2 New name",
                 Command::RenameProject {
                     arguments: "id 2 New name".into(),
                 },
             ),
             (
-                "/project_archive id 3 confirm",
+                "/project archive id 3 confirm",
                 Command::ArchiveProject {
                     arguments: "id 3 confirm".into(),
                 },
             ),
             (
-                "/project_attach id 1 todo resource",
+                "/project attach id 1 todo resource",
                 Command::AttachProjectResource {
                     arguments: "id 1 todo resource".into(),
                 },
             ),
             (
-                "/project_detach id 2 todo resource",
+                "/project detach id 2 todo resource",
                 Command::DetachProjectResource {
                     arguments: "id 2 todo resource".into(),
                 },
             ),
-            ("/project_dashboard", Command::ShowProjectDashboard),
-            ("/project_review", Command::ShowProjectReview),
-            ("/skills", Command::ListSkills),
+            ("/project dashboard", Command::ShowProjectDashboard),
+            ("/project review", Command::ShowProjectReview),
+            ("/skill", Command::ListSkills),
             (
-                "/skill compare-listing 12 Oak St",
+                "/skill run compare-listing 12 Oak St",
                 Command::RunSkill {
                     arguments: "compare-listing 12 Oak St".into(),
                 },
             ),
             (
-                "/skill_history compare-listing",
+                "/skill history compare-listing",
                 Command::SkillHistory {
                     name: Some("compare-listing".into()),
                 },
             ),
             (
-                "/calendar_add Work | C:\\calendar.ics",
+                "/calendar add Work | C:\\calendar.ics",
                 Command::AddCalendar {
                     arguments: "Work | C:\\calendar.ics".to_owned(),
                 },
             ),
-            ("/calendars", Command::ListCalendars),
+            ("/calendar", Command::ListCalendars),
             (
-                "/calendar_refresh source-id 1",
+                "/calendar refresh source-id 1",
                 Command::RefreshCalendar {
                     arguments: "source-id 1".to_owned(),
                 },
             ),
             (
-                "/calendar_sync source-id 1 hourly",
+                "/calendar sync source-id 1 hourly",
                 Command::SetCalendarSync {
                     arguments: "source-id 1 hourly".to_owned(),
                 },
             ),
             (
-                "/calendar_remove source-id 2 confirm",
+                "/calendar remove source-id 2 confirm",
                 Command::RemoveCalendar {
                     arguments: "source-id 2 confirm".to_owned(),
                 },
             ),
             (
-                "/calendar_agenda 7",
+                "/calendar agenda 7",
                 Command::ShowCalendarAgenda {
                     days: Some("7".to_owned()),
                 },
             ),
             (
-                "/routine_policy id external_write",
+                "/routine policy id external_write",
                 Command::SetRoutinePolicy {
                     arguments: "id external_write".into(),
                 },
             ),
             (
-                "/routine_goal id Review the next milestone",
+                "/routine goal id Review the next milestone",
                 Command::SetRoutineGoal {
                     arguments: "id Review the next milestone".into(),
                 },
             ),
             (
-                "/routine_run id",
+                "/routine run id",
                 Command::RunRoutine {
                     id: Some("id".into()),
                 },
             ),
             (
-                "/routine_runs id",
+                "/routine runs id",
                 Command::ListRoutineRuns {
                     id: Some("id".into()),
                 },
             ),
             (
-                "/routine_run_show run-id",
+                "/routine runs show run-id",
                 Command::ShowRoutineRun {
                     id: Some("run-id".into()),
                 },
             ),
-            ("/routine_dashboard", Command::ShowRoutineDashboard),
+            ("/routine dashboard", Command::ShowRoutineDashboard),
             (
-                "/routine_schedule id weekly mon,fri 17:00",
+                "/routine schedule id weekly mon,fri 17:00",
                 Command::SetRoutineSchedule {
                     arguments: "id weekly mon,fri 17:00".into(),
                 },
             ),
             (
-                "/routine_model id local-tools",
+                "/routine model id local-tools",
                 Command::SetRoutineModel {
                     arguments: "id local-tools".into(),
                 },
             ),
             (
-                "/routine_scope id todos,reminders",
+                "/routine scope id todos,reminders",
                 Command::SetRoutineScope {
                     arguments: "id todos,reminders".into(),
                 },
             ),
             (
-                "/routine_actions all",
+                "/routine actions all",
                 Command::ListRoutineActions {
                     filter: Some("all".into()),
                 },
             ),
             (
-                "/routine_action_show id",
+                "/routine action show id",
                 Command::ShowRoutineAction {
                     id: Some("id".into()),
                 },
             ),
             (
-                "/routine_action_approve id",
+                "/routine action approve id",
                 Command::DecideRoutineAction {
                     id: Some("id".into()),
                     approve: true,
                 },
             ),
             (
-                "/routine_action_reject id",
+                "/routine action reject id",
                 Command::DecideRoutineAction {
                     id: Some("id".into()),
                     approve: false,
@@ -1274,7 +1290,7 @@ mod tests {
             ),
             ("/today", Command::Today),
             (
-                "/today_delivery set weekly mon,fri 08:30",
+                "/today delivery set weekly mon,fri 08:30",
                 Command::TodayDelivery {
                     arguments: "set weekly mon,fri 08:30".into(),
                 },
@@ -1391,36 +1407,81 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unknown_commands_and_invalid_catalog_arity() {
+    fn rejects_unknown_commands_and_explains_invalid_arity() {
         assert_eq!(parse("/start token"), ParsedInput::UnknownCommand);
-        assert_eq!(parse("/new accidental"), ParsedInput::UnknownCommand);
+        for old in ["/memory_show id", "/todos", "/routine_action_approve id"] {
+            assert_eq!(parse(old), ParsedInput::UnknownCommand, "{old}");
+        }
+        let docs = |topic: &str| {
+            ParsedInput::Command(Command::Docs {
+                topic: Some(topic.to_owned()),
+            })
+        };
+        assert_eq!(parse("/new accidental"), docs("new"));
+        // An unknown action falls back to the bare group, which then explains the group.
+        assert_eq!(parse("/memory nonsense here"), docs("memory"));
         for input in [
             "/disable one extra",
-            "/history_delete current confirm extra",
-            "/provider_add one two three four five",
-            "/provider_disable one extra",
-            "/model_add one two three four five six seven",
-            "/model one extra",
-            "/model_default one extra",
-            "/model_disable one extra",
-            "/api_token_revoke one confirm extra",
-            "/reminder_cancel one confirm extra",
-            "/memories all extra",
-            "/memory_show one extra",
-            "/memory_forget one confirm extra",
-            "/memory_export all extra",
-            "/memory_inference on extra",
-            "/todos open any any extra",
-            "/todo_show one extra",
-            "/todo_complete one extra",
-            "/todo_reopen one extra",
-            "/todo_cancel one confirm extra",
+            "/history delete current confirm extra",
+            "/provider add one two three four five",
+            "/provider disable one extra",
+            "/model add one two three four five six seven",
+            "/model set one extra",
+            "/model default one extra",
+            "/model disable one extra",
+            "/token revoke one confirm extra",
+            "/reminder cancel one confirm extra",
+            "/memory all extra",
+            "/memory show one extra",
+            "/memory forget one confirm extra",
+            "/memory export all extra",
+            "/memory inference on extra",
+            "/todo open any any extra",
+            "/todo show one extra",
+            "/todo complete one extra",
+            "/todo reopen one extra",
+            "/todo cancel one confirm extra",
         ] {
-            assert_eq!(parse(input), ParsedInput::UnknownCommand, "{input}");
+            assert!(
+                matches!(parse(input), ParsedInput::Command(Command::Docs { .. })),
+                "{input}"
+            );
         }
-        assert_eq!(
-            parse("/history_export all extra"),
-            ParsedInput::UnknownCommand
-        );
+    }
+
+    #[test]
+    fn grouped_commands_resolve_by_their_longest_path() {
+        let cases = [
+            ("/memory", Command::ListMemories { filter: None }),
+            ("/memory list", Command::ListMemories { filter: None }),
+            (
+                "/memory all",
+                Command::ListMemories {
+                    filter: Some("all".into()),
+                },
+            ),
+            (
+                "/routine runs show run-id",
+                Command::ShowRoutineRun {
+                    id: Some("run-id".into()),
+                },
+            ),
+            (
+                "/routine  action   approve  action-id",
+                Command::DecideRoutineAction {
+                    id: Some("action-id".into()),
+                    approve: true,
+                },
+            ),
+            (
+                "/docs memory show",
+                Command::Docs {
+                    topic: Some("memory show".into()),
+                },
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(parse(input), ParsedInput::Command(expected), "{input}");
+        }
     }
 }

@@ -334,7 +334,7 @@ BEGIN
             WHEN 'cancelled' THEN 'Routine action cancelled.'
             ELSE 'Routine action outcome is unknown; it will not be retried automatically.'
         END || char(10) || 'ID: ' || NEW.id || char(10) ||
-            'Inspect: /routine_action_show ' || NEW.id,
+            'Inspect: /routine action show ' || NEW.id,
         'agent_action', NULL, NULL, NULL, NEW.id, 'notification', 'pending',
         NEW.state_changed_at_unix, NULL, NULL, NEW.state_changed_at_unix, NULL, NULL, NULL
     );

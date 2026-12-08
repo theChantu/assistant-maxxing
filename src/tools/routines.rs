@@ -357,7 +357,7 @@ impl Tool for ChangeRoutineStateTool {
 }
 
 /// The action policies a routine created in chat may have. Broader policies are raised with
-/// `/routine_policy`, a direct owner action.
+/// `/routine policy`, a direct owner action.
 #[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum ChatActionPolicy {

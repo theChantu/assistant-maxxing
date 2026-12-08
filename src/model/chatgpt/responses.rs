@@ -178,17 +178,17 @@ fn error_code(value: &Value) -> Option<&str> {
 fn plan_error(code: &str) -> Option<&'static str> {
     Some(match code {
         "subscription_sharing_usage_limit_exceeded" => {
-            "Your ChatGPT plan usage limit for this app has been reached. Check https://chatgpt.com/settings/usage or choose another model with /models."
+            "Your ChatGPT plan usage limit for this app has been reached. Check https://chatgpt.com/settings/usage or choose another model with /model."
         }
         "subscription_sharing_usage_unavailable" | "subscription_sharing_user_unavailable" => {
             "ChatGPT plan usage is temporarily unavailable. Please try again shortly."
         }
         "subscription_sharing_user_not_eligible" => {
-            "This ChatGPT account's plan does not include usage in other apps. Choose another model with /models."
+            "This ChatGPT account's plan does not include usage in other apps. Choose another model with /model."
         }
         "subscription_sharing_unsupported_capability"
         | "subscription_sharing_route_not_supported" => {
-            "ChatGPT plan usage does not support a feature this request needed. Choose another model with /models."
+            "ChatGPT plan usage does not support a feature this request needed. Choose another model with /model."
         }
         "subscription_sharing_invalid_user"
         | "chatpass_v2_scope_not_authorized"

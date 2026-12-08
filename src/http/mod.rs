@@ -1405,13 +1405,13 @@ mod tests {
         let body = json_body(response).await;
         let commands = body["commands"].as_array().unwrap();
         assert!(commands.iter().any(|command| {
-            command["name"] == "history_export"
-                && command["usage"] == "/history_export [conversation-id|all]"
+            command["name"] == "history export"
+                && command["usage"] == "/history export [conversation-id|all]"
                 && command["argument_policy"] == "at_most_1"
         }));
         assert!(commands.iter().any(|command| {
-            command["name"] == "memory_edit"
-                && command["usage"] == "/memory_edit <id> <replacement>"
+            command["name"] == "memory edit"
+                && command["usage"] == "/memory edit <id> <replacement>"
                 && command["argument_policy"] == "any"
         }));
     }
@@ -1430,7 +1430,7 @@ mod tests {
             .to_owned();
 
         let listed = fixture
-            .execute("http-memory-list", json!({"input": "/memories explicit"}))
+            .execute("http-memory-list", json!({"input": "/memory explicit"}))
             .await;
         assert_eq!(listed.status(), StatusCode::OK);
         let listed: ExecuteResponse = json_from_response(listed).await;
@@ -1440,7 +1440,7 @@ mod tests {
         let shown = fixture
             .execute(
                 "http-memory-show",
-                json!({"input": format!("/memory_show {id}")}),
+                json!({"input": format!("/memory show {id}")}),
             )
             .await;
         assert_eq!(shown.status(), StatusCode::OK);
@@ -1450,12 +1450,12 @@ mod tests {
         let edited = fixture
             .execute(
                 "http-memory-edit",
-                json!({"input": format!("/memory_edit {id} Prefers oolong tea")}),
+                json!({"input": format!("/memory edit {id} Prefers oolong tea")}),
             )
             .await;
         assert_eq!(edited.status(), StatusCode::OK);
         let telegram_show = fixture
-            .telegram_execute(&format!("/memory_show {id}"), "telegram-memory-show")
+            .telegram_execute(&format!("/memory show {id}"), "telegram-memory-show")
             .await;
         assert!(
             telegram_show
@@ -1538,7 +1538,7 @@ mod tests {
         let isolated = fixture
             .execute(
                 "forget-isolation",
-                json!({"input": format!("/memory_forget {} confirm", other_memory.id)}),
+                json!({"input": format!("/memory forget {} confirm", other_memory.id)}),
             )
             .await;
         assert_eq!(isolated.status(), StatusCode::NOT_FOUND);
@@ -1546,7 +1546,7 @@ mod tests {
         let missing = fixture
             .execute(
                 "forget-missing",
-                json!({"input": format!("/memory_forget {} confirm", Uuid::new_v4())}),
+                json!({"input": format!("/memory forget {} confirm", Uuid::new_v4())}),
             )
             .await;
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
@@ -1603,7 +1603,7 @@ mod tests {
         let response = fixture
             .execute(
                 "memory-export",
-                json!({"input": format!("/memory_export {}", sourced.id)}),
+                json!({"input": format!("/memory export {}", sourced.id)}),
             )
             .await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -1628,7 +1628,7 @@ mod tests {
         let forgotten = fixture
             .execute(
                 "forget-owned",
-                json!({"input": format!("/memory_forget {} confirm", sourced.id)}),
+                json!({"input": format!("/memory forget {} confirm", sourced.id)}),
             )
             .await;
         assert_eq!(forgotten.status(), StatusCode::OK);
@@ -1644,26 +1644,26 @@ mod tests {
     async fn memory_inference_preference_is_shared_and_defaults_off() {
         let fixture = fixture(true).await;
         let initial = fixture
-            .telegram_execute("/memory_inference", "inference-initial")
+            .telegram_execute("/memory inference", "inference-initial")
             .await;
         assert!(initial.display.render().contains("is off"));
         assert!(initial.display.render().contains("retained"));
 
         let enabled = fixture
-            .execute("inference-on", json!({"input": "/memory_inference on"}))
+            .execute("inference-on", json!({"input": "/memory inference on"}))
             .await;
         assert_eq!(enabled.status(), StatusCode::OK);
         let shared = fixture
-            .telegram_execute("/memory_inference", "inference-shared")
+            .telegram_execute("/memory inference", "inference-shared")
             .await;
         assert!(shared.display.render().contains("is on"));
 
         let disabled = fixture
-            .telegram_execute("/memory_inference off", "inference-off")
+            .telegram_execute("/memory inference off", "inference-off")
             .await;
         assert!(disabled.mutation_performed);
         let shared_back = fixture
-            .execute("inference-read", json!({"input": "/memory_inference"}))
+            .execute("inference-read", json!({"input": "/memory inference"}))
             .await;
         let shared_back: ExecuteResponse = json_from_response(shared_back).await;
         assert!(shared_back.outcome.contains("is off"));
@@ -1690,7 +1690,7 @@ mod tests {
             let response = fixture
                 .execute(
                     &format!("dynamic-inference-{index}"),
-                    json!({"input": "/memory_inference on"}),
+                    json!({"input": "/memory inference on"}),
                 )
                 .await;
             assert_eq!(response.status(), StatusCode::CONFLICT);
@@ -1731,7 +1731,7 @@ mod tests {
             ),
             (
                 "memory-not-found",
-                format!("/memory_edit {missing_id} replacement"),
+                format!("/memory edit {missing_id} replacement"),
                 StatusCode::NOT_FOUND,
                 "not_found",
             ),
@@ -1743,7 +1743,7 @@ mod tests {
             assert_eq!(response.error.code, code);
             assert_eq!(
                 fixture
-                    .execute(key, json!({"input": "/memory_inference on"}))
+                    .execute(key, json!({"input": "/memory inference on"}))
                     .await
                     .status(),
                 StatusCode::OK
@@ -1771,7 +1771,7 @@ mod tests {
         let conflict = fixture
             .execute(
                 "memory-conflict",
-                json!({"input": format!("/memory_edit {second_id} Duplicate content")}),
+                json!({"input": format!("/memory edit {second_id} Duplicate content")}),
             )
             .await;
         assert_eq!(conflict.status(), StatusCode::CONFLICT);
@@ -1781,7 +1781,7 @@ mod tests {
             fixture
                 .execute(
                     "memory-conflict",
-                    json!({"input": format!("/memory_edit {first_id} Updated content")}),
+                    json!({"input": format!("/memory edit {first_id} Updated content")}),
                 )
                 .await
                 .status(),
@@ -1988,7 +1988,7 @@ mod tests {
         );
 
         let response = fixture
-            .execute("artifact-read", json!({"input": "/history_export"}))
+            .execute("artifact-read", json!({"input": "/history export"}))
             .await;
         assert_eq!(response.status(), StatusCode::OK);
         let response: ExecuteResponse = json_from_response(response).await;
@@ -2033,13 +2033,13 @@ mod tests {
             ),
             (
                 "not-found-key",
-                "/api_token_revoke 550e8400-e29b-41d4-a716-446655440000 confirm",
+                "/token revoke 550e8400-e29b-41d4-a716-446655440000 confirm",
                 StatusCode::NOT_FOUND,
                 "not_found",
             ),
             (
                 "conflict-key",
-                "/model_disable default",
+                "/model disable default",
                 StatusCode::CONFLICT,
                 "conflict",
             ),

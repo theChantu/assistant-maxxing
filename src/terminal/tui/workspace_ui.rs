@@ -428,20 +428,20 @@ mod tests {
     #[tokio::test]
     async fn switcher_and_suggestions_respect_the_visible_rows_and_preserve_drafts() {
         let mut state = WorkspaceState::default();
-        state.input = "/model_d".into();
+        state.input = "/model d".into();
         click(&mut state, Click::Switcher, 60, 18).await;
         assert_eq!(state.workspace_menu, Some(Tab::Chat));
         click(&mut state, Click::Workspace(Tab::Chat), 38, 12).await;
-        assert_eq!(state.input, "/model_d");
+        assert_eq!(state.input, "/model d");
         click(&mut state, Click::Command(1), 38, 12).await;
-        assert_eq!(state.input, "/model_disable ");
+        assert_eq!(state.input, "/model disable ");
         state.input.clear();
         state.model_choices = (0..10)
-            .map(|i| (format!("model {i}"), format!("/model m{i}")))
+            .map(|i| (format!("model {i}"), format!("/model set m{i}")))
             .collect();
         state.model_index = 8;
         click(&mut state, Click::Model(7), 50, 12).await;
-        assert_eq!(state.input, "/model m7");
+        assert_eq!(state.input, "/model set m7");
         assert!(state.pending.is_none());
     }
 

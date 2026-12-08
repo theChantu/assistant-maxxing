@@ -43,7 +43,7 @@ impl fmt::Debug for Skill {
     }
 }
 
-/// One line of the skill index shown to the model and in `/skills`.
+/// One line of the skill index shown to the model and in `/skill`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SkillSummary {
     pub(crate) name: String,

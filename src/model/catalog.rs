@@ -746,7 +746,7 @@ impl ModelCatalogStore {
             }
             Some(_) => {
                 return Err(CatalogError::Discovery(
-                    "This source/model already has a profile. See /model_catalog and select its enabled alias with /model.",
+                    "This source/model already has a profile. See /model catalog and select its enabled alias with /model set <alias>.",
                 ));
             }
             None => {

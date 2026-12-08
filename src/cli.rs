@@ -833,7 +833,7 @@ mod tests {
             .and(header("authorization", "Bearer test-token"))
             .and(header("idempotency-key", "retry-key"))
             .and(body_json(json!({
-                "input": "/models",
+                "input": "/model",
                 "delivery_transport": "telegram"
             })))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -846,7 +846,7 @@ mod tests {
             .await;
 
         let response = client(&server, "test-token")
-            .execute("/models".to_owned(), "telegram".to_owned(), "retry-key")
+            .execute("/model".to_owned(), "telegram".to_owned(), "retry-key")
             .await
             .unwrap();
         assert_eq!(response.outcome, "models");

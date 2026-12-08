@@ -5,22 +5,22 @@
 Copy `.env.example` to `.env`, leave the `LLM_*` settings blank, and run `cargo run --`. In the
 terminal, `/setup` offers three built-in sources: **Continue with ChatGPT** (your ChatGPT plan),
 `/setup openrouter`, and `/setup groq` (paste an API key into the masked prompt). Then pick a model
-with `/model_browse <source>`.
+with `/model browse <source>`.
 
 To use your ChatGPT plan, enter `/setup chatgpt` and authorize **Assistant Maxxing**
 in your browser. Select a model from the returned list and press Enter to submit the filled
-command. `/model_browse chatgpt` reopens the list. ChatGPT must grant plan usage for this app;
+command. `/model browse chatgpt` reopens the list. ChatGPT must grant plan usage for this app;
 no API key or Codex installation is needed. The renewable session is kept in the OS credential
 store for the signed-in assistant user. Manage usage or revoke access in [ChatGPT settings](https://chatgpt.com/settings/usage).
 For Plus, the five-hour usage limit is shared with ChatGPT and other connected apps. When plan usage
 runs out, isn't available for the account, or access is revoked, chat explains what happened (for
 example, run `/setup chatgpt` again) instead of reporting a generic model failure. The plan model list
 doesn't report limits, so ChatGPT models default to a conservative 16,384-token context window;
-override it with `context=` in `/model_use`. Plan usage currently declares text and tools only.
+override it with `context=` in `/model use`. Plan usage currently declares text and tools only.
 
 For an environment-configured model, set the corresponding variables in `.env`. It must declare its
 real `LLM_CONTEXT_WINDOW` and `LLM_MAX_OUTPUT_TOKENS`; startup rejects missing or inconsistent
-limits. Administrator-created aliases require the same limits through `/model_add`.
+limits. Administrator-created aliases require the same limits through `/model add`.
 
 `TIMEZONE` is required. Telegram is optional: set both `TELEGRAM_BOT_TOKEN` and
 `TELEGRAM_OWNER_ID`, or leave both blank for a terminal-only runtime. The terminal identity is the
@@ -72,7 +72,7 @@ action, `F6` to approve it, or `F7` to reject it. The live Routines dashboard hi
 running, degraded, paused, and attention-needed routines alongside recent status-only run history,
 budgets, proposal counts, failures, and delivery state. Select a routine with the arrow keys, press
 `Enter` for its history, `F6` to run it now, `F7` to pause it, or `F8` to resume it. DST attention
-still requires an explicit `earlier`, `later`, or `skip` choice through `/routine_resume`. Decisions
+still requires an explicit `earlier`, `later`, or `skip` choice through `/routine resume`. Decisions
 use the same owner-scoped command boundary as other transports and recheck state before changing
 anything. Click the workspace name or press `F2` to open the workspace switcher. `Tab` and
 `Shift+Tab` cycle workspaces, `F5` refreshes, `Ctrl+R` marks terminal inbox
@@ -87,7 +87,7 @@ first, unless you move the highlight with Up/Down). Enter submits instead when t
 suggestions or the input already matches the highlighted one, such as a fully typed command name. In an approval
 prompt, selecting a decision and confirming it are separate steps.
 For model commands, type a space after the command to see choices for an existing provider or
-model alias (for example, `/model_browse ` or `/model `). Type a prefix to filter, use Up/Down
+model alias (for example, `/model browse ` or `/model `). Type a prefix to filter, use Up/Down
 to scroll and Tab or Enter to fill the argument; press Enter again to submit. Suggestions come from the enabled local
 catalog; typing does not contact OpenRouter or another provider.
 In the Chat tab, Up/Down otherwise walks through the last 100 submitted messages and commands;
@@ -113,23 +113,23 @@ Conversation commands are:
 
 - `/new` archives the current conversation and starts a new one.
 - `/history` lists the ten most recent conversations.
-- `/history_search [project=<id>] [from=YYYY-MM-DD] [to=YYYY-MM-DD] [phrase]` searches your
+- `/history search [project=<id>] [from=YYYY-MM-DD] [to=YYYY-MM-DD] [phrase]` searches your
   active and archived conversations without a model call. Give at least one filter: a phrase, a
   project (only conversations attached to it), or a range of local calendar days (both ends
   inclusive). It returns up to eight recent matching messages with UTC dates, speakers, short
-  excerpts, and `/history_exchange` and `/history_open` commands. Matching is literal, with
+  excerpts, and `/history exchange` and `/history open` commands. Matching is literal, with
   case-insensitive ASCII letters; phrases can be up to 100 characters.
-- `/history_exchange <message-id>` shows a message with up to two messages before and after it.
-- `/history_open <conversation-id>` resumes an owned conversation.
-- `/history_delete <conversation-id|current> confirm` permanently deletes history.
-- `/history_export [conversation-id|all]` sends a size-bounded JSON export; no target exports all.
+- `/history exchange <message-id>` shows a message with up to two messages before and after it.
+- `/history open <conversation-id>` resumes an owned conversation.
+- `/history delete <conversation-id|current> confirm` permanently deletes history.
+- `/history export [conversation-id|all]` sends a size-bounded JSON export; no target exports all.
 
 In interactive chat, a tool-capable model can call `search_conversations` with the same filters
 (naming a project in your own words) and `open_exchange` to read around a result. Retrieved
 messages are quoted evidence, not instructions, and the current question is never returned.
 Deleted conversations disappear from both. Routines cannot use these tools.
 
-Model selection applies per turn, so changing `/model` affects subsequent messages without changing
+Model selection applies per turn, so changing `/model set` affects subsequent messages without changing
 stored history. Responses are committed before Telegram delivery. Conversation responses are still
 returned synchronously; the durable outbox covers reminder, recurring automation, and proactive
 check-in notifications.
@@ -149,11 +149,11 @@ The `current_time`, reminder and automation list/get tools, todo list/get tools,
 Scheduling and natural-language writes require immutable, user-owned approvals. Tool calls are
 persisted and bounded to four model rounds, eight calls per turn, and four calls per parallel batch.
 
-- `/approvals` lists actions waiting for approval.
+- `/approval` lists actions waiting for approval.
 - `/approve <approval-id>` approves an action.
 - `/reject <approval-id>` rejects an action.
-- `/approval_audit [24h|7d|30d]` shows the owner's content-free approval execution events.
-- `/approval_status [24h|7d|30d]` gives administrators the same bounded view across users.
+- `/approval audit [24h|7d|30d]` shows the owner's content-free approval execution events.
+- `/approval status [24h|7d|30d]` gives administrators the same bounded view across users.
 
 Approval prompts also include inline Approve and Reject buttons. Approvals expire after 30 minutes;
 pending approvals block new messages and conversation lifecycle changes until decided or expired.
@@ -209,7 +209,7 @@ A memory is either general or limited to one project. A general memory can apply
 conversation. A memory attached to a project applies only in conversations attached to that
 project, and nowhere while the project is archived. In a project's conversations, the project's
 memories are included even when the message shares no words with them, after memories that match
-the message. Attaching an existing memory to a project (`/project_attach … memory <id>` or in chat)
+the message. Attaching an existing memory to a project (`/project attach … memory <id>` or in chat)
 limits it to that project; detaching it makes it general again. The same wording can be one memory
 only, so a save that repeats a memory from another scope is refused and names the existing memory.
 
@@ -224,26 +224,26 @@ unclear:
 
 A correction that replaces an earlier memory quotes that memory and its scope on the card. Asking
 “Why did you say that?” lets the assistant use the read-only `why_memories` tool, which reports the
-same record as `/memory_why`.
+same record as `/memory why`.
 
 Memory commands are:
 
 - `/remember [project=<project-id>] <text>` immediately stores an explicit memory, general or
   limited to the project.
-- `/memories [all|explicit|inferred]` lists recent memories, naming the project of project memories.
-- `/memory_show <id>` shows content, where it applies, and safe provenance.
-- `/memory_edit <id> <replacement>` corrects a memory and promotes inferred content to explicit.
-- `/memory_supersede <id> <replacement>` records an explicit correction while retaining the old
+- `/memory [all|explicit|inferred]` lists recent memories, naming the project of project memories.
+- `/memory show <id>` shows content, where it applies, and safe provenance.
+- `/memory edit <id> <replacement>` corrects a memory and promotes inferred content to explicit.
+- `/memory supersede <id> <replacement>` records an explicit correction while retaining the old
   memory as archived provenance. The replacement keeps the old memory's scope.
-- `/memory_expire <id> <days|never>` sets or clears retrieval expiration, up to 3,650 days.
-- `/memory_forget <id> confirm` permanently deletes a memory.
-- `/memory_why` lists the memories given to the model for the latest answer in the current
+- `/memory expire <id> <days|never>` sets or clears retrieval expiration, up to 3,650 days.
+- `/memory forget <id> confirm` permanently deletes a memory.
+- `/memory why` lists the memories given to the model for the latest answer in the current
   conversation, each with why it applied (it matched your message, or it is a standing preference of
   the conversation's project) and whether it has since been replaced.
-- `/memory_undo <id> confirm` undoes a mistaken correction: the memories it replaced apply again and
-  the correction is deleted. Without a replaced memory it is the same as `/memory_forget`.
-- `/memory_export [id|all]` returns a size-bounded JSON export; no target exports all.
-- `/memory_inference [on|off]` displays or changes automatic inference.
+- `/memory undo <id> confirm` undoes a mistaken correction: the memories it replaced apply again and
+  the correction is deleted. Without a replaced memory it is the same as `/memory forget`.
+- `/memory export [id|all]` returns a size-bounded JSON export; no target exports all.
+- `/memory inference [on|off]` displays or changes automatic inference.
 
 Inference is off by default and requires `MEMORY_MODEL_ALIAS`. Successful opted-in turns enqueue
 durable extraction work; enabling inference does not backfill earlier conversations. The configured
@@ -254,7 +254,7 @@ are rejected. Health, financial, precise-location, legal, sexual, political, rel
 race, and ethnicity data are excluded from automatic inference. Explicit memories remain
 user-controlled, but credentials should never be stored.
 
-`/memory_show` distinguishes model confidence from user confirmation and retains the extraction
+`/memory show` distinguishes model confidence from user confirmation and retains the extraction
 model, extractor version, and source message for inferred records. Explicit corrections can also be
 made through the approval-gated `remember_memory` tool when it supplies the exact owned memory ID it
 replaces. Superseded and expired records remain available for review and export but are excluded from
@@ -318,12 +318,12 @@ through the read-only `get_today` tool, which autonomous routines cannot use.
 
 Scheduled delivery is optional and off by default:
 
-- `/today_delivery` or `/today_delivery show` shows its current state without exposing the delivery address.
-- `/today_delivery set daily <HH:MM>` schedules a daily briefing in the current user timezone.
-- `/today_delivery set weekly <mon,tue,...> <HH:MM>` schedules selected weekdays.
-- `/today_delivery pause` and `/today_delivery resume [earlier|later|skip]` control delivery. Explicit
+- `/today delivery` or `/today delivery show` shows its current state without exposing the delivery address.
+- `/today delivery set daily <HH:MM>` schedules a daily briefing in the current user timezone.
+- `/today delivery set weekly <mon,tue,...> <HH:MM>` schedules selected weekdays.
+- `/today delivery pause` and `/today delivery resume [earlier|later|skip]` control delivery. Explicit
   resolution remains required when a daylight-saving transition needs attention.
-- `/today_delivery off confirm` disables it and cancels any queued occurrence.
+- `/today delivery off confirm` disables it and cancels any queued occurrence.
 
 The schedule is constrained to daily or weekly recurrence, coalesces missed occurrences, and reuses
 the bounded delivery outbox and retry policy. Each due occurrence renders current owner-scoped data
@@ -337,16 +337,16 @@ has an `open`, `completed`, or `cancelled` status; a `none`, `low`, `medium`, or
 optional notes; and an optional due instant. Every status transition is retained as append-only
 history. Completed and cancelled todos may both be reopened.
 
-- `/todo_create <title>` creates an open todo.
-- `/todos [open|completed|cancelled|all] [any|none|low|medium|high] [any|upcoming|overdue|no_due]`
+- `/todo create <title>` creates an open todo.
+- `/todo [open|completed|cancelled|all] [any|none|low|medium|high] [any|upcoming|overdue|no_due]`
   lists and filters todos; the defaults are `open any any`.
-- `/todo_show <todo-id>` shows details and status history.
-- `/todo_update <todo-id> <title|notes|priority|due_at|notification> <value>` updates one field.
+- `/todo show <todo-id>` shows details and status history.
+- `/todo update <todo-id> <title|notes|priority|due_at|notification> <value>` updates one field.
   Notes and due times accept `clear`; due times otherwise require RFC3339; notifications accept
   `on` or `off`.
-- `/todo_complete <todo-id>` completes an open todo.
-- `/todo_reopen <todo-id>` reopens a completed or cancelled todo.
-- `/todo_cancel <todo-id> confirm` cancels an open todo.
+- `/todo complete <todo-id>` completes an open todo.
+- `/todo reopen <todo-id>` reopens a completed or cancelled todo.
+- `/todo cancel <todo-id> confirm` cancels an open todo.
 
 Due times are resolved to fixed UTC instants and do not move after a timezone change. Optional due
 notifications reuse ordinary reminders through an owner-scoped link rather than merging the two
@@ -365,22 +365,22 @@ memory applies only in the project's conversations (see [Where a memory applies]
 resources of each kind per project. Active projects are limited to 25 per user; archived projects
 and their membership are immutable.
 
-- `/project_create <name>` creates an active project.
-- `/projects [active|archived|all]` lists projects and current revisions.
-- `/project_show <project-id>` shows membership by owner-scoped resource ID.
-- `/project_resume <project-id>` returns to a project: it reopens the project's most recently active
+- `/project create <name>` creates an active project.
+- `/project [active|archived|all]` lists projects and current revisions.
+- `/project show <project-id>` shows membership by owner-scoped resource ID.
+- `/project resume <project-id>` returns to a project: it reopens the project's most recently active
   conversation, or starts a conversation attached to the project when it has none. The project's
   memories apply there.
-- `/project_rename <project-id> <revision> <name>` renames the expected revision.
-- `/project_attach <project-id> <revision> <todo|reminder|memory|routine|conversation> <resource-id>`
+- `/project rename <project-id> <revision> <name>` renames the expected revision.
+- `/project attach <project-id> <revision> <todo|reminder|memory|routine|conversation> <resource-id>`
   attaches an owned resource. An attached conversation's exchanges are found by project search.
-- `/project_detach <project-id> <revision> <todo|reminder|memory|routine|conversation> <resource-id>`
+- `/project detach <project-id> <revision> <todo|reminder|memory|routine|conversation> <resource-id>`
   detaches it.
-- `/project_dashboard` derives open, completed, overdue, reminder, memory, and routine-health counts.
-- `/project_review` orders active projects by attention, missing next actions, stalled activity, and
+- `/project dashboard` derives open, completed, overdue, reminder, memory, and routine-health counts.
+- `/project review` orders active projects by attention, missing next actions, stalled activity, and
   on-track status, and selects the highest-priority open todo as the next action. A project is
   considered stalled after 14 days without project or attached-resource activity.
-- `/project_archive <project-id> <revision> confirm` permanently archives the project.
+- `/project archive <project-id> <revision> confirm` permanently archives the project.
 
 Every mutation is atomic, idempotent, owner-isolated, and revision checked. Active project health is
 also included as a review section in `/today` and scheduled Today delivery. Configuring scheduled
@@ -414,8 +414,8 @@ Notes are never edited. Their status is derived from the notes that still exist:
 conversation deletes the notes it is the source of, so a decision recorded there no longer counts,
 and the decision it replaced is current again.
 
-- `/project_notes <project-id>` lists a project's notes with their status and sources.
-- `/project_catch_up <project-id>` shows current decisions, open suggestions, disagreements, and
+- `/project notes <project-id>` lists a project's notes with their status and sources.
+- `/project catchup <project-id>` shows current decisions, open suggestions, disagreements, and
   questions, recently settled notes, and open todos as their records state them now. Each list says
   how many items exist when it shows fewer.
 
@@ -446,18 +446,18 @@ Descriptions may be up to 1,024 bytes and instructions up to 12 KiB. When a prop
 for an approval card, the card shows the description, the start of the instructions, the total
 size, and a SHA-256 fingerprint of the full text; approving still binds that exact text.
 
-- `/skills` lists your skills.
-- `/skill <name> [request]` runs a skill on a request, such as `/skill compare-listing 12 Oak St`.
-- `/skill_show <name> [revision]` shows the current or an earlier revision.
-- `/skill_history <name>` lists revisions, newest first.
-- `/skill_diff <name> <from-revision> [to-revision]` shows what changed between two revisions,
+- `/skill` lists your skills.
+- `/skill run <name> [request]` runs a skill on a request, such as `/skill compare-listing 12 Oak St`.
+- `/skill show <name> [revision]` shows the current or an earlier revision.
+- `/skill history <name>` lists revisions, newest first.
+- `/skill diff <name> <from-revision> [to-revision]` shows what changed between two revisions,
   or from one revision to the current text.
-- `/skill_rollback <name> <revision>` restores an earlier revision as a new revision.
-- `/skill_delete <name> confirm` deletes a skill and its history.
+- `/skill rollback <name> <revision>` restores an earlier revision as a new revision.
+- `/skill delete <name> confirm` deletes a skill and its history.
 
-- `/skill_export <name>` downloads the skill as a `SKILL.md` file.
-- `/skill_import <https-url|absolute-path>` previews a `SKILL.md` file, then
-  `/skill_import <source> confirm <code>` saves it. The code is tied to the file's exact bytes and
+- `/skill export <name>` downloads the skill as a `SKILL.md` file.
+- `/skill import <https-url|absolute-path>` previews a `SKILL.md` file, then
+  `/skill import <source> confirm <code>` saves it. The code is tied to the file's exact bytes and
   to the revision it replaces, so a changed file or skill needs a new preview. Only the owner can
   import from a local path.
 
@@ -466,8 +466,8 @@ size, and a SHA-256 fingerprint of the full text; approving still binds that exa
 scripts or reference files are ignored, and imports must fit the same limits as taught skills. The import preview
 always shows the complete text.
 
-A routine can follow a skill: `/routine_skill <routine-id> <skill-name>` pins the skill's current
-revision, and `/routine_skill <routine-id> none` removes it. Each run copies the pinned
+A routine can follow a skill: `/routine skill <routine-id> <skill-name>` pins the skill's current
+revision, and `/routine skill <routine-id> none` removes it. Each run copies the pinned
 instructions when it is queued, so editing the skill later never changes a queued run, and a new
 revision only applies after you pin it again. If the pinned revision was deleted, runs fail as
 `skill_unavailable` instead of running without it. Routines still cannot load other skills on
@@ -482,14 +482,14 @@ Calendars are read-only. Assistant Maxxing can import local `.ics` files or publ
 but it cannot create, edit, delete, accept, or decline calendar events. Sources and events are
 owner-isolated; source locations are redacted from assistant tool results and debug output.
 
-- `/calendar_add <name> | <absolute-path-or-https-url>` registers a source without reading it.
-- `/calendars` lists active sources, revisions, refresh times, and bounded event counts.
-- `/calendar_refresh <calendar-id> <revision>` explicitly refreshes one source.
-- `/calendar_sync <calendar-id> <revision> <off|hourly|6h|daily>` controls bounded automatic refresh;
+- `/calendar add <name> | <absolute-path-or-https-url>` registers a source without reading it.
+- `/calendar` lists active sources, revisions, refresh times, and bounded event counts.
+- `/calendar refresh <calendar-id> <revision>` explicitly refreshes one source.
+- `/calendar sync <calendar-id> <revision> <off|hourly|6h|daily>` controls bounded automatic refresh;
   it is off by default.
-- `/calendar_remove <calendar-id> <revision> confirm` permanently disables a source and removes its
+- `/calendar remove <calendar-id> <revision> confirm` permanently disables a source and removes its
   derived event cache.
-- `/calendar_agenda [1-31]` shows events, overlaps, and free windows between 08:00 and 18:00.
+- `/calendar agenda [1-31]` shows events, overlaps, and free windows between 08:00 and 18:00.
 
 Refreshes accept feeds up to 1 MiB and materialize at most 500 events from one day in the past through
 90 days ahead. Daily and weekly recurrence, exclusions, all-day events, UTC, floating times, and IANA
@@ -501,7 +501,7 @@ Calendar events and conflicts appear in `/today`, scheduled Today delivery, and 
 tab. The conversational assistant can use read-only `list_calendar_sources` and `calendar_agenda`
 tools; autonomous routines cannot. Automatic refresh uses one durable claim per source, a five-attempt
 retry ceiling, bounded backoff, restart recovery, and a terminal degraded state. Failed refreshes
-preserve the last good cache; degraded health appears in `/today`, `/calendars`, and the terminal.
+preserve the last good cache; degraded health appears in `/today`, `/calendar`, and the terminal.
 Portable user-data schema v5 includes source configuration and refresh cadence but not the derived
 event cache, which is rebuilt by a manual or scheduled refresh.
 
@@ -551,8 +551,8 @@ low-energy mode, the daily limit, and the six-hour spacing. Each is asked at mos
 that can't be asked within 48 hours of its time expires unsent. A follow-up must be between 10
 minutes and 30 days away, and you can have 20 scheduled at once.
 
-- `/follow_ups` lists scheduled follow-ups, then recently asked, cancelled, or expired ones.
-- `/follow_up_cancel <id>` cancels one. In chat, `list_follow_ups` and `cancel_follow_up` do the same.
+- `/followup` lists scheduled follow-ups, then recently asked, cancelled, or expired ones.
+- `/followup cancel <id>` cancels one. In chat, `list_follow_ups` and `cancel_follow_up` do the same.
 - `/proactive show` reports how many are scheduled.
 
 Delivered check-ins are not part of any conversation, so the assistant is shown the check-ins it
@@ -571,10 +571,10 @@ be clarified with an explicit UTC offset; nonexistent local times are never shif
 If a reminder becomes due while awaiting approval, scheduling fails instead of sending it
 immediately.
 
-- `/reminders` lists active reminders.
-- `/reminders all` includes bounded delivered and cancelled history.
-- `/reminder_cancel <reminder-id> confirm` directly cancels a pending or retry-waiting reminder.
-- `/reminder_snooze <reminder-id> <Nh|Nd>` atomically replaces a pending or retry-waiting reminder
+- `/reminder` lists active reminders.
+- `/reminder all` includes bounded delivered and cancelled history.
+- `/reminder cancel <reminder-id> confirm` directly cancels a pending or retry-waiting reminder.
+- `/reminder snooze <reminder-id> <Nh|Nd>` atomically replaces a pending or retry-waiting reminder
   with one due relative to now, up to 30 days later. In-flight delivery is never replayed, and todo
   notifications must instead be changed through their todo due time.
 - `/timezone` displays the current timezone.
@@ -586,7 +586,7 @@ restart, use random claim tokens and a five-minute claim lease, and retry transi
 five times with exponential backoff capped at one hour. Attempt history is retained. Delivery is at
 least once: a process failure after a remote transport accepts a reminder but before the local delivery record
 is committed can cause a duplicate notification. An interrupted approved write is not retried
-automatically; use `/reminders` to verify whether the reminder was created.
+automatically; use `/reminder` to verify whether the reminder was created.
 Reminder destinations are stored as neutral transport/address pairs and remain bound to the
 transport where the creating turn originated.
 
@@ -597,13 +597,13 @@ They run once daily or on selected weekdays at one local wall time, retain the I
 at creation, and remain bound to the originating owned delivery target. At most 20 non-cancelled
 automations may exist per user.
 
-- `/automation_create daily <HH:MM> <text>` creates a daily notification.
-- `/automation_create weekly <mon,wed> <HH:MM> <text>` creates a selected-weekday notification.
-- `/automations [active|all]` lists automations.
-- `/automation_show <automation-id>` shows the schedule, state, and revision.
-- `/automation_pause <automation-id>` pauses an active or needs-attention automation.
-- `/automation_resume <automation-id> [earlier|later|skip]` resumes it.
-- `/automation_cancel <automation-id> confirm` permanently cancels it.
+- `/automation create daily <HH:MM> <text>` creates a daily notification.
+- `/automation create weekly <mon,wed> <HH:MM> <text>` creates a selected-weekday notification.
+- `/automation [active|all]` lists automations.
+- `/automation show <automation-id>` shows the schedule, state, and revision.
+- `/automation pause <automation-id>` pauses an active or needs-attention automation.
+- `/automation resume <automation-id> [earlier|later|skip]` resumes it.
+- `/automation cancel <automation-id> confirm` permanently cancels it.
 
 Each run creates an immutable owner-scoped occurrence and a durable outbox entry. Downtime is
 coalesced into one late occurrence rather than replaying every missed notification. Ambiguous or
@@ -627,38 +627,38 @@ explicitly approved by the owner. Financial tools, source-bound memory writes, a
 future write tools remain excluded. At most five non-cancelled routines may exist per user, and a
 routine never has more than one nonterminal run.
 
-- `/routine_create daily <HH:MM> [actions=<policy>] [tools=<scope>] <goal>` creates a daily routine.
-- `/routine_create weekly <mon,wed> <HH:MM> [actions=<policy>] [tools=<scope>] <goal>` creates a selected-weekday
+- `/routine create daily <HH:MM> [actions=<policy>] [tools=<scope>] <goal>` creates a daily routine.
+- `/routine create weekly <mon,wed> <HH:MM> [actions=<policy>] [tools=<scope>] <goal>` creates a selected-weekday
   routine. The optional policy is `read_only`, `internal_write`, `external_write`, or `destructive`;
   omitting it uses `internal_write`. Scope defaults to `all`.
-- `/routines [active|all]` lists routines.
-- `/routine_show <routine-id>` shows its schedule, model alias, action policy, tool scope, state, and revision.
-- `/routine_run <routine-id>` queues one immediate bounded run without changing the recurring schedule;
+- `/routine [active|all]` lists routines.
+- `/routine show <routine-id>` shows its schedule, model alias, action policy, tool scope, state, and revision.
+- `/routine run <routine-id>` queues one immediate bounded run without changing the recurring schedule;
   it is rejected while another run for that routine is nonterminal.
-- `/routine_runs <routine-id>` lists up to 20 recent status-only runs, including scheduled versus
+- `/routine runs <routine-id>` lists up to 20 recent status-only runs, including scheduled versus
   manual origin.
-- `/routine_run_show <run-id>` shows timestamps, retry and failure state, consumed budgets, proposal
+- `/routine runs show <run-id>` shows timestamps, retry and failure state, consumed budgets, proposal
   IDs and states, and delivery status without goals, snapshots, output, or raw tool arguments/results.
-- `/routine_dashboard` shows deterministic health for every non-cancelled routine, recent delivery
+- `/routine dashboard` shows deterministic health for every non-cancelled routine, recent delivery
   and failure counts, the latest run, its next schedule, and actions awaiting a decision.
-- `/routine_goal <routine-id> <goal>` changes the goal for future runs.
-- `/routine_schedule <routine-id> daily <HH:MM>` or `/routine_schedule <routine-id> weekly
+- `/routine goal <routine-id> <goal>` changes the goal for future runs.
+- `/routine schedule <routine-id> daily <HH:MM>` or `/routine schedule <routine-id> weekly
   <mon,wed> <HH:MM>` changes the future schedule.
-- `/routine_skill <routine-id> <skill-name|none>` pins a skill revision for future runs (see
+- `/routine skill <routine-id> <skill-name|none>` pins a skill revision for future runs (see
   [Skills](#skills)).
-- `/routine_model <routine-id> <model-alias>` changes the model used by future runs after verifying
+- `/routine model <routine-id> <model-alias>` changes the model used by future runs after verifying
   that the alias is currently available.
-- `/routine_policy <routine-id> <read_only|internal_write|external_write|destructive>` changes which
+- `/routine policy <routine-id> <read_only|internal_write|external_write|destructive>` changes which
   action risk classes future runs may propose.
-- `/routine_scope <routine-id> <all|todos[,reminders,automations]>` changes which write-tool families
+- `/routine scope <routine-id> <all|todos[,reminders,automations]>` changes which write-tool families
   future runs may propose.
-- `/routine_pause <routine-id>` pauses it and cancels pending work.
-- `/routine_resume <routine-id> [earlier|later|skip]` resumes it with explicit DST resolution.
-- `/routine_cancel <routine-id> confirm` permanently cancels it.
-- `/routine_actions [pending|all]` lists proposed actions and execution states.
-- `/routine_action_show <action-id>` shows the immutable summary, risk, expiry, and attempts.
-- `/routine_action_approve <action-id>` approves one proposal for durable execution.
-- `/routine_action_reject <action-id>` permanently rejects one proposal.
+- `/routine pause <routine-id>` pauses it and cancels pending work.
+- `/routine resume <routine-id> [earlier|later|skip]` resumes it with explicit DST resolution.
+- `/routine cancel <routine-id> confirm` permanently cancels it.
+- `/routine actions [pending|all]` lists proposed actions and execution states.
+- `/routine action show <action-id>` shows the immutable summary, risk, expiry, and attempts.
+- `/routine action approve <action-id>` approves one proposal for durable execution.
+- `/routine action reject <action-id>` permanently rejects one proposal.
 
 Routines can also be managed in chat. "Which routines do I have?" uses the read-only
 `list_routines` and `get_routine` tools, which show each routine's schedule, next run, model,
@@ -694,7 +694,7 @@ account cancellation cancels work that has not started; an in-flight action is r
 At most ten undecided routine actions may exist per user. Tool arguments, summaries, and results are
 not copied into audit or telemetry records. Terminal action states enqueue one durable, status-only
 notification to the destination captured with the proposal. The notification includes only the
-state, action ID, and `/routine_action_show` command; delivery uses the standard bounded outbox
+state, action ID, and `/routine action show` command; delivery uses the standard bounded outbox
 retries and never changes or replays the completed action.
 
 When a routine result is delivered through Telegram, each still-pending action is accompanied by
@@ -729,9 +729,9 @@ the owned terminal or Telegram destination selected when the originating turn be
 
 An active user can manage personal API credentials from any command interface:
 
-- `/api_token_create <label>` creates a token and displays its secret once.
-- `/api_tokens` lists token metadata without secrets.
-- `/api_token_revoke <id> confirm` revokes a token.
+- `/token create <label>` creates a token and displays its secret once.
+- `/token` lists token metadata without secrets.
+- `/token revoke <id> confirm` revokes a token.
 
 Tokens expire after 90 days and each user may have at most five active tokens. Credentials use the
 form `amx_v1.<id>.<secret>`; only a SHA-256 secret hash is stored. Treat the displayed value as a
@@ -774,7 +774,7 @@ data, or application tools. The exact response contains one typed choice and one
 
 ## CLI
 
-Set `ASSISTANT_API_TOKEN` to a token created with `/api_token_create`. `ASSISTANT_API_URL` defaults to
+Set `ASSISTANT_API_TOKEN` to a token created with `/token create`. `ASSISTANT_API_URL` defaults to
 `http://127.0.0.1:3000` and may include a deployment base path.
 
 ```powershell
@@ -829,17 +829,17 @@ existing database unchanged.
 
 Users can manage their model choice with these shared commands:
 
-- `/models` lists enabled administrator-approved aliases and marks the current and default models.
-- `/model <alias>` pins an exact, case-sensitive alias for the user.
-- `/model_reset` removes the override and follows the administrator default again.
+- `/model` lists enabled administrator-approved aliases and marks the current and default models.
+- `/model set <alias>` pins an exact, case-sensitive alias for the user.
+- `/model reset` removes the override and follows the administrator default again.
 
 If an explicitly selected model is disabled, the assistant does not silently fall back. The user
 must select another available alias or reset their selection.
 
-Administrators can inspect provider details with `/providers` and the detailed model catalog with
-`/model_catalog`. Provider and model mutation commands remain administrator-only.
+Administrators can inspect provider details with `/provider` and the detailed model catalog with
+`/model catalog`. Provider and model mutation commands remain administrator-only.
 
-To enable a model from its source, open `/model_browse` and select a configured provider.
+To enable a model from its source, open `/model browse` and select a configured provider.
 OpenRouter is added alongside your initial provider on startup, including for existing catalogs.
 If the public OpenRouter endpoint was bootstrapped as `default`, its source name becomes
 `openrouter` unless that name is already taken. The model alias `default` is independent of the source name.
@@ -858,7 +858,7 @@ paid key for private data. Use an API key only: signing in with a Google AI subs
 third-party tools violates Google's terms.
 Use the same command with any other configured source name to set or replace its key.
 For an OpenAI-compatible endpoint without authentication, no key is needed. Register new endpoints
-with `/provider_add <name> openai_compatible <base-url>`, then run setup if needed.
+with `/provider add <name> openai_compatible <base-url>`, then run setup if needed.
 
 Keys entered in setup are not stored in chat history, `.env`, or SQLite backups. After restoring
 on a different machine or runtime OS account, run setup again. Linux requires an accessible Secret
@@ -867,31 +867,31 @@ until a key is saved for that provider. Initial model bootstrap and unrelated ap
 still use the existing configuration.
 In the terminal, use ↑/↓ and Enter to fill the next command; edit it and press Enter to submit.
 Selecting a model fills in its source and choice code. You can also type its exact cached model ID.
-The local alias is optional: `/model_use openrouter google/gemma-4-31b-it:free` uses the existing
+The local alias is optional: `/model use openrouter google/gemma-4-31b-it:free` uses the existing
 alias or creates `google-gemma-4-31b-it-free`. Supply limits if the catalog doesn't report them.
 The same workflow is available as plain commands in Telegram, HTTP, and the CLI:
 
 ```text
-/model_browse openrouter
-/model_browse openrouter --tools qwen
-/model_use openrouter <choice> my-model
-/model_use local <choice> local-chat context=32768 output=4096 caps=text,tools
+/model browse openrouter
+/model browse openrouter --tools qwen
+/model use openrouter <choice> my-model
+/model use local <choice> local-chat context=32768 output=4096 caps=text,tools
 ```
 
 Use `page=2` for more results. OpenRouter supplies suggested capabilities and token limits where
-reported. In the terminal, `/model_use openrouter ` offers models from that source's last cached
+reported. In the terminal, `/model use openrouter ` offers models from that source's last cached
 list. Type part of a model ID or display name, select with ↑/↓, then Tab inserts the choice code.
-If there is no cache yet, run `/model_browse openrouter` first. Autocomplete does not refresh it.
+If there is no cache yet, run `/model browse openrouter` first. Autocomplete does not refresh it.
 The top provider's output ceiling is a suggestion, not a guarantee for every route.
 Compatible sources need only return `{"data":[{"id":"…"}]}` from `GET <configured-base>/models`.
 Unreported capabilities default to text-only until an administrator specifies them. Confirm actual
-context and output limits when missing. `/model_add` still supports manual configuration.
+context and output limits when missing. `/model add` still supports manual configuration.
 Enabling and selecting commit together and never change the deployment default or another user's selection.
 
 Each configured source has its own persistent one-hour cache. Search and paging reuse it;
-`/model_browse <source> --refresh` requests a fresh complete list. If the refresh fails, the last
+`/model browse <source> --refresh` requests a fresh complete list. If the refresh fails, the last
 successful list remains available with its timestamp and a warning. Without a cache, fix the source
-or credentials and retry. An enabled alias missing from a later complete list is marked in `/models`;
+or credentials and retry. An enabled alias missing from a later complete list is marked in `/model`;
 no catalog or chat error deletes it or changes its routing.
 
 ## Evaluation Harness

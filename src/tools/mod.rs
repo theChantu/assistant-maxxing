@@ -419,7 +419,7 @@ fn autonomous_tool_allowed(
             | "project_review"
             | "list_calendar_sources"
             | "calendar_agenda"
-            // Routines follow only the revision pinned with /routine_skill.
+            // Routines follow only the revision pinned with /routine skill.
             | "view_skill"
             | "get_today"
             | "change_project_resource"

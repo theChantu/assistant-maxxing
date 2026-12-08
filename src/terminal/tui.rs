@@ -533,7 +533,7 @@ fn start_action_decision(client: &LocalControlClient, state: &mut WorkspaceState
 fn action_decision_command(action: &RoutineActionControlItem, approve: bool) -> Option<String> {
     (action.status == "pending_decision").then(|| {
         format!(
-            "/routine_action_{} {}",
+            "/routine action {} {}",
             if approve { "approve" } else { "reject" },
             action.id
         )
@@ -593,19 +593,19 @@ fn routine_operation_command(
     operation: RoutineOperation,
 ) -> Result<String, &'static str> {
     match operation {
-        RoutineOperation::Run => Ok(format!("/routine_run {}", routine.routine_id)),
+        RoutineOperation::Run => Ok(format!("/routine run {}", routine.routine_id)),
         RoutineOperation::Pause if routine.routine_status != "paused" => {
-            Ok(format!("/routine_pause {}", routine.routine_id))
+            Ok(format!("/routine pause {}", routine.routine_id))
         }
         RoutineOperation::Pause => Err("The selected routine is already paused."),
         RoutineOperation::Resume if routine.routine_status == "paused" => {
-            Ok(format!("/routine_resume {}", routine.routine_id))
+            Ok(format!("/routine resume {}", routine.routine_id))
         }
         RoutineOperation::Resume if routine.routine_status == "needs_attention" => Err(
-            "This routine needs an explicit DST choice. Use /routine_resume <routine-id> earlier, later, or skip.",
+            "This routine needs an explicit DST choice. Use /routine resume <routine-id> earlier, later, or skip.",
         ),
         RoutineOperation::Resume => Err("Only paused routines can be resumed."),
-        RoutineOperation::History => Ok(format!("/routine_runs {}", routine.routine_id)),
+        RoutineOperation::History => Ok(format!("/routine runs {}", routine.routine_id)),
     }
 }
 
@@ -649,22 +649,22 @@ fn today_operation_command(
     operation: TodayOperation,
 ) -> Result<String, &'static str> {
     match (item.kind.as_str(), operation) {
-        ("todo" | "completed_todo", TodayOperation::Open) => Ok(format!("/todo_show {}", item.id)),
-        ("routine_action", TodayOperation::Open) => Ok(format!("/routine_action_show {}", item.id)),
-        ("routine", TodayOperation::Open) => Ok(format!("/routine_show {}", item.id)),
-        ("project", TodayOperation::Open) => Ok(format!("/project_show {}", item.id)),
-        ("todo", TodayOperation::Primary) => Ok(format!("/todo_complete {}", item.id)),
+        ("todo" | "completed_todo", TodayOperation::Open) => Ok(format!("/todo show {}", item.id)),
+        ("routine_action", TodayOperation::Open) => Ok(format!("/routine action show {}", item.id)),
+        ("routine", TodayOperation::Open) => Ok(format!("/routine show {}", item.id)),
+        ("project", TodayOperation::Open) => Ok(format!("/project show {}", item.id)),
+        ("todo", TodayOperation::Primary) => Ok(format!("/todo complete {}", item.id)),
         ("reminder", TodayOperation::Primary) => {
-            Ok(format!("/reminder_cancel {} confirm", item.id))
+            Ok(format!("/reminder cancel {} confirm", item.id))
         }
-        ("reminder", TodayOperation::Secondary) => Ok(format!("/reminder_snooze {} 1h", item.id)),
+        ("reminder", TodayOperation::Secondary) => Ok(format!("/reminder snooze {} 1h", item.id)),
         ("approval", TodayOperation::Primary) => Ok(format!("/approve {}", item.id)),
         ("approval", TodayOperation::Secondary) => Ok(format!("/reject {}", item.id)),
         ("routine_action", TodayOperation::Primary) => {
-            Ok(format!("/routine_action_approve {}", item.id))
+            Ok(format!("/routine action approve {}", item.id))
         }
         ("routine_action", TodayOperation::Secondary) => {
-            Ok(format!("/routine_action_reject {}", item.id))
+            Ok(format!("/routine action reject {}", item.id))
         }
         ("approval", TodayOperation::Open) => {
             Err("The approval summary is already shown. Use F6 to approve or F7 to reject it.")
@@ -707,13 +707,13 @@ fn start_today_delivery_toggle(client: &LocalControlClient, state: &mut Workspac
 
 fn today_delivery_toggle_command(status: &str) -> Result<&'static str, &'static str> {
     match status {
-        "active" => Ok("/today_delivery pause"),
-        "paused" => Ok("/today_delivery resume"),
+        "active" => Ok("/today delivery pause"),
+        "paused" => Ok("/today delivery resume"),
         "needs_attention" => Err(
-            "Scheduled delivery needs an explicit DST choice. Use /today_delivery resume earlier, later, or skip.",
+            "Scheduled delivery needs an explicit DST choice. Use /today delivery resume earlier, later, or skip.",
         ),
         _ => Err(
-            "Scheduled delivery is off. Use /today_delivery set daily <HH:MM> or set weekly <days> <HH:MM>.",
+            "Scheduled delivery is off. Use /today delivery set daily <HH:MM> or set weekly <days> <HH:MM>.",
         ),
     }
 }
@@ -750,17 +750,17 @@ async fn refresh_current(client: &LocalControlClient, state: &mut WorkspaceState
             refresh_today(client, state).await;
             None
         }
-        Tab::Todos => Some(command_text(client, "/todos all any any").await),
-        Tab::Projects => Some(command_text(client, "/project_review").await),
+        Tab::Todos => Some(command_text(client, "/todo all any any").await),
+        Tab::Projects => Some(command_text(client, "/project review").await),
         Tab::Schedule => {
-            let calendar = command_text(client, "/calendar_agenda 7").await;
-            let reminders = command_text(client, "/reminders all").await;
-            let automations = command_text(client, "/automations all").await;
+            let calendar = command_text(client, "/calendar agenda 7").await;
+            let reminders = command_text(client, "/reminder all").await;
+            let automations = command_text(client, "/automation all").await;
             Some(format!(
                 "CALENDAR\n\n{calendar}\n\nREMINDERS\n\n{reminders}\n\nAUTOMATIONS\n\n{automations}"
             ))
         }
-        Tab::Approvals => Some(match client.execute("/approvals").await {
+        Tab::Approvals => Some(match client.execute("/approval").await {
             Ok(response) => {
                 state.clear_approval_prompts();
                 if response.ok {
@@ -779,9 +779,9 @@ async fn refresh_current(client: &LocalControlClient, state: &mut WorkspaceState
             None
         }
         Tab::Inbox => Some(inbox_text(client).await),
-        Tab::Memory => Some(command_text(client, "/memories all").await),
+        Tab::Memory => Some(command_text(client, "/memory all").await),
         Tab::Status => {
-            let models = command_text(client, "/models").await;
+            let models = command_text(client, "/model").await;
             let proactive = command_text(client, "/proactive show").await;
             Some(format!("MODELS\n\n{models}\n\nPROACTIVE\n\n{proactive}"))
         }
@@ -1412,25 +1412,57 @@ struct CommandHints {
 
 fn command_hints(input: &str) -> Option<CommandHints> {
     let command = input.strip_prefix('/')?;
-    let argument_mode = command.chars().any(char::is_whitespace);
-    let name = command.split_whitespace().next().unwrap_or_default();
-    let specs: Vec<&'static CommandSpec> = if argument_mode {
-        COMMANDS
-            .iter()
-            .filter(|spec| spec.name == name)
-            .take(1)
-            .collect()
-    } else {
-        COMMANDS
-            .iter()
-            .filter(|spec| spec.name.starts_with(name))
+    if !command.contains(char::is_whitespace) {
+        // Typing the first word: one hint per group or single command.
+        let specs = crate::command::catalog::top_level()
+            .into_iter()
+            .filter(|name| name.starts_with(command))
+            .filter_map(group_hint)
             .take(MAX_COMMAND_HINTS)
-            .collect()
+            .collect::<Vec<_>>();
+        return (!specs.is_empty()).then_some(CommandHints {
+            specs,
+            argument_mode: false,
+        });
+    }
+    // Inside a group: the actions whose path starts with what has been typed so far.
+    let typed = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    let prefix = if command.ends_with(char::is_whitespace) {
+        format!("{typed} ")
+    } else {
+        typed
     };
-    (!specs.is_empty()).then_some(CommandHints {
-        specs,
-        argument_mode,
+    let actions = COMMANDS
+        .iter()
+        .filter(|spec| spec.name.starts_with(&prefix))
+        .take(MAX_COMMAND_HINTS)
+        .collect::<Vec<_>>();
+    if !actions.is_empty() {
+        return Some(CommandHints {
+            specs: actions,
+            argument_mode: false,
+        });
+    }
+    // A complete command followed by its arguments: show its usage.
+    let words = command.split_whitespace().collect::<Vec<_>>();
+    let (spec, _) = crate::command::catalog::resolve(&words)?;
+    Some(CommandHints {
+        specs: vec![spec],
+        argument_mode: true,
     })
+}
+
+/// The hint for a group or single command: the bare group's listing, else its first command.
+fn group_hint(name: &'static str) -> Option<&'static CommandSpec> {
+    crate::command::catalog::find(name).or_else(|| crate::command::catalog::in_group(name).next())
+}
+
+/// Whether completing `spec` from its first word should open the group's actions.
+fn opens_group(spec: &CommandSpec) -> bool {
+    !spec.name.contains(' ')
+        && crate::command::catalog::in_group(spec.group())
+            .nth(1)
+            .is_some()
 }
 
 // The input cursor is always at the end. Keep everything preceding the current token verbatim.
@@ -1439,7 +1471,7 @@ fn argument_slot(input: &str) -> Option<(CompletionSource, usize)> {
         let name = input.strip_prefix('/')?;
         let spec = crate::command::catalog::find(name)?;
         let source = spec.completion_source(&[])?;
-        // Keep command-name navigation for prefixes such as /model and /model_browse.
+        // Keep command-name navigation for prefixes such as /model and /model browse.
         if COMMANDS
             .iter()
             .any(|other| other.name != name && other.name.starts_with(name))
@@ -1449,12 +1481,12 @@ fn argument_slot(input: &str) -> Option<(CompletionSource, usize)> {
         return Some((source, input.len()));
     };
     let start = end + input[end..].chars().next()?.len_utf8();
-    let mut preceding = input[..end].strip_prefix('/')?.split_whitespace();
-    let spec = crate::command::catalog::find(preceding.next()?)?;
-    Some((
-        spec.completion_source(&preceding.collect::<Vec<_>>())?,
-        start,
-    ))
+    let preceding = input[..end]
+        .strip_prefix('/')?
+        .split_whitespace()
+        .collect::<Vec<_>>();
+    let (spec, used) = crate::command::catalog::resolve(&preceding)?;
+    Some((spec.completion_source(&preceding[used..])?, start))
 }
 
 #[derive(Default)]
@@ -1603,7 +1635,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, state: &mut WorkspaceState) {
         let message = if state.completions.pending.is_some() {
             "Reading cached models…".into()
         } else if state.completions.values.is_empty() {
-            format!("No cached choices available. Browse with /model_browse {source}")
+            format!("No cached choices available. Browse with /model browse {source}")
         } else {
             "No matching cached models.".into()
         };
@@ -2167,8 +2199,9 @@ impl WorkspaceState {
     fn accept_selected_suggestion(&mut self) -> bool {
         // A fully typed command name runs as typed rather than gaining an argument.
         if let Some(name) = self.input.strip_prefix('/')
-            && !name.contains(char::is_whitespace)
-            && crate::command::catalog::find(name).is_some()
+            && !name.ends_with(char::is_whitespace)
+            && crate::command::catalog::find(&name.split_whitespace().collect::<Vec<_>>().join(" "))
+                .is_some()
         {
             return false;
         }
@@ -2280,7 +2313,7 @@ impl WorkspaceState {
             .command_hint_index
             .min(hints.specs.len().saturating_sub(1))];
         self.input = format!("/{}", spec.name);
-        if spec.usage.contains(' ') {
+        if opens_group(spec) || spec.usage.contains(' ') {
             self.input.push(' ');
         }
         self.retry_operation_id = None;
@@ -2607,20 +2640,48 @@ mod tests {
         assert_eq!(all.specs.len(), super::MAX_COMMAND_HINTS);
         assert!(!all.argument_mode);
 
-        let matching = command_hints("/model_d").expect("prefix should match commands");
+        let matching = command_hints("/model d").expect("prefix should match commands");
         assert_eq!(
             matching
                 .specs
                 .iter()
                 .map(|spec| spec.usage)
                 .collect::<Vec<_>>(),
-            vec!["/model_default <alias>", "/model_disable <alias>"]
+            vec!["/model default <alias>", "/model disable <alias>"]
         );
-        let arguments = command_hints("/model_default ").expect("arguments should show usage");
+        let arguments = command_hints("/model default ").expect("arguments should show usage");
         assert!(arguments.argument_mode);
-        assert_eq!(arguments.specs[0].usage, "/model_default <alias>");
+        assert_eq!(arguments.specs[0].usage, "/model default <alias>");
         assert!(command_hints("ordinary text").is_none());
         assert!(command_hints("/not_a_command").is_none());
+    }
+
+    #[test]
+    fn hints_show_groups_first_then_the_actions_inside_one() {
+        let usages = |input: &str| {
+            command_hints(input)
+                .unwrap()
+                .specs
+                .iter()
+                .map(|spec| spec.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(usages("/mem"), vec!["memory"]);
+        assert_eq!(usages("/re"), vec!["reject", "reminder", "remember"]);
+        assert_eq!(
+            usages("/routine action "),
+            vec![
+                "routine action show",
+                "routine action approve",
+                "routine action reject"
+            ]
+        );
+        let routine = command_hints("/routine ").unwrap();
+        assert!(!routine.argument_mode);
+        assert!(routine.specs.iter().all(|spec| spec.group() == "routine"));
+        let arguments = command_hints("/memory show abc").unwrap();
+        assert!(arguments.argument_mode);
+        assert_eq!(arguments.specs[0].usage, "/memory show <id>");
     }
 
     #[test]
@@ -2628,17 +2689,17 @@ mod tests {
         let mut state = WorkspaceState::default();
         state.completions.source = Some(super::CompletionSource::Providers);
         state.completions.values = (0..10).map(|n| format!("Lab-{n}").into()).collect();
-        state.input = "/model_add   new-alias  la".into();
+        state.input = "/model add   new-alias  la".into();
         for _ in 0..8 {
             assert!(state.move_argument(true));
         }
         assert!(state.complete_argument());
-        assert_eq!(state.input, "/model_add   new-alias  Lab-8 ");
+        assert_eq!(state.input, "/model add   new-alias  Lab-8 ");
         assert!(state.matching_arguments().is_empty());
-        state.input = "/model_browse ".into();
+        state.input = "/model browse ".into();
         assert!(state.move_argument(false));
         assert!(state.complete_argument());
-        assert_eq!(state.input, "/model_browse Lab-9 ");
+        assert_eq!(state.input, "/model browse Lab-9 ");
     }
 
     #[test]
@@ -2647,42 +2708,42 @@ mod tests {
         state.completions.source = Some(super::CompletionSource::Providers);
         state.completions.values = ["chatgpt", "groq"].map(|s| s.to_owned().into()).into();
 
-        state.input = "/model_browse ".into();
+        state.input = "/model browse ".into();
         assert!(
             state.accept_selected_suggestion(),
             "the first suggestion is the default"
         );
-        assert_eq!(state.input, "/model_browse chatgpt ");
+        assert_eq!(state.input, "/model browse chatgpt ");
         assert!(
             !state.accept_selected_suggestion(),
             "a second Enter submits the completed command"
         );
 
-        state.input = "/model_browse ".into();
+        state.input = "/model browse ".into();
         assert!(state.move_argument(true));
         assert!(state.accept_selected_suggestion());
-        assert_eq!(state.input, "/model_browse groq ");
+        assert_eq!(state.input, "/model browse groq ");
 
-        state.input = "/model_browse gr".into();
+        state.input = "/model browse gr".into();
         assert!(state.accept_selected_suggestion());
-        assert_eq!(state.input, "/model_browse groq ");
-        state.input = "/model_browse groq".into();
+        assert_eq!(state.input, "/model browse groq ");
+        state.input = "/model browse groq".into();
         assert!(
             !state.accept_selected_suggestion(),
             "an exact value submits"
         );
-        state.input = "/model_browse local-lab".into();
+        state.input = "/model browse local-lab".into();
         assert!(!state.accept_selected_suggestion(), "no match submits");
 
-        state.input = "/model_d".into();
+        state.input = "/model d".into();
         assert!(state.accept_selected_suggestion());
-        assert_eq!(state.input, "/model_default ");
-        state.input = "/model_disable".into();
+        assert_eq!(state.input, "/model default ");
+        state.input = "/model disable".into();
         assert!(
             !state.accept_selected_suggestion(),
             "a typed command name runs"
         );
-        state.input = "/model_default ".into();
+        state.input = "/model default ".into();
         assert!(
             !state.accept_selected_suggestion(),
             "usage hints for arguments are not completions"
@@ -2694,16 +2755,16 @@ mod tests {
     #[test]
     fn model_use_filters_cached_labels_and_inserts_the_source_specific_choice() {
         let mut state = WorkspaceState::default();
-        state.input.push_str("/model_use openrouter llama");
+        state.input.push_str("/model use openrouter llama");
         state.completions.source = Some(super::CompletionSource::CachedModels("openrouter".into()));
         state.completions.values = vec![super::CompletionValue {
             value: "123456789abc".into(),
             label: Some("vendor/model (Llama Chat)".into()),
         }];
         assert!(state.complete_argument());
-        assert_eq!(state.input, "/model_use openrouter 123456789abc ");
+        assert_eq!(state.input, "/model use openrouter 123456789abc ");
         assert!(state.matching_arguments().is_empty());
-        state.input = "/model_use groq ".into();
+        state.input = "/model use groq ".into();
         assert!(!state.complete_argument());
     }
 
@@ -2713,17 +2774,17 @@ mod tests {
         state.completions.source = Some(super::CompletionSource::ModelAliases);
         state.completions.values = ["Work", "Personal"].map(|s| s.to_owned().into()).into();
         for input in [
-            "/model_browse ",
-            "/model_use lab key ",
-            "/model_add ",
+            "/model browse ",
+            "/model use lab key ",
+            "/model add ",
             "/model nope",
         ] {
             state.input = input.into();
             assert!(!state.complete_argument());
         }
-        state.input = "/routine_model routine-id p".into();
+        state.input = "/routine model routine-id p".into();
         assert!(state.complete_argument());
-        assert_eq!(state.input, "/routine_model routine-id Personal ");
+        assert_eq!(state.input, "/routine model routine-id Personal ");
     }
 
     #[test]
@@ -2743,7 +2804,7 @@ mod tests {
     #[test]
     fn setup_and_browse_return_through_the_read_only_command_path() {
         use crate::command::{CommandClass, ParsedInput, parse};
-        for input in ["/setup", "/setup openrouter", "/model_browse openrouter"] {
+        for input in ["/setup", "/setup openrouter", "/model browse openrouter"] {
             let ParsedInput::Command(command) = parse(input) else {
                 panic!("expected a command")
             };
@@ -2784,40 +2845,40 @@ mod tests {
     #[test]
     fn command_hint_selection_wraps_and_tab_completes_names() {
         let mut state = WorkspaceState::default();
-        state.input = "/model_d".to_owned();
+        state.input = "/model d".to_owned();
         state.select_previous_command_hint();
         assert_eq!(state.command_hint_index, 1);
         state.select_next_command_hint();
         assert_eq!(state.command_hint_index, 0);
         state.select_next_command_hint();
         assert!(state.complete_command_hint());
-        assert_eq!(state.input, "/model_disable ");
+        assert_eq!(state.input, "/model disable ");
 
-        state.input = "/models".to_owned();
+        state.input = "/model".to_owned();
         state.command_hint_index = 0;
         assert!(state.complete_command_hint());
-        assert_eq!(state.input, "/models");
+        assert_eq!(state.input, "/model ", "a group opens its actions");
     }
 
     #[test]
     fn input_history_walks_commands_and_restores_the_unfinished_draft() {
         let mut state = WorkspaceState::default();
         state.record_input("first message");
-        state.record_input("/models");
+        state.record_input("/model");
         state.record_input("third message");
         state.input = "unfinished draft".to_owned();
 
         state.recall_previous_input();
         assert_eq!(state.input, "third message");
         state.recall_previous_input();
-        assert_eq!(state.input, "/models");
+        assert_eq!(state.input, "/model");
         assert!(state.history_navigation_active());
         state.recall_previous_input();
         state.recall_previous_input();
         assert_eq!(state.input, "first message");
 
         state.recall_next_input();
-        assert_eq!(state.input, "/models");
+        assert_eq!(state.input, "/model");
         state.recall_next_input();
         assert_eq!(state.input, "third message");
         state.recall_next_input();
@@ -3122,11 +3183,11 @@ mod tests {
 
         assert_eq!(
             today_operation_command(&todo, TodayOperation::Open).unwrap(),
-            "/todo_show todo-id"
+            "/todo show todo-id"
         );
         assert_eq!(
             today_operation_command(&todo, TodayOperation::Primary).unwrap(),
-            "/todo_complete todo-id"
+            "/todo complete todo-id"
         );
         assert_eq!(
             today_operation_command(&approval, TodayOperation::Primary).unwrap(),
@@ -3138,32 +3199,32 @@ mod tests {
         );
         assert_eq!(
             today_operation_command(&action, TodayOperation::Primary).unwrap(),
-            "/routine_action_approve action-id"
+            "/routine action approve action-id"
         );
         assert_eq!(
             today_operation_command(&routine, TodayOperation::Open).unwrap(),
-            "/routine_show routine-id"
+            "/routine show routine-id"
         );
         assert_eq!(
             today_operation_command(&project, TodayOperation::Open).unwrap(),
-            "/project_show project-id"
+            "/project show project-id"
         );
         assert_eq!(
             today_operation_command(&reminder, TodayOperation::Primary).unwrap(),
-            "/reminder_cancel reminder-id confirm"
+            "/reminder cancel reminder-id confirm"
         );
         assert_eq!(
             today_operation_command(&reminder, TodayOperation::Secondary).unwrap(),
-            "/reminder_snooze reminder-id 1h"
+            "/reminder snooze reminder-id 1h"
         );
         assert!(today_operation_command(&routine, TodayOperation::Primary).is_err());
         assert_eq!(
             today_delivery_toggle_command("active").unwrap(),
-            "/today_delivery pause"
+            "/today delivery pause"
         );
         assert_eq!(
             today_delivery_toggle_command("paused").unwrap(),
-            "/today_delivery resume"
+            "/today delivery resume"
         );
         assert!(today_delivery_toggle_command("needs_attention").is_err());
         assert!(today_delivery_toggle_command("off").is_err());
@@ -3195,11 +3256,11 @@ mod tests {
         let pending = action("action-id", "pending_decision");
         assert_eq!(
             action_decision_command(&pending, true).as_deref(),
-            Some("/routine_action_approve action-id")
+            Some("/routine action approve action-id")
         );
         assert_eq!(
             action_decision_command(&pending, false).as_deref(),
-            Some("/routine_action_reject action-id")
+            Some("/routine action reject action-id")
         );
         assert!(action_decision_command(&action("action-id", "running"), true).is_none());
     }
@@ -3270,19 +3331,19 @@ mod tests {
 
         assert_eq!(
             routine_operation_command(&active, RoutineOperation::Run).unwrap(),
-            "/routine_run routine-id"
+            "/routine run routine-id"
         );
         assert_eq!(
             routine_operation_command(&active, RoutineOperation::Pause).unwrap(),
-            "/routine_pause routine-id"
+            "/routine pause routine-id"
         );
         assert_eq!(
             routine_operation_command(&paused, RoutineOperation::Resume).unwrap(),
-            "/routine_resume routine-id"
+            "/routine resume routine-id"
         );
         assert_eq!(
             routine_operation_command(&active, RoutineOperation::History).unwrap(),
-            "/routine_runs routine-id"
+            "/routine runs routine-id"
         );
         assert!(routine_operation_command(&attention, RoutineOperation::Resume).is_err());
         assert!(routine_operation_command(&active, RoutineOperation::Resume).is_err());

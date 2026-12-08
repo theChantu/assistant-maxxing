@@ -55,7 +55,7 @@ impl HistorySearch {
         (search != Self::default()).then_some(search)
     }
 
-    /// Parses `/history_search [project=<id>] [from=YYYY-MM-DD] [to=YYYY-MM-DD] [phrase]`.
+    /// Parses `/history search [project=<id>] [from=YYYY-MM-DD] [to=YYYY-MM-DD] [phrase]`.
     pub(crate) fn from_command(text: &str, timezone: Tz) -> Option<Self> {
         let mut project = None;
         let mut from = None;

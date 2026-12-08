@@ -3132,7 +3132,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        // /memory_why reads the same record for the latest answer: in the project, the standing
+        // /memory why reads the same record for the latest answer: in the project, the standing
         // preference was given to that turn too.
         assert_eq!(
             explained

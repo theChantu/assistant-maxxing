@@ -164,7 +164,7 @@ mod tests {
         let client =
             ApiClient::new(CliConfig::new(&server.uri(), "test-token".to_owned()).unwrap())
                 .unwrap();
-        let mut input = Cursor::new(b"/models\n/quit\nignored\n");
+        let mut input = Cursor::new(b"/model\n/quit\nignored\n");
         let mut output = Vec::new();
 
         run_chat(
@@ -184,7 +184,7 @@ mod tests {
         let requests = server.received_requests().await.unwrap();
         assert_eq!(requests.len(), 1);
         let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
-        assert_eq!(body["input"], "/models");
+        assert_eq!(body["input"], "/model");
         assert_eq!(body["delivery_transport"], "telegram");
         let key = requests[0]
             .headers

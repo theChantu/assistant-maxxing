@@ -1603,7 +1603,7 @@ mod tests {
         };
         let menu = ExecuteControlResponse::from_outcome(outcome(vec![(
             "fast [text]".into(),
-            "/model fast".into(),
+            "/model set fast".into(),
         )]));
         assert_eq!(menu.text, "Available models:");
         assert_eq!(menu.model_choices[0].0, "fast [text]");
@@ -1859,7 +1859,7 @@ mod tests {
 
         let invalid = client
             .execute_with_operation_id(
-                "/reminder_snooze not-a-reminder 1h",
+                "/reminder snooze not-a-reminder 1h",
                 "retryable-operation".to_owned(),
             )
             .await
@@ -1869,7 +1869,7 @@ mod tests {
 
         let configured = client
             .execute_with_operation_id(
-                "/today_delivery set daily 08:00",
+                "/today delivery set daily 08:00",
                 "retryable-operation".to_owned(),
             )
             .await
@@ -1903,7 +1903,7 @@ mod tests {
         }));
         let cancelled = client
             .execute_with_operation_id(
-                format!("/reminder_cancel {} confirm", reminder.id),
+                format!("/reminder cancel {} confirm", reminder.id),
                 "cancel-today-reminder".to_owned(),
             )
             .await
@@ -1934,7 +1934,7 @@ mod tests {
         reminders.insert(&snooze_source).await.unwrap();
         let snoozed = client
             .execute_with_operation_id(
-                format!("/reminder_snooze {} 2h", snooze_source.id),
+                format!("/reminder snooze {} 2h", snooze_source.id),
                 "snooze-today-reminder".to_owned(),
             )
             .await

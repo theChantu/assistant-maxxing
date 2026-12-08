@@ -105,7 +105,7 @@ pub(crate) async fn execute(
         }
         Command::CreateApiToken { label } => {
             if label.is_empty() {
-                return Ok(validation("Usage: /api_token_create <label>"));
+                return Ok(validation("Usage: /token create <label>"));
             }
             let created = match services.create_api_token(user, &label, context.now).await {
                 Ok(created) => created,
@@ -147,10 +147,10 @@ pub(crate) async fn execute(
         Command::RevokeApiToken { arguments } => {
             let fields = arguments.split_whitespace().collect::<Vec<_>>();
             let [id, "confirm"] = fields.as_slice() else {
-                return Ok(validation("Usage: /api_token_revoke <id> confirm"));
+                return Ok(validation("Usage: /token revoke <id> confirm"));
             };
             let Ok(id) = ApiTokenId::try_from(*id) else {
-                return Ok(validation("Usage: /api_token_revoke <id> confirm"));
+                return Ok(validation("Usage: /token revoke <id> confirm"));
             };
             match services.revoke_api_token(user, id, context.now).await {
                 Ok(()) => Ok(mutated("API token revoked.")),
@@ -199,7 +199,7 @@ pub(crate) async fn execute(
                 crate::conversation::search::HistorySearch::from_command(&query, user.timezone)
             else {
                 return Ok(validation(
-                    "Usage: /history_search [project=<id>] [from=YYYY-MM-DD] [to=YYYY-MM-DD] [phrase] \
+                    "Usage: /history search [project=<id>] [from=YYYY-MM-DD] [to=YYYY-MM-DD] [phrase] \
                      (at least one filter; phrases are 1–100 characters)",
                 ));
             };
@@ -211,7 +211,7 @@ pub(crate) async fn execute(
         }
         Command::OpenExchange { message_id } => {
             let Some(id) = message_id.filter(|id| valid_uuid(id)) else {
-                return Ok(validation("Usage: /history_exchange <message-id>"));
+                return Ok(validation("Usage: /history exchange <message-id>"));
             };
             let exchange = services
                 .conversation_exchange(user, &id)
@@ -221,7 +221,7 @@ pub(crate) async fn execute(
         }
         Command::OpenHistory { conversation_id } => {
             let Some(id) = conversation_id.filter(|id| valid_uuid(id)) else {
-                return Ok(validation("/history_open <conversation-id>"));
+                return Ok(validation("/history open <conversation-id>"));
             };
             match services.activate_conversation(user, &id, context.now).await {
                 Ok(()) => Ok(mutated(format!("Resumed conversation: {id}"))),
@@ -233,7 +233,7 @@ pub(crate) async fn execute(
             let fields = arguments.split_whitespace().collect::<Vec<_>>();
             let [target, "confirm"] = fields.as_slice() else {
                 return Ok(validation(
-                    "/history_delete <conversation-id|current> confirm",
+                    "/history delete <conversation-id|current> confirm",
                 ));
             };
             let target = if *target == "current" {
@@ -242,7 +242,7 @@ pub(crate) async fn execute(
                 Some(*target)
             } else {
                 return Ok(validation(
-                    "/history_delete <conversation-id|current> confirm",
+                    "/history delete <conversation-id|current> confirm",
                 ));
             };
             match services.delete_conversation(user, target).await {
@@ -255,7 +255,7 @@ pub(crate) async fn execute(
             let target = match target.as_deref() {
                 None | Some("all") => None,
                 Some(id) if valid_uuid(id) => Some(id),
-                Some(_) => return Ok(validation("/history_export [conversation-id|all]")),
+                Some(_) => return Ok(validation("/history export [conversation-id|all]")),
             };
             let export = match services.export_conversations(user, target).await {
                 Ok(export) => export,
@@ -288,16 +288,12 @@ pub(crate) async fn execute(
         }
         Command::Docs { topic } => {
             if let Some(topic) = topic {
-                return Ok(match super::catalog::find(topic.trim_start_matches('/')) {
-                    Some(spec) => display(format!("Usage: {}", spec.usage)),
+                return Ok(match super::catalog::usage(&topic) {
+                    Some(usage) => display(usage),
                     None => not_found("Unknown command. Open /docs for the command index."),
                 });
             }
-            let commands = super::catalog::COMMANDS
-                .iter()
-                .map(|spec| format!("/{}", spec.name))
-                .collect::<Vec<_>>()
-                .join("  ");
+            let commands = super::catalog::index();
             Ok(display(format!(
                 "Workspace guide\nClick the workspace name or press F2 to switch. Tab / Shift+Tab cycles workspaces. Click a suggestion or press Tab to fill it; Enter submits. Scroll with the wheel or PgUp/PgDn. F5 refreshes. F9 opens the game. Esc detaches; Ctrl+C shuts down.\n\nToday: select an item for its available actions. Actions: F6 approve, F7 reject. Routines: Enter history, F6 run, F7 pause, F8 resume. Inbox: Ctrl+R marks items read.\n\nCommands\nUse /docs <command> for its arguments. Administrator permissions still apply.\n\n{commands}"
             )))
@@ -319,19 +315,19 @@ pub(crate) async fn execute(
                 .map_err(catalog_error)?;
             let mut text = presentation::selectable_models(&models);
             if user.is_admin() {
-                text.push_str("\nBrowse models by source: /model_browse");
+                text.push_str("\nBrowse models by source: /model browse");
             }
             let mut outcome = display(text);
             outcome.menu_text = Some(presentation::selectable_models_heading(&models).to_owned());
             if user.is_admin() {
                 outcome
                     .model_choices
-                    .push(("Browse provider catalogs".into(), "/model_browse".into()));
+                    .push(("Browse provider catalogs".into(), "/model browse".into()));
             }
             outcome.model_choices.extend(models.models.iter().map(|m| {
                 (
                     presentation::selectable_model(m),
-                    format!("/model {}", m.alias),
+                    format!("/model set {}", m.alias),
                 )
             }));
             Ok(outcome)
@@ -348,7 +344,7 @@ pub(crate) async fn execute(
                 let lines = sources
                     .iter()
                     .filter(|p| p.enabled)
-                    .map(|p| format!("/model_browse {} ({})", p.name, p.kind.as_str()))
+                    .map(|p| format!("/model browse {} ({})", p.name, p.kind.as_str()))
                     .collect::<Vec<_>>();
                 let mut outcome =
                     display(format!("Choose a configured source:\n{}", lines.join("\n")));
@@ -359,7 +355,7 @@ pub(crate) async fn execute(
                     .map(|p| {
                         (
                             format!("{} ({})", p.name, p.kind.as_str()),
-                            format!("/model_browse {}", p.name),
+                            format!("/model browse {}", p.name),
                         )
                     })
                     .collect();
@@ -410,7 +406,7 @@ pub(crate) async fn execute(
             let mut fields = arguments.split_whitespace().peekable();
             let (Some(source), Some(choice)) = (fields.next(), fields.next()) else {
                 return Ok(validation(
-                    "/model_use <source> <model-id|choice> [alias] [context=N] [output=N] [caps=text,tools,...]",
+                    "/model use <source> <model-id|choice> [alias] [context=N] [output=N] [caps=text,tools,...]",
                 ));
             };
             let alias = fields.next_if(|field| !field.contains('='));
@@ -431,12 +427,12 @@ pub(crate) async fn execute(
         }
         Command::SelectModel { alias } => {
             let Some(alias) = alias else {
-                return Ok(validation("/model <alias>"));
+                return Ok(validation("Usage: /model set <alias>"));
             };
             match services.select_model(user, &alias, context.now).await {
                 Ok(()) => Ok(mutated(format!("Model selected: {alias}"))),
                 Err(CatalogError::ModelUnavailable) => Ok(not_found(
-                    "That model alias is unavailable. Use /models to see available choices.",
+                    "That model alias is unavailable. Use /model to see available choices.",
                 )),
                 Err(error) => Err(catalog_error(error)),
             }
@@ -483,7 +479,7 @@ pub(crate) async fn execute(
                     text.push_str(command);
                 }
                 if choices.is_empty() {
-                    text.push_str("\nNo enabled providers. Add one with /provider_add.");
+                    text.push_str("\nNo enabled providers. Add one with /provider add.");
                 }
                 let mut outcome = display(text);
                 outcome.menu_text = Some("Choose a setup target:".into());
@@ -548,7 +544,7 @@ pub(crate) async fn execute(
             let fields = arguments.split_whitespace().collect::<Vec<_>>();
             let [name, kind, base_url, rest @ ..] = fields.as_slice() else {
                 return Ok(validation(
-                    "/provider_add <name> <openrouter|openai_compatible> <base-url> [api-key-env|none]",
+                    "/provider add <name> <openrouter|openai_compatible> <base-url> [api-key-env|none]",
                 ));
             };
             let api_key_env = rest.first().copied().unwrap_or("none");
@@ -584,7 +580,7 @@ pub(crate) async fn execute(
                 return Ok(forbidden("Only administrators can manage models."));
             }
             let Some(name) = name else {
-                return Ok(validation("/provider_disable <name>"));
+                return Ok(validation("/provider disable <name>"));
             };
             match services.disable_provider(user, &name, context.now).await {
                 Ok(()) => Ok(mutated("Provider disabled.")),
@@ -606,7 +602,7 @@ pub(crate) async fn execute(
             ] = fields.as_slice()
             else {
                 return Ok(validation(
-                    "/model_add <alias> <provider> <model-id> <capabilities> <context> <max-output>",
+                    "/model add <alias> <provider> <model-id> <capabilities> <context> <max-output>",
                 ));
             };
             let model = ModelCapabilities::parse(capabilities)
@@ -637,7 +633,7 @@ pub(crate) async fn execute(
                 return Ok(forbidden("Only administrators can manage models."));
             }
             let Some(alias) = alias else {
-                return Ok(validation("/model_default <alias>"));
+                return Ok(validation("/model default <alias>"));
             };
             match services.set_default_model(user, &alias, context.now).await {
                 Ok(()) => Ok(mutated("Default model updated.")),
@@ -649,7 +645,7 @@ pub(crate) async fn execute(
                 return Ok(forbidden("Only administrators can manage models."));
             }
             let Some(alias) = alias else {
-                return Ok(validation("/model_disable <alias>"));
+                return Ok(validation("/model disable <alias>"));
             };
             match services.disable_model(user, &alias, context.now).await {
                 Ok(()) => Ok(mutated("Model alias disabled.")),
@@ -738,7 +734,7 @@ pub(crate) async fn execute(
             let filter = match filter.as_deref() {
                 None | Some("active") => ReminderListFilter::Active,
                 Some("all") => ReminderListFilter::All,
-                Some(_) => return Ok(validation("Usage: /reminders [active|all]")),
+                Some(_) => return Ok(validation("Usage: /reminder [active|all]")),
             };
             let reminders = services
                 .list_reminders(user, filter, REMINDER_LIST_LIMIT)
@@ -906,10 +902,10 @@ pub(crate) async fn execute(
         Command::CancelReminder { arguments } => {
             let fields = arguments.split_whitespace().collect::<Vec<_>>();
             let [id, "confirm"] = fields.as_slice() else {
-                return Ok(validation("Usage: /reminder_cancel <reminder-id> confirm"));
+                return Ok(validation("Usage: /reminder cancel <reminder-id> confirm"));
             };
             let Ok(id) = Uuid::parse_str(id) else {
-                return Ok(validation("Usage: /reminder_cancel <reminder-id> confirm"));
+                return Ok(validation("Usage: /reminder cancel <reminder-id> confirm"));
             };
             let idempotency_key = productivity_idempotency_key(
                 "reminder",
@@ -1020,7 +1016,7 @@ pub(crate) async fn execute(
                 None | Some("all") => MemoryFilter::All,
                 Some("explicit") => MemoryFilter::Explicit,
                 Some("inferred") => MemoryFilter::Inferred,
-                Some(_) => return Ok(validation("Usage: /memories [all|explicit|inferred]")),
+                Some(_) => return Ok(validation("Usage: /memory [all|explicit|inferred]")),
             };
             let memories = match services
                 .list_memories(user, filter, MEMORY_LIST_LIMIT)
@@ -1033,7 +1029,7 @@ pub(crate) async fn execute(
         }
         Command::ShowMemory { id } => {
             let Some(id) = id.and_then(|value| value.parse::<MemoryId>().ok()) else {
-                return Ok(validation("Usage: /memory_show <id>"));
+                return Ok(validation("Usage: /memory show <id>"));
             };
             let memory = match services.show_memory(user, id).await {
                 Ok(memory) => memory,
@@ -1043,15 +1039,15 @@ pub(crate) async fn execute(
         }
         Command::EditMemory { arguments } => {
             let Some(split_at) = arguments.find(char::is_whitespace) else {
-                return Ok(validation("Usage: /memory_edit <id> <replacement>"));
+                return Ok(validation("Usage: /memory edit <id> <replacement>"));
             };
             let id = &arguments[..split_at];
             let replacement = arguments[split_at..].trim();
             let Ok(id) = id.parse::<MemoryId>() else {
-                return Ok(validation("Usage: /memory_edit <id> <replacement>"));
+                return Ok(validation("Usage: /memory edit <id> <replacement>"));
             };
             if replacement.is_empty() {
-                return Ok(validation("Usage: /memory_edit <id> <replacement>"));
+                return Ok(validation("Usage: /memory edit <id> <replacement>"));
             }
             let outcome = match services
                 .edit_memory(user, id, replacement, context.now)
@@ -1076,15 +1072,15 @@ pub(crate) async fn execute(
         }
         Command::SupersedeMemory { arguments } => {
             let Some(split_at) = arguments.find(char::is_whitespace) else {
-                return Ok(validation("Usage: /memory_supersede <id> <replacement>"));
+                return Ok(validation("Usage: /memory supersede <id> <replacement>"));
             };
             let id = &arguments[..split_at];
             let replacement = arguments[split_at..].trim();
             let Ok(id) = id.parse::<MemoryId>() else {
-                return Ok(validation("Usage: /memory_supersede <id> <replacement>"));
+                return Ok(validation("Usage: /memory supersede <id> <replacement>"));
             };
             if replacement.is_empty() {
-                return Ok(validation("Usage: /memory_supersede <id> <replacement>"));
+                return Ok(validation("Usage: /memory supersede <id> <replacement>"));
             }
             let outcome = match services
                 .supersede_memory(user, id, replacement, &context.origin.source, context.now)
@@ -1119,16 +1115,16 @@ pub(crate) async fn execute(
         Command::ExpireMemory { arguments } => {
             let fields = arguments.split_whitespace().collect::<Vec<_>>();
             let [id, expiration] = fields.as_slice() else {
-                return Ok(validation("Usage: /memory_expire <id> <days|never>"));
+                return Ok(validation("Usage: /memory expire <id> <days|never>"));
             };
             let Ok(id) = id.parse::<MemoryId>() else {
-                return Ok(validation("Usage: /memory_expire <id> <days|never>"));
+                return Ok(validation("Usage: /memory expire <id> <days|never>"));
             };
             let expires_at = if *expiration == "never" {
                 None
             } else {
                 let Ok(days) = expiration.parse::<u32>() else {
-                    return Ok(validation("Usage: /memory_expire <id> <days|never>"));
+                    return Ok(validation("Usage: /memory expire <id> <days|never>"));
                 };
                 if days == 0 || days > MAX_MEMORY_EXPIRATION_DAYS {
                     return Ok(validation(format!(
@@ -1165,7 +1161,7 @@ pub(crate) async fn execute(
         },
         Command::CancelFollowUp { id } => {
             let Some(Ok(id)) = id.as_deref().map(str::parse::<FollowUpId>) else {
-                return Ok(validation("Usage: /follow_up_cancel <id>"));
+                return Ok(validation("Usage: /followup cancel <id>"));
             };
             match services.cancel_follow_up(user, id, context.now).await {
                 Ok(CancelFollowUpOutcome::Cancelled(follow_up)) => Ok(mutated(format!(
@@ -1183,10 +1179,10 @@ pub(crate) async fn execute(
         Command::UndoCorrection { arguments } => {
             let fields = arguments.split_whitespace().collect::<Vec<_>>();
             let [id, "confirm"] = fields.as_slice() else {
-                return Ok(validation("Usage: /memory_undo <id> confirm"));
+                return Ok(validation("Usage: /memory undo <id> confirm"));
             };
             let Ok(id) = id.parse::<MemoryId>() else {
-                return Ok(validation("Usage: /memory_undo <id> confirm"));
+                return Ok(validation("Usage: /memory undo <id> confirm"));
             };
             match services.undo_correction(user, id, context.now).await {
                 Ok(undone) => Ok(mutated(presentation::undone_correction(id, &undone))),
@@ -1196,10 +1192,10 @@ pub(crate) async fn execute(
         Command::ForgetMemory { arguments } => {
             let fields = arguments.split_whitespace().collect::<Vec<_>>();
             let [id, "confirm"] = fields.as_slice() else {
-                return Ok(validation("Usage: /memory_forget <id> confirm"));
+                return Ok(validation("Usage: /memory forget <id> confirm"));
             };
             let Ok(id) = id.parse::<MemoryId>() else {
-                return Ok(validation("Usage: /memory_forget <id> confirm"));
+                return Ok(validation("Usage: /memory forget <id> confirm"));
             };
             match services.forget_memory(user, id).await {
                 Ok(true) => Ok(mutated("Memory permanently forgotten.")),
@@ -1212,7 +1208,7 @@ pub(crate) async fn execute(
                 None | Some("all") => None,
                 Some(id) => match id.parse::<MemoryId>() {
                     Ok(id) => Some(id),
-                    Err(_) => return Ok(validation("Usage: /memory_export [id|all]")),
+                    Err(_) => return Ok(validation("Usage: /memory export [id|all]")),
                 },
             };
             let export = match services.export_memories(user, target).await {
@@ -1247,7 +1243,7 @@ pub(crate) async fn execute(
             let enabled = match value.as_str() {
                 "on" => true,
                 "off" => false,
-                _ => return Ok(validation("Usage: /memory_inference [on|off]")),
+                _ => return Ok(validation("Usage: /memory inference [on|off]")),
             };
             if let Err(error) = services
                 .set_memory_inference_enabled(user, enabled, context.now)
@@ -1259,7 +1255,7 @@ pub(crate) async fn execute(
         }
         Command::CreateTodo { title } => {
             if title.is_empty() {
-                return Ok(validation("Usage: /todo_create <title>"));
+                return Ok(validation("Usage: /todo create <title>"));
             }
             let request = CreateTodoRequest::new(title);
             let key = todo_idempotency_key(&context.origin.source, "create");
@@ -1275,7 +1271,7 @@ pub(crate) async fn execute(
         Command::ListTodos { arguments } => {
             let Some(filter) = parse_todo_filter(&arguments) else {
                 return Ok(validation(
-                    "Usage: /todos [open|completed|cancelled|all] [any|none|low|medium|high] [any|upcoming|overdue|no_due]",
+                    "Usage: /todo [open|completed|cancelled|all] [any|none|low|medium|high] [any|upcoming|overdue|no_due]",
                 ));
             };
             let todos = match services
@@ -1293,7 +1289,7 @@ pub(crate) async fn execute(
         }
         Command::ShowTodo { id } => {
             let Some(id) = id.and_then(|value| value.parse::<TodoId>().ok()) else {
-                return Ok(validation("Usage: /todo_show <todo-id>"));
+                return Ok(validation("Usage: /todo show <todo-id>"));
             };
             let details = match services.show_todo(user, id).await {
                 Ok(details) => details,
@@ -1381,7 +1377,7 @@ pub(crate) async fn execute(
         }
         Command::CompleteTodo { id } => {
             let Some(id) = id.and_then(|value| value.parse::<TodoId>().ok()) else {
-                return Ok(validation("Usage: /todo_complete <todo-id>"));
+                return Ok(validation("Usage: /todo complete <todo-id>"));
             };
             let key = todo_idempotency_key(&context.origin.source, "complete");
             let outcome = match services.complete_todo(user, id, &key, context.now).await {
@@ -1392,7 +1388,7 @@ pub(crate) async fn execute(
         }
         Command::ReopenTodo { id } => {
             let Some(id) = id.and_then(|value| value.parse::<TodoId>().ok()) else {
-                return Ok(validation("Usage: /todo_reopen <todo-id>"));
+                return Ok(validation("Usage: /todo reopen <todo-id>"));
             };
             let key = todo_idempotency_key(&context.origin.source, "reopen");
             let outcome = match services.reopen_todo(user, id, &key, context.now).await {
@@ -1404,10 +1400,10 @@ pub(crate) async fn execute(
         Command::CancelTodo { arguments } => {
             let fields = arguments.split_whitespace().collect::<Vec<_>>();
             let [id, "confirm"] = fields.as_slice() else {
-                return Ok(validation("Usage: /todo_cancel <todo-id> confirm"));
+                return Ok(validation("Usage: /todo cancel <todo-id> confirm"));
             };
             let Ok(id) = id.parse::<TodoId>() else {
-                return Ok(validation("Usage: /todo_cancel <todo-id> confirm"));
+                return Ok(validation("Usage: /todo cancel <todo-id> confirm"));
             };
             let key = todo_idempotency_key(&context.origin.source, "cancel");
             let outcome = match services.cancel_todo(user, id, &key, context.now).await {
@@ -1418,7 +1414,7 @@ pub(crate) async fn execute(
         }
         Command::CreateProject { name } => {
             if name.is_empty() {
-                return Ok(validation("Usage: /project_create <name>"));
+                return Ok(validation("Usage: /project create <name>"));
             }
             let key = project_idempotency_key(&context.origin.source, "create");
             let outcome = match services
@@ -1435,7 +1431,7 @@ pub(crate) async fn execute(
                 "active" => ProjectListFilter::Active,
                 "archived" => ProjectListFilter::Archived,
                 "all" => ProjectListFilter::All,
-                _ => return Ok(validation("Usage: /projects [active|archived|all]")),
+                _ => return Ok(validation("Usage: /project [active|archived|all]")),
             };
             let projects = match services
                 .list_projects(user, filter, PROJECT_LIST_LIMIT)
@@ -1448,7 +1444,7 @@ pub(crate) async fn execute(
         }
         Command::ShowProject { id } => {
             let Some(id) = id.and_then(|value| value.parse::<ProjectId>().ok()) else {
-                return Ok(validation("Usage: /project_show <project-id>"));
+                return Ok(validation("Usage: /project show <project-id>"));
             };
             let details = match services.show_project(user, id).await {
                 Ok(details) => details,
@@ -1458,7 +1454,7 @@ pub(crate) async fn execute(
         }
         Command::ResumeProject { id } => {
             let Some(id) = id.and_then(|value| value.parse::<ProjectId>().ok()) else {
-                return Ok(validation("Usage: /project_resume <project-id>"));
+                return Ok(validation("Usage: /project resume <project-id>"));
             };
             let key = project_idempotency_key(&context.origin.source, "resume");
             match services.resume_project(user, id, &key, context.now).await {
@@ -1478,7 +1474,7 @@ pub(crate) async fn execute(
         }
         Command::ShowProjectNotes { id } => {
             let Some(id) = id.and_then(|value| value.parse::<ProjectId>().ok()) else {
-                return Ok(validation("Usage: /project_notes <project-id>"));
+                return Ok(validation("Usage: /project notes <project-id>"));
             };
             match services.project_notes(user, id).await {
                 Ok(notes) => Ok(display(presentation::project_notes(&notes))),
@@ -1487,7 +1483,7 @@ pub(crate) async fn execute(
         }
         Command::ShowProjectCatchUp { id } => {
             let Some(id) = id.and_then(|value| value.parse::<ProjectId>().ok()) else {
-                return Ok(validation("Usage: /project_catch_up <project-id>"));
+                return Ok(validation("Usage: /project catchup <project-id>"));
             };
             match services.project_catch_up(user, id, context.now).await {
                 Ok(catch_up) => Ok(display(presentation::project_catch_up(&catch_up))),
@@ -1563,7 +1559,7 @@ pub(crate) async fn execute(
             let Some((name, request)) = split_argument(&arguments)
                 .or_else(|| (!arguments.trim().is_empty()).then_some((arguments.trim(), "")))
             else {
-                return Ok(validation("Usage: /skill <name> [request]"));
+                return Ok(validation("Usage: /skill run <name> [request]"));
             };
             let skill = match services.show_skill(user, name, None).await {
                 Ok(skill) => skill,
@@ -1588,9 +1584,9 @@ pub(crate) async fn execute(
                 [name] => (*name, None),
                 [name, revision] => match revision.parse::<u64>() {
                     Ok(revision) if revision > 0 => (*name, Some(revision)),
-                    _ => return Ok(validation("Usage: /skill_show <name> [revision]")),
+                    _ => return Ok(validation("Usage: /skill show <name> [revision]")),
                 },
-                _ => return Ok(validation("Usage: /skill_show <name> [revision]")),
+                _ => return Ok(validation("Usage: /skill show <name> [revision]")),
             };
             match services.show_skill(user, name, revision).await {
                 Ok(skill) => Ok(display(presentation::skill(&skill, user.timezone))),
@@ -1599,7 +1595,7 @@ pub(crate) async fn execute(
         }
         Command::SkillHistory { name } => {
             let Some(name) = name else {
-                return Ok(validation("Usage: /skill_history <name>"));
+                return Ok(validation("Usage: /skill history <name>"));
             };
             match services.skill_history(user, &name).await {
                 Ok(revisions) => Ok(display(presentation::skill_history(
@@ -1613,10 +1609,10 @@ pub(crate) async fn execute(
         Command::RollbackSkill { arguments } => {
             let fields = arguments.split_whitespace().collect::<Vec<_>>();
             let [name, revision] = fields.as_slice() else {
-                return Ok(validation("Usage: /skill_rollback <name> <revision>"));
+                return Ok(validation("Usage: /skill rollback <name> <revision>"));
             };
             let Ok(revision) = revision.parse::<u64>() else {
-                return Ok(validation("Usage: /skill_rollback <name> <revision>"));
+                return Ok(validation("Usage: /skill rollback <name> <revision>"));
             };
             match services
                 .rollback_skill(user, name, revision, context.now)
@@ -1633,7 +1629,7 @@ pub(crate) async fn execute(
             let fields = arguments.split_whitespace().collect::<Vec<_>>();
             let [name, "confirm"] = fields.as_slice() else {
                 return Ok(validation(
-                    "Usage: /skill_delete <name> confirm. This deletes every revision.",
+                    "Usage: /skill delete <name> confirm. This deletes every revision.",
                 ));
             };
             match services.delete_skill(user, name).await {
@@ -1645,7 +1641,7 @@ pub(crate) async fn execute(
             }
         }
         Command::DiffSkill { arguments } => {
-            let usage = || validation("Usage: /skill_diff <name> <from-revision> [to-revision]");
+            let usage = || validation("Usage: /skill diff <name> <from-revision> [to-revision]");
             let fields = arguments.split_whitespace().collect::<Vec<_>>();
             let (name, from, to) = match fields.as_slice() {
                 [name, from] => (*name, from.parse::<u64>(), Ok(None)),
@@ -1666,7 +1662,7 @@ pub(crate) async fn execute(
         }
         Command::ExportSkill { name } => {
             let Some(name) = name else {
-                return Ok(validation("Usage: /skill_export <name>"));
+                return Ok(validation("Usage: /skill export <name>"));
             };
             match services.export_skill(user, &name).await {
                 Ok(text) => Ok(CommandOutcome {
@@ -1684,7 +1680,7 @@ pub(crate) async fn execute(
             let (source, code) = split_import_confirmation(&arguments);
             if source.is_empty() {
                 return Ok(validation(
-                    "Usage: /skill_import <https-url|absolute-path> [confirm <code>]",
+                    "Usage: /skill import <https-url|absolute-path> [confirm <code>]",
                 ));
             }
             let Some(code) = code else {
@@ -1693,7 +1689,7 @@ pub(crate) async fn execute(
                     Err(error) => return skill_file_failure(error),
                 };
                 return Ok(display(format!(
-                    "{}\n\nTo save it, run /skill_import {source} confirm {}",
+                    "{}\n\nTo save it, run /skill import {source} confirm {}",
                     preview.draft.review_text(),
                     preview.code
                 )));
@@ -1837,7 +1833,7 @@ pub(crate) async fn execute(
             let filter = match filter.as_deref().unwrap_or("active") {
                 "active" => AutomationListFilter::Active,
                 "all" => AutomationListFilter::All,
-                _ => return Ok(validation("Usage: /automations [active|all]")),
+                _ => return Ok(validation("Usage: /automation [active|all]")),
             };
             let automations = match services
                 .list_automations(user, filter, AUTOMATION_LIST_LIMIT)
@@ -1850,7 +1846,7 @@ pub(crate) async fn execute(
         }
         Command::ShowAutomation { id } => {
             let Some(id) = id.and_then(|value| value.parse::<AutomationId>().ok()) else {
-                return Ok(validation("Usage: /automation_show <automation-id>"));
+                return Ok(validation("Usage: /automation show <automation-id>"));
             };
             let automation = match services.show_automation(user, id).await {
                 Ok(automation) => automation,
@@ -1860,7 +1856,7 @@ pub(crate) async fn execute(
         }
         Command::PauseAutomation { id } => {
             let Some(id) = id.and_then(|value| value.parse::<AutomationId>().ok()) else {
-                return Ok(validation("Usage: /automation_pause <automation-id>"));
+                return Ok(validation("Usage: /automation pause <automation-id>"));
             };
             let key = automation_idempotency_key(&context.origin.source, "pause");
             let outcome = match services
@@ -1901,12 +1897,12 @@ pub(crate) async fn execute(
             let fields = arguments.split_whitespace().collect::<Vec<_>>();
             let [id, "confirm"] = fields.as_slice() else {
                 return Ok(validation(
-                    "Usage: /automation_cancel <automation-id> confirm",
+                    "Usage: /automation cancel <automation-id> confirm",
                 ));
             };
             let Ok(id) = id.parse::<AutomationId>() else {
                 return Ok(validation(
-                    "Usage: /automation_cancel <automation-id> confirm",
+                    "Usage: /automation cancel <automation-id> confirm",
                 ));
             };
             let key = automation_idempotency_key(&context.origin.source, "cancel");
@@ -1959,7 +1955,7 @@ pub(crate) async fn execute(
             let filter = match filter.as_deref().unwrap_or("active") {
                 "active" => AutomationListFilter::Active,
                 "all" => AutomationListFilter::All,
-                _ => return Ok(validation("Usage: /routines [active|all]")),
+                _ => return Ok(validation("Usage: /routine [active|all]")),
             };
             let routines = match services
                 .list_agent_routines(user, filter, AUTOMATION_LIST_LIMIT)
@@ -1972,7 +1968,7 @@ pub(crate) async fn execute(
         }
         Command::ShowRoutine { id } => {
             let Some(id) = id.and_then(|value| value.parse::<AutomationId>().ok()) else {
-                return Ok(validation("Usage: /routine_show <routine-id>"));
+                return Ok(validation("Usage: /routine show <routine-id>"));
             };
             let routine = match services.show_agent_routine(user, id).await {
                 Ok(routine) => routine,
@@ -1982,7 +1978,7 @@ pub(crate) async fn execute(
         }
         Command::RunRoutine { id } => {
             let Some(id) = id.and_then(|value| value.parse::<AutomationId>().ok()) else {
-                return Ok(validation("Usage: /routine_run <routine-id>"));
+                return Ok(validation("Usage: /routine run <routine-id>"));
             };
             match services.run_agent_routine_now(user, id, context.now).await {
                 Ok(_) => Ok(mutated("Routine run queued.")),
@@ -1991,7 +1987,7 @@ pub(crate) async fn execute(
         }
         Command::ListRoutineRuns { id } => {
             let Some(id) = id.and_then(|value| value.parse::<AutomationId>().ok()) else {
-                return Ok(validation("Usage: /routine_runs <routine-id>"));
+                return Ok(validation("Usage: /routine runs <routine-id>"));
             };
             let runs = match services
                 .list_agent_runs(user, Some(id), ROUTINE_RUN_LIST_LIMIT)
@@ -2004,7 +2000,7 @@ pub(crate) async fn execute(
         }
         Command::ShowRoutineRun { id } => {
             let Some(id) = id.filter(|value| Uuid::parse_str(value).is_ok()) else {
-                return Ok(validation("Usage: /routine_run_show <run-id>"));
+                return Ok(validation("Usage: /routine runs show <run-id>"));
             };
             let run = match services.show_agent_run(user, &id).await {
                 Ok(run) => run,
@@ -2082,7 +2078,7 @@ pub(crate) async fn execute(
             )))
         }
         Command::SetRoutineSkill { arguments } => {
-            let usage = || validation("Usage: /routine_skill <routine-id> <skill-name|none>");
+            let usage = || validation("Usage: /routine skill <routine-id> <skill-name|none>");
             let fields = arguments.split_whitespace().collect::<Vec<_>>();
             let [id, name] = fields.as_slice() else {
                 return Ok(usage());
@@ -2124,7 +2120,7 @@ pub(crate) async fn execute(
             let fields = arguments.split_whitespace().collect::<Vec<_>>();
             let [id, policy] = fields.as_slice() else {
                 return Ok(validation(
-                    "Usage: /routine_policy <routine-id> <read_only|internal_write|external_write|destructive>",
+                    "Usage: /routine policy <routine-id> <read_only|internal_write|external_write|destructive>",
                 ));
             };
             let (Ok(id), Ok(policy)) = (
@@ -2132,7 +2128,7 @@ pub(crate) async fn execute(
                 policy.parse::<RoutineActionPolicy>(),
             ) else {
                 return Ok(validation(
-                    "Usage: /routine_policy <routine-id> <read_only|internal_write|external_write|destructive>",
+                    "Usage: /routine policy <routine-id> <read_only|internal_write|external_write|destructive>",
                 ));
             };
             let routine = match services
@@ -2174,7 +2170,7 @@ pub(crate) async fn execute(
         }
         Command::PauseRoutine { id } => {
             let Some(id) = id.and_then(|value| value.parse::<AutomationId>().ok()) else {
-                return Ok(validation("Usage: /routine_pause <routine-id>"));
+                return Ok(validation("Usage: /routine pause <routine-id>"));
             };
             if let Err(error) = services.show_agent_routine(user, id).await {
                 return automation_failure(error);
@@ -2196,20 +2192,20 @@ pub(crate) async fn execute(
                 [id, resolution] => {
                     let Ok(resolution) = resolution.parse::<ResumeResolution>() else {
                         return Ok(validation(
-                            "Usage: /routine_resume <routine-id> [earlier|later|skip]",
+                            "Usage: /routine resume <routine-id> [earlier|later|skip]",
                         ));
                     };
                     (*id, Some(resolution))
                 }
                 _ => {
                     return Ok(validation(
-                        "Usage: /routine_resume <routine-id> [earlier|later|skip]",
+                        "Usage: /routine resume <routine-id> [earlier|later|skip]",
                     ));
                 }
             };
             let Ok(id) = id.parse::<AutomationId>() else {
                 return Ok(validation(
-                    "Usage: /routine_resume <routine-id> [earlier|later|skip]",
+                    "Usage: /routine resume <routine-id> [earlier|later|skip]",
                 ));
             };
             if let Err(error) = services.show_agent_routine(user, id).await {
@@ -2228,10 +2224,10 @@ pub(crate) async fn execute(
         Command::CancelRoutine { arguments } => {
             let fields = arguments.split_whitespace().collect::<Vec<_>>();
             let [id, "confirm"] = fields.as_slice() else {
-                return Ok(validation("Usage: /routine_cancel <routine-id> confirm"));
+                return Ok(validation("Usage: /routine cancel <routine-id> confirm"));
             };
             let Ok(id) = id.parse::<AutomationId>() else {
-                return Ok(validation("Usage: /routine_cancel <routine-id> confirm"));
+                return Ok(validation("Usage: /routine cancel <routine-id> confirm"));
             };
             if let Err(error) = services.show_agent_routine(user, id).await {
                 return automation_failure(error);
@@ -2250,7 +2246,7 @@ pub(crate) async fn execute(
             let active_only = match filter.as_deref().unwrap_or("pending") {
                 "pending" => true,
                 "all" => false,
-                _ => return Ok(validation("Usage: /routine_actions [pending|all]")),
+                _ => return Ok(validation("Usage: /routine actions [pending|all]")),
             };
             let actions = match services
                 .list_agent_actions(user, active_only, AUTOMATION_LIST_LIMIT, context.now)
@@ -2266,7 +2262,7 @@ pub(crate) async fn execute(
         }
         Command::ShowRoutineAction { id } => {
             let Some(id) = id.filter(|id| valid_uuid(id)) else {
-                return Ok(validation("Usage: /routine_action_show <action-id>"));
+                return Ok(validation("Usage: /routine action show <action-id>"));
             };
             let action = match services.show_agent_action(user, &id, context.now).await {
                 Ok(action) => action,
@@ -2276,9 +2272,9 @@ pub(crate) async fn execute(
         }
         Command::DecideRoutineAction { id, approve } => {
             let usage = if approve {
-                "Usage: /routine_action_approve <action-id>"
+                "Usage: /routine action approve <action-id>"
             } else {
-                "Usage: /routine_action_reject <action-id>"
+                "Usage: /routine action reject <action-id>"
             };
             let Some(id) = id.filter(|id| valid_uuid(id)) else {
                 return Ok(validation(usage));
@@ -2591,7 +2587,7 @@ fn companion_usage() -> CommandOutcome {
 
 fn today_delivery_usage() -> CommandOutcome {
     validation(
-        "Usage: /today_delivery [show|set daily <HH:MM>|set weekly <mon,tue,...> <HH:MM>|pause|resume [earlier|later|skip]|off confirm]",
+        "Usage: /today delivery [show|set daily <HH:MM>|set weekly <mon,tue,...> <HH:MM>|pause|resume [earlier|later|skip]|off confirm]",
     )
 }
 
@@ -2605,9 +2601,9 @@ fn observability_usage(all_users: bool) -> CommandOutcome {
 
 fn approval_audit_usage(all_users: bool) -> CommandOutcome {
     validation(if all_users {
-        "Usage: /approval_status [24h|7d|30d]"
+        "Usage: /approval status [24h|7d|30d]"
     } else {
-        "Usage: /approval_audit [24h|7d|30d]"
+        "Usage: /approval audit [24h|7d|30d]"
     })
 }
 
@@ -2719,7 +2715,7 @@ fn memory_failure(error: MemoryError) -> Result<CommandOutcome, CommandError> {
             "This project already has its maximum number of attached memories.",
         )),
         MemoryError::ScopeConflict(id) => Ok(conflict(format!(
-            "Memory {id} already says this in another scope. Move it with /project_attach or /project_detach."
+            "Memory {id} already says this in another scope. Move it with /project attach or /project detach."
         ))),
         MemoryError::Forbidden => Ok(forbidden("This memory operation is not permitted.")),
         MemoryError::ExportTooLarge => {
@@ -2776,7 +2772,7 @@ fn proactive_usage() -> CommandOutcome {
 }
 
 fn reminder_snooze_usage() -> CommandOutcome {
-    validation("Usage: /reminder_snooze <reminder-id> <Nh|Nd> (maximum 30 days)")
+    validation("Usage: /reminder snooze <reminder-id> <Nh|Nd> (maximum 30 days)")
 }
 
 fn parse_quiet_hours(start: &str, end: &str) -> Option<(NaiveTime, NaiveTime)> {
@@ -2875,23 +2871,23 @@ fn calendar_failure(error: CalendarError) -> Result<CommandOutcome, CommandError
 }
 
 fn calendar_add_usage() -> CommandOutcome {
-    validation("Usage: /calendar_add <name> | <absolute-path-or-https-url>")
+    validation("Usage: /calendar add <name> | <absolute-path-or-https-url>")
 }
 
 fn calendar_refresh_usage() -> CommandOutcome {
-    validation("Usage: /calendar_refresh <calendar-id> <revision>")
+    validation("Usage: /calendar refresh <calendar-id> <revision>")
 }
 
 fn calendar_sync_usage() -> CommandOutcome {
-    validation("Usage: /calendar_sync <calendar-id> <revision> <off|hourly|6h|daily>")
+    validation("Usage: /calendar sync <calendar-id> <revision> <off|hourly|6h|daily>")
 }
 
 fn calendar_remove_usage() -> CommandOutcome {
-    validation("Usage: /calendar_remove <calendar-id> <revision> confirm")
+    validation("Usage: /calendar remove <calendar-id> <revision> confirm")
 }
 
 fn calendar_agenda_usage() -> CommandOutcome {
-    validation("Usage: /calendar_agenda [1-31]")
+    validation("Usage: /calendar agenda [1-31]")
 }
 
 /// The chat message sent when the owner runs a skill. The owner approved these instructions,
@@ -2914,9 +2910,9 @@ fn skill_failure(error: SkillError) -> Result<CommandOutcome, CommandError> {
         SkillError::InvalidName => Ok(validation(
             "Skill names use lowercase letters, digits, and hyphens, like compare-listing.",
         )),
-        SkillError::NotFound => Ok(not_found("Skill not found. Run /skills to list yours.")),
+        SkillError::NotFound => Ok(not_found("Skill not found. Run /skill to list yours.")),
         SkillError::RevisionNotFound => Ok(not_found(
-            "That skill revision doesn't exist. Run /skill_history <name> to list them.",
+            "That skill revision doesn't exist. Run /skill history <name> to list them.",
         )),
         SkillError::AlreadyCurrent => Ok(conflict("That revision is already the current one.")),
         SkillError::Forbidden => Ok(forbidden("This skill operation is not permitted.")),
@@ -2961,7 +2957,7 @@ fn skill_file_failure(error: SkillFileError) -> Result<CommandOutcome, CommandEr
             "Skill files are limited to {MAX_SKILL_FILE_BYTES} bytes."
         ))),
         SkillFileError::ConfirmationMismatch => Ok(conflict(
-            "The file or the skill changed since the preview. Run /skill_import <source> again to review it.",
+            "The file or the skill changed since the preview. Run /skill import <source> again to review it.",
         )),
         SkillFileError::MissingFrontmatter
         | SkillFileError::MissingField(_)
@@ -3081,16 +3077,16 @@ async fn project_resource_mutation(
 }
 
 fn project_rename_usage() -> CommandOutcome {
-    validation("Usage: /project_rename <project-id> <revision> <name>")
+    validation("Usage: /project rename <project-id> <revision> <name>")
 }
 
 fn project_archive_usage() -> CommandOutcome {
-    validation("Usage: /project_archive <project-id> <revision> confirm")
+    validation("Usage: /project archive <project-id> <revision> confirm")
 }
 
 fn project_resource_usage(attach: bool) -> CommandOutcome {
     validation(format!(
-        "Usage: /project_{} <project-id> <revision> <todo|reminder|memory|routine|conversation> <resource-id>",
+        "Usage: /project {} <project-id> <revision> <todo|reminder|memory|routine|conversation> <resource-id>",
         if attach { "attach" } else { "detach" }
     ))
 }
@@ -3281,29 +3277,29 @@ fn routine_create_usage() -> CommandOutcome {
 }
 
 fn routine_goal_usage() -> CommandOutcome {
-    validation("Usage: /routine_goal <routine-id> <goal>")
+    validation("Usage: /routine goal <routine-id> <goal>")
 }
 
 fn routine_schedule_usage() -> CommandOutcome {
-    validation("Usage: /routine_schedule <routine-id> <daily HH:MM|weekly mon,wed HH:MM>")
+    validation("Usage: /routine schedule <routine-id> <daily HH:MM|weekly mon,wed HH:MM>")
 }
 
 fn routine_model_usage() -> CommandOutcome {
-    validation("Usage: /routine_model <routine-id> <model-alias>")
+    validation("Usage: /routine model <routine-id> <model-alias>")
 }
 
 fn routine_scope_usage() -> CommandOutcome {
-    validation("Usage: /routine_scope <routine-id> <all|todos[,reminders,automations]>")
+    validation("Usage: /routine scope <routine-id> <all|todos[,reminders,automations]>")
 }
 
 fn automation_create_usage() -> CommandOutcome {
     validation(
-        "Usage: /automation_create daily <HH:MM> <text> or /automation_create weekly <mon,wed> <HH:MM> <text>",
+        "Usage: /automation create daily <HH:MM> <text> or /automation create weekly <mon,wed> <HH:MM> <text>",
     )
 }
 
 fn automation_resume_usage() -> CommandOutcome {
-    validation("Usage: /automation_resume <automation-id> [earlier|later|skip]")
+    validation("Usage: /automation resume <automation-id> [earlier|later|skip]")
 }
 
 fn parse_todo_filter(arguments: &str) -> Option<TodoListFilter> {
@@ -3348,7 +3344,7 @@ fn split_argument(value: &str) -> Option<(&str, &str)> {
 }
 
 fn todo_update_usage() -> CommandOutcome {
-    validation("Usage: /todo_update <todo-id> <title|notes|priority|due_at|notification> <value>")
+    validation("Usage: /todo update <todo-id> <title|notes|priority|due_at|notification> <value>")
 }
 
 fn todo_idempotency_key(source: &SourceEvent, action: &str) -> String {
@@ -3446,7 +3442,7 @@ fn conversation_error(error: ConversationError) -> CommandError {
             "That message identifier conflicts with an earlier request."
         }
         _ if error.model_failure_kind() == Some(ModelFailureKind::ModelUnavailable) => {
-            "Your selected model is unavailable. Use /models to choose another, or /model_reset. Administrators can refresh the source with /model_browse <source> --refresh."
+            "Your selected model is unavailable. Use /model to choose another, or /model reset. Administrators can refresh the source with /model browse <source> --refresh."
         }
         _ => error
             .model_user_message()
@@ -4028,8 +4024,9 @@ mod tests {
     async fn documentation_uses_registered_commands_and_reports_unknown_topics() {
         let (_dir, services, user, _, _) = test_services(true).await;
         for (topic, expected) in [
-            (None, "/model_use"),
-            (Some("/model_use"), "<model-id|choice>"),
+            (None, "/model: browse, use, set"),
+            (Some("/model use"), "<model-id|choice>"),
+            (Some("memory"), "/memory forget <id> confirm"),
             (Some("not_a_command"), "Unknown command"),
         ] {
             let result = execute(
@@ -4693,8 +4690,8 @@ mod tests {
             ("https://x.test/SKILL.md", None)
         );
         assert_eq!(
-            split("/skills/unconfirm abc"),
-            ("/skills/unconfirm abc", None)
+            split("/skill/unconfirm abc"),
+            ("/skill/unconfirm abc", None)
         );
     }
 
@@ -4977,7 +4974,7 @@ mod tests {
             shown
                 .display
                 .render()
-                .ends_with("Follow-ups scheduled: 1 (see /follow_ups)")
+                .ends_with("Follow-ups scheduled: 1 (see /followup)")
         );
 
         let cancel = async |operation: &str| {
@@ -5010,7 +5007,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(invalid.display.render(), "Usage: /follow_up_cancel <id>");
+        assert_eq!(invalid.display.render(), "Usage: /followup cancel <id>");
     }
 
     #[tokio::test]
@@ -5048,7 +5045,7 @@ mod tests {
         assert!(started.mutation_performed);
         let text = started.display.render();
         assert!(text.starts_with("Started a conversation for \"Apartment search\""));
-        assert!(text.ends_with(&format!("/project_catch_up {}", project.id)));
+        assert!(text.ends_with(&format!("/project catchup {}", project.id)));
         let attached = services
             .show_project(&user, project.id)
             .await

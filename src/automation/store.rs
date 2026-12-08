@@ -4401,12 +4401,12 @@ mod tests {
         assert!(notifications.iter().any(|(id, text)| {
             id == &first.id
                 && text.contains("Routine action succeeded.")
-                && text.contains(&format!("/routine_action_show {}", first.id))
+                && text.contains(&format!("/routine action show {}", first.id))
         }));
         assert!(notifications.iter().any(|(id, text)| {
             id == &second.id
                 && text.contains("outcome is unknown")
-                && text.contains(&format!("/routine_action_show {}", second.id))
+                && text.contains(&format!("/routine action show {}", second.id))
         }));
         assert!(
             notifications

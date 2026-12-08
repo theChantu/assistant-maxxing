@@ -417,7 +417,7 @@ pub(crate) fn history_matches(matches: &[crate::conversation::search::HistoryMat
         .map(|hit| {
             let excerpt = hit.excerpt.replace(char::is_control, " ");
             format!(
-                "{} UTC | {}\n“{}”\n/history_exchange {}\n/history_open {}",
+                "{} UTC | {}\n“{}”\n/history exchange {}\n/history open {}",
                 hit.date_utc, hit.role, excerpt, hit.message_id, hit.conversation_id
             )
         })
@@ -441,7 +441,7 @@ pub(crate) fn exchange(exchange: &crate::conversation::search::Exchange) -> Stri
             safe_content(&message.content)
         ));
     }
-    output.push_str(&format!("\n\n/history_open {}", exchange.conversation_id));
+    output.push_str(&format!("\n\n/history open {}", exchange.conversation_id));
     output
 }
 
@@ -510,7 +510,7 @@ pub(crate) fn selectable_models(models: &SelectableModels) -> String {
 
 pub(crate) const fn selectable_models_heading(models: &SelectableModels) -> &'static str {
     if models.selection_unavailable {
-        "Your selected model is unavailable. Choose another with /model <alias>, or use /model_reset."
+        "Your selected model is unavailable. Choose another with /model set <alias>, or use /model reset."
     } else if models.follows_default {
         "Available models (following administrator default):"
     } else {
@@ -518,7 +518,7 @@ pub(crate) const fn selectable_models_heading(models: &SelectableModels) -> &'st
     }
 }
 
-/// One model as listed by /models: alias, capabilities, and status markers.
+/// One model as listed by /model: alias, capabilities, and status markers.
 pub(crate) fn selectable_model(model: &crate::model::catalog::SelectableModel) -> String {
     let mut markers = Vec::new();
     if model.unlisted {
@@ -576,7 +576,7 @@ pub(crate) fn discovered_models(
     )];
     if let Some(warning) = list.warning {
         lines.push(format!(
-            "Showing cached results: {warning} Retry: /model_browse {source} --refresh"
+            "Showing cached results: {warning} Retry: /model browse {source} --refresh"
         ));
     }
     let pages = matches.len().div_ceil(PAGE_SIZE);
@@ -597,7 +597,7 @@ pub(crate) fn discovered_models(
             .models
             .iter()
             .find(|profile| profile.source == source && profile.model_id == m.id);
-        let action = existing.map(|profile| format!("/model {}", profile.alias));
+        let action = existing.map(|profile| format!("/model set {}", profile.alias));
         let details = format!(
             "{}{} | context={} output={} | {}",
             m.id,
@@ -619,7 +619,7 @@ pub(crate) fn discovered_models(
             ),
             action
                 .clone()
-                .unwrap_or_else(|| format!("/model_use {source} {key} ")),
+                .unwrap_or_else(|| format!("/model use {source} {key} ")),
         ));
         lines.push(format!(
             "{key}  {details}{}",
@@ -629,7 +629,7 @@ pub(crate) fn discovered_models(
         ));
     }
     let usage = format!(
-        "Enable and use: /model_use {source} <model-id|choice> [alias] [context=N] [output=N] [caps=...]"
+        "Enable and use: /model use {source} <model-id|choice> [alias] [context=N] [output=N] [caps=...]"
     );
     lines.push(usage.clone());
     menu_lines.push(usage);
@@ -637,22 +637,22 @@ pub(crate) fn discovered_models(
     if page < pages {
         choices.push((
             "Next page".into(),
-            format!("/model_browse {source}{filter} page={} {query}", page + 1),
+            format!("/model browse {source}{filter} page={} {query}", page + 1),
         ));
     }
     if page > 1 {
         choices.push((
             "Previous page".into(),
-            format!("/model_browse {source}{filter} page={} {query}", page - 1),
+            format!("/model browse {source}{filter} page={} {query}", page - 1),
         ));
     }
     choices.push((
         "Search this source".into(),
-        format!("/model_browse {source}{filter} "),
+        format!("/model browse {source}{filter} "),
     ));
     choices.push((
         "Refresh from provider".into(),
-        format!("/model_browse {source}{filter} --refresh page={page} {query}"),
+        format!("/model browse {source}{filter} --refresh page={page} {query}"),
     ));
     let mut outcome = super::outcome::CommandOutcome::display(lines.join("\n"));
     choices.push((
@@ -730,7 +730,7 @@ pub(crate) fn follow_ups(follow_ups: &[FollowUp], timezone: Tz) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    format!("{lines}\nCancel a scheduled one with /follow_up_cancel <id>.")
+    format!("{lines}\nCancel a scheduled one with /followup cancel <id>.")
 }
 
 pub(crate) fn proactive(
@@ -753,7 +753,7 @@ pub(crate) fn proactive(
         },
     );
     format!(
-        "Proactive check-ins: {}\nQuiet hours: {}-{} {}\nDaily limit: {}\n{}\nFollow-ups scheduled: {} (see /follow_ups)",
+        "Proactive check-ins: {}\nQuiet hours: {}-{} {}\nDaily limit: {}\n{}\nFollow-ups scheduled: {} (see /followup)",
         if settings.enabled { "on" } else { "off" },
         settings.quiet_start.format("%H:%M"),
         settings.quiet_end.format("%H:%M"),
@@ -1134,7 +1134,7 @@ pub(crate) fn answer_memories(
             truncate_chars(&safe_content(&preview), MEMORY_PREVIEW_CHARS)
         ));
     }
-    output.push_str("\nInspect one with /memory_show <id>; undo a mistaken correction with /memory_undo <id> confirm.");
+    output.push_str("\nInspect one with /memory show <id>; undo a mistaken correction with /memory undo <id> confirm.");
     truncate_utf8_bytes(output, MAX_MEMORY_LIST_BYTES)
 }
 
@@ -1321,7 +1321,7 @@ pub(crate) fn skills(skills: &[SkillSummary]) -> String {
     if skills.is_empty() {
         return "No skills yet. Ask the assistant to save a way of doing something, like \"compare the next listing the same way\".".to_owned();
     }
-    let mut output = String::from("Skills (run one with /skill <name> [request]):");
+    let mut output = String::from("Skills (run one with /skill run <name> [request]):");
     for skill in skills {
         output.push_str(&format!(
             "\n{} | revision {} | {}",
@@ -1398,7 +1398,7 @@ pub(crate) fn project_resumed(
         ),
     };
     format!(
-        "{opened}\nThis project's memories apply here.\nCatch up: /project_catch_up {}",
+        "{opened}\nThis project's memories apply here.\nCatch up: /project catchup {}",
         project.id
     )
 }
@@ -1411,7 +1411,7 @@ fn project_note_line(note: &crate::project::notes::ProjectNote) -> String {
         "assistant"
     };
     let mut line = format!(
-        "{} | {} | {} | “{}”\n  {} said it: /history_exchange {}",
+        "{} | {} | {} | “{}”\n  {} said it: /history exchange {}",
         note.created_at.format("%Y-%m-%d"),
         note.kind.label(),
         note.status().as_str(),
@@ -1601,7 +1601,7 @@ pub(crate) fn project_review(items: &[ProjectReviewItem], timezone: Tz) -> Strin
 
 pub(crate) fn calendar_source_added(source: &CalendarSource) -> String {
     format!(
-        "Calendar source added: {} | revision {} | {} | {}\nRefresh with /calendar_refresh {} {}",
+        "Calendar source added: {} | revision {} | {} | {}\nRefresh with /calendar refresh {} {}",
         source.id,
         source.revision,
         source.kind.as_str(),
@@ -2075,7 +2075,7 @@ mod tests {
         assert!(result.display.render().contains("Showing cached results"));
         assert_eq!(
             result.model_choices[0].1,
-            format!("/model_use here {} ", supported.choice("here"))
+            format!("/model use here {} ", supported.choice("here"))
         );
         assert_eq!(
             result.model_choices[0].0,
@@ -2090,7 +2090,7 @@ mod tests {
             "the menu lists models itself"
         );
         let result = super::discovered_models("elsewhere", &list, "chat", true, 1, &enabled);
-        assert_eq!(result.model_choices[0].1, "/model already");
+        assert_eq!(result.model_choices[0].1, "/model set already");
         assert!(result.model_choices[0].0.ends_with(" | enabled"));
     }
 
@@ -2189,7 +2189,7 @@ mod tests {
                 "Memories used for the answer of 2026-08-16 13:30:\n\
                  - {balcony} | matched your message; general (since replaced) | remembered 2026-08-16 | Prefers a balcony\n\
                  - {parking} | standing preference of project \"Apartment search\" | remembered 2026-08-16 | Parking matters\n\
-                 Inspect one with /memory_show <id>; undo a mistaken correction with /memory_undo <id> confirm."
+                 Inspect one with /memory show <id>; undo a mistaken correction with /memory undo <id> confirm."
             )
         );
         assert_eq!(
