@@ -10,6 +10,7 @@ use crate::{
 };
 
 pub(crate) mod notes;
+pub(crate) mod section;
 pub(crate) mod store;
 
 pub(crate) const MAX_PROJECT_NAME_BYTES: usize = 120;

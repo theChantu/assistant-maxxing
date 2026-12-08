@@ -11,6 +11,7 @@ use thiserror::Error;
 pub(crate) mod diff;
 pub(crate) mod file;
 pub(crate) mod procedure;
+pub(crate) mod section;
 pub(crate) mod store;
 
 pub(crate) const MAX_NAME_BYTES: usize = 64;

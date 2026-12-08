@@ -235,8 +235,12 @@ impl App {
             inference_available.then_some(EXTRACTOR_VERSION),
             summary_alias.is_some(),
         )
-        .with_skills(skill_store.clone())
-        .with_check_ins(proactive_store.clone());
+        .with_sections([
+            Arc::new(crate::proactive::section::RecentCheckIns(
+                proactive_store.clone(),
+            )) as Arc<dyn crate::conversation::sections::ContextSection>,
+            Arc::new(crate::skill::section::SkillIndex(skill_store.clone())),
+        ]);
         let services = ApplicationServices::new(
             api_tokens,
             conversations,
