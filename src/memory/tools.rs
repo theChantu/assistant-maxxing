@@ -13,24 +13,24 @@ use crate::{
     project::{Project, store::ProjectStore},
 };
 
-use super::{
+use crate::automation::tools::{bounded_summary, summary_text};
+use crate::project::tools::{ProjectMatch, error_result, find_active_project, map_project_error};
+use crate::tools::{
     MAX_APPROVAL_SUMMARY_BYTES, Tool, ToolContext, ToolError, ToolFuture, ToolPreparation,
     ToolPrepareFuture, ToolRequestContext, ToolRisk,
-    automations::{bounded_summary, summary_text},
-    projects::{ProjectMatch, error_result, find_active_project, map_project_error},
 };
 
 /// How much of a replaced memory the approval card quotes.
 const REPLACED_EXCERPT_BYTES: usize = 300;
 
 #[derive(Clone)]
-pub(super) struct RememberMemoryTool {
+pub(crate) struct RememberMemoryTool {
     store: MemoryStore,
     projects: ProjectStore,
 }
 
 impl RememberMemoryTool {
-    pub(super) const fn new(store: MemoryStore, projects: ProjectStore) -> Self {
+    pub(crate) const fn new(store: MemoryStore, projects: ProjectStore) -> Self {
         Self { store, projects }
     }
 }
@@ -341,7 +341,7 @@ fn remember_summary(
         );
         suffix.push_str(&format!(
             "\nReplaces: \"{}\" ({scope})",
-            summary_text(&super::automations::truncate(
+            summary_text(&crate::automation::tools::truncate(
                 &replaced.content,
                 REPLACED_EXCERPT_BYTES
             ))
@@ -426,7 +426,7 @@ fn previously_handled_result() -> Value {
 }
 
 /// Explains which memories the previous answer in this conversation used, and why.
-pub(super) struct WhyMemoriesTool(pub(super) MemoryStore);
+pub(crate) struct WhyMemoriesTool(pub(crate) MemoryStore);
 
 impl Tool for WhyMemoriesTool {
     fn name(&self) -> &'static str {
@@ -512,7 +512,9 @@ impl Tool for WhyMemoriesTool {
 }
 
 /// This feature's tools.
-pub(crate) fn tools(ctx: &crate::app_context::AppContext) -> Vec<std::sync::Arc<dyn super::Tool>> {
+pub(crate) fn tools(
+    ctx: &crate::app_context::AppContext,
+) -> Vec<std::sync::Arc<dyn crate::tools::Tool>> {
     vec![
         std::sync::Arc::new(RememberMemoryTool::new(
             ctx.memories.clone(),

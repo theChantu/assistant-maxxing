@@ -18,13 +18,13 @@ use crate::{
     model::{catalog::ModelCatalogStore, types::ToolDefinition},
 };
 
-use super::{
+use crate::automation::tools::{
+    Cadence, MutationKind, WeekdayName, bounded_summary, error_result, mutation_result, recurrence,
+    schedule_properties, summary_text, truncate, valid_transition,
+};
+use crate::tools::{
     Tool, ToolContext, ToolError, ToolFuture, ToolPreparation, ToolPrepareFuture,
     ToolRequestContext, ToolRisk,
-    automations::{
-        Cadence, MutationKind, WeekdayName, bounded_summary, error_result, mutation_result,
-        recurrence, schedule_properties, summary_text, truncate, valid_transition,
-    },
 };
 
 const DEFAULT_LIST_LIMIT: u32 = 10;
@@ -33,18 +33,18 @@ const RECENT_RUN_LIMIT: u32 = 5;
 const GOAL_RESULT_BYTES: usize = 500;
 
 /// Lists the owner's routines with their schedule, limits, skill pin, and latest run.
-pub(super) struct ListRoutinesTool(pub(super) AutomationService);
+pub(crate) struct ListRoutinesTool(pub(crate) AutomationService);
 
 /// Shows one routine with its recent runs.
-pub(super) struct GetRoutineTool(pub(super) AutomationService);
+pub(crate) struct GetRoutineTool(pub(crate) AutomationService);
 
 /// Pauses or resumes a routine, bound to the revision shown on the approval card.
-pub(super) struct ChangeRoutineStateTool(pub(super) AutomationService);
+pub(crate) struct ChangeRoutineStateTool(pub(crate) AutomationService);
 
 /// Creates a routine that runs on the owner's selected model and reports to this conversation.
-pub(super) struct CreateRoutineTool {
-    pub(super) service: AutomationService,
-    pub(super) models: ModelCatalogStore,
+pub(crate) struct CreateRoutineTool {
+    pub(crate) service: AutomationService,
+    pub(crate) models: ModelCatalogStore,
 }
 
 impl Tool for ListRoutinesTool {
@@ -687,7 +687,9 @@ fn run_value(run: &AgentRunActivity) -> Value {
 }
 
 /// This feature's tools.
-pub(crate) fn tools(ctx: &crate::app_context::AppContext) -> Vec<std::sync::Arc<dyn super::Tool>> {
+pub(crate) fn tools(
+    ctx: &crate::app_context::AppContext,
+) -> Vec<std::sync::Arc<dyn crate::tools::Tool>> {
     vec![
         std::sync::Arc::new(ListRoutinesTool(ctx.automations.clone())),
         std::sync::Arc::new(GetRoutineTool(ctx.automations.clone())),
@@ -1090,7 +1092,7 @@ mod tests {
     #[tokio::test]
     async fn routines_never_see_the_routine_tools() {
         let fixture = fixture().await;
-        let registry = super::super::ToolRegistry::new(vec![
+        let registry = crate::tools::ToolRegistry::new(vec![
             std::sync::Arc::new(ListRoutinesTool(fixture.service.clone())),
             std::sync::Arc::new(GetRoutineTool(fixture.service.clone())),
             std::sync::Arc::new(ChangeRoutineStateTool(fixture.service.clone())),

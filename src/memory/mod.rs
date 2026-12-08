@@ -1,4 +1,5 @@
 pub(crate) mod store;
+pub(crate) mod tools;
 pub(crate) mod worker;
 
 use std::{fmt, str::FromStr};

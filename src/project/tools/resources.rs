@@ -13,13 +13,13 @@ use crate::{
     },
 };
 
-use super::{
+use crate::project::tools::{ProjectMatch, error_result, find_active_project, map_project_error};
+use crate::tools::{
     Tool, ToolContext, ToolError, ToolFuture, ToolPreparation, ToolPrepareFuture,
     ToolRequestContext, ToolRisk,
-    projects::{ProjectMatch, error_result, find_active_project, map_project_error},
 };
 
-pub(super) struct ChangeProjectResourceTool(pub(super) ProjectStore);
+pub(crate) struct ChangeProjectResourceTool(pub(crate) ProjectStore);
 
 /// The resource ID that names the conversation the owner is talking in.
 const CURRENT_CONVERSATION: &str = "current";

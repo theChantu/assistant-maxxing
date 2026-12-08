@@ -16,9 +16,10 @@ use crate::{
     proactive::store::ProactiveStore,
 };
 
-use super::{
+use crate::reminder::tools::resolve_local_time;
+use crate::tools::{
     Tool, ToolContext, ToolError, ToolFuture, ToolPreparation, ToolPrepareFuture,
-    ToolRequestContext, ToolRisk, reminders::resolve_local_time,
+    ToolRequestContext, ToolRisk,
 };
 
 /// How a follow-up's time is shown on cards and in lists, e.g. "Thu 10 Dec, 18:00".
@@ -29,9 +30,9 @@ pub(crate) fn local_label(at: DateTime<Utc>, timezone: Tz) -> String {
 }
 
 #[derive(Clone)]
-pub(super) struct ScheduleFollowUpTool {
-    pub(super) store: FollowUpStore,
-    pub(super) proactive: ProactiveStore,
+pub(crate) struct ScheduleFollowUpTool {
+    pub(crate) store: FollowUpStore,
+    pub(crate) proactive: ProactiveStore,
 }
 
 #[derive(Deserialize)]
@@ -231,7 +232,7 @@ fn schedule_summary(
 }
 
 #[derive(Clone)]
-pub(super) struct ListFollowUpsTool(pub(super) FollowUpStore);
+pub(crate) struct ListFollowUpsTool(pub(crate) FollowUpStore);
 
 impl Tool for ListFollowUpsTool {
     fn name(&self) -> &'static str {
@@ -286,7 +287,7 @@ impl Tool for ListFollowUpsTool {
 }
 
 #[derive(Clone)]
-pub(super) struct CancelFollowUpTool(pub(super) FollowUpStore);
+pub(crate) struct CancelFollowUpTool(pub(crate) FollowUpStore);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -418,7 +419,9 @@ fn error_result(code: &'static str) -> Value {
 }
 
 /// This feature's tools.
-pub(crate) fn tools(ctx: &crate::app_context::AppContext) -> Vec<std::sync::Arc<dyn super::Tool>> {
+pub(crate) fn tools(
+    ctx: &crate::app_context::AppContext,
+) -> Vec<std::sync::Arc<dyn crate::tools::Tool>> {
     vec![
         std::sync::Arc::new(ScheduleFollowUpTool {
             store: ctx.follow_ups.clone(),

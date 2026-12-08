@@ -8,6 +8,7 @@ use crate::{identity::UserId, transport::DeliveryTarget};
 
 pub(crate) mod service;
 pub(crate) mod store;
+pub(crate) mod tools;
 
 pub(crate) const MAX_TITLE_BYTES: usize = 512;
 pub(crate) const MAX_NOTES_BYTES: usize = 4096;

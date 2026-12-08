@@ -6,18 +6,18 @@ use crate::{
     web::{WebError, WebService, validate_public_url},
 };
 
-use super::{Tool, ToolContext, ToolError, ToolFuture, ToolRisk};
+use crate::tools::{Tool, ToolContext, ToolError, ToolFuture, ToolRisk};
 
 const MAX_QUERY_BYTES: usize = 512;
 const MAX_URL_BYTES: usize = 2_048;
 
 #[derive(Clone)]
-pub(super) struct WebSearchTool {
+pub(crate) struct WebSearchTool {
     service: WebService,
 }
 
 impl WebSearchTool {
-    pub(super) const fn new(service: WebService) -> Self {
+    pub(crate) const fn new(service: WebService) -> Self {
         Self { service }
     }
 }
@@ -35,8 +35,8 @@ impl Tool for WebSearchTool {
         ToolRisk::ReadOnly
     }
 
-    fn routine_access(&self) -> super::RoutineAccess {
-        super::RoutineAccess::Read
+    fn routine_access(&self) -> crate::tools::RoutineAccess {
+        crate::tools::RoutineAccess::Read
     }
 
     fn definition(&self) -> ToolDefinition {
@@ -85,12 +85,12 @@ impl Tool for WebSearchTool {
 }
 
 #[derive(Clone)]
-pub(super) struct WebFetchTool {
+pub(crate) struct WebFetchTool {
     service: WebService,
 }
 
 impl WebFetchTool {
-    pub(super) const fn new(service: WebService) -> Self {
+    pub(crate) const fn new(service: WebService) -> Self {
         Self { service }
     }
 }
@@ -108,8 +108,8 @@ impl Tool for WebFetchTool {
         ToolRisk::ReadOnly
     }
 
-    fn routine_access(&self) -> super::RoutineAccess {
-        super::RoutineAccess::Read
+    fn routine_access(&self) -> crate::tools::RoutineAccess {
+        crate::tools::RoutineAccess::Read
     }
 
     fn definition(&self) -> ToolDefinition {
@@ -222,7 +222,9 @@ fn map_web_error(error: WebError) -> ToolError {
 }
 
 /// The web tools, when web search is configured.
-pub(crate) fn tools(ctx: &crate::app_context::AppContext) -> Vec<std::sync::Arc<dyn super::Tool>> {
+pub(crate) fn tools(
+    ctx: &crate::app_context::AppContext,
+) -> Vec<std::sync::Arc<dyn crate::tools::Tool>> {
     let Some(web) = ctx.web.as_ref() else {
         return Vec::new();
     };

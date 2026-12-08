@@ -16,16 +16,16 @@ use crate::{
     },
 };
 
-use super::{
+use crate::project::tools::{ProjectMatch, error_result, find_active_project, map_project_error};
+use crate::tools::{
     Tool, ToolContext, ToolError, ToolFuture, ToolPreparation, ToolPrepareFuture,
     ToolRequestContext, ToolRisk,
-    projects::{ProjectMatch, error_result, find_active_project, map_project_error},
 };
 
 /// How much of a cited message the approval card quotes.
 const CARD_EXCERPT_CHARS: usize = 120;
 
-pub(super) struct RecordProjectNoteTool(pub(super) ProjectStore);
+pub(crate) struct RecordProjectNoteTool(pub(crate) ProjectStore);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -338,7 +338,7 @@ impl Tool for RecordProjectNoteTool {
     }
 }
 
-pub(super) struct ProjectCatchUpTool(pub(super) ProjectStore);
+pub(crate) struct ProjectCatchUpTool(pub(crate) ProjectStore);
 
 impl Tool for ProjectCatchUpTool {
     fn name(&self) -> &'static str {
@@ -403,7 +403,7 @@ fn project_query(arguments: &Value) -> Result<&str, ToolError> {
         .ok_or(ToolError::InvalidArguments)
 }
 
-pub(super) fn note_value(note: &ProjectNote) -> Value {
+pub(crate) fn note_value(note: &ProjectNote) -> Value {
     json!({
         "id": note.id,
         "kind": note.kind.as_str(),

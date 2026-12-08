@@ -5,6 +5,7 @@ use uuid::Uuid;
 use crate::{identity::UserId, transport::DeliveryTarget};
 
 pub(crate) mod store;
+pub(crate) mod tools;
 pub(crate) mod worker;
 
 pub(crate) const MAX_REMINDER_CONTENT_BYTES: usize = 1500;

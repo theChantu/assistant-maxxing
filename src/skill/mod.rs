@@ -13,6 +13,7 @@ pub(crate) mod file;
 pub(crate) mod procedure;
 pub(crate) mod section;
 pub(crate) mod store;
+pub(crate) mod tools;
 
 pub(crate) const MAX_NAME_BYTES: usize = 64;
 /// The Agent Skills format's own description limit.

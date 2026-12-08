@@ -12,7 +12,7 @@ use crate::{
     },
 };
 
-use super::{
+use crate::tools::{
     MAX_APPROVAL_SUMMARY_BYTES, Tool, ToolContext, ToolError, ToolFuture, ToolPreparation,
     ToolPrepareFuture, ToolRequestContext, ToolRisk,
 };
@@ -24,12 +24,12 @@ const DETAILS_NOTES_BYTES: usize = 2_048;
 const SUMMARY_TEXT_BYTES: usize = 256;
 
 #[derive(Clone)]
-pub(super) struct ListTodosTool {
+pub(crate) struct ListTodosTool {
     service: TodoService,
 }
 
 impl ListTodosTool {
-    pub(super) const fn new(service: TodoService) -> Self {
+    pub(crate) const fn new(service: TodoService) -> Self {
         Self { service }
     }
 }
@@ -47,8 +47,8 @@ impl Tool for ListTodosTool {
         ToolRisk::ReadOnly
     }
 
-    fn routine_access(&self) -> super::RoutineAccess {
-        super::RoutineAccess::Read
+    fn routine_access(&self) -> crate::tools::RoutineAccess {
+        crate::tools::RoutineAccess::Read
     }
 
     fn definition(&self) -> ToolDefinition {
@@ -126,12 +126,12 @@ impl Tool for ListTodosTool {
 }
 
 #[derive(Clone)]
-pub(super) struct GetTodoTool {
+pub(crate) struct GetTodoTool {
     service: TodoService,
 }
 
 impl GetTodoTool {
-    pub(super) const fn new(service: TodoService) -> Self {
+    pub(crate) const fn new(service: TodoService) -> Self {
         Self { service }
     }
 }
@@ -149,8 +149,8 @@ impl Tool for GetTodoTool {
         ToolRisk::ReadOnly
     }
 
-    fn routine_access(&self) -> super::RoutineAccess {
-        super::RoutineAccess::Read
+    fn routine_access(&self) -> crate::tools::RoutineAccess {
+        crate::tools::RoutineAccess::Read
     }
 
     fn definition(&self) -> ToolDefinition {
@@ -183,12 +183,12 @@ impl Tool for GetTodoTool {
 }
 
 #[derive(Clone)]
-pub(super) struct CreateTodoTool {
+pub(crate) struct CreateTodoTool {
     service: TodoService,
 }
 
 impl CreateTodoTool {
-    pub(super) const fn new(service: TodoService) -> Self {
+    pub(crate) const fn new(service: TodoService) -> Self {
         Self { service }
     }
 }
@@ -206,8 +206,8 @@ impl Tool for CreateTodoTool {
         ToolRisk::InternalWrite
     }
 
-    fn routine_access(&self) -> super::RoutineAccess {
-        super::RoutineAccess::Write(super::RoutineArea::Todos)
+    fn routine_access(&self) -> crate::tools::RoutineAccess {
+        crate::tools::RoutineAccess::Write(crate::tools::RoutineArea::Todos)
     }
 
     fn definition(&self) -> ToolDefinition {
@@ -308,12 +308,12 @@ impl Tool for CreateTodoTool {
 }
 
 #[derive(Clone)]
-pub(super) struct UpdateTodoTool {
+pub(crate) struct UpdateTodoTool {
     service: TodoService,
 }
 
 impl UpdateTodoTool {
-    pub(super) const fn new(service: TodoService) -> Self {
+    pub(crate) const fn new(service: TodoService) -> Self {
         Self { service }
     }
 }
@@ -331,8 +331,8 @@ impl Tool for UpdateTodoTool {
         ToolRisk::InternalWrite
     }
 
-    fn routine_access(&self) -> super::RoutineAccess {
-        super::RoutineAccess::Write(super::RoutineArea::Todos)
+    fn routine_access(&self) -> crate::tools::RoutineAccess {
+        crate::tools::RoutineAccess::Write(crate::tools::RoutineArea::Todos)
     }
 
     fn definition(&self) -> ToolDefinition {
@@ -485,27 +485,27 @@ impl Transition {
 }
 
 #[derive(Clone)]
-pub(super) struct TransitionTodoTool {
+pub(crate) struct TransitionTodoTool {
     service: TodoService,
     transition: Transition,
 }
 
 impl TransitionTodoTool {
-    pub(super) const fn complete(service: TodoService) -> Self {
+    pub(crate) const fn complete(service: TodoService) -> Self {
         Self {
             service,
             transition: Transition::Complete,
         }
     }
 
-    pub(super) const fn reopen(service: TodoService) -> Self {
+    pub(crate) const fn reopen(service: TodoService) -> Self {
         Self {
             service,
             transition: Transition::Reopen,
         }
     }
 
-    pub(super) const fn cancel(service: TodoService) -> Self {
+    pub(crate) const fn cancel(service: TodoService) -> Self {
         Self {
             service,
             transition: Transition::Cancel,
@@ -526,8 +526,8 @@ impl Tool for TransitionTodoTool {
         self.transition.risk()
     }
 
-    fn routine_access(&self) -> super::RoutineAccess {
-        super::RoutineAccess::Write(super::RoutineArea::Todos)
+    fn routine_access(&self) -> crate::tools::RoutineAccess {
+        crate::tools::RoutineAccess::Write(crate::tools::RoutineArea::Todos)
     }
 
     fn definition(&self) -> ToolDefinition {
@@ -1241,7 +1241,9 @@ const fn default_list_limit() -> u32 {
 }
 
 /// This feature's tools.
-pub(crate) fn tools(ctx: &crate::app_context::AppContext) -> Vec<std::sync::Arc<dyn super::Tool>> {
+pub(crate) fn tools(
+    ctx: &crate::app_context::AppContext,
+) -> Vec<std::sync::Arc<dyn crate::tools::Tool>> {
     vec![
         std::sync::Arc::new(ListTodosTool::new(ctx.todos.clone())),
         std::sync::Arc::new(GetTodoTool::new(ctx.todos.clone())),

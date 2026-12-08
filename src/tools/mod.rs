@@ -14,24 +14,11 @@ use crate::{
     transport::DeliveryTarget,
 };
 
-mod automations;
-mod calendars;
-pub(crate) mod follow_ups;
-pub(crate) mod history;
-mod memory;
-mod project_notes;
-mod project_resources;
-mod projects;
-mod reminders;
-mod routines;
-mod skills;
 mod today;
-mod todos;
-mod web;
 
 const MAX_ARGUMENT_BYTES: usize = 16 * 1024;
 const MAX_RESULT_BYTES: usize = 32 * 1024;
-const MAX_APPROVAL_SUMMARY_BYTES: usize = 2_048;
+pub(crate) const MAX_APPROVAL_SUMMARY_BYTES: usize = 2_048;
 const TOOL_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) type ToolFuture<'a> =
@@ -190,17 +177,17 @@ impl ToolRegistry {
     /// whether routines may use it.
     pub(crate) fn from_features(ctx: &crate::app_context::AppContext) -> Result<Self, ToolError> {
         let features: [FeatureTools; 11] = [
-            follow_ups::tools,
-            memory::tools,
-            reminders::tools,
-            todos::tools,
-            automations::tools,
-            routines::tools,
-            projects::tools,
-            calendars::tools,
-            history::tools,
+            crate::follow_up::tools::tools,
+            crate::memory::tools::tools,
+            crate::reminder::tools::tools,
+            crate::todo::tools::tools,
+            crate::automation::tools::tools,
+            crate::automation::routine_tools::tools,
+            crate::project::tools::tools,
+            crate::calendar::tools::tools,
+            crate::conversation::tools::tools,
             today::tools,
-            web::tools,
+            crate::web::tools::tools,
         ];
         let mut registry = Self::new(vec![Arc::new(CurrentTimeTool)])?;
         for tools in features {
@@ -210,8 +197,10 @@ impl ToolRegistry {
         }
         // A skill's capabilities name existing tools, so the skill tools come last.
         let known_tools = registry.tools.keys().cloned().collect();
-        registry.register(Arc::new(skills::ViewSkillTool(ctx.skills.clone())))?;
-        registry.register(Arc::new(skills::ProposeSkillTool {
+        registry.register(Arc::new(crate::skill::tools::ViewSkillTool(
+            ctx.skills.clone(),
+        )))?;
+        registry.register(Arc::new(crate::skill::tools::ProposeSkillTool {
             store: ctx.skills.clone(),
             known_tools,
         }))?;
@@ -362,7 +351,7 @@ impl ToolRegistry {
     }
 }
 
-fn autonomous_tool_allowed(
+pub(crate) fn autonomous_tool_allowed(
     tool: &dyn Tool,
     policy: RoutineActionPolicy,
     scope: RoutineActionScope,

@@ -11,7 +11,7 @@ use crate::{
     model::types::ToolDefinition,
 };
 
-use super::{
+use crate::tools::{
     Tool, ToolContext, ToolError, ToolFuture, ToolPreparation, ToolPrepareFuture,
     ToolRequestContext, ToolRisk,
 };
@@ -21,12 +21,12 @@ const MAX_LIST_LIMIT: u32 = 20;
 const RESULT_CONTENT_BYTES: usize = 500;
 
 #[derive(Clone)]
-pub(super) struct CreateAutomationTool {
+pub(crate) struct CreateAutomationTool {
     service: AutomationService,
 }
 
 impl CreateAutomationTool {
-    pub(super) const fn new(service: AutomationService) -> Self {
+    pub(crate) const fn new(service: AutomationService) -> Self {
         Self { service }
     }
 }
@@ -44,8 +44,8 @@ impl Tool for CreateAutomationTool {
         ToolRisk::InternalWrite
     }
 
-    fn routine_access(&self) -> super::RoutineAccess {
-        super::RoutineAccess::Write(super::RoutineArea::Automations)
+    fn routine_access(&self) -> crate::tools::RoutineAccess {
+        crate::tools::RoutineAccess::Write(crate::tools::RoutineArea::Automations)
     }
 
     fn definition(&self) -> ToolDefinition {
@@ -157,12 +157,12 @@ impl Tool for CreateAutomationTool {
 }
 
 #[derive(Clone)]
-pub(super) struct ListAutomationsTool {
+pub(crate) struct ListAutomationsTool {
     service: AutomationService,
 }
 
 impl ListAutomationsTool {
-    pub(super) const fn new(service: AutomationService) -> Self {
+    pub(crate) const fn new(service: AutomationService) -> Self {
         Self { service }
     }
 }
@@ -180,8 +180,8 @@ impl Tool for ListAutomationsTool {
         ToolRisk::ReadOnly
     }
 
-    fn routine_access(&self) -> super::RoutineAccess {
-        super::RoutineAccess::Read
+    fn routine_access(&self) -> crate::tools::RoutineAccess {
+        crate::tools::RoutineAccess::Read
     }
 
     fn definition(&self) -> ToolDefinition {
@@ -229,12 +229,12 @@ impl Tool for ListAutomationsTool {
 }
 
 #[derive(Clone)]
-pub(super) struct GetAutomationTool {
+pub(crate) struct GetAutomationTool {
     service: AutomationService,
 }
 
 impl GetAutomationTool {
-    pub(super) const fn new(service: AutomationService) -> Self {
+    pub(crate) const fn new(service: AutomationService) -> Self {
         Self { service }
     }
 }
@@ -252,8 +252,8 @@ impl Tool for GetAutomationTool {
         ToolRisk::ReadOnly
     }
 
-    fn routine_access(&self) -> super::RoutineAccess {
-        super::RoutineAccess::Read
+    fn routine_access(&self) -> crate::tools::RoutineAccess {
+        crate::tools::RoutineAccess::Read
     }
 
     fn definition(&self) -> ToolDefinition {
@@ -285,34 +285,34 @@ impl Tool for GetAutomationTool {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum MutationKind {
+pub(crate) enum MutationKind {
     Pause,
     Resume,
     Cancel,
 }
 
 #[derive(Clone)]
-pub(super) struct MutateAutomationTool {
+pub(crate) struct MutateAutomationTool {
     service: AutomationService,
     kind: MutationKind,
 }
 
 impl MutateAutomationTool {
-    pub(super) const fn pause(service: AutomationService) -> Self {
+    pub(crate) const fn pause(service: AutomationService) -> Self {
         Self {
             service,
             kind: MutationKind::Pause,
         }
     }
 
-    pub(super) const fn resume(service: AutomationService) -> Self {
+    pub(crate) const fn resume(service: AutomationService) -> Self {
         Self {
             service,
             kind: MutationKind::Resume,
         }
     }
 
-    pub(super) const fn cancel(service: AutomationService) -> Self {
+    pub(crate) const fn cancel(service: AutomationService) -> Self {
         Self {
             service,
             kind: MutationKind::Cancel,
@@ -340,8 +340,8 @@ impl Tool for MutateAutomationTool {
         }
     }
 
-    fn routine_access(&self) -> super::RoutineAccess {
-        super::RoutineAccess::Write(super::RoutineArea::Automations)
+    fn routine_access(&self) -> crate::tools::RoutineAccess {
+        crate::tools::RoutineAccess::Write(crate::tools::RoutineArea::Automations)
     }
 
     fn definition(&self) -> ToolDefinition {
@@ -489,7 +489,7 @@ impl CreateArguments {
 
 /// JSON schemas for the `cadence`, `local_time`, and `weekdays` arguments of the tools that
 /// create recurring work.
-pub(super) fn schedule_properties() -> Value {
+pub(crate) fn schedule_properties() -> Value {
     json!({
         "cadence": {"type": "string", "enum": ["daily", "weekly"]},
         "local_time": {
@@ -511,7 +511,7 @@ pub(super) fn schedule_properties() -> Value {
 }
 
 /// Builds the recurrence rule from the schedule arguments described by `schedule_properties`.
-pub(super) fn recurrence(
+pub(crate) fn recurrence(
     cadence: Cadence,
     local_time: &str,
     weekdays: Option<&[WeekdayName]>,
@@ -535,14 +535,14 @@ pub(super) fn recurrence(
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
-pub(super) enum Cadence {
+pub(crate) enum Cadence {
     Daily,
     Weekly,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
-pub(super) enum WeekdayName {
+pub(crate) enum WeekdayName {
     Monday,
     Tuesday,
     Wednesday,
@@ -665,7 +665,7 @@ fn parse_mutation(arguments: &Value, kind: MutationKind) -> Result<MutationArgum
     })
 }
 
-pub(super) fn valid_transition(
+pub(crate) fn valid_transition(
     automation: &Automation,
     kind: MutationKind,
     resolution: Option<ResumeResolution>,
@@ -694,7 +694,7 @@ pub(super) fn valid_transition(
     }
 }
 
-pub(super) fn mutation_result(
+pub(crate) fn mutation_result(
     outcome: Result<AutomationMutationOutcome, AutomationError>,
 ) -> Result<Value, ToolError> {
     match outcome {
@@ -807,11 +807,11 @@ fn id_definition(name: &str, description: &str, schema: IdSchema) -> ToolDefinit
     }
 }
 
-pub(super) fn error_result(code: &'static str) -> Value {
+pub(crate) fn error_result(code: &'static str) -> Value {
     json!({"error": {"code": code}})
 }
 
-pub(super) fn summary_text(value: &str) -> String {
+pub(crate) fn summary_text(value: &str) -> String {
     let value = truncate(value, RESULT_CONTENT_BYTES);
     let mut safe = String::with_capacity(value.len());
     for character in value.chars() {
@@ -825,7 +825,7 @@ pub(super) fn summary_text(value: &str) -> String {
     safe
 }
 
-pub(super) fn bounded_summary(mut value: String) -> String {
+pub(crate) fn bounded_summary(mut value: String) -> String {
     const MAX_BYTES: usize = 2_048;
     if value.len() <= MAX_BYTES {
         return value;
@@ -843,7 +843,7 @@ const fn default_list_limit() -> u32 {
     DEFAULT_LIST_LIMIT
 }
 
-pub(super) fn truncate(value: &str, max_bytes: usize) -> String {
+pub(crate) fn truncate(value: &str, max_bytes: usize) -> String {
     if value.len() <= max_bytes {
         return value.to_owned();
     }
@@ -855,7 +855,9 @@ pub(super) fn truncate(value: &str, max_bytes: usize) -> String {
 }
 
 /// This feature's tools.
-pub(crate) fn tools(ctx: &crate::app_context::AppContext) -> Vec<std::sync::Arc<dyn super::Tool>> {
+pub(crate) fn tools(
+    ctx: &crate::app_context::AppContext,
+) -> Vec<std::sync::Arc<dyn crate::tools::Tool>> {
     vec![
         std::sync::Arc::new(ListAutomationsTool::new(ctx.automations.clone())),
         std::sync::Arc::new(GetAutomationTool::new(ctx.automations.clone())),
@@ -883,7 +885,8 @@ mod tests {
         transport::{test_delivery_target, test_principal},
     };
 
-    use super::super::{ToolCall, ToolContext, ToolRegistry, ToolRequestContext, ToolRisk};
+    use crate::model::types::ToolCall;
+    use crate::tools::{ToolContext, ToolRegistry, ToolRequestContext, ToolRisk};
 
     #[tokio::test]
     async fn autonomous_view_exposes_reads_and_prepares_writes_without_execution() {
@@ -993,7 +996,7 @@ mod tests {
             .await;
         assert!(matches!(
             blocked,
-            Err(super::super::ToolError::ApprovalRequired)
+            Err(crate::tools::ToolError::ApprovalRequired)
         ));
 
         let scope_blocked = registry
@@ -1015,7 +1018,7 @@ mod tests {
             .await;
         assert!(matches!(
             scope_blocked,
-            Err(super::super::ToolError::ApprovalRequired)
+            Err(crate::tools::ToolError::ApprovalRequired)
         ));
     }
 

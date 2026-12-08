@@ -12,7 +12,7 @@ use crate::{
     },
 };
 
-use super::{
+use crate::tools::{
     Tool, ToolContext, ToolError, ToolFuture, ToolPreparation, ToolPrepareFuture,
     ToolRequestContext, ToolRisk,
 };
@@ -22,12 +22,12 @@ const DEFAULT_LIST_LIMIT: u32 = 10;
 const RESULT_CONTENT_BYTES: usize = 500;
 
 #[derive(Clone)]
-pub(super) struct ScheduleReminderTool {
+pub(crate) struct ScheduleReminderTool {
     store: ReminderStore,
 }
 
 impl ScheduleReminderTool {
-    pub(super) const fn new(store: ReminderStore) -> Self {
+    pub(crate) const fn new(store: ReminderStore) -> Self {
         Self { store }
     }
 }
@@ -45,8 +45,8 @@ impl Tool for ScheduleReminderTool {
         ToolRisk::InternalWrite
     }
 
-    fn routine_access(&self) -> super::RoutineAccess {
-        super::RoutineAccess::Write(super::RoutineArea::Reminders)
+    fn routine_access(&self) -> crate::tools::RoutineAccess {
+        crate::tools::RoutineAccess::Write(crate::tools::RoutineArea::Reminders)
     }
 
     fn definition(&self) -> ToolDefinition {
@@ -153,12 +153,12 @@ impl Tool for ScheduleReminderTool {
 }
 
 #[derive(Clone)]
-pub(super) struct ListRemindersTool {
+pub(crate) struct ListRemindersTool {
     store: ReminderStore,
 }
 
 impl ListRemindersTool {
-    pub(super) const fn new(store: ReminderStore) -> Self {
+    pub(crate) const fn new(store: ReminderStore) -> Self {
         Self { store }
     }
 }
@@ -176,8 +176,8 @@ impl Tool for ListRemindersTool {
         ToolRisk::ReadOnly
     }
 
-    fn routine_access(&self) -> super::RoutineAccess {
-        super::RoutineAccess::Read
+    fn routine_access(&self) -> crate::tools::RoutineAccess {
+        crate::tools::RoutineAccess::Read
     }
 
     fn definition(&self) -> ToolDefinition {
@@ -244,12 +244,12 @@ impl Tool for ListRemindersTool {
 }
 
 #[derive(Clone)]
-pub(super) struct CancelReminderTool {
+pub(crate) struct CancelReminderTool {
     store: ReminderStore,
 }
 
 impl CancelReminderTool {
-    pub(super) const fn new(store: ReminderStore) -> Self {
+    pub(crate) const fn new(store: ReminderStore) -> Self {
         Self { store }
     }
 }
@@ -267,8 +267,8 @@ impl Tool for CancelReminderTool {
         ToolRisk::Destructive
     }
 
-    fn routine_access(&self) -> super::RoutineAccess {
-        super::RoutineAccess::Write(super::RoutineArea::Reminders)
+    fn routine_access(&self) -> crate::tools::RoutineAccess {
+        crate::tools::RoutineAccess::Write(crate::tools::RoutineArea::Reminders)
     }
 
     fn definition(&self) -> ToolDefinition {
@@ -388,9 +388,9 @@ struct ScheduleArguments {
     utc_offset: Option<String>,
 }
 
-pub(super) struct SnoozeReminderTool {
-    pub(super) store: ReminderStore,
-    pub(super) locks: crate::delivery::DeliveryOperationLocks,
+pub(crate) struct SnoozeReminderTool {
+    pub(crate) store: ReminderStore,
+    pub(crate) locks: crate::delivery::DeliveryOperationLocks,
 }
 
 #[derive(Deserialize)]
@@ -615,7 +615,7 @@ fn resolve_due_at(
     )
 }
 
-pub(super) fn resolve_local_time(
+pub(crate) fn resolve_local_time(
     due_at_local: &str,
     timezone: &str,
     utc_offset: Option<&str>,
@@ -707,7 +707,9 @@ fn truncate(value: &str, max_bytes: usize) -> String {
 }
 
 /// This feature's tools.
-pub(crate) fn tools(ctx: &crate::app_context::AppContext) -> Vec<std::sync::Arc<dyn super::Tool>> {
+pub(crate) fn tools(
+    ctx: &crate::app_context::AppContext,
+) -> Vec<std::sync::Arc<dyn crate::tools::Tool>> {
     vec![
         std::sync::Arc::new(ScheduleReminderTool::new(ctx.reminders.clone())),
         std::sync::Arc::new(ListRemindersTool::new(ctx.reminders.clone())),

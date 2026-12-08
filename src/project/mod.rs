@@ -12,6 +12,7 @@ use crate::{
 pub(crate) mod notes;
 pub(crate) mod section;
 pub(crate) mod store;
+pub(crate) mod tools;
 
 pub(crate) const MAX_PROJECT_NAME_BYTES: usize = 120;
 pub(crate) const MAX_ACTIVE_PROJECTS: u64 = 25;

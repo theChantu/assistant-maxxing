@@ -4,10 +4,8 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{
-    Tool, ToolContext, ToolError, ToolFuture, ToolRisk,
-    projects::{ProjectMatch, error_result, find_active_project},
-};
+use crate::project::tools::{ProjectMatch, error_result, find_active_project};
+use crate::tools::{Tool, ToolContext, ToolError, ToolFuture, ToolRisk};
 use crate::{
     conversation::{
         ConversationError,
@@ -218,7 +216,9 @@ impl Tool for OpenExchange {
 }
 
 /// This feature's tools.
-pub(crate) fn tools(ctx: &crate::app_context::AppContext) -> Vec<std::sync::Arc<dyn super::Tool>> {
+pub(crate) fn tools(
+    ctx: &crate::app_context::AppContext,
+) -> Vec<std::sync::Arc<dyn crate::tools::Tool>> {
     vec![
         std::sync::Arc::new(SearchConversations {
             conversations: ctx.conversations.clone(),

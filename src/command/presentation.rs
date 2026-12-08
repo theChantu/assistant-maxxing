@@ -723,7 +723,7 @@ pub(crate) fn follow_ups(follow_ups: &[FollowUp], timezone: Tz) -> String {
             format!(
                 "{} | {} | {} | {}",
                 follow_up.id,
-                crate::tools::follow_ups::local_label(follow_up.check_in_at, timezone),
+                crate::follow_up::tools::local_label(follow_up.check_in_at, timezone),
                 follow_up.topic,
                 follow_up.status.as_str()
             )

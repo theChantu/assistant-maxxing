@@ -21,6 +21,7 @@ use uuid::Uuid;
 
 use crate::{identity::UserId, web::PublicFetchError};
 
+pub(crate) mod tools;
 pub(crate) mod worker;
 
 pub(crate) const MAX_CALENDAR_SOURCES: u64 = 10;

@@ -7,15 +7,15 @@ use crate::{
     model::types::ToolDefinition,
 };
 
-use super::{Tool, ToolContext, ToolError, ToolFuture, ToolRisk};
+use crate::tools::{Tool, ToolContext, ToolError, ToolFuture, ToolRisk};
 
 #[derive(Clone)]
-pub(super) struct ListCalendarSourcesTool {
+pub(crate) struct ListCalendarSourcesTool {
     service: CalendarService,
 }
 
 impl ListCalendarSourcesTool {
-    pub(super) const fn new(service: CalendarService) -> Self {
+    pub(crate) const fn new(service: CalendarService) -> Self {
         Self { service }
     }
 }
@@ -81,12 +81,12 @@ impl Tool for ListCalendarSourcesTool {
 }
 
 #[derive(Clone)]
-pub(super) struct CalendarAgendaTool {
+pub(crate) struct CalendarAgendaTool {
     service: CalendarService,
 }
 
 impl CalendarAgendaTool {
-    pub(super) const fn new(service: CalendarService) -> Self {
+    pub(crate) const fn new(service: CalendarService) -> Self {
         Self { service }
     }
 }
@@ -212,7 +212,9 @@ fn map_error(error: CalendarError) -> ToolError {
 }
 
 /// This feature's tools.
-pub(crate) fn tools(ctx: &crate::app_context::AppContext) -> Vec<std::sync::Arc<dyn super::Tool>> {
+pub(crate) fn tools(
+    ctx: &crate::app_context::AppContext,
+) -> Vec<std::sync::Arc<dyn crate::tools::Tool>> {
     vec![
         std::sync::Arc::new(ListCalendarSourcesTool::new(ctx.calendars.clone())),
         std::sync::Arc::new(CalendarAgendaTool::new(ctx.calendars.clone())),

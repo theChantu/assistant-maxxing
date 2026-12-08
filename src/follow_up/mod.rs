@@ -11,6 +11,7 @@ use uuid::Uuid;
 use crate::identity::UserId;
 
 pub(crate) mod store;
+pub(crate) mod tools;
 
 pub(crate) const MAX_TOPIC_BYTES: usize = 120;
 pub(crate) const MAX_NOTE_BYTES: usize = 500;

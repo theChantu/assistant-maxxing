@@ -11,20 +11,20 @@ use crate::{
     },
 };
 
-use super::{
+use crate::tools::{
     Tool, ToolContext, ToolError, ToolFuture, ToolPreparation, ToolPrepareFuture,
     ToolRequestContext, ToolRisk,
 };
 
 /// Loads a saved skill so the model can follow it for the current request.
-pub(super) struct ViewSkillTool(pub(super) SkillStore);
+pub(crate) struct ViewSkillTool(pub(crate) SkillStore);
 
 /// Proposes saving a new skill or a new revision as a structured procedure. The owner approves
 /// the exact rendered text.
-pub(super) struct ProposeSkillTool {
-    pub(super) store: SkillStore,
+pub(crate) struct ProposeSkillTool {
+    pub(crate) store: SkillStore,
     /// Tools a procedure may list as required capabilities.
-    pub(super) known_tools: BTreeSet<String>,
+    pub(crate) known_tools: BTreeSet<String>,
 }
 
 #[derive(Deserialize)]

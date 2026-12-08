@@ -1,3 +1,5 @@
+pub(crate) mod tools;
+
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     time::Duration,

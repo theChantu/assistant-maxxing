@@ -4,6 +4,7 @@ pub(crate) mod sections;
 pub(crate) mod service;
 pub(crate) mod store;
 pub(crate) mod summary;
+pub(crate) mod tools;
 
 use crate::{
     memory::MemorySource,

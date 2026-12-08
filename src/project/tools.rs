@@ -1,3 +1,6 @@
+pub(crate) mod notes;
+pub(crate) mod resources;
+
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -9,15 +12,15 @@ use crate::{
     },
 };
 
-use super::{Tool, ToolContext, ToolError, ToolFuture, ToolRisk};
+use crate::tools::{Tool, ToolContext, ToolError, ToolFuture, ToolRisk};
 
 const DEFAULT_LIST_LIMIT: u32 = 10;
 const MAX_TOOL_LIST_LIMIT: u32 = 20;
 const MAX_RESOURCE_IDS_PER_KIND: usize = 100;
 
-pub(super) struct CreateProjectTool(pub(super) ProjectStore);
+pub(crate) struct CreateProjectTool(pub(crate) ProjectStore);
 
-pub(super) struct RenameProjectTool(pub(super) ProjectStore);
+pub(crate) struct RenameProjectTool(pub(crate) ProjectStore);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -66,10 +69,10 @@ impl Tool for RenameProjectTool {
     }
     fn prepare<'a>(
         &'a self,
-        context: super::ToolRequestContext,
+        context: crate::tools::ToolRequestContext,
         arguments: &'a Value,
-    ) -> super::ToolPrepareFuture<'a> {
-        use super::ToolPreparation;
+    ) -> crate::tools::ToolPrepareFuture<'a> {
+        use crate::tools::ToolPreparation;
         Box::pin(async move {
             let args = rename_arguments(arguments)?;
             match find_active_project(&self.0, context.user_id, &args.project).await? {
@@ -153,7 +156,7 @@ impl Tool for RenameProjectTool {
 }
 
 /// The result of finding an active project by the owner's words.
-pub(super) enum ProjectMatch {
+pub(crate) enum ProjectMatch {
     NotFound,
     /// `by_id` is set when the query was the project's ID, which a bound approval requires.
     One {
@@ -165,7 +168,7 @@ pub(super) enum ProjectMatch {
 
 /// Finds an active project by ID, exact name, or partial name (case-insensitive). An exact
 /// name wins over partial matches.
-pub(super) async fn find_active_project(
+pub(crate) async fn find_active_project(
     store: &ProjectStore,
     user_id: crate::identity::UserId,
     query: &str,
@@ -264,12 +267,12 @@ impl Tool for CreateProjectTool {
 }
 
 #[derive(Clone)]
-pub(super) struct ListProjectsTool {
+pub(crate) struct ListProjectsTool {
     store: ProjectStore,
 }
 
 impl ListProjectsTool {
-    pub(super) const fn new(store: ProjectStore) -> Self {
+    pub(crate) const fn new(store: ProjectStore) -> Self {
         Self { store }
     }
 }
@@ -335,12 +338,12 @@ impl Tool for ListProjectsTool {
 }
 
 #[derive(Clone)]
-pub(super) struct GetProjectTool {
+pub(crate) struct GetProjectTool {
     store: ProjectStore,
 }
 
 impl GetProjectTool {
-    pub(super) const fn new(store: ProjectStore) -> Self {
+    pub(crate) const fn new(store: ProjectStore) -> Self {
         Self { store }
     }
 }
@@ -387,12 +390,12 @@ impl Tool for GetProjectTool {
 }
 
 #[derive(Clone)]
-pub(super) struct ProjectDashboardTool {
+pub(crate) struct ProjectDashboardTool {
     store: ProjectStore,
 }
 
 impl ProjectDashboardTool {
-    pub(super) const fn new(store: ProjectStore) -> Self {
+    pub(crate) const fn new(store: ProjectStore) -> Self {
         Self { store }
     }
 }
@@ -446,12 +449,12 @@ impl Tool for ProjectDashboardTool {
 }
 
 #[derive(Clone)]
-pub(super) struct ProjectReviewTool {
+pub(crate) struct ProjectReviewTool {
     store: ProjectStore,
 }
 
 impl ProjectReviewTool {
-    pub(super) const fn new(store: ProjectStore) -> Self {
+    pub(crate) const fn new(store: ProjectStore) -> Self {
         Self { store }
     }
 }
@@ -668,7 +671,7 @@ fn bounded_ids(values: &[String]) -> Vec<&str> {
         .collect()
 }
 
-pub(super) fn map_project_error(error: ProjectError) -> ToolError {
+pub(crate) fn map_project_error(error: ProjectError) -> ToolError {
     match error {
         ProjectError::InvalidListLimit
         | ProjectError::InvalidName
@@ -695,12 +698,14 @@ pub(super) fn map_project_error(error: ProjectError) -> ToolError {
     }
 }
 
-pub(super) fn error_result(code: &str) -> Value {
+pub(crate) fn error_result(code: &str) -> Value {
     json!({"error": code})
 }
 
 /// This feature's tools.
-pub(crate) fn tools(ctx: &crate::app_context::AppContext) -> Vec<std::sync::Arc<dyn super::Tool>> {
+pub(crate) fn tools(
+    ctx: &crate::app_context::AppContext,
+) -> Vec<std::sync::Arc<dyn crate::tools::Tool>> {
     vec![
         std::sync::Arc::new(ListProjectsTool::new(ctx.projects.clone())),
         std::sync::Arc::new(CreateProjectTool(ctx.projects.clone())),
@@ -708,13 +713,13 @@ pub(crate) fn tools(ctx: &crate::app_context::AppContext) -> Vec<std::sync::Arc<
         std::sync::Arc::new(GetProjectTool::new(ctx.projects.clone())),
         std::sync::Arc::new(ProjectDashboardTool::new(ctx.projects.clone())),
         std::sync::Arc::new(ProjectReviewTool::new(ctx.projects.clone())),
-        std::sync::Arc::new(super::project_resources::ChangeProjectResourceTool(
+        std::sync::Arc::new(crate::project::tools::resources::ChangeProjectResourceTool(
             ctx.projects.clone(),
         )),
-        std::sync::Arc::new(super::project_notes::RecordProjectNoteTool(
+        std::sync::Arc::new(crate::project::tools::notes::RecordProjectNoteTool(
             ctx.projects.clone(),
         )),
-        std::sync::Arc::new(super::project_notes::ProjectCatchUpTool(
+        std::sync::Arc::new(crate::project::tools::notes::ProjectCatchUpTool(
             ctx.projects.clone(),
         )),
     ]

@@ -6,7 +6,7 @@ use crate::{command::presentation, model::types::ToolDefinition, today::TodayLoa
 
 use super::{Tool, ToolContext, ToolError, ToolFuture, ToolRisk};
 
-pub(super) struct GetTodayTool(pub(super) TodayLoader);
+pub(crate) struct GetTodayTool(pub(crate) TodayLoader);
 
 impl Tool for GetTodayTool {
     fn name(&self) -> &'static str {

@@ -8,8 +8,10 @@ use uuid::Uuid;
 use crate::{identity::UserId, transport::DeliveryTarget};
 
 pub(crate) mod recurrence;
+pub(crate) mod routine_tools;
 pub(crate) mod service;
 pub(crate) mod store;
+pub(crate) mod tools;
 pub(crate) mod worker;
 
 pub(crate) const MAX_AUTOMATION_CONTENT_BYTES: usize = 1_500;
