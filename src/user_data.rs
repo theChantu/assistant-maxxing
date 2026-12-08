@@ -1,4 +1,7 @@
-use std::{collections::HashMap, fmt};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt,
+};
 
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
@@ -262,6 +265,7 @@ impl UserDataStore {
                     &project.archive_id,
                 )
                 .await?,
+                notes: project_notes(&transaction, user_id, &project.archive_id).await?,
                 archive_id: project.archive_id,
                 revision: u64::try_from(project.revision)
                     .map_err(|_| UserDataError::InvalidArchive("project revision"))?,
@@ -469,6 +473,7 @@ impl UserDataStore {
             &memory_map,
             &automation_map,
             &conversation_map,
+            &message_map,
         )
         .await?;
         restore_skills(&transaction, user_id_value, &archive.skills).await?;
@@ -711,6 +716,7 @@ impl UserDataArchive {
         let mut attached_conversations = std::collections::HashSet::new();
         for project in &self.projects {
             project.validate()?;
+            project.validate_notes(&message_ids)?;
             if !project_ids.insert(project.archive_id.as_str())
                 || !project
                     .todo_ids
@@ -1394,6 +1400,83 @@ pub(crate) struct ArchivedProject {
     pub(crate) memory_ids: Vec<String>,
     pub(crate) routine_ids: Vec<String>,
     pub(crate) conversation_ids: Vec<String>,
+    /// Notes, oldest first, so a note always comes after the note it settles.
+    pub(crate) notes: Vec<ArchivedProjectNote>,
+}
+
+/// A project note citing a message in the archive's conversations.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ArchivedProjectNote {
+    pub(crate) archive_id: String,
+    pub(crate) kind: String,
+    pub(crate) content: String,
+    pub(crate) source_message_id: String,
+    pub(crate) settles_note_id: Option<String>,
+    pub(crate) settlement: Option<String>,
+    pub(crate) created_at_unix: i64,
+}
+
+impl fmt::Debug for ArchivedProjectNote {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ArchivedProjectNote")
+            .field("archive_id", &self.archive_id)
+            .field("kind", &self.kind)
+            .field("content", &"[REDACTED]")
+            .field("settlement", &self.settlement)
+            .finish()
+    }
+}
+
+impl ArchivedProject {
+    /// Notes have valid fields, cite a message in the archive, and only settle an earlier note
+    /// of this project in a way that fits it, at most once.
+    fn validate_notes(&self, message_ids: &HashSet<&str>) -> Result<(), UserDataError> {
+        use crate::project::notes::{MAX_NOTE_BYTES, NoteKind, Settlement};
+
+        let invalid = || UserDataError::InvalidArchive("project note");
+        if self.notes.len() > crate::project::notes::MAX_NOTES_PER_PROJECT as usize {
+            return Err(invalid());
+        }
+        let mut kinds: HashMap<&str, NoteKind> = HashMap::new();
+        let mut settled = HashSet::new();
+        for note in &self.notes {
+            let kind: NoteKind = note.kind.parse().map_err(|_| invalid())?;
+            if Uuid::parse_str(&note.archive_id).is_err()
+                || !valid_text(&note.content, MAX_NOTE_BYTES)
+                || !message_ids.contains(note.source_message_id.as_str())
+                || note.created_at_unix < 0
+            {
+                return Err(invalid());
+            }
+            match (&note.settles_note_id, &note.settlement) {
+                (_, None) => {
+                    if note.settles_note_id.is_some() {
+                        return Err(invalid());
+                    }
+                }
+                (settles, Some(settlement)) => {
+                    let settlement: Settlement = settlement.parse().map_err(|_| invalid())?;
+                    if kind != NoteKind::Decision {
+                        return Err(invalid());
+                    }
+                    if let Some(settles) = settles {
+                        let settled_kind = kinds.get(settles.as_str()).ok_or_else(invalid)?;
+                        if !settlement.applies_to(*settled_kind)
+                            || !settled.insert(settles.as_str())
+                        {
+                            return Err(invalid());
+                        }
+                    }
+                }
+            }
+            if kinds.insert(note.archive_id.as_str(), kind).is_some() {
+                return Err(invalid());
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A skill with its full revision history, oldest first. The last revision is current.
@@ -1474,6 +1557,7 @@ impl fmt::Debug for ArchivedProject {
             .field("memory_count", &self.memory_ids.len())
             .field("routine_count", &self.routine_ids.len())
             .field("conversation_count", &self.conversation_ids.len())
+            .field("note_count", &self.notes.len())
             .finish()
     }
 }
@@ -2574,6 +2658,7 @@ async fn restore_projects<C: ConnectionTrait>(
     memory_map: &HashMap<String, String>,
     automation_map: &HashMap<String, String>,
     conversation_map: &HashMap<String, String>,
+    message_map: &HashMap<String, String>,
 ) -> Result<(), UserDataError> {
     for project in projects {
         let project_id = Uuid::new_v4().to_string();
@@ -2640,8 +2725,126 @@ async fn restore_projects<C: ConnectionTrait>(
                     .await?;
             }
         }
+        restore_project_notes(
+            connection,
+            user_id,
+            &project_id,
+            &project.notes,
+            message_map,
+        )
+        .await?;
     }
     Ok(())
+}
+
+async fn restore_project_notes<C: ConnectionTrait>(
+    connection: &C,
+    user_id: i64,
+    project_id: &str,
+    notes: &[ArchivedProjectNote],
+    message_map: &HashMap<String, String>,
+) -> Result<(), UserDataError> {
+    let mut note_map: HashMap<&str, String> = HashMap::new();
+    for note in notes {
+        let invalid = || UserDataError::InvalidArchive("project note");
+        let message_id = message_map
+            .get(&note.source_message_id)
+            .ok_or_else(invalid)?;
+        let conversation_id = StringValueRow::find_by_statement(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "SELECT conversation_id AS value FROM messages WHERE id = ? AND user_id = ?",
+            [message_id.clone().into(), user_id.into()],
+        ))
+        .one(connection)
+        .await?
+        .ok_or_else(invalid)?
+        .value;
+        let settles = match &note.settles_note_id {
+            None => None,
+            Some(id) => Some(note_map.get(id.as_str()).ok_or_else(invalid)?.clone()),
+        };
+        let note_id = Uuid::new_v4().to_string();
+        connection
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "INSERT INTO project_notes (id, user_id, project_id, kind, content, \
+                 source_conversation_id, source_message_id, settles_note_id, settlement, \
+                 created_at_unix) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    note_id.clone().into(),
+                    user_id.into(),
+                    project_id.into(),
+                    note.kind.clone().into(),
+                    note.content.clone().into(),
+                    conversation_id.into(),
+                    message_id.clone().into(),
+                    settles.into(),
+                    note.settlement.clone().into(),
+                    note.created_at_unix.into(),
+                ],
+            ))
+            .await?;
+        note_map.insert(note.archive_id.as_str(), note_id);
+    }
+    Ok(())
+}
+
+async fn project_notes<C: ConnectionTrait>(
+    connection: &C,
+    user_id: i64,
+    project_id: &str,
+) -> Result<Vec<ArchivedProjectNote>, UserDataError> {
+    #[derive(FromQueryResult)]
+    struct NoteRow {
+        archive_id: String,
+        kind: String,
+        content: String,
+        source_message_id: String,
+        settles_note_id: Option<String>,
+        settlement: Option<String>,
+        created_at_unix: i64,
+    }
+    let rows = NoteRow::find_by_statement(Statement::from_sql_and_values(
+        DbBackend::Sqlite,
+        "SELECT id AS archive_id, kind, content, source_message_id, settles_note_id, settlement, \
+         created_at_unix FROM project_notes WHERE user_id = ? AND project_id = ? \
+         ORDER BY created_at_unix, id",
+        [user_id.into(), project_id.into()],
+    ))
+    .all(connection)
+    .await?;
+    let notes = rows
+        .into_iter()
+        .map(|row| ArchivedProjectNote {
+            archive_id: row.archive_id,
+            kind: row.kind,
+            content: row.content,
+            source_message_id: row.source_message_id,
+            settles_note_id: row.settles_note_id,
+            settlement: row.settlement,
+            created_at_unix: row.created_at_unix,
+        })
+        .collect();
+    Ok(settled_before_settling(notes))
+}
+
+/// Orders notes so each note comes after the note it settles, keeping the time order otherwise.
+/// Notes recorded in the same second could otherwise appear in either order.
+fn settled_before_settling(mut pending: Vec<ArchivedProjectNote>) -> Vec<ArchivedProjectNote> {
+    let mut ordered: Vec<ArchivedProjectNote> = Vec::with_capacity(pending.len());
+    while !pending.is_empty() {
+        let ready = pending
+            .iter()
+            .position(|note| {
+                note.settles_note_id.as_ref().is_none_or(|settled| {
+                    ordered.iter().any(|placed| &placed.archive_id == settled)
+                        || !pending.iter().any(|other| &other.archive_id == settled)
+                })
+            })
+            .unwrap_or(0);
+        ordered.push(pending.remove(ready));
+    }
+    ordered
 }
 
 async fn restore_calendar_sources<C: ConnectionTrait>(
@@ -2766,9 +2969,9 @@ mod tests {
 
     use super::{
         ARCHIVE_SCHEMA, ArchivedAutomation, ArchivedCalendarSource, ArchivedConversation,
-        ArchivedMemory, ArchivedMessage, ArchivedProject, ArchivedReminder, ArchivedSkill,
-        ArchivedSkillRevision, ArchivedSummary, ArchivedTodo, ArchivedTodoTransition,
-        UserDataError, UserDataStore,
+        ArchivedMemory, ArchivedMessage, ArchivedProject, ArchivedProjectNote, ArchivedReminder,
+        ArchivedSkill, ArchivedSkillRevision, ArchivedSummary, ArchivedTodo,
+        ArchivedTodoTransition, UserDataError, UserDataStore, settled_before_settling,
     };
 
     #[tokio::test]
@@ -2818,6 +3021,18 @@ mod tests {
             exported.projects[0].conversation_ids,
             [exported.conversations[0].archive_id.clone()]
         );
+        // Notes keep their source messages and the link from the decision to the suggestion.
+        let notes = &exported.projects[0].notes;
+        assert_eq!(notes.len(), 2);
+        let messages = &exported.conversations[0].messages;
+        assert_eq!(notes[0].kind, "suggestion");
+        assert_eq!(notes[0].source_message_id, messages[1].archive_id);
+        assert_eq!(notes[1].source_message_id, messages[0].archive_id);
+        assert_eq!(
+            notes[1].settles_note_id.as_ref(),
+            Some(&notes[0].archive_id)
+        );
+        assert_eq!(notes[1].settlement.as_deref(), Some("rejected"));
         assert_eq!(exported.calendar_sources.len(), 1);
         assert_eq!(exported.calendar_sources[0].name, "private calendar");
         assert_eq!(summary.skills, 1);
@@ -2929,6 +3144,54 @@ mod tests {
 
         assert_eq!(exported.automations.len(), 1);
         assert_eq!(exported.automations[0].kind, "today");
+    }
+
+    #[tokio::test]
+    async fn archived_notes_must_cite_archive_messages_and_settle_earlier_notes() {
+        let (_directory, store, user) = test_store().await;
+        let now = timestamp();
+        let archive = populated_archive(&store, user.id, now).await;
+        let rejected = |edit: fn(&mut Vec<ArchivedProjectNote>)| {
+            let mut archive = archive.clone();
+            edit(&mut archive.projects[0].notes);
+            archive
+        };
+        for (label, broken) in [
+            (
+                "unknown source",
+                rejected(|notes| notes[0].source_message_id = Uuid::new_v4().to_string()),
+            ),
+            (
+                "settlement that does not fit",
+                rejected(|notes| notes[1].settlement = Some("superseded".to_owned())),
+            ),
+            ("settles a later note", rejected(|notes| notes.swap(0, 1))),
+            (
+                "suggestion that settles",
+                rejected(|notes| notes[1].kind = "suggestion".to_owned()),
+            ),
+        ] {
+            assert!(
+                matches!(
+                    store.restore(user.id, &broken, label, now).await,
+                    Err(UserDataError::InvalidArchive("project note"))
+                ),
+                "{label}"
+            );
+        }
+
+        // Notes from the same second are exported with the settled note first.
+        let ordered = settled_before_settling(vec![
+            ArchivedProjectNote {
+                settles_note_id: Some("a".to_owned()),
+                ..archive.projects[0].notes[1].clone()
+            },
+            ArchivedProjectNote {
+                archive_id: "a".to_owned(),
+                ..archive.projects[0].notes[0].clone()
+            },
+        ]);
+        assert_eq!(ordered[0].archive_id, "a");
     }
 
     #[tokio::test]
@@ -3188,11 +3451,11 @@ mod tests {
                     created_at_unix: now.timestamp(),
                 },
                 ArchivedMessage {
-                    archive_id: assistant_message_id,
+                    archive_id: assistant_message_id.clone(),
                     sequence: 2,
                     role: "assistant".to_owned(),
                     content: "private answer".to_owned(),
-                    reply_to_message_id: Some(user_message_id),
+                    reply_to_message_id: Some(user_message_id.clone()),
                     created_at_unix: now.timestamp(),
                 },
             ],
@@ -3270,6 +3533,7 @@ mod tests {
             agent_skill_name: Some("compare-listing".to_owned()),
             agent_skill_revision: Some(3),
         });
+        let suggestion_id = Uuid::new_v4().to_string();
         archive.projects.push(ArchivedProject {
             archive_id: Uuid::new_v4().to_string(),
             revision: 5,
@@ -3283,6 +3547,26 @@ mod tests {
             memory_ids: vec![memory_id],
             routine_ids: vec![routine_id],
             conversation_ids: vec![conversation_id],
+            notes: vec![
+                ArchivedProjectNote {
+                    archive_id: suggestion_id.clone(),
+                    kind: "suggestion".to_owned(),
+                    content: "Add Pine St to the shortlist.".to_owned(),
+                    source_message_id: assistant_message_id,
+                    settles_note_id: None,
+                    settlement: None,
+                    created_at_unix: now.timestamp(),
+                },
+                ArchivedProjectNote {
+                    archive_id: Uuid::new_v4().to_string(),
+                    kind: "decision".to_owned(),
+                    content: "Shortlist is Elm and Oak, not Pine.".to_owned(),
+                    source_message_id: user_message_id,
+                    settles_note_id: Some(suggestion_id),
+                    settlement: Some("rejected".to_owned()),
+                    created_at_unix: now.timestamp(),
+                },
+            ],
         });
         archive.skills.push(ArchivedSkill {
             name: "compare-listing".to_owned(),

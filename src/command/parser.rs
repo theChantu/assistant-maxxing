@@ -147,6 +147,12 @@ pub(crate) enum Command {
     ListProjects {
         filter: Option<String>,
     },
+    ShowProjectNotes {
+        id: Option<String>,
+    },
+    ShowProjectCatchUp {
+        id: Option<String>,
+    },
     ShowProject {
         id: Option<String>,
     },
@@ -355,6 +361,8 @@ impl fmt::Debug for Command {
             Self::CreateProject { .. } => "CreateProject",
             Self::ListProjects { .. } => "ListProjects",
             Self::ShowProject { .. } => "ShowProject",
+            Self::ShowProjectNotes { .. } => "ShowProjectNotes",
+            Self::ShowProjectCatchUp { .. } => "ShowProjectCatchUp",
             Self::RenameProject { .. } => "RenameProject",
             Self::ArchiveProject { .. } => "ArchiveProject",
             Self::AttachProjectResource { .. } => "AttachProjectResource",
@@ -453,6 +461,9 @@ impl Command {
             | Self::ShowTodo { .. }
             | Self::ListProjects { .. }
             | Self::ShowProject { .. }
+            | Self::ShowProjectNotes { .. }
+            | Self::ShowProjectCatchUp { .. }
+            | Self::OpenExchange { .. }
             | Self::ShowProjectDashboard
             | Self::ShowProjectReview
             | Self::ListSkills
@@ -622,6 +633,8 @@ pub(crate) fn parse(input: &str) -> ParsedInput {
         },
         CommandKind::Projects => Command::ListProjects { filter: first },
         CommandKind::ProjectShow => Command::ShowProject { id: first },
+        CommandKind::ProjectNotes => Command::ShowProjectNotes { id: first },
+        CommandKind::ProjectCatchUp => Command::ShowProjectCatchUp { id: first },
         CommandKind::ProjectRename => Command::RenameProject {
             arguments: arguments.to_owned(),
         },

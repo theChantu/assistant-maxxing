@@ -26,6 +26,8 @@ use super::{
     validate_idempotency_key, validate_name,
 };
 
+mod notes;
+
 #[derive(Clone, Debug)]
 pub(crate) struct ProjectStore {
     db: DatabaseConnection,
@@ -1374,5 +1376,263 @@ mod tests {
         Utc.with_ymd_and_hms(2026, 9, 27, 12, 0, 0)
             .single()
             .unwrap()
+    }
+
+    /// Sends one owner message and returns its (conversation, message) IDs.
+    async fn say(
+        conversations: &crate::conversation::store::ConversationStore,
+        user_id: UserId,
+        text: &str,
+        at: DateTime<Utc>,
+    ) -> (String, String) {
+        let inbound = conversations
+            .append_inbound(
+                user_id,
+                &crate::transport::SourceEvent::new(
+                    Transport::new("test").unwrap(),
+                    ExternalId::new("scope").unwrap(),
+                    crate::transport::OperationId::new(Uuid::new_v4().to_string()).unwrap(),
+                    text.as_bytes(),
+                ),
+                text,
+                at,
+            )
+            .await
+            .unwrap();
+        (inbound.conversation_id, inbound.message_id)
+    }
+
+    #[tokio::test]
+    async fn notes_settle_once_derive_status_and_follow_their_sources() {
+        use crate::project::notes::{NewProjectNote, NoteKind, NoteStatus, Settlement};
+
+        let (_directory, pool, owner) = test_database().await;
+        let other = add_user(&pool, "other").await;
+        let store = ProjectStore::new(pool.clone());
+        let conversations = crate::conversation::store::ConversationStore::new(pool.clone());
+        let apartment = applied(store.create(owner, "Apartment", "p1", now()).await.unwrap());
+        let moving = applied(store.create(owner, "Moving", "p2", now()).await.unwrap());
+        let mut revision = 1;
+        let mut record = async |kind, content: &str, source: &str, settles, key: &str| {
+            let note = NewProjectNote {
+                kind,
+                content: content.to_owned(),
+                source_message_id: source.to_owned(),
+                settles,
+            };
+            let outcome = store
+                .record_note(owner, apartment.id, revision, &note, key, now())
+                .await;
+            if let Ok(ProjectMutationOutcome::Applied(project)) = &outcome {
+                revision = project.revision;
+            }
+            outcome
+        };
+        let note_id = |notes: &[crate::project::notes::ProjectNote], content: &str| {
+            notes
+                .iter()
+                .find(|note| note.content == content)
+                .unwrap()
+                .id
+                .clone()
+        };
+
+        let (first, pine) = say(&conversations, owner, "What about Pine St?", now()).await;
+        let (_, elm_oak) = say(&conversations, owner, "Elm and Oak, not Pine.", now()).await;
+        record(NoteKind::Suggestion, "Add Pine St.", &pine, None, "s")
+            .await
+            .unwrap();
+        let notes = store.notes(owner, apartment.id).await.unwrap();
+        let suggestion = note_id(&notes, "Add Pine St.");
+        // The first note attaches its conversation to the project.
+        assert_eq!(
+            store
+                .show(owner, apartment.id)
+                .await
+                .unwrap()
+                .resources
+                .conversation_ids,
+            [first]
+        );
+
+        // A decision cannot "supersede" a suggestion, and only a decision settles.
+        assert!(matches!(
+            record(
+                NoteKind::Decision,
+                "Elm and Oak.",
+                &elm_oak,
+                Some((suggestion.clone(), Settlement::Superseded)),
+                "bad"
+            )
+            .await,
+            Err(ProjectError::InvalidSettlement)
+        ));
+        record(
+            NoteKind::Decision,
+            "Shortlist is Elm and Oak.",
+            &elm_oak,
+            Some((suggestion.clone(), Settlement::Rejected)),
+            "d1",
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            record(
+                NoteKind::Decision,
+                "Pine after all.",
+                &elm_oak,
+                Some((suggestion.clone(), Settlement::Accepted)),
+                "again"
+            )
+            .await,
+            Err(ProjectError::NoteAlreadySettled)
+        ));
+        // A note of another project cannot be settled from this one.
+        let (_, moving_message) = say(&conversations, owner, "Book a van.", now()).await;
+        applied(
+            store
+                .record_note(
+                    owner,
+                    moving.id,
+                    1,
+                    &NewProjectNote {
+                        kind: NoteKind::OpenQuestion,
+                        content: "Which van company?".to_owned(),
+                        source_message_id: moving_message,
+                        settles: None,
+                    },
+                    "q",
+                    now(),
+                )
+                .await
+                .unwrap(),
+        );
+        let moving_question = note_id(
+            &store.notes(owner, moving.id).await.unwrap(),
+            "Which van company?",
+        );
+        assert!(matches!(
+            record(
+                NoteKind::Decision,
+                "Use the cheap van.",
+                &elm_oak,
+                Some((moving_question, Settlement::Resolved)),
+                "cross"
+            )
+            .await,
+            Err(ProjectError::NoteNotFound)
+        ));
+        assert!(matches!(
+            store
+                .record_note(
+                    owner,
+                    apartment.id,
+                    1,
+                    &NewProjectNote {
+                        kind: NoteKind::Decision,
+                        content: "Stale.".to_owned(),
+                        source_message_id: elm_oak.clone(),
+                        settles: None,
+                    },
+                    "stale",
+                    now(),
+                )
+                .await,
+            Err(ProjectError::StaleRevision { .. })
+        ));
+
+        // A week later, in a new conversation, the decision changes.
+        let later = now() + TimeDelta::days(7);
+        conversations.new_conversation(owner, later).await.unwrap();
+        let (second, maple) = say(&conversations, owner, "Drop Oak; add Maple.", later).await;
+        let first_decision = note_id(
+            &store.notes(owner, apartment.id).await.unwrap(),
+            "Shortlist is Elm and Oak.",
+        );
+        record(
+            NoteKind::Decision,
+            "Shortlist is Elm and Maple.",
+            &maple,
+            Some((first_decision.clone(), Settlement::Superseded)),
+            "d2",
+        )
+        .await
+        .unwrap();
+
+        let catch_up = store.catch_up(owner, apartment.id, later).await.unwrap();
+        let contents =
+            |notes: &crate::project::notes::Bounded<crate::project::notes::ProjectNote>| {
+                notes
+                    .items
+                    .iter()
+                    .map(|note| (note.content.clone(), note.status()))
+                    .collect::<Vec<_>>()
+            };
+        assert_eq!(
+            contents(&catch_up.decisions),
+            [(
+                "Shortlist is Elm and Maple.".to_owned(),
+                NoteStatus::Current
+            )]
+        );
+        assert_eq!(catch_up.decisions.items[0].source_conversation_id, second);
+        assert_eq!(
+            contents(&catch_up.settled),
+            [
+                (
+                    "Shortlist is Elm and Oak.".to_owned(),
+                    NoteStatus::Settled(Settlement::Superseded)
+                ),
+                (
+                    "Add Pine St.".to_owned(),
+                    NoteStatus::Settled(Settlement::Rejected)
+                ),
+            ]
+        );
+        assert!(catch_up.open.items.is_empty());
+        assert_eq!(catch_up.latest_exchange_at, Some(later));
+
+        // Other owners can neither read nor write the project, nor cite the owner's messages.
+        assert!(matches!(
+            store.catch_up(other, apartment.id, later).await,
+            Err(ProjectError::NotFound)
+        ));
+        let theirs = applied(store.create(other, "Theirs", "p3", now()).await.unwrap());
+        assert!(matches!(
+            store
+                .record_note(
+                    other,
+                    theirs.id,
+                    1,
+                    &NewProjectNote {
+                        kind: NoteKind::Decision,
+                        content: "Copy.".to_owned(),
+                        source_message_id: maple.clone(),
+                        settles: None,
+                    },
+                    "theirs",
+                    now(),
+                )
+                .await,
+            Err(ProjectError::NoteSourceNotFound)
+        ));
+
+        // Deleting the second conversation withdraws the decision it recorded.
+        conversations
+            .delete_conversation(owner, Some(&second), later)
+            .await
+            .unwrap();
+        let catch_up = store.catch_up(owner, apartment.id, later).await.unwrap();
+        assert_eq!(
+            contents(&catch_up.decisions),
+            [("Shortlist is Elm and Oak.".to_owned(), NoteStatus::Current)]
+        );
+        assert_eq!(
+            contents(&catch_up.settled),
+            [(
+                "Add Pine St.".to_owned(),
+                NoteStatus::Settled(Settlement::Rejected)
+            )]
+        );
     }
 }

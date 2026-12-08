@@ -9,6 +9,7 @@ use crate::{
     todo::{TodoId, TodoPriority},
 };
 
+pub(crate) mod notes;
 pub(crate) mod store;
 
 pub(crate) const MAX_PROJECT_NAME_BYTES: usize = 120;
@@ -305,7 +306,7 @@ pub(crate) enum ProjectError {
     Archived,
     #[error("project revision changed (expected {expected}, found {actual})")]
     StaleRevision { expected: u64, actual: u64 },
-    #[error("project resource kind must be todo, reminder, memory, or routine")]
+    #[error("project resource kind must be todo, reminder, memory, routine, or conversation")]
     InvalidResourceKind,
     #[error("project resource was not found")]
     ResourceNotFound,
@@ -315,6 +316,18 @@ pub(crate) enum ProjectError {
     ResourceLimit,
     #[error("project resource is not attached to this project")]
     ResourceNotAttached,
+    #[error("project note must contain between 1 and 500 UTF-8 bytes")]
+    InvalidNote,
+    #[error("only a decision can settle a note, and only in a way that fits its kind")]
+    InvalidSettlement,
+    #[error("project note was not found")]
+    NoteNotFound,
+    #[error("a note's source must be one of the owner's messages")]
+    NoteSourceNotFound,
+    #[error("that note has already been settled")]
+    NoteAlreadySettled,
+    #[error("a project can have at most 200 notes")]
+    NoteLimit,
     #[error("stored project field is invalid: {0}")]
     InvalidStoredValue(&'static str),
     #[error("stored project timestamp is invalid")]
@@ -340,6 +353,12 @@ impl fmt::Debug for ProjectError {
             Self::ResourceAlreadyAttached => "ResourceAlreadyAttached",
             Self::ResourceLimit => "ResourceLimit",
             Self::ResourceNotAttached => "ResourceNotAttached",
+            Self::InvalidNote => "InvalidNote",
+            Self::InvalidSettlement => "InvalidSettlement",
+            Self::NoteNotFound => "NoteNotFound",
+            Self::NoteSourceNotFound => "NoteSourceNotFound",
+            Self::NoteAlreadySettled => "NoteAlreadySettled",
+            Self::NoteLimit => "NoteLimit",
             Self::InvalidStoredValue(_) => "InvalidStoredValue",
             Self::InvalidTimestamp => "InvalidTimestamp",
             Self::InvalidId(_) => "InvalidId",

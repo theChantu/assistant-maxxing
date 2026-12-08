@@ -90,7 +90,7 @@ CREATE TABLE project_mutation_receipts (
     user_id INTEGER NOT NULL,
     key_hash TEXT NOT NULL CHECK (length(key_hash) = 64 AND key_hash NOT GLOB '*[^0-9a-f]*'),
     payload_hash TEXT NOT NULL CHECK (length(payload_hash) = 64 AND payload_hash NOT GLOB '*[^0-9a-f]*'),
-    action TEXT NOT NULL CHECK (action IN ('create', 'rename', 'archive', 'attach', 'detach')),
+    action TEXT NOT NULL CHECK (action IN ('create', 'rename', 'archive', 'attach', 'detach', 'note')),
     project_id TEXT NOT NULL,
     resulting_revision INTEGER NOT NULL CHECK (resulting_revision >= 1),
     created_at_unix INTEGER NOT NULL,

@@ -1884,7 +1884,8 @@ impl ConversationStore {
         search: &super::search::HistorySearch,
         exclude_message_id: Option<&str>,
     ) -> Result<Vec<super::search::HistoryMatch>, ConversationError> {
-        // A project's exchanges are the messages of its attached conversations.
+        // A project's exchanges are the messages of its attached conversations and the messages
+        // its notes cite.
         let rows = super::search::HistoryMatch::find_by_statement(Statement::from_sql_and_values(
             DbBackend::Sqlite,
             r#"
@@ -1898,8 +1899,11 @@ impl ConversationStore {
               AND m.role IN ('user', 'assistant') AND m.content IS NOT NULL AND m.id IS NOT ?3
               AND (?1 IS NULL OR instr(lower(m.content), lower(?1)) > 0)
               AND (?4 IS NULL OR m.conversation_id IN (
-                  SELECT conversation_id FROM project_conversations
-                  WHERE project_id = ?4 AND user_id = ?2))
+                      SELECT conversation_id FROM project_conversations
+                      WHERE project_id = ?4 AND user_id = ?2)
+                  OR m.id IN (
+                      SELECT source_message_id FROM project_notes
+                      WHERE project_id = ?4 AND user_id = ?2))
               AND (?5 IS NULL OR m.created_at_unix >= ?5)
               AND (?6 IS NULL OR m.created_at_unix < ?6)
             ORDER BY m.created_at_unix DESC, m.conversation_id, m.sequence DESC

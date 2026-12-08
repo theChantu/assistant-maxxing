@@ -367,6 +367,29 @@ and detach from projects; each change needs your approval:
   meantime needs a fresh proposal. “Add this conversation to Apartment search” attaches the
   conversation you are in.
 
+### Where did we leave off?
+
+Project notes record a project's decisions, suggestions, disagreements, and open questions so a
+later catch-up can cite them. In chat, the assistant proposes a note with `record_project_note`;
+the approval card quotes the note, the message it came from (your current message by default, or
+an earlier one found by search), and any earlier note it settles. A decision can replace an
+earlier decision, accept or reject a suggestion, or resolve a question or disagreement; each note
+is settled at most once. Recording a note also attaches its conversation to the project when that
+conversation belongs to no project yet.
+
+Notes are never edited. Their status is derived from the notes that still exist: deleting a
+conversation deletes the notes it is the source of, so a decision recorded there no longer counts,
+and the decision it replaced is current again.
+
+- `/project_notes <project-id>` lists a project's notes with their status and sources.
+- `/project_catch_up <project-id>` shows current decisions, open suggestions, disagreements, and
+  questions, recently settled notes, and open todos as their records state them now. Each list says
+  how many items exist when it shows fewer.
+
+“Where did we leave off on the apartment search?” uses the read-only `project_catch_up` tool, and
+the assistant can quote the original exchange with `open_exchange`. Notes are included in portable
+export and restore.
+
 Project tools are not available to autonomous routines. Archiving remains a slash command.
 
 ## Skills

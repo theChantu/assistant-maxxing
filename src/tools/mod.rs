@@ -22,6 +22,7 @@ mod automations;
 mod calendars;
 pub(crate) mod history;
 mod memory;
+mod project_notes;
 mod project_resources;
 mod projects;
 mod reminders;
@@ -230,16 +231,20 @@ impl ToolRegistry {
         self.register(Arc::new(reminders::SnoozeReminderTool { store, locks }))
     }
 
-    /// Adds the interactive project and Today tools. Routines don't get them: Today includes
-    /// pending approvals, and routine action scopes don't cover project changes.
+    /// Adds the interactive project, project note, and Today tools. Routines don't get them:
+    /// Today includes pending approvals, and routine action scopes don't cover project changes.
     pub(crate) fn register_project_chat(
         &mut self,
         projects: crate::project::store::ProjectStore,
         today: crate::today::TodayLoader,
     ) -> Result<(), ToolError> {
         self.register(Arc::new(project_resources::ChangeProjectResourceTool(
-            projects,
+            projects.clone(),
         )))?;
+        self.register(Arc::new(project_notes::RecordProjectNoteTool(
+            projects.clone(),
+        )))?;
+        self.register(Arc::new(project_notes::ProjectCatchUpTool(projects)))?;
         self.register(Arc::new(today::GetTodayTool(today)))
     }
 
@@ -417,6 +422,8 @@ fn autonomous_tool_allowed(
             | "view_skill"
             | "get_today"
             | "change_project_resource"
+            | "record_project_note"
+            | "project_catch_up"
             | "list_routines"
             | "get_routine"
             | "change_routine_state"

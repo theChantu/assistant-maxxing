@@ -1316,6 +1316,23 @@ impl ApplicationServices {
         self.projects.show(user.id, id).await
     }
 
+    pub(crate) async fn project_notes(
+        &self,
+        user: &User,
+        id: ProjectId,
+    ) -> Result<Vec<crate::project::notes::ProjectNote>, ProjectError> {
+        self.projects.notes(user.id, id).await
+    }
+
+    pub(crate) async fn project_catch_up(
+        &self,
+        user: &User,
+        id: ProjectId,
+        now: DateTime<Utc>,
+    ) -> Result<crate::project::notes::ProjectCatchUp, ProjectError> {
+        self.projects.catch_up(user.id, id, now).await
+    }
+
     pub(crate) async fn rename_project(
         &self,
         user: &User,

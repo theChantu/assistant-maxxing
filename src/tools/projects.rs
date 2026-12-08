@@ -674,6 +674,8 @@ pub(super) fn map_project_error(error: ProjectError) -> ToolError {
         | ProjectError::InvalidName
         | ProjectError::InvalidIdempotencyKey
         | ProjectError::InvalidResourceKind
+        | ProjectError::InvalidNote
+        | ProjectError::InvalidSettlement
         | ProjectError::InvalidId(_) => ToolError::InvalidArguments,
         ProjectError::Forbidden => ToolError::Execution,
         ProjectError::NotFound | ProjectError::ResourceNotFound => ToolError::Execution,
@@ -683,6 +685,10 @@ pub(super) fn map_project_error(error: ProjectError) -> ToolError {
         | ProjectError::ResourceAlreadyAttached
         | ProjectError::ResourceLimit
         | ProjectError::ResourceNotAttached
+        | ProjectError::NoteNotFound
+        | ProjectError::NoteSourceNotFound
+        | ProjectError::NoteAlreadySettled
+        | ProjectError::NoteLimit
         | ProjectError::Database(_)
         | ProjectError::InvalidStoredValue(_)
         | ProjectError::InvalidTimestamp => ToolError::Execution,

@@ -2695,6 +2695,154 @@ mod tests {
         );
     }
 
+    /// ROADMAP Phase 13: a rejected suggestion and a changed decision, recorded across two
+    /// conversations, are cited by the catch-up; deleting the later conversation withdraws the
+    /// decision it recorded.
+    #[tokio::test]
+    async fn catch_up_cites_a_rejected_suggestion_and_a_changed_decision_across_conversations() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(|request: &Request| {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let messages = body["messages"].as_array().unwrap();
+                let last = messages.last().unwrap();
+                let asked = messages
+                    .iter()
+                    .rev()
+                    .find(|message| message["role"] == "user")
+                    .and_then(|message| message["content"].as_str())
+                    .unwrap()
+                    .to_owned();
+                if last["role"] == "tool" {
+                    let result: serde_json::Value =
+                        serde_json::from_str(last["content"].as_str().unwrap()).unwrap();
+                    if result.get("current_decisions").is_none() {
+                        return chat_text("Noted.");
+                    }
+                    let first = |list: &str| result[list]["items"][0]["id"].clone();
+                    if asked.starts_with("No, ") {
+                        return chat_call(
+                            "record_project_note",
+                            json!({"project": "Apartment", "kind": "decision",
+                                "content": "Shortlist is Elm and Oak, not Pine.",
+                                "settles": first("open"), "settlement": "rejected"}),
+                        );
+                    }
+                    if asked.starts_with("Drop Oak") {
+                        return chat_call(
+                            "record_project_note",
+                            json!({"project": "Apartment", "kind": "decision",
+                                "content": "Shortlist is Elm and Maple.",
+                                "settles": first("current_decisions"), "settlement": "superseded"}),
+                        );
+                    }
+                    let cite = |item: &serde_json::Value| {
+                        format!(
+                            "{} [{} in {}]",
+                            item["content"].as_str().unwrap(),
+                            item["status"].as_str().unwrap(),
+                            item["source"]["conversation_id"].as_str().unwrap()
+                        )
+                    };
+                    let mut lines = vec![cite(&result["current_decisions"]["items"][0])];
+                    for item in result["recently_settled"]["items"].as_array().unwrap() {
+                        lines.push(cite(item));
+                    }
+                    return chat_text(&lines.join("\n"));
+                }
+                if asked.starts_with("Should we add Pine") {
+                    return chat_call(
+                        "record_project_note",
+                        json!({"project": "Apartment", "kind": "suggestion", "content": "Add Pine St."}),
+                    );
+                }
+                chat_call("project_catch_up", json!({"project": "Apartment"}))
+            })
+            .mount(&server)
+            .await;
+        let (service, _, _, _, owner) = service_with_application_tools(&server).await;
+        crate::project::store::ProjectStore::new(service.store.pool.clone())
+            .create(owner, "Apartment search", "project", timestamp())
+            .await
+            .unwrap();
+
+        let mut minute = 0;
+        let mut say = async |service: &ConversationService, text: &str| {
+            minute += 1;
+            let at = timestamp() + chrono::Duration::minutes(minute);
+            let event = format!("event-{minute}");
+            match service
+                .respond(owner, origin(&event, text, chrono_tz::UTC, "1"), text, at)
+                .await
+                .unwrap()
+            {
+                TurnOutcome::AwaitingApproval(approvals) => {
+                    service
+                        .decide_approval(ApprovalRequest {
+                            user_id: owner,
+                            approval_id: &approvals[0].id,
+                            decision: ApprovalDecision::Approve,
+                            provenance: provenance(service, owner, "1").await,
+                            now: at,
+                        })
+                        .await
+                        .unwrap();
+                    approvals[0].summary.clone()
+                }
+                answer => completed(answer).text,
+            }
+        };
+
+        let card = say(&service, "Should we add Pine St to the shortlist?").await;
+        assert!(card.starts_with("Record suggestion in project \"Apartment search\""));
+        let card = say(&service, "No, just Elm and Oak.").await;
+        assert!(card.ends_with("Rejects suggestion of 2026-08-05: \"Add Pine St.\""));
+        let first = service.store.active_transcript(owner, None).await.unwrap();
+        let first = first.conversation_id.unwrap();
+
+        // A week later, in a new conversation.
+        let second = service
+            .new_conversation(owner, timestamp() + chrono::Duration::days(7))
+            .await
+            .unwrap();
+        let card = say(&service, "Drop Oak; the shortlist is Elm and Maple.").await;
+        assert!(
+            card.contains(
+                "Replaces decision of 2026-08-05: \"Shortlist is Elm and Oak, not Pine.\""
+            )
+        );
+        assert!(card.ends_with("Also attaches the source conversation to this project."));
+
+        let answer = say(&service, "Where did we leave off on the apartment?").await;
+        assert_eq!(
+            answer,
+            format!(
+                "Shortlist is Elm and Maple. [current in {second}]\n\
+                 Shortlist is Elm and Oak, not Pine. [superseded in {first}]\n\
+                 Add Pine St. [rejected in {first}]"
+            )
+        );
+
+        // Deleting the second conversation withdraws the decision it recorded.
+        service
+            .new_conversation(owner, timestamp() + chrono::Duration::days(8))
+            .await
+            .unwrap();
+        service
+            .delete_conversation(owner, Some(&second))
+            .await
+            .unwrap();
+        let answer = say(&service, "Where did we leave off on the apartment?").await;
+        assert_eq!(
+            answer,
+            format!(
+                "Shortlist is Elm and Oak, not Pine. [current in {first}]\n\
+                 Add Pine St. [rejected in {first}]"
+            )
+        );
+        assert!(!answer.contains("Maple"));
+    }
+
     fn chat_text(text: &str) -> ResponseTemplate {
         ResponseTemplate::new(200)
             .set_body_json(json!({"choices":[{"finish_reason":"stop","message":{"content":text}}]}))

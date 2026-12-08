@@ -561,6 +561,13 @@ data, or arbitrary gameplay mutations.
 
 ### Phase 13: Search Conversations and Resume Projects
 
+**Status: implemented.** Conversations attach to projects; history search filters by phrase,
+project, and local dates and opens the surrounding exchange. Owner-approved project notes
+(decisions, suggestions, disagreements, open questions) cite their source messages, settle earlier
+notes, and drive the catch-up; statuses are derived, so deleting a source withdraws what it
+established. The acceptance case is covered by tests against a scripted model; it has not yet been
+checked with a live model.
+
 - Search owned conversations by phrase, project, and date. Return bounded, dated excerpts that open
   the original exchange. Treat retrieved messages as quoted evidence rather than instructions.
 - Add “Where did we leave off?” to Projects. Distinguish confirmed decisions, suggestions,

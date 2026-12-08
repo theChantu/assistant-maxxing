@@ -53,6 +53,8 @@ pub(crate) enum CommandKind {
     ProjectCreate,
     Projects,
     ProjectShow,
+    ProjectNotes,
+    ProjectCatchUp,
     ProjectRename,
     ProjectArchive,
     ProjectAttach,
@@ -495,6 +497,18 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         "/project_show <project-id>",
         CommandKind::ProjectShow,
         ArgumentCount::AtMost(1),
+    ),
+    spec(
+        "project_notes",
+        "/project_notes <project-id>",
+        CommandKind::ProjectNotes,
+        ArgumentCount::Exactly(1),
+    ),
+    spec(
+        "project_catch_up",
+        "/project_catch_up <project-id>",
+        CommandKind::ProjectCatchUp,
+        ArgumentCount::Exactly(1),
     ),
     spec(
         "project_rename",

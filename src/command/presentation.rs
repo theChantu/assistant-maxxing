@@ -1256,6 +1256,100 @@ pub(crate) fn skill_history(name: &str, revisions: &[SkillRevisionInfo], timezon
     output
 }
 
+/// One note line: its date, kind, status, quoted content, and where it came from.
+fn project_note_line(note: &crate::project::notes::ProjectNote) -> String {
+    let source = if note.source_role == "user" {
+        "you"
+    } else {
+        "assistant"
+    };
+    let mut line = format!(
+        "{} | {} | {} | “{}”\n  {} said it: /history_exchange {}",
+        note.created_at.format("%Y-%m-%d"),
+        note.kind.label(),
+        note.status().as_str(),
+        safe_content(&note.content),
+        source,
+        note.source_message_id
+    );
+    if let Some(link) = &note.settles {
+        line.push_str(&format!(
+            "\n  {} note {}",
+            link.settlement.verb(),
+            link.note_id
+        ));
+    }
+    if let Some(link) = &note.settled_by {
+        line.push_str(&format!(
+            "\n  {} on {} by note {}",
+            link.settlement.as_str(),
+            link.at.format("%Y-%m-%d"),
+            link.note_id
+        ));
+    }
+    line
+}
+
+pub(crate) fn project_notes(notes: &[crate::project::notes::ProjectNote]) -> String {
+    if notes.is_empty() {
+        return "No notes for this project yet.".to_owned();
+    }
+    let mut output = format!("Project notes ({})", notes.len());
+    for note in notes {
+        output.push_str(&format!("\n\n{} {}", note.id, project_note_line(note)));
+    }
+    truncate_utf8_bytes(output, MAX_PROJECT_OUTPUT_BYTES)
+}
+
+/// "Where did we leave off?": current decisions, open items, recent settlements, and todos.
+pub(crate) fn project_catch_up(catch_up: &crate::project::notes::ProjectCatchUp) -> String {
+    use crate::project::notes::Bounded;
+
+    fn heading<T>(title: &str, list: &Bounded<T>) -> String {
+        if list.total > list.items.len() {
+            format!("\n\n{title}: {} (showing {})", list.total, list.items.len())
+        } else {
+            format!("\n\n{title}: {}", list.total)
+        }
+    }
+
+    let mut output = format!(
+        "Where we left off: {}\nLast exchange: {}",
+        safe_content(&catch_up.project.name),
+        catch_up.latest_exchange_at.map_or_else(
+            || "none attached".to_owned(),
+            |at| at.format("%Y-%m-%d").to_string()
+        )
+    );
+    for (title, notes) in [
+        ("Current decisions", &catch_up.decisions),
+        ("Open", &catch_up.open),
+        ("Recently settled", &catch_up.settled),
+    ] {
+        output.push_str(&heading(title, notes));
+        for note in &notes.items {
+            output.push_str("\n- ");
+            output.push_str(&project_note_line(note));
+        }
+    }
+    output.push_str(&heading("Open todos", &catch_up.todos));
+    for todo in &catch_up.todos.items {
+        output.push_str(&format!(
+            "\n- {}{}{} ({})",
+            safe_content(&todo.title),
+            todo.priority
+                .map_or_else(String::new, |priority| format!(" | {}", priority.as_str())),
+            todo.due_at.map_or_else(String::new, |due| format!(
+                " | due {}{}",
+                due.format("%Y-%m-%d"),
+                if todo.overdue { ", overdue" } else { "" }
+            )),
+            todo.id
+        ));
+    }
+    truncate_utf8_bytes(output, MAX_PROJECT_OUTPUT_BYTES)
+}
+
 pub(crate) fn project(details: &ProjectDetails) -> String {
     let project = &details.project;
     let mut output = format!(

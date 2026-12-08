@@ -1411,6 +1411,24 @@ pub(crate) async fn execute(
             };
             Ok(display(presentation::project(&details)))
         }
+        Command::ShowProjectNotes { id } => {
+            let Some(id) = id.and_then(|value| value.parse::<ProjectId>().ok()) else {
+                return Ok(validation("Usage: /project_notes <project-id>"));
+            };
+            match services.project_notes(user, id).await {
+                Ok(notes) => Ok(display(presentation::project_notes(&notes))),
+                Err(error) => project_failure(error),
+            }
+        }
+        Command::ShowProjectCatchUp { id } => {
+            let Some(id) = id.and_then(|value| value.parse::<ProjectId>().ok()) else {
+                return Ok(validation("Usage: /project_catch_up <project-id>"));
+            };
+            match services.project_catch_up(user, id, context.now).await {
+                Ok(catch_up) => Ok(display(presentation::project_catch_up(&catch_up))),
+                Err(error) => project_failure(error),
+            }
+        }
         Command::RenameProject { arguments } => {
             let Some((id, remainder)) = split_argument(&arguments) else {
                 return Ok(project_rename_usage());
@@ -2867,10 +2885,15 @@ fn project_failure(error: ProjectError) -> Result<CommandOutcome, CommandError> 
         ProjectError::InvalidName
         | ProjectError::InvalidIdempotencyKey
         | ProjectError::InvalidListLimit
-        | ProjectError::InvalidResourceKind => {
+        | ProjectError::InvalidResourceKind
+        | ProjectError::InvalidNote
+        | ProjectError::InvalidSettlement => {
             Ok(validation("Project input is invalid or exceeds its limit."))
         }
-        ProjectError::NotFound | ProjectError::ResourceNotFound => {
+        ProjectError::NotFound
+        | ProjectError::ResourceNotFound
+        | ProjectError::NoteNotFound
+        | ProjectError::NoteSourceNotFound => {
             Ok(not_found("Project or project resource not found."))
         }
         ProjectError::Forbidden => Ok(forbidden("This project operation is not permitted.")),
@@ -2879,7 +2902,9 @@ fn project_failure(error: ProjectError) -> Result<CommandOutcome, CommandError> 
         | ProjectError::StaleRevision { .. }
         | ProjectError::ResourceAlreadyAttached
         | ProjectError::ResourceLimit
-        | ProjectError::ResourceNotAttached => Ok(conflict(
+        | ProjectError::ResourceNotAttached
+        | ProjectError::NoteAlreadySettled
+        | ProjectError::NoteLimit => Ok(conflict(
             "The project operation conflicts with its current state.",
         )),
         ProjectError::Database(_)
