@@ -34,6 +34,8 @@ pub(crate) enum CommandKind {
     Reminders,
     ReminderCancel,
     ReminderSnooze,
+    FollowUps,
+    FollowUpCancel,
     Remember,
     Memories,
     MemoryShow,
@@ -434,6 +436,18 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         "/memory_undo <id> confirm",
         CommandKind::MemoryUndo,
         ArgumentCount::AtMost(2),
+    ),
+    spec(
+        "follow_ups",
+        "/follow_ups",
+        CommandKind::FollowUps,
+        ArgumentCount::Exactly(0),
+    ),
+    spec(
+        "follow_up_cancel",
+        "/follow_up_cancel <id>",
+        CommandKind::FollowUpCancel,
+        ArgumentCount::AtMost(1),
     ),
     spec(
         "memory_why",

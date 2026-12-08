@@ -8,15 +8,19 @@ use chrono_tz::Tz;
 #[cfg(test)]
 use sea_orm::SqlxSqliteConnector;
 use sea_orm::{
-    ConnectionTrait, DatabaseConnection, DbBackend, FromQueryResult, SqliteTransactionMode,
-    Statement, TransactionOptions, TransactionTrait,
+    ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait,
+    FromQueryResult, QueryFilter, QueryOrder, QuerySelect, SqliteTransactionMode, Statement,
+    TransactionOptions, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::{identity::UserId, project::MAX_PROJECT_RESOURCES_PER_KIND};
+use crate::{
+    entity::follow_up as follow_up_entity, identity::UserId,
+    project::MAX_PROJECT_RESOURCES_PER_KIND,
+};
 
 pub(crate) const ARCHIVE_SCHEMA: &str = "assistant-maxxing.user-data.v6";
 pub(crate) const MAX_ARCHIVE_BYTES: usize = 10 * 1024 * 1024;
@@ -145,6 +149,15 @@ impl UserDataStore {
             [user_id.into(), limit_value()],
         )).all(&transaction).await?;
         ensure_bounded(&reminders)?;
+
+        let follow_ups = follow_up_entity::Entity::find()
+            .filter(follow_up_entity::Column::UserId.eq(user_id))
+            .order_by_asc(follow_up_entity::Column::CreatedAtUnix)
+            .order_by_asc(follow_up_entity::Column::Id)
+            .limit(u64::try_from(MAX_RECORDS_PER_SECTION + 1).unwrap_or(u64::MAX))
+            .all(&transaction)
+            .await?;
+        ensure_bounded(&follow_ups)?;
 
         let todo_rows = TodoRow::find_by_statement(Statement::from_sql_and_values(
             DbBackend::Sqlite,
@@ -302,6 +315,7 @@ impl UserDataStore {
             conversations,
             memories: memories.into_iter().map(ArchivedMemory::from).collect(),
             reminders: reminders.into_iter().map(ArchivedReminder::from).collect(),
+            follow_ups: follow_ups.into_iter().map(ArchivedFollowUp::from).collect(),
             todos,
             automations: automations
                 .into_iter()
@@ -455,6 +469,13 @@ impl UserDataStore {
             &archive_instance,
         )
         .await?;
+        restore_follow_ups(
+            &transaction,
+            user_id_value,
+            &archive.follow_ups,
+            &archive_instance,
+        )
+        .await?;
         let todo_map =
             restore_todos(&transaction, user_id_value, &archive.todos, &reminder_map).await?;
         let automation_map = restore_automations(
@@ -536,6 +557,7 @@ pub(crate) struct UserDataArchive {
     pub(crate) conversations: Vec<ArchivedConversation>,
     pub(crate) memories: Vec<ArchivedMemory>,
     pub(crate) reminders: Vec<ArchivedReminder>,
+    pub(crate) follow_ups: Vec<ArchivedFollowUp>,
     pub(crate) todos: Vec<ArchivedTodo>,
     pub(crate) automations: Vec<ArchivedAutomation>,
     pub(crate) projects: Vec<ArchivedProject>,
@@ -552,6 +574,7 @@ impl fmt::Debug for UserDataArchive {
             .field("conversation_count", &self.conversations.len())
             .field("memory_count", &self.memories.len())
             .field("reminder_count", &self.reminders.len())
+            .field("follow_up_count", &self.follow_ups.len())
             .field("todo_count", &self.todos.len())
             .field("automation_count", &self.automations.len())
             .field("project_count", &self.projects.len())
@@ -570,6 +593,7 @@ impl UserDataArchive {
             self.conversations.len(),
             self.memories.len(),
             self.reminders.len(),
+            self.follow_ups.len(),
             self.todos.len(),
             self.automations.len(),
             self.projects.len(),
@@ -655,6 +679,22 @@ impl UserDataArchive {
             {
                 return Err(UserDataError::InvalidArchive("memory supersession"));
             }
+        }
+        let mut follow_up_ids = std::collections::HashSet::new();
+        for follow_up in &self.follow_ups {
+            follow_up.validate()?;
+            if !follow_up_ids.insert(follow_up.archive_id.as_str()) {
+                return Err(UserDataError::InvalidArchive("duplicate follow-up"));
+            }
+        }
+        if self
+            .follow_ups
+            .iter()
+            .filter(|follow_up| follow_up.status == "scheduled")
+            .count()
+            > MAX_SCHEDULED_FOLLOW_UPS
+        {
+            return Err(UserDataError::InvalidArchive("scheduled follow-ups"));
         }
         let mut reminder_ids = std::collections::HashSet::new();
         let mut reminders_by_id = HashMap::new();
@@ -1141,6 +1181,99 @@ impl ArchivedReminder {
             Ok(())
         }
     }
+}
+
+/// Mirrors the `follow_ups_limit` trigger.
+const MAX_SCHEDULED_FOLLOW_UPS: usize = 20;
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ArchivedFollowUp {
+    pub(crate) archive_id: String,
+    pub(crate) topic: String,
+    pub(crate) note: String,
+    pub(crate) check_in_at_unix: i64,
+    pub(crate) status: String,
+    pub(crate) created_at_unix: i64,
+    pub(crate) settled_at_unix: Option<i64>,
+}
+
+impl fmt::Debug for ArchivedFollowUp {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ArchivedFollowUp")
+            .field("archive_id", &self.archive_id)
+            .field("topic", &"[REDACTED]")
+            .field("note", &"[REDACTED]")
+            .field("status", &self.status)
+            .finish()
+    }
+}
+
+impl ArchivedFollowUp {
+    fn validate(&self) -> Result<(), UserDataError> {
+        let settled_matches = match self.status.as_str() {
+            "scheduled" => self.settled_at_unix.is_none(),
+            "asked" | "cancelled" | "expired" => self
+                .settled_at_unix
+                .is_some_and(|at| at >= self.created_at_unix),
+            _ => false,
+        };
+        if Uuid::parse_str(&self.archive_id).is_err()
+            || !valid_text(&self.topic, crate::follow_up::MAX_TOPIC_BYTES)
+            || self.topic.contains('\n')
+            || !valid_text(&self.note, crate::follow_up::MAX_NOTE_BYTES)
+            || self.check_in_at_unix <= self.created_at_unix
+            || !settled_matches
+        {
+            Err(UserDataError::InvalidArchive("follow-up"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl From<follow_up_entity::Model> for ArchivedFollowUp {
+    fn from(row: follow_up_entity::Model) -> Self {
+        Self {
+            archive_id: row.id,
+            topic: row.topic,
+            note: row.note,
+            check_in_at_unix: row.check_in_at_unix,
+            status: row.status,
+            created_at_unix: row.created_at_unix,
+            settled_at_unix: row.terminal_at_unix,
+        }
+    }
+}
+
+/// Restores follow-ups with their status. A scheduled follow-up whose time has passed is
+/// expired by the next check-in sweep, as it would have been in the original account.
+async fn restore_follow_ups<C: ConnectionTrait>(
+    connection: &C,
+    user_id: i64,
+    follow_ups: &[ArchivedFollowUp],
+    archive_instance: &str,
+) -> Result<(), UserDataError> {
+    for follow_up in follow_ups {
+        follow_up_entity::Entity::insert(follow_up_entity::ActiveModel {
+            id: Set(Uuid::new_v4().to_string()),
+            user_id: Set(user_id),
+            topic: Set(follow_up.topic.clone()),
+            note: Set(follow_up.note.clone()),
+            check_in_at_unix: Set(follow_up.check_in_at_unix),
+            status: Set(follow_up.status.clone()),
+            creation_idempotency_key: Set(format!(
+                "restore:{archive_instance}:{}",
+                follow_up.archive_id
+            )),
+            created_at_unix: Set(follow_up.created_at_unix),
+            terminal_at_unix: Set(follow_up.settled_at_unix),
+        })
+        .exec_without_returning(connection)
+        .await?;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -2059,6 +2192,7 @@ async fn clear_portable_state<C: ConnectionTrait>(
         "automations",
         "todos",
         "reminders",
+        "follow_ups",
         "conversations",
         "memories",
     ] {
@@ -3008,6 +3142,18 @@ mod tests {
         );
         assert_eq!(exported.memories[0].content, "private memory");
         assert_eq!(exported.reminders[0].content, "private reminder");
+        let follow_ups = exported
+            .follow_ups
+            .iter()
+            .map(|follow_up| (follow_up.topic.as_str(), follow_up.status.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            follow_ups,
+            [
+                ("private interview", "scheduled"),
+                ("private exam", "cancelled")
+            ]
+        );
         assert_eq!(exported.todos[0].title, "private todo");
         assert_eq!(exported.automations[0].content, "private automation");
         assert_eq!(exported.automations[0].kind, "routine");
@@ -3498,6 +3644,24 @@ mod tests {
             delivered_at_unix: None,
             failed_at_unix: None,
             cancelled_at_unix: None,
+        });
+        archive.follow_ups.push(super::ArchivedFollowUp {
+            archive_id: Uuid::new_v4().to_string(),
+            topic: "private interview".to_owned(),
+            note: "private note".to_owned(),
+            check_in_at_unix: (now + TimeDelta::hours(30)).timestamp(),
+            status: "scheduled".to_owned(),
+            created_at_unix: now.timestamp(),
+            settled_at_unix: None,
+        });
+        archive.follow_ups.push(super::ArchivedFollowUp {
+            archive_id: Uuid::new_v4().to_string(),
+            topic: "private exam".to_owned(),
+            note: "private note".to_owned(),
+            check_in_at_unix: (now + TimeDelta::hours(1)).timestamp(),
+            status: "cancelled".to_owned(),
+            created_at_unix: now.timestamp() + 1,
+            settled_at_unix: Some(now.timestamp() + 1),
         });
         let todo_id = Uuid::new_v4().to_string();
         archive.todos.push(ArchivedTodo {

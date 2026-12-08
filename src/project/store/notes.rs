@@ -380,7 +380,7 @@ async fn project_notes<C: ConnectionTrait>(
     NoteRow::find_by_statement(Statement::from_sql_and_values(
         DbBackend::Sqlite,
         format!(
-            "{NOTE_COLUMNS} WHERE n.project_id = ? AND n.user_id = ? ORDER BY n.created_at_unix, n.id"
+            "{NOTE_COLUMNS} WHERE n.project_id = ? AND n.user_id = ? ORDER BY n.created_at_unix, n.rowid"
         ),
         [project_id.to_string().into(), user_id.as_i64().into()],
     ))

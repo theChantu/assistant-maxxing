@@ -115,6 +115,10 @@ pub(crate) enum Command {
         arguments: String,
     },
     ExplainMemories,
+    ListFollowUps,
+    CancelFollowUp {
+        id: Option<String>,
+    },
     ForgetMemory {
         arguments: String,
     },
@@ -358,6 +362,8 @@ impl fmt::Debug for Command {
             Self::ForgetMemory { .. } => "ForgetMemory",
             Self::UndoCorrection { .. } => "UndoCorrection",
             Self::ExplainMemories => "ExplainMemories",
+            Self::ListFollowUps => "ListFollowUps",
+            Self::CancelFollowUp { .. } => "CancelFollowUp",
             Self::ExportMemory { .. } => "ExportMemory",
             Self::MemoryInference { .. } => "MemoryInference",
             Self::CreateTodo { .. } => "CreateTodo",
@@ -466,6 +472,7 @@ impl Command {
             | Self::ListMemories { .. }
             | Self::ShowMemory { .. }
             | Self::ExplainMemories
+            | Self::ListFollowUps
             | Self::ExportMemory { .. }
             | Self::MemoryInference { value: None }
             | Self::ListTodos { .. }
@@ -626,6 +633,8 @@ pub(crate) fn parse(input: &str) -> ParsedInput {
             arguments: arguments.to_owned(),
         },
         CommandKind::MemoryWhy => Command::ExplainMemories,
+        CommandKind::FollowUps => Command::ListFollowUps,
+        CommandKind::FollowUpCancel => Command::CancelFollowUp { id: first },
         CommandKind::MemoryExport => Command::ExportMemory { target: first },
         CommandKind::MemoryInference => Command::MemoryInference { value: first },
         CommandKind::TodoCreate => Command::CreateTodo {

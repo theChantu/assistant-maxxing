@@ -5,7 +5,7 @@ use chrono_tz::Tz;
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::{identity::UserId, todo::TodoId, transport::DeliveryTarget};
+use crate::{follow_up::FollowUpId, identity::UserId, todo::TodoId, transport::DeliveryTarget};
 
 pub(crate) mod store;
 pub(crate) mod worker;
@@ -46,6 +46,7 @@ impl fmt::Debug for ProactiveSettings {
 pub(crate) enum ProactiveReason {
     Overdue,
     HighDueSoon,
+    FollowUp,
 }
 
 impl ProactiveReason {
@@ -53,6 +54,7 @@ impl ProactiveReason {
         match self {
             Self::Overdue => "overdue",
             Self::HighDueSoon => "high_due_soon",
+            Self::FollowUp => "follow_up",
         }
     }
 
@@ -60,6 +62,55 @@ impl ProactiveReason {
         match self {
             Self::Overdue => "An open medium- or high-priority todo is overdue.",
             Self::HighDueSoon => "An open high-priority todo is due within 24 hours.",
+            Self::FollowUp => "The owner asked to be checked in with about this.",
+        }
+    }
+}
+
+/// What a check-in is about.
+#[derive(Clone)]
+pub(crate) enum ProactiveSubject {
+    Todo {
+        id: TodoId,
+        revision: u64,
+        title: String,
+        priority: String,
+        due_at: DateTime<Utc>,
+    },
+    FollowUp {
+        id: FollowUpId,
+        topic: String,
+        note: String,
+        check_in_at: DateTime<Utc>,
+    },
+}
+
+impl fmt::Debug for ProactiveSubject {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Todo {
+                id,
+                revision,
+                priority,
+                due_at,
+                ..
+            } => formatter
+                .debug_struct("Todo")
+                .field("id", id)
+                .field("revision", revision)
+                .field("title", &"[REDACTED]")
+                .field("priority", priority)
+                .field("due_at", due_at)
+                .finish(),
+            Self::FollowUp {
+                id, check_in_at, ..
+            } => formatter
+                .debug_struct("FollowUp")
+                .field("id", id)
+                .field("topic", &"[REDACTED]")
+                .field("note", &"[REDACTED]")
+                .field("check_in_at", check_in_at)
+                .finish(),
         }
     }
 }
@@ -68,11 +119,7 @@ impl ProactiveReason {
 pub(crate) struct ProactiveClaim {
     pub(crate) run_id: Uuid,
     pub(crate) user_id: UserId,
-    pub(crate) todo_id: TodoId,
-    pub(crate) todo_revision: u64,
-    pub(crate) todo_title: String,
-    pub(crate) priority: String,
-    pub(crate) due_at: DateTime<Utc>,
+    pub(crate) subject: ProactiveSubject,
     pub(crate) reason: ProactiveReason,
     pub(crate) timezone: Tz,
     pub(crate) model_alias: String,
@@ -86,11 +133,7 @@ impl fmt::Debug for ProactiveClaim {
             .debug_struct("ProactiveClaim")
             .field("run_id", &self.run_id)
             .field("user_id", &self.user_id)
-            .field("todo_id", &self.todo_id)
-            .field("todo_revision", &self.todo_revision)
-            .field("todo_title", &"[REDACTED]")
-            .field("priority", &self.priority)
-            .field("due_at", &self.due_at)
+            .field("subject", &self.subject)
             .field("reason", &self.reason)
             .field("timezone", &self.timezone)
             .field("model_alias", &"[REDACTED]")

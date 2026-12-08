@@ -387,13 +387,13 @@ impl DeliveryStore {
                             WHERE proactive_runs.id = delivery_outbox.proactive_run_id
                                 AND proactive_runs.user_id = delivery_outbox.user_id
                                 AND proactive_runs.status = 'queued'
-                                AND EXISTS (
+                                AND (proactive_runs.subject_kind = 'follow_up' OR EXISTS (
                                     SELECT 1 FROM todos
                                     WHERE todos.id = proactive_runs.todo_id
                                         AND todos.user_id = proactive_runs.user_id
                                         AND todos.status = 'open'
                                         AND todos.revision = proactive_runs.todo_revision
-                                )
+                                ))
                                 AND EXISTS (
                                     SELECT 1 FROM proactive_settings
                                     WHERE proactive_settings.user_id = proactive_runs.user_id
@@ -456,15 +456,17 @@ impl DeliveryStore {
                     )
                     AND EXISTS (
                         SELECT 1 FROM proactive_runs
-                        JOIN todos ON todos.id = proactive_runs.todo_id
+                        LEFT JOIN todos ON todos.id = proactive_runs.todo_id
                             AND todos.user_id = proactive_runs.user_id
                         JOIN proactive_settings
                             ON proactive_settings.user_id = proactive_runs.user_id
                         WHERE proactive_runs.id = delivery_outbox.proactive_run_id
                             AND proactive_runs.user_id = delivery_outbox.user_id
                             AND proactive_runs.status = 'queued'
-                            AND todos.status = 'open'
-                            AND todos.revision = proactive_runs.todo_revision
+                            AND (proactive_runs.subject_kind = 'follow_up' OR (
+                                todos.status = 'open'
+                                AND todos.revision = proactive_runs.todo_revision
+                            ))
                             AND proactive_settings.enabled = 1
                     )
                     AND EXISTS (

@@ -20,6 +20,7 @@ use crate::{
 
 mod automations;
 mod calendars;
+pub(crate) mod follow_ups;
 pub(crate) mod history;
 mod memory;
 mod project_notes;
@@ -429,6 +430,9 @@ fn autonomous_tool_allowed(
             | "get_routine"
             | "change_routine_state"
             | "create_routine"
+            | "schedule_follow_up"
+            | "list_follow_ups"
+            | "cancel_follow_up"
     ) {
         return false;
     }
@@ -467,8 +471,19 @@ fn application_tools(
     project_store: ProjectStore,
     calendar_service: crate::calendar::CalendarService,
 ) -> Vec<Arc<dyn Tool>> {
+    // Follow-ups and check-in settings live in the same database as projects.
+    let follow_up_store =
+        crate::follow_up::store::FollowUpStore::from_connection(project_store.connection());
+    let proactive_store =
+        crate::proactive::store::ProactiveStore::from_connection(project_store.connection());
     let tools: Vec<Arc<dyn Tool>> = vec![
         Arc::new(CurrentTimeTool),
+        Arc::new(follow_ups::ScheduleFollowUpTool {
+            store: follow_up_store.clone(),
+            proactive: proactive_store,
+        }),
+        Arc::new(follow_ups::ListFollowUpsTool(follow_up_store.clone())),
+        Arc::new(follow_ups::CancelFollowUpTool(follow_up_store)),
         Arc::new(memory::RememberMemoryTool::new(
             memory_store.clone(),
             project_store.clone(),

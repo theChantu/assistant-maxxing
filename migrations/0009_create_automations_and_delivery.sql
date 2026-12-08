@@ -209,20 +209,74 @@ BEGIN
     VALUES (NEW.user_id, NEW.created_at_unix);
 END;
 
+-- Owner-approved check-ins about something that matters to them, such as "how did the interview
+-- go?". Each is asked at most once, by a proactive run, within the owner's check-in policy, and
+-- expires if it could not be asked within 48 hours of its time.
+CREATE TABLE follow_ups (
+    id TEXT PRIMARY KEY NOT NULL CHECK (length(id) = 36),
+    user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    topic TEXT NOT NULL CHECK (
+        length(trim(topic, char(9) || char(10) || char(11) || char(12) || char(13) || ' ')) > 0
+        AND length(CAST(topic AS BLOB)) <= 120
+    ),
+    note TEXT NOT NULL CHECK (
+        length(trim(note, char(9) || char(10) || char(11) || char(12) || char(13) || ' ')) > 0
+        AND length(CAST(note AS BLOB)) <= 500
+    ),
+    check_in_at_unix INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('scheduled', 'asked', 'cancelled', 'expired')),
+    creation_idempotency_key TEXT NOT NULL CHECK (
+        length(trim(creation_idempotency_key)) > 0
+        AND length(CAST(creation_idempotency_key AS BLOB)) <= 512
+    ),
+    created_at_unix INTEGER NOT NULL,
+    terminal_at_unix INTEGER,
+    UNIQUE (id, user_id),
+    UNIQUE (user_id, creation_idempotency_key),
+    CHECK (check_in_at_unix > created_at_unix),
+    CHECK ((status = 'scheduled') = (terminal_at_unix IS NULL)),
+    CHECK (terminal_at_unix IS NULL OR terminal_at_unix >= created_at_unix)
+) STRICT;
+
+CREATE INDEX follow_ups_due_idx ON follow_ups (status, check_in_at_unix, user_id);
+
+CREATE TRIGGER follow_ups_limit
+BEFORE INSERT ON follow_ups
+WHEN NEW.status = 'scheduled' AND (
+    SELECT COUNT(*) FROM follow_ups WHERE user_id = NEW.user_id AND status = 'scheduled'
+) >= 20
+BEGIN
+    SELECT RAISE(ABORT, 'follow-up limit reached');
+END;
+
+CREATE TRIGGER follow_ups_validate_transition
+BEFORE UPDATE ON follow_ups
+WHEN OLD.status != 'scheduled'
+    OR NEW.id != OLD.id OR NEW.user_id != OLD.user_id OR NEW.topic != OLD.topic
+    OR NEW.note != OLD.note OR NEW.check_in_at_unix != OLD.check_in_at_unix
+    OR NEW.creation_idempotency_key != OLD.creation_idempotency_key
+    OR NEW.created_at_unix != OLD.created_at_unix
+BEGIN
+    SELECT RAISE(ABORT, 'follow-up is immutable once settled');
+END;
+
+-- A proactive run checks in about one subject: an open todo revision, or a follow-up.
 CREATE TABLE proactive_runs (
     id TEXT PRIMARY KEY NOT NULL CHECK (length(id) = 36),
     user_id INTEGER NOT NULL,
-    todo_id TEXT NOT NULL CHECK (length(todo_id) = 36),
-    todo_revision INTEGER NOT NULL CHECK (todo_revision >= 1),
-    todo_title_snapshot TEXT NOT NULL CHECK (
+    subject_kind TEXT NOT NULL CHECK (subject_kind IN ('todo', 'follow_up')),
+    follow_up_id TEXT CHECK (follow_up_id IS NULL OR length(follow_up_id) = 36),
+    todo_id TEXT CHECK (todo_id IS NULL OR length(todo_id) = 36),
+    todo_revision INTEGER CHECK (todo_revision >= 1),
+    todo_title_snapshot TEXT CHECK (
         length(trim(todo_title_snapshot, char(9) || char(10) || char(11) || char(12) || char(13) || ' ')) > 0
         AND length(CAST(todo_title_snapshot AS BLOB)) <= 512
     ),
-    todo_priority_snapshot TEXT NOT NULL CHECK (
+    todo_priority_snapshot TEXT CHECK (
         todo_priority_snapshot IN ('medium', 'high')
     ),
-    todo_due_at_unix_snapshot INTEGER NOT NULL,
-    reason_kind TEXT NOT NULL CHECK (reason_kind IN ('overdue', 'high_due_soon')),
+    todo_due_at_unix_snapshot INTEGER,
+    reason_kind TEXT NOT NULL CHECK (reason_kind IN ('overdue', 'high_due_soon', 'follow_up')),
     reason_detail TEXT NOT NULL CHECK (
         length(trim(reason_detail)) > 0 AND length(CAST(reason_detail AS BLOB)) <= 256
     ),
@@ -259,8 +313,19 @@ CREATE TABLE proactive_runs (
     ),
     UNIQUE (id, user_id),
     UNIQUE (user_id, todo_id, todo_revision),
+    UNIQUE (user_id, follow_up_id),
     FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE,
     FOREIGN KEY (todo_id, user_id) REFERENCES todos (id, user_id) ON DELETE CASCADE,
+    FOREIGN KEY (follow_up_id, user_id) REFERENCES follow_ups (id, user_id) ON DELETE CASCADE,
+    CHECK (
+        (subject_kind = 'todo' AND follow_up_id IS NULL AND todo_id IS NOT NULL
+            AND todo_revision IS NOT NULL AND todo_title_snapshot IS NOT NULL
+            AND todo_priority_snapshot IS NOT NULL AND todo_due_at_unix_snapshot IS NOT NULL)
+        OR (subject_kind = 'follow_up' AND follow_up_id IS NOT NULL AND todo_id IS NULL
+            AND todo_revision IS NULL AND todo_title_snapshot IS NULL
+            AND todo_priority_snapshot IS NULL AND todo_due_at_unix_snapshot IS NULL
+            AND reason_kind = 'follow_up')
+    ),
     CHECK (claimed_at_unix IS NULL OR claimed_at_unix >= created_at_unix),
     CHECK (queued_at_unix IS NULL OR queued_at_unix >= created_at_unix),
     CHECK (terminal_at_unix IS NULL OR terminal_at_unix >= created_at_unix),
@@ -270,6 +335,7 @@ CREATE TABLE proactive_runs (
         OR (reason_kind = 'high_due_soon' AND todo_priority_snapshot = 'high'
             AND todo_due_at_unix_snapshot >= created_at_unix
             AND todo_due_at_unix_snapshot <= created_at_unix + 86400)
+        OR (reason_kind = 'follow_up' AND subject_kind = 'follow_up')
     ),
     CHECK (
         (status = 'pending' AND claim_token IS NULL AND claimed_at_unix IS NULL
@@ -305,7 +371,7 @@ CREATE UNIQUE INDEX proactive_runs_one_nonterminal_idx
     WHERE status IN ('pending', 'running', 'queued');
 
 CREATE TRIGGER proactive_runs_identity_immutable
-BEFORE UPDATE OF id, user_id, todo_id, todo_revision, todo_title_snapshot,
+BEFORE UPDATE OF id, user_id, subject_kind, follow_up_id, todo_id, todo_revision, todo_title_snapshot,
     todo_priority_snapshot, todo_due_at_unix_snapshot, reason_kind, reason_detail,
     local_date, timezone, model_alias, created_at_unix ON proactive_runs
 BEGIN

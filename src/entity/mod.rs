@@ -12,6 +12,7 @@ pub(crate) mod conversation_summary_job;
 pub(crate) mod delivery_attempt;
 pub(crate) mod delivery_outbox;
 pub(crate) mod execution_receipt;
+pub(crate) mod follow_up;
 pub(crate) mod game_advice_invocation;
 pub(crate) mod invite_code;
 pub(crate) mod memory;

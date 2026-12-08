@@ -284,19 +284,16 @@ pub(crate) fn group_notes(
     let mut decisions = Vec::new();
     let mut open = Vec::new();
     let mut settled = Vec::new();
-    for note in notes {
+    // Notes arrive in the order they were recorded. Walking them newest-first and sorting stably
+    // keeps notes recorded in the same second in their real order, rather than by random ID.
+    for note in notes.into_iter().rev() {
         match note.status() {
             NoteStatus::Current => decisions.push(note),
             NoteStatus::Open => open.push(note),
             NoteStatus::Settled(_) => settled.push(note),
         }
     }
-    let newest = |left: &ProjectNote, right: &ProjectNote| {
-        right
-            .created_at
-            .cmp(&left.created_at)
-            .then_with(|| right.id.cmp(&left.id))
-    };
+    let newest = |left: &ProjectNote, right: &ProjectNote| right.created_at.cmp(&left.created_at);
     decisions.sort_by(newest);
     open.sort_by(newest);
     settled.sort_by(|left, right| {

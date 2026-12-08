@@ -603,7 +603,7 @@ fn resolve_due_at(
     )
 }
 
-fn resolve_local_time(
+pub(super) fn resolve_local_time(
     due_at_local: &str,
     timezone: &str,
     utc_offset: Option<&str>,

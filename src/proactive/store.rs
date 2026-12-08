@@ -19,14 +19,17 @@ use sqlx::SqlitePool;
 use uuid::Uuid;
 
 use crate::{
-    entity::{delivery_outbox, proactive_run, proactive_setting, query::active_user_ids, todo},
+    entity::{
+        delivery_outbox, follow_up, proactive_run, proactive_setting, query::active_user_ids, todo,
+    },
+    follow_up::{EXPIRY as FOLLOW_UP_EXPIRY, store::expire_overdue},
     identity::UserId,
     transport::{DeliveryTarget, ExternalId, Transport},
 };
 
 use super::{
     MAX_DAILY_LIMIT, MAX_GENERATION_ATTEMPTS, MIN_DAILY_LIMIT, MIN_INTERVAL_HOURS, ProactiveClaim,
-    ProactiveError, ProactiveReason, ProactiveSettings, is_quiet,
+    ProactiveError, ProactiveReason, ProactiveSettings, ProactiveSubject, is_quiet,
 };
 
 const MAX_CANDIDATES: i64 = 100;
@@ -306,6 +309,7 @@ impl ProactiveStore {
         let transaction = self.begin_immediate().await?;
         recover_stale(&transaction, now, stale_before).await?;
         suppress_invalid_pending(&transaction, now).await?;
+        expire_overdue(&transaction, None, now).await?;
         suppress_changed_alias_pending(&transaction, model_alias, now).await?;
 
         let retry_cursor = self.retry_cursor.load(Ordering::Relaxed);
@@ -426,6 +430,20 @@ impl ProactiveStore {
             .exec(&transaction)
             .await?;
         ensure_one(queued.rows_affected)?;
+        if let ProactiveSubject::FollowUp { id, .. } = &claim.subject {
+            let asked = follow_up::Entity::update_many()
+                .col_expr(follow_up::Column::Status, Expr::value("asked"))
+                .col_expr(
+                    follow_up::Column::TerminalAtUnix,
+                    Expr::value(now.timestamp()),
+                )
+                .filter(follow_up::Column::Id.eq(id.to_string()))
+                .filter(follow_up::Column::UserId.eq(claim.user_id.as_i64()))
+                .filter(follow_up::Column::Status.eq("scheduled"))
+                .exec(&transaction)
+                .await?;
+            ensure_one(asked.rows_affected)?;
+        }
         delivery_outbox::Entity::insert(delivery_outbox::ActiveModel {
             id: Set(Uuid::new_v4().to_string()),
             user_id: Set(claim.user_id.as_i64()),
@@ -519,14 +537,48 @@ async fn insert_claim<C: ConnectionTrait>(
     let run_id = Uuid::new_v4();
     let claim_token = Uuid::new_v4();
     let reason = parse_reason(&candidate.reason_kind)?;
+    let user_id = candidate.user_id;
+    let subject = candidate.subject.clone().into_subject()?;
+    let (subject_kind, follow_up_id, todo_id, todo_revision, title, priority, due_at_unix) =
+        match &subject {
+            ProactiveSubject::Todo {
+                id,
+                revision,
+                title,
+                priority,
+                due_at,
+            } => (
+                "todo",
+                None,
+                Some(id.to_string()),
+                Some(
+                    i64::try_from(*revision)
+                        .map_err(|_| ProactiveError::InvalidStoredValue("todo revision"))?,
+                ),
+                Some(title.clone()),
+                Some(priority.clone()),
+                Some(due_at.timestamp()),
+            ),
+            ProactiveSubject::FollowUp { id, .. } => (
+                "follow_up",
+                Some(id.to_string()),
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
+        };
     proactive_run::Entity::insert(proactive_run::ActiveModel {
         id: Set(run_id.to_string()),
-        user_id: Set(candidate.user_id),
-        todo_id: Set(candidate.todo_id.clone()),
-        todo_revision: Set(candidate.todo_revision),
-        todo_title_snapshot: Set(candidate.todo_title.clone()),
-        todo_priority_snapshot: Set(candidate.priority.clone()),
-        todo_due_at_unix_snapshot: Set(candidate.due_at_unix),
+        user_id: Set(user_id),
+        subject_kind: Set(subject_kind.to_owned()),
+        follow_up_id: Set(follow_up_id),
+        todo_id: Set(todo_id),
+        todo_revision: Set(todo_revision),
+        todo_title_snapshot: Set(title),
+        todo_priority_snapshot: Set(priority),
+        todo_due_at_unix_snapshot: Set(due_at_unix),
         reason_kind: Set(reason.as_str().to_owned()),
         reason_detail: Set(reason.detail().to_owned()),
         local_date: Set(local_date.to_string()),
@@ -545,14 +597,16 @@ async fn insert_claim<C: ConnectionTrait>(
     })
     .exec_without_returning(connection)
     .await?;
-    candidate.into_claim(
+    Ok(ProactiveClaim {
         run_id,
-        claim_token,
-        1,
-        timezone,
+        user_id: UserId::from_i64(user_id),
+        subject,
         reason,
-        model_alias.to_owned(),
-    )
+        timezone,
+        model_alias: model_alias.to_owned(),
+        claim_token,
+        attempt: 1,
+    })
 }
 
 async fn fresh_candidates<C: ConnectionTrait>(
@@ -564,32 +618,58 @@ async fn fresh_candidates<C: ConnectionTrait>(
         CandidateRow::find_by_statement(Statement::from_sql_and_values(
             DbBackend::Sqlite,
             r#"
-        WITH ranked AS (
-            SELECT todos.id AS todo_id, todos.user_id,
-                todos.revision AS todo_revision, todos.title AS todo_title,
-                todos.priority, todos.due_at_unix, user_settings.timezone,
+        WITH eligible_users AS (
+            SELECT users.id AS user_id, user_settings.timezone,
                 proactive_settings.quiet_start_local, proactive_settings.quiet_end_local,
                 proactive_settings.daily_limit, proactive_settings.snoozed_until_unix,
-                proactive_settings.delivery_transport, proactive_settings.delivery_address,
-                CASE WHEN todos.due_at_unix < ? THEN 'overdue' ELSE 'high_due_soon' END
-                    AS reason_kind,
-                ROW_NUMBER() OVER (
-                    PARTITION BY todos.user_id
-                    ORDER BY CASE todos.priority WHEN 'high' THEN 0 ELSE 1 END,
-                        todos.due_at_unix, todos.updated_at_unix, todos.id
-                ) AS candidate_rank
-            FROM todos
-            JOIN users ON users.id = todos.user_id
-            JOIN user_settings ON user_settings.user_id = todos.user_id
-            JOIN proactive_settings ON proactive_settings.user_id = todos.user_id
-            WHERE todos.user_id > ?
+                proactive_settings.delivery_transport, proactive_settings.delivery_address
+            FROM users
+            JOIN user_settings ON user_settings.user_id = users.id
+            JOIN proactive_settings ON proactive_settings.user_id = users.id
+            WHERE users.id > ?
                 AND users.status = 'active' AND proactive_settings.enabled = 1
                 AND (user_settings.low_energy_until_unix IS NULL
                     OR user_settings.low_energy_until_unix <= ?)
                 AND proactive_settings.delivery_transport IS NOT NULL
                 AND (proactive_settings.snoozed_until_unix IS NULL
                     OR proactive_settings.snoozed_until_unix <= ?)
-                AND todos.status = 'open' AND todos.due_at_unix IS NOT NULL
+                AND NOT EXISTS (
+                    SELECT 1 FROM proactive_runs
+                    WHERE proactive_runs.user_id = users.id
+                        AND proactive_runs.status IN ('pending', 'running', 'queued')
+                )
+                AND NOT EXISTS (
+                    SELECT 1 FROM proactive_runs
+                    WHERE proactive_runs.user_id = users.id
+                        AND proactive_runs.created_at_unix > ?
+                )
+        ),
+        subjects AS (
+            -- Follow-ups the owner asked for come before todo check-ins.
+            SELECT follow_ups.user_id, 'follow_up' AS subject_kind, 0 AS subject_rank,
+                follow_ups.check_in_at_unix AS sort_at, follow_ups.created_at_unix AS sort_tie,
+                follow_ups.id AS sort_id,
+                NULL AS todo_id, NULL AS todo_revision, NULL AS todo_title, NULL AS priority,
+                NULL AS due_at_unix, follow_ups.id AS follow_up_id, follow_ups.topic,
+                follow_ups.note, follow_ups.check_in_at_unix, 'follow_up' AS reason_kind
+            FROM follow_ups
+            JOIN eligible_users ON eligible_users.user_id = follow_ups.user_id
+            WHERE follow_ups.status = 'scheduled' AND follow_ups.check_in_at_unix <= ?
+                AND follow_ups.check_in_at_unix > ?
+                AND NOT EXISTS (
+                    SELECT 1 FROM proactive_runs
+                    WHERE proactive_runs.user_id = follow_ups.user_id
+                        AND proactive_runs.follow_up_id = follow_ups.id
+                )
+            UNION ALL
+            SELECT todos.user_id, 'todo', CASE todos.priority WHEN 'high' THEN 1 ELSE 2 END,
+                todos.due_at_unix, todos.updated_at_unix, todos.id,
+                todos.id, todos.revision, todos.title, todos.priority, todos.due_at_unix,
+                NULL, NULL, NULL, NULL,
+                CASE WHEN todos.due_at_unix < ? THEN 'overdue' ELSE 'high_due_soon' END
+            FROM todos
+            JOIN eligible_users ON eligible_users.user_id = todos.user_id
+            WHERE todos.status = 'open' AND todos.due_at_unix IS NOT NULL
                 AND (
                     (todos.due_at_unix < ? AND todos.priority IN ('medium', 'high'))
                     OR (todos.due_at_unix >= ? AND todos.due_at_unix <= ?
@@ -601,36 +681,38 @@ async fn fresh_candidates<C: ConnectionTrait>(
                         AND proactive_runs.todo_id = todos.id
                         AND proactive_runs.todo_revision = todos.revision
                 )
-                AND NOT EXISTS (
-                    SELECT 1 FROM proactive_runs
-                    WHERE proactive_runs.user_id = todos.user_id
-                        AND proactive_runs.status IN ('pending', 'running', 'queued')
-                )
-                AND NOT EXISTS (
-                    SELECT 1 FROM proactive_runs
-                    WHERE proactive_runs.user_id = todos.user_id
-                        AND proactive_runs.created_at_unix > ?
-                )
+        ),
+        ranked AS (
+            SELECT subjects.*, eligible_users.timezone, eligible_users.quiet_start_local,
+                eligible_users.quiet_end_local, eligible_users.daily_limit,
+                ROW_NUMBER() OVER (
+                    PARTITION BY subjects.user_id
+                    ORDER BY subject_rank, sort_at, sort_tie, sort_id
+                ) AS candidate_rank
+            FROM subjects
+            JOIN eligible_users ON eligible_users.user_id = subjects.user_id
         )
-        SELECT todo_id, user_id, todo_revision, todo_title, priority, due_at_unix,
-            timezone, quiet_start_local, quiet_end_local, daily_limit,
-            snoozed_until_unix, delivery_transport, delivery_address, reason_kind
+        SELECT user_id, subject_kind, todo_id, todo_revision, todo_title, priority,
+            due_at_unix, follow_up_id, topic, note, check_in_at_unix, reason_kind, timezone,
+            quiet_start_local, quiet_end_local, daily_limit
         FROM ranked
         WHERE candidate_rank = 1
         ORDER BY user_id
         LIMIT ?
         "#,
             [
-                now.timestamp().into(),
                 after_user_id.into(),
                 now.timestamp().into(),
+                now.timestamp().into(),
+                (now - TimeDelta::hours(MIN_INTERVAL_HOURS))
+                    .timestamp()
+                    .into(),
+                now.timestamp().into(),
+                (now - FOLLOW_UP_EXPIRY).timestamp().into(),
                 now.timestamp().into(),
                 now.timestamp().into(),
                 now.timestamp().into(),
                 (now + TimeDelta::hours(24)).timestamp().into(),
-                (now - TimeDelta::hours(MIN_INTERVAL_HOURS))
-                    .timestamp()
-                    .into(),
                 MAX_CANDIDATES.into(),
             ],
         ))
@@ -648,11 +730,12 @@ async fn retry_candidates<C: ConnectionTrait>(
         DbBackend::Sqlite,
         r#"
         SELECT proactive_runs.id AS run_id, proactive_runs.user_id,
-            proactive_runs.todo_id, proactive_runs.todo_revision,
+            proactive_runs.subject_kind, proactive_runs.todo_id, proactive_runs.todo_revision,
             proactive_runs.todo_title_snapshot AS todo_title,
             proactive_runs.todo_priority_snapshot AS priority,
             proactive_runs.todo_due_at_unix_snapshot AS due_at_unix,
-            proactive_runs.reason_kind, proactive_runs.timezone, proactive_runs.model_alias,
+            proactive_runs.follow_up_id, follow_ups.topic, follow_ups.note,
+            follow_ups.check_in_at_unix, proactive_runs.reason_kind, proactive_runs.timezone, proactive_runs.model_alias,
             proactive_runs.attempt_count, user_settings.timezone AS current_timezone,
             proactive_settings.quiet_start_local, proactive_settings.quiet_end_local,
             proactive_settings.daily_limit, proactive_settings.snoozed_until_unix,
@@ -661,6 +744,8 @@ async fn retry_candidates<C: ConnectionTrait>(
         JOIN users ON users.id = proactive_runs.user_id
         JOIN user_settings ON user_settings.user_id = proactive_runs.user_id
         JOIN proactive_settings ON proactive_settings.user_id = proactive_runs.user_id
+        LEFT JOIN follow_ups ON follow_ups.id = proactive_runs.follow_up_id
+            AND follow_ups.user_id = proactive_runs.user_id
         WHERE proactive_runs.status = 'pending' AND proactive_runs.next_retry_at_unix <= ?
             AND proactive_runs.user_id > ?
             AND users.status = 'active' AND proactive_settings.enabled = 1
@@ -723,13 +808,24 @@ async fn candidate_policy_allows<C: ConnectionTrait>(
     if is_quiet(now.with_timezone(&timezone).time(), start, end) {
         return Ok(false);
     }
-    Ok(todo::Entity::find_by_id(&candidate.todo_id)
-        .filter(todo::Column::UserId.eq(candidate.user_id))
-        .filter(todo::Column::Revision.eq(candidate.todo_revision))
-        .filter(todo::Column::Status.eq("open"))
-        .one(connection)
-        .await?
-        .is_some())
+    match candidate.subject.clone().into_subject()? {
+        ProactiveSubject::Todo { id, revision, .. } => Ok(todo::Entity::find_by_id(id.to_string())
+            .filter(todo::Column::UserId.eq(candidate.user_id))
+            .filter(
+                todo::Column::Revision.eq(i64::try_from(revision)
+                    .map_err(|_| ProactiveError::InvalidStoredValue("todo revision"))?),
+            )
+            .filter(todo::Column::Status.eq("open"))
+            .one(connection)
+            .await?
+            .is_some()),
+        ProactiveSubject::FollowUp { id, .. } => Ok(follow_up::Entity::find_by_id(id.to_string())
+            .filter(follow_up::Column::UserId.eq(candidate.user_id))
+            .filter(follow_up::Column::Status.eq("scheduled"))
+            .one(connection)
+            .await?
+            .is_some()),
+    }
 }
 
 async fn claim_pending<C: ConnectionTrait>(
@@ -786,7 +882,10 @@ async fn current_claim_policy<C: ConnectionTrait>(
         JOIN users ON users.id = proactive_runs.user_id
         JOIN user_settings ON user_settings.user_id = proactive_runs.user_id
         JOIN proactive_settings ON proactive_settings.user_id = proactive_runs.user_id
-        JOIN todos ON todos.id = proactive_runs.todo_id AND todos.user_id = proactive_runs.user_id
+        LEFT JOIN todos ON todos.id = proactive_runs.todo_id
+            AND todos.user_id = proactive_runs.user_id
+        LEFT JOIN follow_ups ON follow_ups.id = proactive_runs.follow_up_id
+            AND follow_ups.user_id = proactive_runs.user_id
         WHERE proactive_runs.id = ? AND proactive_runs.user_id = ?
             AND proactive_runs.status = 'running' AND proactive_runs.claim_token = ?
             AND proactive_runs.attempt_count = ? AND users.status = 'active'
@@ -795,7 +894,12 @@ async fn current_claim_policy<C: ConnectionTrait>(
                 OR user_settings.low_energy_until_unix <= ?)
             AND (proactive_settings.snoozed_until_unix IS NULL
                 OR proactive_settings.snoozed_until_unix <= ?)
-            AND todos.status = 'open' AND todos.revision = proactive_runs.todo_revision
+            AND (
+                (proactive_runs.subject_kind = 'todo' AND todos.status = 'open'
+                    AND todos.revision = proactive_runs.todo_revision)
+                OR (proactive_runs.subject_kind = 'follow_up'
+                    AND follow_ups.status = 'scheduled')
+            )
             AND EXISTS (
                 SELECT 1 FROM user_identities
                 WHERE user_identities.user_id = proactive_runs.user_id
@@ -925,12 +1029,28 @@ async fn suppress_invalid_pending<C: ConnectionTrait>(
         UPDATE proactive_runs
         SET status = 'suppressed', next_retry_at_unix = NULL,
             terminal_at_unix = ?, failure_kind = 'todo_changed'
-        WHERE status = 'pending' AND NOT EXISTS (
+        WHERE status = 'pending' AND subject_kind = 'todo' AND NOT EXISTS (
             SELECT 1 FROM todos
             WHERE todos.id = proactive_runs.todo_id
                 AND todos.user_id = proactive_runs.user_id
                 AND todos.revision = proactive_runs.todo_revision
                 AND todos.status = 'open'
+        )
+        "#,
+        [now.timestamp().into()],
+    )
+    .await?;
+    execute_orm_sql(
+        connection,
+        r#"
+        UPDATE proactive_runs
+        SET status = 'suppressed', next_retry_at_unix = NULL,
+            terminal_at_unix = ?, failure_kind = 'follow_up_changed'
+        WHERE status = 'pending' AND subject_kind = 'follow_up' AND NOT EXISTS (
+            SELECT 1 FROM follow_ups
+            WHERE follow_ups.id = proactive_runs.follow_up_id
+                AND follow_ups.user_id = proactive_runs.user_id
+                AND follow_ups.status = 'scheduled'
         )
         "#,
         [now.timestamp().into()],
@@ -1090,6 +1210,7 @@ fn parse_reason(value: &str) -> Result<ProactiveReason, ProactiveError> {
     match value {
         "overdue" => Ok(ProactiveReason::Overdue),
         "high_due_soon" => Ok(ProactiveReason::HighDueSoon),
+        "follow_up" => Ok(ProactiveReason::FollowUp),
         _ => Err(ProactiveError::InvalidStoredValue("reason kind")),
     }
 }
@@ -1127,25 +1248,65 @@ struct CandidatePolicy {
     quiet_end: NaiveTime,
 }
 
+/// The subject columns shared by fresh candidates and pending retries.
+#[derive(Clone, FromQueryResult)]
+struct SubjectRow {
+    subject_kind: String,
+    todo_id: Option<String>,
+    todo_revision: Option<i64>,
+    todo_title: Option<String>,
+    priority: Option<String>,
+    due_at_unix: Option<i64>,
+    follow_up_id: Option<String>,
+    topic: Option<String>,
+    note: Option<String>,
+    check_in_at_unix: Option<i64>,
+}
+
+impl SubjectRow {
+    fn into_subject(self) -> Result<ProactiveSubject, ProactiveError> {
+        let invalid = || ProactiveError::InvalidStoredValue("proactive subject");
+        let timestamp = |value: Option<i64>| {
+            value
+                .and_then(|value| DateTime::from_timestamp(value, 0))
+                .ok_or(ProactiveError::InvalidTimestamp)
+        };
+        match self.subject_kind.as_str() {
+            "todo" => Ok(ProactiveSubject::Todo {
+                id: self.todo_id.ok_or_else(invalid)?.parse()?,
+                revision: self
+                    .todo_revision
+                    .and_then(|revision| u64::try_from(revision).ok())
+                    .ok_or_else(invalid)?,
+                title: self.todo_title.ok_or_else(invalid)?,
+                priority: self.priority.ok_or_else(invalid)?,
+                due_at: timestamp(self.due_at_unix)?,
+            }),
+            "follow_up" => Ok(ProactiveSubject::FollowUp {
+                id: self
+                    .follow_up_id
+                    .ok_or_else(invalid)?
+                    .parse()
+                    .map_err(|_| invalid())?,
+                topic: self.topic.ok_or_else(invalid)?,
+                note: self.note.ok_or_else(invalid)?,
+                check_in_at: timestamp(self.check_in_at_unix)?,
+            }),
+            _ => Err(invalid()),
+        }
+    }
+}
+
 #[derive(FromQueryResult)]
 struct CandidateRow {
-    todo_id: String,
     user_id: i64,
-    todo_revision: i64,
-    todo_title: String,
-    priority: String,
-    due_at_unix: i64,
+    #[sea_orm(nested)]
+    subject: SubjectRow,
+    reason_kind: String,
     timezone: String,
     quiet_start_local: String,
     quiet_end_local: String,
     daily_limit: i64,
-    #[allow(dead_code)]
-    snoozed_until_unix: Option<i64>,
-    #[allow(dead_code)]
-    delivery_transport: Option<String>,
-    #[allow(dead_code)]
-    delivery_address: Option<String>,
-    reason_kind: String,
 }
 
 impl CandidateRow {
@@ -1159,44 +1320,14 @@ impl CandidateRow {
             quiet_end: parse_time(&self.quiet_end_local)?,
         })
     }
-
-    fn into_claim(
-        self,
-        run_id: Uuid,
-        claim_token: Uuid,
-        attempt: u32,
-        timezone: Tz,
-        reason: ProactiveReason,
-        model_alias: String,
-    ) -> Result<ProactiveClaim, ProactiveError> {
-        Ok(ProactiveClaim {
-            run_id,
-            user_id: UserId::from_i64(self.user_id),
-            todo_id: self.todo_id.parse()?,
-            todo_revision: u64::try_from(self.todo_revision)
-                .map_err(|_| ProactiveError::InvalidStoredValue("todo revision"))?,
-            todo_title: self.todo_title,
-            priority: self.priority,
-            due_at: DateTime::from_timestamp(self.due_at_unix, 0)
-                .ok_or(ProactiveError::InvalidTimestamp)?,
-            reason,
-            timezone,
-            model_alias,
-            claim_token,
-            attempt,
-        })
-    }
 }
 
 #[derive(FromQueryResult)]
 struct RetryRow {
     run_id: String,
     user_id: i64,
-    todo_id: String,
-    todo_revision: i64,
-    todo_title: String,
-    priority: String,
-    due_at_unix: i64,
+    #[sea_orm(nested)]
+    subject: SubjectRow,
     reason_kind: String,
     timezone: String,
     model_alias: String,
@@ -1204,13 +1335,7 @@ struct RetryRow {
     current_timezone: String,
     quiet_start_local: String,
     quiet_end_local: String,
-    #[allow(dead_code)]
-    daily_limit: i64,
     snoozed_until_unix: Option<i64>,
-    #[allow(dead_code)]
-    delivery_transport: Option<String>,
-    #[allow(dead_code)]
-    delivery_address: Option<String>,
 }
 
 impl RetryRow {
@@ -1218,13 +1343,7 @@ impl RetryRow {
         Ok(ProactiveClaim {
             run_id: Uuid::parse_str(&self.run_id)?,
             user_id: UserId::from_i64(self.user_id),
-            todo_id: self.todo_id.parse()?,
-            todo_revision: u64::try_from(self.todo_revision)
-                .map_err(|_| ProactiveError::InvalidStoredValue("todo revision"))?,
-            todo_title: self.todo_title,
-            priority: self.priority,
-            due_at: DateTime::from_timestamp(self.due_at_unix, 0)
-                .ok_or(ProactiveError::InvalidTimestamp)?,
+            subject: self.subject.into_subject()?,
             reason: parse_reason(&self.reason_kind)?,
             timezone: self
                 .timezone
@@ -1400,7 +1519,10 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(claim.todo_id.to_string(), overdue);
+        assert!(matches!(
+            &claim.subject,
+            ProactiveSubject::Todo { id, .. } if id.to_string() == overdue
+        ));
         assert_eq!(claim.reason, ProactiveReason::Overdue);
         assert!(
             store
@@ -1582,6 +1704,197 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(run_status(&pool, fresh.run_id).await, "delivered");
+    }
+
+    async fn schedule_follow_up(
+        pool: &SqlitePool,
+        user_id: UserId,
+        topic: &str,
+        check_in_at: DateTime<Utc>,
+    ) -> crate::follow_up::FollowUp {
+        let created_at = check_in_at - TimeDelta::days(1);
+        let request = crate::follow_up::NewFollowUp::new(
+            user_id,
+            topic,
+            "Big interview Thursday at 2.",
+            check_in_at,
+            topic,
+            created_at,
+        )
+        .unwrap();
+        match crate::follow_up::store::FollowUpStore::new(pool.clone())
+            .create_idempotent(&request)
+            .await
+            .unwrap()
+        {
+            crate::follow_up::CreateFollowUpOutcome::Created(follow_up) => follow_up,
+            other => panic!("expected a new follow-up, got {other:?}"),
+        }
+    }
+
+    async fn follow_up_status(pool: &SqlitePool, id: crate::follow_up::FollowUpId) -> String {
+        sqlx::query_scalar("SELECT status FROM follow_ups WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_due_follow_up_is_asked_once_before_any_todo_check_in() {
+        let now = timestamp();
+        let (_directory, pool, user_id) = test_database(now).await;
+        let store = ProactiveStore::new(pool.clone());
+        store
+            .set_enabled(user_id, true, Some(&test_delivery_target("owner")), now)
+            .await
+            .unwrap();
+        store.set_daily_limit(user_id, 3, now).await.unwrap();
+        insert_todo(
+            &pool,
+            user_id,
+            "overdue",
+            "high",
+            now - TimeDelta::hours(3),
+            now,
+        )
+        .await;
+        let later =
+            schedule_follow_up(&pool, user_id, "the dentist", now + TimeDelta::hours(1)).await;
+        let due = schedule_follow_up(&pool, user_id, "the interview", now).await;
+
+        let claim = store
+            .claim_next("checkin", now, now - TimeDelta::minutes(5))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.reason, ProactiveReason::FollowUp);
+        assert!(matches!(
+            &claim.subject,
+            ProactiveSubject::FollowUp { id, topic, .. }
+                if *id == due.id && topic == "the interview"
+        ));
+        assert!(
+            store
+                .queue_generated(&claim, "How did the interview go?", "provider-model", now)
+                .await
+                .unwrap()
+        );
+        assert_eq!(follow_up_status(&pool, due.id).await, "asked");
+        assert_eq!(follow_up_status(&pool, later.id).await, "scheduled");
+        let delivery = DeliveryStore::new(pool.clone());
+        let sent = delivery
+            .claim_next(now, now - TimeDelta::minutes(5))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(delivery.is_deliverable(&sent).await.unwrap());
+        delivery.cancel_undeliverable(&sent, now).await.unwrap();
+        delivery.mark_sent(&sent, now).await.unwrap();
+        assert_eq!(run_status(&pool, claim.run_id).await, "delivered");
+
+        // After the minimum spacing the next due follow-up still comes before the overdue todo,
+        // and the one already asked never returns.
+        let next = now + TimeDelta::minutes(MIN_INTERVAL_HOURS * 60 + 1);
+        let claim = store
+            .claim_next("checkin", next, next - TimeDelta::minutes(5))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(claim.subject, ProactiveSubject::FollowUp { id, .. } if id == later.id));
+    }
+
+    #[tokio::test]
+    async fn follow_ups_respect_low_energy_cancellation_and_expiry() {
+        let now = timestamp();
+        let (_directory, pool, user_id) = test_database(now).await;
+        let store = ProactiveStore::new(pool.clone());
+        store
+            .set_enabled(user_id, true, Some(&test_delivery_target("owner")), now)
+            .await
+            .unwrap();
+        let follow_ups = crate::follow_up::store::FollowUpStore::new(pool.clone());
+
+        // Not yet due.
+        let interview =
+            schedule_follow_up(&pool, user_id, "the interview", now + TimeDelta::hours(1)).await;
+        assert!(
+            store
+                .claim_next("checkin", now, now - TimeDelta::minutes(5))
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Cancelled while its check-in is being written: the run is suppressed.
+        let due = interview.check_in_at;
+        let claim = store
+            .claim_next("checkin", due, due - TimeDelta::minutes(5))
+            .await
+            .unwrap()
+            .unwrap();
+        follow_ups.cancel(user_id, interview.id, due).await.unwrap();
+        assert!(
+            !store
+                .queue_generated(&claim, "How did it go?", "provider-model", due)
+                .await
+                .unwrap()
+        );
+        assert_eq!(run_status(&pool, claim.run_id).await, "suppressed");
+        assert_eq!(follow_up_status(&pool, interview.id).await, "cancelled");
+
+        // Low-energy mode holds a due follow-up back until it expires.
+        let visit =
+            schedule_follow_up(&pool, user_id, "seeing mum", now + TimeDelta::hours(2)).await;
+        let held = visit.check_in_at + TimeDelta::hours(7);
+        BehaviorStore::new(pool.clone())
+            .set_low_energy_until(user_id, Some(held + FOLLOW_UP_EXPIRY), held)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .claim_next("checkin", held, held - TimeDelta::minutes(5))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let expired = visit.check_in_at + FOLLOW_UP_EXPIRY;
+        assert!(
+            store
+                .claim_next("checkin", expired, expired - TimeDelta::minutes(5))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(follow_up_status(&pool, visit.id).await, "expired");
+    }
+
+    #[tokio::test]
+    async fn a_follow_up_is_only_ever_claimed_for_its_owner() {
+        let now = timestamp();
+        let (_directory, pool, owner) = test_database(now).await;
+        let other = insert_user(&pool, "other", chrono_tz::UTC, now).await;
+        let store = ProactiveStore::new(pool.clone());
+        store
+            .set_enabled(other, true, Some(&test_delivery_target("other")), now)
+            .await
+            .unwrap();
+        schedule_follow_up(&pool, owner, "the interview", now).await;
+        assert!(
+            store
+                .claim_next("checkin", now, now - TimeDelta::minutes(5))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let mine = schedule_follow_up(&pool, other, "my exam", now).await;
+        let claim = store
+            .claim_next("checkin", now, now - TimeDelta::minutes(5))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.user_id, other);
+        assert!(matches!(claim.subject, ProactiveSubject::FollowUp { id, .. } if id == mine.id));
     }
 
     #[tokio::test]

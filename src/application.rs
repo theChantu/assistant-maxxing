@@ -25,6 +25,7 @@ use crate::{
         service::{ApprovalRequest, ConversationService},
     },
     delivery::DeliveryOperationLocks,
+    follow_up::{CancelFollowUpOutcome, FollowUp, FollowUpError, FollowUpId, store::FollowUpStore},
     game_advisor::{self, GameAdvisorError, ReflectionAdvice, ReflectionAdviceInput},
     game_session::{GameSessionError, GameSessionId, GameSessionStore, IssuedGameSession},
     identity::{ExecutionClaim, IdentityError, IdentityStore, InviteCode, User},
@@ -79,6 +80,7 @@ pub(crate) struct ApplicationServices {
     proactive_model_alias: Option<String>,
     terminal_inbox: TerminalInboxStore,
     projects: ProjectStore,
+    follow_ups: FollowUpStore,
     skills: SkillStore,
     calendars: CalendarService,
     user_data: UserDataStore,
@@ -186,6 +188,7 @@ impl ApplicationServices {
             proactive: productivity.proactive,
             proactive_model_alias: productivity.proactive_model_alias,
             terminal_inbox: productivity.terminal_inbox,
+            follow_ups: FollowUpStore::from_connection(productivity.projects.connection()),
             projects: productivity.projects,
             skills: productivity.skills,
             calendars: productivity.calendars,
@@ -822,6 +825,27 @@ impl ApplicationServices {
         now: DateTime<Utc>,
     ) -> Result<Option<crate::memory::AnswerMemories>, MemoryError> {
         self.memories.answer_memories(user.id, None, now).await
+    }
+
+    pub(crate) async fn follow_ups(
+        &self,
+        user: &User,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<FollowUp>, FollowUpError> {
+        self.follow_ups.list(user.id, now).await
+    }
+
+    pub(crate) async fn scheduled_follow_ups(&self, user: &User) -> Result<u64, FollowUpError> {
+        self.follow_ups.scheduled_count(user.id).await
+    }
+
+    pub(crate) async fn cancel_follow_up(
+        &self,
+        user: &User,
+        id: FollowUpId,
+        now: DateTime<Utc>,
+    ) -> Result<CancelFollowUpOutcome, FollowUpError> {
+        self.follow_ups.cancel(user.id, id, now).await
     }
 
     pub(crate) async fn undo_correction(

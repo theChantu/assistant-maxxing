@@ -15,6 +15,7 @@ use crate::{
     behavior::{BehaviorError, CompanionProfile},
     calendar::{CalendarError, CalendarSourceId, CalendarSyncCadence, MAX_AGENDA_DAYS},
     conversation::{ApprovalProvenance, ConversationError, InvocationOrigin, TurnOutcome},
+    follow_up::{CancelFollowUpOutcome, FollowUpError, FollowUpId},
     identity::{IdentityError, User},
     memory::{
         CreateMemoryOutcome, EditMemoryOutcome, MemoryError, MemoryFilter, MemoryId,
@@ -1155,6 +1156,30 @@ pub(crate) async fn execute(
             ))),
             Err(error) => memory_failure(error),
         },
+        Command::ListFollowUps => match services.follow_ups(user, context.now).await {
+            Ok(follow_ups) => Ok(display(presentation::follow_ups(
+                &follow_ups,
+                user.timezone,
+            ))),
+            Err(error) => Err(CommandError::internal(error)),
+        },
+        Command::CancelFollowUp { id } => {
+            let Some(Ok(id)) = id.as_deref().map(str::parse::<FollowUpId>) else {
+                return Ok(validation("Usage: /follow_up_cancel <id>"));
+            };
+            match services.cancel_follow_up(user, id, context.now).await {
+                Ok(CancelFollowUpOutcome::Cancelled(follow_up)) => Ok(mutated(format!(
+                    "I won't check in about \"{}\".",
+                    follow_up.topic
+                ))),
+                Ok(CancelFollowUpOutcome::AlreadySettled(follow_up)) => Ok(validation(format!(
+                    "That follow-up is already {}.",
+                    follow_up.status.as_str()
+                ))),
+                Err(FollowUpError::NotFound) => Ok(not_found("Follow-up not found.")),
+                Err(error) => Err(CommandError::internal(error)),
+            }
+        }
         Command::UndoCorrection { arguments } => {
             let fields = arguments.split_whitespace().collect::<Vec<_>>();
             let [id, "confirm"] = fields.as_slice() else {
@@ -2299,8 +2324,13 @@ pub(crate) async fn execute(
                         Ok(settings) => settings,
                         Err(error) => return proactive_failure(error),
                     };
+                    let follow_ups = services
+                        .scheduled_follow_ups(user)
+                        .await
+                        .map_err(CommandError::internal)?;
                     Ok(display(presentation::proactive(
                         &settings,
+                        follow_ups,
                         user.timezone,
                         context.now,
                     )))
@@ -4885,6 +4915,102 @@ mod tests {
         for invalid in ["", "project=not-an-id text", &format!("project={id}"), "  "] {
             assert_eq!(super::remember_arguments(invalid), None, "{invalid:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn follow_ups_are_listed_and_can_be_cancelled_once() {
+        let (directory, services, user, _, _) = test_services(true).await;
+        let empty = execute(
+            &services,
+            Command::ListFollowUps,
+            context(&user, "follow-ups-empty"),
+        )
+        .await
+        .unwrap();
+        assert!(empty.display.render().starts_with("No follow-ups."));
+
+        let pool = connect_with_options(
+            SqliteConnectOptions::new().filename(directory.path().join("assistant.db")),
+        )
+        .await
+        .unwrap();
+        let now = context(&user, "now").now;
+        let request = crate::follow_up::NewFollowUp::new(
+            user.id,
+            "the job interview",
+            "Big interview Thursday at 2.",
+            now + TimeDelta::days(2),
+            "follow-up",
+            now,
+        )
+        .unwrap();
+        let crate::follow_up::CreateFollowUpOutcome::Created(follow_up) =
+            crate::follow_up::store::FollowUpStore::new(pool)
+                .create_idempotent(&request)
+                .await
+                .unwrap()
+        else {
+            panic!("expected a new follow-up");
+        };
+
+        let listed = execute(
+            &services,
+            Command::ListFollowUps,
+            context(&user, "follow-ups"),
+        )
+        .await
+        .unwrap()
+        .display
+        .render();
+        assert!(listed.contains(&format!("{} | ", follow_up.id)));
+        assert!(listed.contains(" | the job interview | scheduled"));
+        let shown = execute(
+            &services,
+            Command::Proactive {
+                arguments: "show".into(),
+            },
+            context(&user, "proactive-show"),
+        )
+        .await
+        .unwrap();
+        assert!(
+            shown
+                .display
+                .render()
+                .ends_with("Follow-ups scheduled: 1 (see /follow_ups)")
+        );
+
+        let cancel = async |operation: &str| {
+            execute(
+                &services,
+                Command::CancelFollowUp {
+                    id: Some(follow_up.id.to_string()),
+                },
+                context(&user, operation),
+            )
+            .await
+            .unwrap()
+        };
+        let cancelled = cancel("cancel-1").await;
+        assert!(cancelled.mutation_performed);
+        assert_eq!(
+            cancelled.display.render(),
+            "I won't check in about \"the job interview\"."
+        );
+        let again = cancel("cancel-2").await;
+        assert!(!again.mutation_performed);
+        assert_eq!(
+            again.display.render(),
+            "That follow-up is already cancelled."
+        );
+        let invalid = execute(
+            &services,
+            Command::CancelFollowUp { id: None },
+            context(&user, "cancel-invalid"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(invalid.display.render(), "Usage: /follow_up_cancel <id>");
     }
 
     #[tokio::test]
