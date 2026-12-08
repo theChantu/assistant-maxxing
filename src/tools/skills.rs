@@ -363,6 +363,7 @@ mod tests {
             user_id,
             timezone: chrono_tz::UTC,
             now: Utc.with_ymd_and_hms(2026, 12, 6, 12, 0, 0).unwrap(),
+            source: None,
         }
     }
 

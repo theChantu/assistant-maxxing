@@ -254,6 +254,14 @@ impl UserDataStore {
                     &project.archive_id,
                 )
                 .await?,
+                conversation_ids: project_resource_ids(
+                    &transaction,
+                    "project_conversations",
+                    "conversation_id",
+                    user_id,
+                    &project.archive_id,
+                )
+                .await?,
                 archive_id: project.archive_id,
                 revision: u64::try_from(project.revision)
                     .map_err(|_| UserDataError::InvalidArchive("project revision"))?,
@@ -460,6 +468,7 @@ impl UserDataStore {
             &reminder_map,
             &memory_map,
             &automation_map,
+            &conversation_map,
         )
         .await?;
         restore_skills(&transaction, user_id_value, &archive.skills).await?;
@@ -699,6 +708,7 @@ impl UserDataArchive {
         let mut attached_reminders = std::collections::HashSet::new();
         let mut attached_memories = std::collections::HashSet::new();
         let mut attached_routines = std::collections::HashSet::new();
+        let mut attached_conversations = std::collections::HashSet::new();
         for project in &self.projects {
             project.validate()?;
             if !project_ids.insert(project.archive_id.as_str())
@@ -714,6 +724,10 @@ impl UserDataArchive {
                 })
                 || !project.routine_ids.iter().all(|id| {
                     routine_ids.contains(id.as_str()) && attached_routines.insert(id.as_str())
+                })
+                || !project.conversation_ids.iter().all(|id| {
+                    conversation_ids.contains(id.as_str())
+                        && attached_conversations.insert(id.as_str())
                 })
             {
                 return Err(UserDataError::InvalidArchive("project relationship"));
@@ -1379,6 +1393,7 @@ pub(crate) struct ArchivedProject {
     pub(crate) reminder_ids: Vec<String>,
     pub(crate) memory_ids: Vec<String>,
     pub(crate) routine_ids: Vec<String>,
+    pub(crate) conversation_ids: Vec<String>,
 }
 
 /// A skill with its full revision history, oldest first. The last revision is current.
@@ -1458,6 +1473,7 @@ impl fmt::Debug for ArchivedProject {
             .field("reminder_count", &self.reminder_ids.len())
             .field("memory_count", &self.memory_ids.len())
             .field("routine_count", &self.routine_ids.len())
+            .field("conversation_count", &self.conversation_ids.len())
             .finish()
     }
 }
@@ -1481,6 +1497,7 @@ impl ArchivedProject {
                 self.reminder_ids.len(),
                 self.memory_ids.len(),
                 self.routine_ids.len(),
+                self.conversation_ids.len(),
             ]
             .into_iter()
             .any(|count| count > MAX_PROJECT_RESOURCES_PER_KIND as usize)
@@ -2547,6 +2564,7 @@ async fn restore_skills<C: ConnectionTrait>(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn restore_projects<C: ConnectionTrait>(
     connection: &C,
     user_id: i64,
@@ -2555,6 +2573,7 @@ async fn restore_projects<C: ConnectionTrait>(
     reminder_map: &HashMap<String, String>,
     memory_map: &HashMap<String, String>,
     automation_map: &HashMap<String, String>,
+    conversation_map: &HashMap<String, String>,
 ) -> Result<(), UserDataError> {
     for project in projects {
         let project_id = Uuid::new_v4().to_string();
@@ -2595,6 +2614,12 @@ async fn restore_projects<C: ConnectionTrait>(
                 "automation_id",
                 &project.routine_ids,
                 automation_map,
+            ),
+            (
+                "project_conversations",
+                "conversation_id",
+                &project.conversation_ids,
+                conversation_map,
             ),
         ] {
             for archive_id in archive_ids {
@@ -2789,6 +2814,10 @@ mod tests {
         assert_eq!(exported.projects[0].reminder_ids.len(), 1);
         assert_eq!(exported.projects[0].memory_ids.len(), 1);
         assert_eq!(exported.projects[0].routine_ids.len(), 1);
+        assert_eq!(
+            exported.projects[0].conversation_ids,
+            [exported.conversations[0].archive_id.clone()]
+        );
         assert_eq!(exported.calendar_sources.len(), 1);
         assert_eq!(exported.calendar_sources[0].name, "private calendar");
         assert_eq!(summary.skills, 1);
@@ -3136,7 +3165,7 @@ mod tests {
         let user_message_id = Uuid::new_v4().to_string();
         let assistant_message_id = Uuid::new_v4().to_string();
         archive.conversations.push(ArchivedConversation {
-            archive_id: conversation_id,
+            archive_id: conversation_id.clone(),
             status: "active".to_owned(),
             created_at_unix: now.timestamp(),
             updated_at_unix: now.timestamp(),
@@ -3253,6 +3282,7 @@ mod tests {
             reminder_ids: vec![reminder_id],
             memory_ids: vec![memory_id],
             routine_ids: vec![routine_id],
+            conversation_ids: vec![conversation_id],
         });
         archive.skills.push(ArchivedSkill {
             name: "compare-listing".to_owned(),

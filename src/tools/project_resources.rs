@@ -21,6 +21,9 @@ use super::{
 
 pub(super) struct ChangeProjectResourceTool(pub(super) ProjectStore);
 
+/// The resource ID that names the conversation the owner is talking in.
+const CURRENT_CONVERSATION: &str = "current";
+
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum Action {
@@ -52,13 +55,19 @@ fn parse(value: &Value) -> Result<Parsed, ToolError> {
         serde_json::from_value(value.clone()).map_err(|_| ToolError::InvalidArguments)?;
     let project = args.project.trim();
     let resource_id = args.resource_id.trim();
-    if project.is_empty() || project.len() > 200 || uuid::Uuid::parse_str(resource_id).is_err() {
+    let kind: ProjectResourceKind = args.kind.parse().map_err(map_project_error)?;
+    let current_conversation =
+        kind == ProjectResourceKind::Conversation && resource_id == CURRENT_CONVERSATION;
+    if project.is_empty()
+        || project.len() > 200
+        || (!current_conversation && uuid::Uuid::parse_str(resource_id).is_err())
+    {
         return Err(ToolError::InvalidArguments);
     }
     Ok(Parsed {
         project: project.to_owned(),
         action: args.action,
-        kind: args.kind.parse().map_err(map_project_error)?,
+        kind,
         resource_id: resource_id.to_owned(),
         expected_revision: args.expected_revision,
     })
@@ -113,14 +122,14 @@ impl Tool for ChangeProjectResourceTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: self.name().into(),
-            description: "Propose attaching an owned todo, reminder, memory, or routine to an active project, or detaching it. Pass the owner's project name or partial name verbatim, or an ID only when the owner selected it. Get the resource ID from a list or search tool first. If selection is required, ask which project they meant. A resource belongs to at most one project.".into(),
+            description: "Propose attaching an owned todo, reminder, memory, routine, or conversation to an active project, or detaching it. Pass the owner's project name or partial name verbatim, or an ID only when the owner selected it. Get the resource ID from a list or search tool first. If selection is required, ask which project they meant. A resource belongs to at most one project.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "project": {"type": "string"},
                     "action": {"type": "string", "enum": ["attach", "detach"]},
-                    "kind": {"type": "string", "enum": ["todo", "reminder", "memory", "routine"]},
-                    "resource_id": {"type": "string", "description": "The todo, reminder, memory, or routine ID."}
+                    "kind": {"type": "string", "enum": ["todo", "reminder", "memory", "routine", "conversation"]},
+                    "resource_id": {"type": "string", "description": "The todo, reminder, memory, routine, or conversation ID. For the conversation you are in, use \"current\"."}
                 },
                 "required": ["project", "action", "kind", "resource_id"],
                 "additionalProperties": false
@@ -139,7 +148,15 @@ impl Tool for ChangeProjectResourceTool {
         arguments: &'a Value,
     ) -> ToolPrepareFuture<'a> {
         Box::pin(async move {
-            let args = parse(arguments)?;
+            let mut args = parse(arguments)?;
+            if args.resource_id == CURRENT_CONVERSATION {
+                let Some(source) = &context.source else {
+                    return Ok(ToolPreparation::ImmediateResult(error_result(
+                        "no_current_conversation",
+                    )));
+                };
+                args.resource_id.clone_from(&source.conversation_id);
+            }
             let project = match find_active_project(&self.0, context.user_id, &args.project).await?
             {
                 ProjectMatch::NotFound => {
@@ -311,6 +328,7 @@ mod tests {
             user_id,
             timezone: chrono_tz::UTC,
             now: now(),
+            source: None,
         }
     }
 
@@ -324,6 +342,72 @@ mod tests {
             source: None,
             user_web_urls: Arc::new(Vec::new()),
         }
+    }
+
+    #[tokio::test]
+    async fn the_current_conversation_is_attached_by_its_real_id() {
+        let directory = tempfile::tempdir().unwrap();
+        let pool = connect_with_options(
+            SqliteConnectOptions::new()
+                .filename(directory.path().join("assistant.db"))
+                .create_if_missing(true)
+                .foreign_keys(true),
+        )
+        .await
+        .unwrap();
+        let owner = add_user(&pool, "owner").await;
+        let store = ProjectStore::new(pool.clone());
+        let project = add_project(&store, owner, "Apartment search").await;
+        let text = "Let's compare Elm St and Oak Ave.";
+        let inbound = crate::conversation::store::ConversationStore::new(pool.clone())
+            .append_inbound(
+                owner,
+                &crate::transport::SourceEvent::new(
+                    crate::transport::Transport::new("test").unwrap(),
+                    crate::transport::ExternalId::new("scope").unwrap(),
+                    crate::transport::OperationId::new("1").unwrap(),
+                    text.as_bytes(),
+                ),
+                text,
+                now(),
+            )
+            .await
+            .unwrap();
+        let tool = ChangeProjectResourceTool(store);
+        let attach = json!({
+            "project": "Apartment search",
+            "action": "attach",
+            "kind": "conversation",
+            "resource_id": "current"
+        });
+
+        let mut in_conversation = request(owner);
+        in_conversation.source = Some(crate::memory::MemorySource::new(
+            inbound.conversation_id.clone(),
+            inbound.message_id.clone(),
+        ));
+        let ToolPreparation::Bound { arguments, summary } =
+            tool.prepare(in_conversation, &attach).await.unwrap()
+        else {
+            panic!("the current conversation should bind");
+        };
+        assert_eq!(arguments["resource_id"], inbound.conversation_id);
+        assert_eq!(
+            summary,
+            format!(
+                "Attach conversation \"2026-12-06: Let's compare Elm St and Oak Ave.\" ({}) to project \"Apartment search\" ({}; revision 1).",
+                inbound.conversation_id, project.id
+            )
+        );
+        // Without a conversation (as in a routine) there is nothing to attach.
+        assert_eq!(
+            tool.prepare(request(owner), &attach).await.unwrap(),
+            ToolPreparation::ImmediateResult(json!({"error": "no_current_conversation"}))
+        );
+        // "current" names only a conversation.
+        let mut todo = attach.clone();
+        todo["kind"] = json!("todo");
+        assert!(tool.validate(&todo).is_err());
     }
 
     #[tokio::test]

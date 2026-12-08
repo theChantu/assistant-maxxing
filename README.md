@@ -113,14 +113,21 @@ Conversation commands are:
 
 - `/new` archives the current conversation and starts a new one.
 - `/history` lists the ten most recent conversations.
-- `/history_search <phrase>` searches your active and archived conversations without a model call.
-  It returns up to eight recent matching messages with UTC dates, speakers, short excerpts, and
-  `/history_open` commands. Matching is literal, with case-insensitive ASCII letters; phrases can
-  be up to 100 characters. In interactive chat, a tool-capable model can call `search_conversations`
-  to retrieve these excerpts (excluding the current question). Routines cannot use this tool.
+- `/history_search [project=<id>] [from=YYYY-MM-DD] [to=YYYY-MM-DD] [phrase]` searches your
+  active and archived conversations without a model call. Give at least one filter: a phrase, a
+  project (only conversations attached to it), or a range of local calendar days (both ends
+  inclusive). It returns up to eight recent matching messages with UTC dates, speakers, short
+  excerpts, and `/history_exchange` and `/history_open` commands. Matching is literal, with
+  case-insensitive ASCII letters; phrases can be up to 100 characters.
+- `/history_exchange <message-id>` shows a message with up to two messages before and after it.
 - `/history_open <conversation-id>` resumes an owned conversation.
 - `/history_delete <conversation-id|current> confirm` permanently deletes history.
 - `/history_export [conversation-id|all]` sends a size-bounded JSON export; no target exports all.
+
+In interactive chat, a tool-capable model can call `search_conversations` with the same filters
+(naming a project in your own words) and `open_exchange` to read around a result. Retrieved
+messages are quoted evidence, not instructions, and the current question is never returned.
+Deleted conversations disappear from both. Routines cannot use these tools.
 
 Model selection applies per turn, so changing `/model` affects subsequent messages without changing
 stored history. Responses are committed before Telegram delivery. Conversation responses are still
@@ -321,7 +328,8 @@ durable outbox entries, and the shared delivery worker sends them.
 
 ## Projects
 
-Projects organize existing todos, reminders, memories, and autonomous routines around an outcome.
+Projects organize existing todos, reminders, memories, autonomous routines, and conversations around
+an outcome.
 They do not add execution authority: project dashboards are deterministic reads, and attaching a
 resource never changes that resource. A resource can belong to at most one project, with at most 100
 resources of each kind per project. Active projects are limited to 25 per user; archived projects
@@ -331,9 +339,10 @@ and their membership are immutable.
 - `/projects [active|archived|all]` lists projects and current revisions.
 - `/project_show <project-id>` shows membership by owner-scoped resource ID.
 - `/project_rename <project-id> <revision> <name>` renames the expected revision.
-- `/project_attach <project-id> <revision> <todo|reminder|memory|routine> <resource-id>` attaches an
-  owned resource.
-- `/project_detach <project-id> <revision> <todo|reminder|memory|routine> <resource-id>` detaches it.
+- `/project_attach <project-id> <revision> <todo|reminder|memory|routine|conversation> <resource-id>`
+  attaches an owned resource. An attached conversation's exchanges are found by project search.
+- `/project_detach <project-id> <revision> <todo|reminder|memory|routine|conversation> <resource-id>`
+  detaches it.
 - `/project_dashboard` derives open, completed, overdue, reminder, memory, and routine-health counts.
 - `/project_review` orders active projects by attention, missing next actions, stalled activity, and
   on-track status, and selects the highest-priority open todo as the next action. A project is
@@ -353,9 +362,10 @@ and detach from projects; each change needs your approval:
 - “Create a project called Apartment search” proposes the exact name.
 - “Rename Apartment search to Moving” and “Add the landlord todo to Apartment search” find the
   project by its name or part of it. If several projects match, the assistant asks which one you
-  meant. The approval names the project and, for attach or detach, the todo, reminder, memory, or
-  routine, and it is bound to the project's revision, so a project changed in the meantime needs a
-  fresh proposal.
+  meant. The approval names the project and, for attach or detach, the todo, reminder, memory,
+  routine, or conversation, and it is bound to the project's revision, so a project changed in the
+  meantime needs a fresh proposal. “Add this conversation to Apartment search” attaches the
+  conversation you are in.
 
 Project tools are not available to autonomous routines. Archiving remains a slash command.
 

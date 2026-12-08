@@ -156,6 +156,13 @@ impl ProjectStore {
                 .await?,
             memory_ids: resource_ids(&self.db, user_id, id, ProjectResourceKind::Memory).await?,
             routine_ids: resource_ids(&self.db, user_id, id, ProjectResourceKind::Routine).await?,
+            conversation_ids: resource_ids(
+                &self.db,
+                user_id,
+                id,
+                ProjectResourceKind::Conversation,
+            )
+            .await?,
         };
         Ok(ProjectDetails { project, resources })
     }
@@ -323,6 +330,13 @@ impl ProjectStore {
                  JOIN automations ON automations.id = agent_routines.automation_id \
                  AND automations.user_id = agent_routines.user_id \
                  WHERE agent_routines.user_id = ? AND agent_routines.automation_id = ?"
+            }
+            // The owner's first message, dated, so the card shows which conversation it is.
+            ProjectResourceKind::Conversation => {
+                "SELECT date(c.created_at_unix, 'unixepoch') || ': ' || COALESCE(( \
+                 SELECT m.content FROM messages m WHERE m.conversation_id = c.id \
+                 AND m.user_id = c.user_id AND m.role = 'user' ORDER BY m.sequence LIMIT 1), \
+                 '(no messages yet)') AS value FROM conversations c WHERE c.user_id = ? AND c.id = ?"
             }
         };
         let values = [user_id.as_i64().into(), resource_id.into()];

@@ -98,11 +98,13 @@ impl std::fmt::Debug for ToolContext {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct ToolRequestContext {
     pub(crate) user_id: UserId,
     pub(crate) timezone: Tz,
     pub(crate) now: DateTime<Utc>,
+    /// The owner message this turn answers. `None` for routines, which have no conversation.
+    pub(crate) source: Option<MemorySource>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -404,6 +406,7 @@ fn autonomous_tool_allowed(
         tool.name(),
         "remember_memory"
             | "search_conversations"
+            | "open_exchange"
             | "list_projects"
             | "get_project"
             | "project_dashboard"
@@ -766,6 +769,7 @@ mod tests {
             user_id: UserId::from_i64(1),
             timezone: chrono_tz::America::New_York,
             now: Utc.with_ymd_and_hms(2026, 8, 5, 16, 0, 0).single().unwrap(),
+            source: None,
         }
     }
 }

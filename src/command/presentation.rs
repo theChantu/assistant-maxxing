@@ -416,12 +416,32 @@ pub(crate) fn history_matches(matches: &[crate::conversation::search::HistoryMat
         .map(|hit| {
             let excerpt = hit.excerpt.replace(char::is_control, " ");
             format!(
-                "{} UTC | {}\n“{}”\n/history_open {}",
-                hit.date_utc, hit.role, excerpt, hit.conversation_id
+                "{} UTC | {}\n“{}”\n/history_exchange {}\n/history_open {}",
+                hit.date_utc, hit.role, excerpt, hit.message_id, hit.conversation_id
             )
         })
         .collect::<Vec<_>>()
         .join("\n\n")
+}
+
+/// An opened exchange, quoted, with the selected message marked.
+pub(crate) fn exchange(exchange: &crate::conversation::search::Exchange) -> String {
+    let mut output = format!("Conversation {}", exchange.conversation_id);
+    for message in &exchange.messages {
+        let marker = if message.message_id == exchange.message_id {
+            "> "
+        } else {
+            ""
+        };
+        output.push_str(&format!(
+            "\n\n{marker}{} UTC | {}\n“{}”",
+            message.date_utc,
+            message.role,
+            safe_content(&message.content)
+        ));
+    }
+    output.push_str(&format!("\n\n/history_open {}", exchange.conversation_id));
+    output
 }
 
 pub(crate) fn history(conversations: &[ConversationSummary]) -> String {
@@ -1252,6 +1272,7 @@ pub(crate) fn project(details: &ProjectDetails) -> String {
         ("Reminders", &details.resources.reminder_ids),
         ("Memories", &details.resources.memory_ids),
         ("Routines", &details.resources.routine_ids),
+        ("Conversations", &details.resources.conversation_ids),
     ] {
         output.push_str(&format!("\n{label} ({}):", values.len()));
         for value in values {

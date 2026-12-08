@@ -365,6 +365,7 @@ impl ConversationService {
                             user_id,
                             timezone: origin.timezone,
                             now,
+                            source: Some(source.clone()),
                         },
                     )
                     .await
@@ -640,6 +641,7 @@ impl ConversationService {
                         user_id,
                         timezone: origin.timezone,
                         now,
+                        source: Some(claim.source.clone()),
                     },
                 )
                 .await
@@ -841,9 +843,17 @@ impl ConversationService {
     pub(crate) async fn search_history(
         &self,
         user_id: UserId,
-        query: super::search::HistoryQuery<'_>,
+        search: &super::search::HistorySearch,
     ) -> Result<Vec<super::search::HistoryMatch>, ConversationError> {
-        self.store.search_history(user_id, query, None).await
+        self.store.search_history(user_id, search, None).await
+    }
+
+    pub(crate) async fn exchange(
+        &self,
+        user_id: UserId,
+        message_id: &str,
+    ) -> Result<super::search::Exchange, ConversationError> {
+        self.store.exchange(user_id, message_id).await
     }
 
     pub(crate) async fn active_transcript(

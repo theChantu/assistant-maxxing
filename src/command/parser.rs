@@ -35,6 +35,9 @@ pub(crate) enum Command {
     SearchHistory {
         query: String,
     },
+    OpenExchange {
+        message_id: Option<String>,
+    },
     DeleteHistory {
         arguments: String,
     },
@@ -310,6 +313,7 @@ impl fmt::Debug for Command {
             Self::ListHistory => "ListHistory",
             Self::OpenHistory { .. } => "OpenHistory",
             Self::SearchHistory { .. } => "SearchHistory",
+            Self::OpenExchange { .. } => "OpenExchange",
             Self::DeleteHistory { .. } => "DeleteHistory",
             Self::ExportHistory { .. } => "ExportHistory",
             Self::ListProviders => "ListProviders",
@@ -525,6 +529,7 @@ pub(crate) fn parse(input: &str) -> ParsedInput {
         CommandKind::HistorySearch => Command::SearchHistory {
             query: arguments.to_owned(),
         },
+        CommandKind::HistoryExchange => Command::OpenExchange { message_id: first },
         CommandKind::HistoryOpen => Command::OpenHistory {
             conversation_id: first,
         },

@@ -1266,6 +1266,7 @@ mod tests {
             user_id,
             timezone: chrono_tz::America::New_York,
             now,
+            source: None,
         }
     }
 

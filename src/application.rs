@@ -664,9 +664,17 @@ impl ApplicationServices {
     pub(crate) async fn search_history(
         &self,
         user: &User,
-        query: crate::conversation::search::HistoryQuery<'_>,
+        search: &crate::conversation::search::HistorySearch,
     ) -> Result<Vec<crate::conversation::search::HistoryMatch>, ConversationError> {
-        self.conversations.search_history(user.id, query).await
+        self.conversations.search_history(user.id, search).await
+    }
+
+    pub(crate) async fn conversation_exchange(
+        &self,
+        user: &User,
+        message_id: &str,
+    ) -> Result<crate::conversation::search::Exchange, ConversationError> {
+        self.conversations.exchange(user.id, message_id).await
     }
 
     pub(crate) async fn active_transcript(

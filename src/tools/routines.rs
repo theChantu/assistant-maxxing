@@ -779,6 +779,7 @@ mod tests {
             user_id,
             timezone: TIMEZONE,
             now,
+            source: None,
         }
     }
 

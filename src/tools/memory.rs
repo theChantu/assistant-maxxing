@@ -573,6 +573,7 @@ mod tests {
                     user_id: fixture.user_id,
                     timezone: chrono_tz::UTC,
                     now: timestamp(),
+                    source: None,
                 },
             )
             .await

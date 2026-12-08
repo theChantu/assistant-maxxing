@@ -115,6 +115,7 @@ pub(crate) enum ProjectResourceKind {
     Reminder,
     Memory,
     Routine,
+    Conversation,
 }
 
 impl ProjectResourceKind {
@@ -124,6 +125,7 @@ impl ProjectResourceKind {
             Self::Reminder => "reminder",
             Self::Memory => "memory",
             Self::Routine => "routine",
+            Self::Conversation => "conversation",
         }
     }
 
@@ -133,6 +135,7 @@ impl ProjectResourceKind {
             Self::Reminder => "project_reminders",
             Self::Memory => "project_memories",
             Self::Routine => "project_routines",
+            Self::Conversation => "project_conversations",
         }
     }
 
@@ -142,6 +145,7 @@ impl ProjectResourceKind {
             Self::Reminder => "reminder_id",
             Self::Memory => "memory_id",
             Self::Routine => "automation_id",
+            Self::Conversation => "conversation_id",
         }
     }
 }
@@ -155,6 +159,7 @@ impl FromStr for ProjectResourceKind {
             "reminder" => Ok(Self::Reminder),
             "memory" => Ok(Self::Memory),
             "routine" => Ok(Self::Routine),
+            "conversation" => Ok(Self::Conversation),
             _ => Err(ProjectError::InvalidResourceKind),
         }
     }
@@ -173,6 +178,7 @@ pub(crate) struct ProjectResources {
     pub(crate) reminder_ids: Vec<String>,
     pub(crate) memory_ids: Vec<String>,
     pub(crate) routine_ids: Vec<String>,
+    pub(crate) conversation_ids: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

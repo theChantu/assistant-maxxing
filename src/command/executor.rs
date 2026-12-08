@@ -194,16 +194,29 @@ pub(crate) async fn execute(
             Ok(display(presentation::history(&history)))
         }
         Command::SearchHistory { query } => {
-            let Some(query) = crate::conversation::search::HistoryQuery::parse(&query) else {
+            let Some(search) =
+                crate::conversation::search::HistorySearch::from_command(&query, user.timezone)
+            else {
                 return Ok(validation(
-                    "Usage: /history_search <phrase> (1–100 characters)",
+                    "Usage: /history_search [project=<id>] [from=YYYY-MM-DD] [to=YYYY-MM-DD] [phrase] \
+                     (at least one filter; phrases are 1–100 characters)",
                 ));
             };
             let matches = services
-                .search_history(user, query)
+                .search_history(user, &search)
                 .await
                 .map_err(conversation_error)?;
             Ok(display(presentation::history_matches(&matches)))
+        }
+        Command::OpenExchange { message_id } => {
+            let Some(id) = message_id.filter(|id| valid_uuid(id)) else {
+                return Ok(validation("Usage: /history_exchange <message-id>"));
+            };
+            let exchange = services
+                .conversation_exchange(user, &id)
+                .await
+                .map_err(conversation_error)?;
+            Ok(display(presentation::exchange(&exchange)))
         }
         Command::OpenHistory { conversation_id } => {
             let Some(id) = conversation_id.filter(|id| valid_uuid(id)) else {
@@ -2960,7 +2973,7 @@ fn project_archive_usage() -> CommandOutcome {
 
 fn project_resource_usage(attach: bool) -> CommandOutcome {
     validation(format!(
-        "Usage: /project_{} <project-id> <revision> <todo|reminder|memory|routine> <resource-id>",
+        "Usage: /project_{} <project-id> <revision> <todo|reminder|memory|routine|conversation> <resource-id>",
         if attach { "attach" } else { "detach" }
     ))
 }

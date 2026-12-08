@@ -10,6 +10,7 @@ pub(crate) enum CommandKind {
     History,
     HistoryOpen,
     HistorySearch,
+    HistoryExchange,
     HistoryDelete,
     HistoryExport,
     Providers,
@@ -233,9 +234,15 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
     ),
     spec(
         "history_search",
-        "/history_search <phrase>",
+        "/history_search [project=<id>] [from=YYYY-MM-DD] [to=YYYY-MM-DD] [phrase]",
         CommandKind::HistorySearch,
         ArgumentCount::Any,
+    ),
+    spec(
+        "history_exchange",
+        "/history_exchange <message-id>",
+        CommandKind::HistoryExchange,
+        ArgumentCount::Exactly(1),
     ),
     spec(
         "history_open",
@@ -503,13 +510,13 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
     ),
     spec(
         "project_attach",
-        "/project_attach <project-id> <revision> <todo|reminder|memory|routine> <resource-id>",
+        "/project_attach <project-id> <revision> <todo|reminder|memory|routine|conversation> <resource-id>",
         CommandKind::ProjectAttach,
         ArgumentCount::AtMost(4),
     ),
     spec(
         "project_detach",
-        "/project_detach <project-id> <revision> <todo|reminder|memory|routine> <resource-id>",
+        "/project_detach <project-id> <revision> <todo|reminder|memory|routine|conversation> <resource-id>",
         CommandKind::ProjectDetach,
         ArgumentCount::AtMost(4),
     ),

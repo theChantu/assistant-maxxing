@@ -1881,30 +1881,115 @@ impl ConversationStore {
     pub(crate) async fn search_history(
         &self,
         user_id: UserId,
-        query: super::search::HistoryQuery<'_>,
+        search: &super::search::HistorySearch,
         exclude_message_id: Option<&str>,
     ) -> Result<Vec<super::search::HistoryMatch>, ConversationError> {
+        // A project's exchanges are the messages of its attached conversations.
         let rows = super::search::HistoryMatch::find_by_statement(Statement::from_sql_and_values(
             DbBackend::Sqlite,
             r#"
-            SELECT conversation_id, datetime(created_at_unix, 'unixepoch') AS date_utc, role,
-                   substr(content, max(1, instr(lower(content), lower(?1)) - 40), 180) AS excerpt
-            FROM messages
-            WHERE user_id = ?2 AND EXISTS (SELECT 1 FROM users WHERE id = ?2 AND status = 'active')
-              AND role IN ('user', 'assistant') AND id IS NOT ?3
-              AND instr(lower(content), lower(?1)) > 0
-            ORDER BY created_at_unix DESC, conversation_id, sequence DESC
-            LIMIT 8
+            SELECT m.id AS message_id, m.conversation_id,
+                   datetime(m.created_at_unix, 'unixepoch') AS date_utc, m.role,
+                   CASE WHEN ?1 IS NULL THEN substr(m.content, 1, 180)
+                        ELSE substr(m.content, max(1, instr(lower(m.content), lower(?1)) - 40), 180)
+                   END AS excerpt
+            FROM messages m
+            WHERE m.user_id = ?2 AND EXISTS (SELECT 1 FROM users WHERE id = ?2 AND status = 'active')
+              AND m.role IN ('user', 'assistant') AND m.content IS NOT NULL AND m.id IS NOT ?3
+              AND (?1 IS NULL OR instr(lower(m.content), lower(?1)) > 0)
+              AND (?4 IS NULL OR m.conversation_id IN (
+                  SELECT conversation_id FROM project_conversations
+                  WHERE project_id = ?4 AND user_id = ?2))
+              AND (?5 IS NULL OR m.created_at_unix >= ?5)
+              AND (?6 IS NULL OR m.created_at_unix < ?6)
+            ORDER BY m.created_at_unix DESC, m.conversation_id, m.sequence DESC
+            LIMIT ?7
             "#,
             [
-                query.text().into(),
+                search.phrase.clone().into(),
                 user_id.as_i64().into(),
                 exclude_message_id.into(),
+                search.project.map(|id| id.to_string()).into(),
+                search.from.map(|at| at.timestamp()).into(),
+                search.to.map(|at| at.timestamp()).into(),
+                super::search::MAX_MATCHES.into(),
             ],
         ))
         .all(&self.db)
         .await?;
         Ok(rows)
+    }
+
+    /// Opens one of the owner's messages with up to two readable messages on each side of it.
+    /// Messages that only carry tool calls are skipped.
+    pub(crate) async fn exchange(
+        &self,
+        user_id: UserId,
+        message_id: &str,
+    ) -> Result<super::search::Exchange, ConversationError> {
+        use super::search::{EXCHANGE_CONTEXT, Exchange, ExchangeMessage};
+
+        #[derive(FromQueryResult)]
+        struct Target {
+            conversation_id: String,
+            sequence: i64,
+        }
+        const READABLE: &str = "m.user_id = ? AND m.conversation_id = ? \
+             AND m.role IN ('user', 'assistant') AND m.content IS NOT NULL AND m.content != '' \
+             AND NOT EXISTS (SELECT 1 FROM message_tool_calls t WHERE t.assistant_message_id = m.id)";
+        const COLUMNS: &str = "SELECT m.id AS message_id, \
+             datetime(m.created_at_unix, 'unixepoch') AS date_utc, m.role, \
+             substr(m.content, 1, 2000) AS content FROM messages m";
+
+        let transaction = self.db.begin().await?;
+        require_active_user_orm(&transaction, user_id).await?;
+        let target = Target::find_by_statement(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "SELECT conversation_id, sequence FROM messages \
+             WHERE id = ? AND user_id = ? AND role IN ('user', 'assistant') AND content IS NOT NULL",
+            [message_id.into(), user_id.as_i64().into()],
+        ))
+        .one(&transaction)
+        .await?
+        .ok_or(ConversationError::NotFound)?;
+        let scope = |extra: &str, order: &str| {
+            Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                format!(
+                    "{COLUMNS} WHERE {READABLE} AND {extra} ORDER BY m.sequence {order} LIMIT ?"
+                ),
+                [
+                    user_id.as_i64().into(),
+                    target.conversation_id.clone().into(),
+                    target.sequence.into(),
+                    EXCHANGE_CONTEXT.into(),
+                ],
+            )
+        };
+        let mut messages = ExchangeMessage::find_by_statement(scope("m.sequence < ?", "DESC"))
+            .all(&transaction)
+            .await?;
+        messages.reverse();
+        messages.extend(
+            ExchangeMessage::find_by_statement(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                format!("{COLUMNS} WHERE m.id = ? AND m.user_id = ?"),
+                [message_id.into(), user_id.as_i64().into()],
+            ))
+            .all(&transaction)
+            .await?,
+        );
+        messages.extend(
+            ExchangeMessage::find_by_statement(scope("m.sequence > ?", "ASC"))
+                .all(&transaction)
+                .await?,
+        );
+        transaction.commit().await?;
+        Ok(Exchange {
+            conversation_id: target.conversation_id,
+            message_id: message_id.to_owned(),
+            messages,
+        })
     }
 
     pub(crate) async fn active_transcript(
@@ -2887,7 +2972,7 @@ mod tests {
 
     #[tokio::test]
     async fn history_search_follows_owner_history_across_archive_and_deletion() {
-        use crate::conversation::search::HistoryQuery;
+        use crate::conversation::search::HistorySearch;
         let (_directory, store, _, admin, member) = test_store().await;
         let first_text = format!("{} Parking is required.", "前".repeat(240));
         let first = store
@@ -2906,7 +2991,9 @@ mod tests {
             .append_inbound(admin.id, &source("2", second_text), second_text, later)
             .await
             .unwrap();
-        let phrase = || HistoryQuery::parse(" parking IS ").unwrap();
+        let search =
+            HistorySearch::new(Some(" parking IS "), None, None, None, chrono_tz::UTC).unwrap();
+        let phrase = || &search;
         let hits = store
             .search_history(admin.id, phrase(), None)
             .await
@@ -2940,6 +3027,168 @@ mod tests {
             .unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].conversation_id, second_id);
+    }
+
+    #[tokio::test]
+    async fn history_search_filters_by_project_and_local_day_and_opens_owned_exchanges() {
+        use crate::conversation::search::{HistorySearch, parse_date};
+        use crate::project::{ProjectMutationOutcome, ProjectResourceKind, store::ProjectStore};
+
+        let (_directory, store, _, admin, member) = test_store().await;
+        let day_one = timestamp();
+        let day_two = timestamp() + chrono::Duration::days(1);
+        let mut apartment = Vec::new();
+        for (index, text) in [
+            "Elm St has parking.",
+            "Oak Ave is cheaper.",
+            "Pine St is far.",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let at = day_one + chrono::Duration::seconds(index as i64);
+            apartment.push(
+                store
+                    .append_inbound(admin.id, &source(&format!("a{index}"), text), text, at)
+                    .await
+                    .unwrap(),
+            );
+        }
+        store.new_conversation(admin.id, day_two).await.unwrap();
+        let other_text = "Garden parking permit renewal.";
+        let other = store
+            .append_inbound(admin.id, &source("b", other_text), other_text, day_two)
+            .await
+            .unwrap();
+
+        let projects = ProjectStore::new(store.pool.clone());
+        let ProjectMutationOutcome::Applied(project) = projects
+            .create(admin.id, "Apartment search", "project", day_one)
+            .await
+            .unwrap()
+        else {
+            panic!("project creation should apply");
+        };
+        projects
+            .attach(
+                admin.id,
+                project.id,
+                1,
+                ProjectResourceKind::Conversation,
+                &apartment[0].conversation_id,
+                "attach",
+                day_one,
+            )
+            .await
+            .unwrap();
+
+        let search = |phrase: Option<&str>, project, from: Option<&str>, to: Option<&str>| {
+            HistorySearch::new(
+                phrase,
+                project,
+                from.and_then(parse_date),
+                to.and_then(parse_date),
+                chrono_tz::UTC,
+            )
+            .unwrap()
+        };
+        let texts = |hits: Vec<crate::conversation::search::HistoryMatch>| {
+            hits.into_iter().map(|hit| hit.excerpt).collect::<Vec<_>>()
+        };
+
+        // The project narrows a phrase to its attached conversation.
+        let parking = store
+            .search_history(admin.id, &search(Some("parking"), None, None, None), None)
+            .await
+            .unwrap();
+        assert_eq!(parking.len(), 2);
+        let in_project = store
+            .search_history(
+                admin.id,
+                &search(Some("parking"), Some(project.id), None, None),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(texts(in_project), ["Elm St has parking."]);
+        // Without a phrase, a project lists its newest exchanges.
+        let project_only = store
+            .search_history(admin.id, &search(None, Some(project.id), None, None), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            texts(project_only),
+            [
+                "Pine St is far.",
+                "Oak Ave is cheaper.",
+                "Elm St has parking."
+            ]
+        );
+        // A day range covers whole local days.
+        let second_day = store
+            .search_history(
+                admin.id,
+                &search(None, None, Some("2026-08-06"), Some("2026-08-06")),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(second_day.len(), 1);
+        assert_eq!(second_day[0].message_id, other.message_id);
+        // Another owner finds nothing, even when naming the owner's project.
+        assert!(
+            store
+                .search_history(
+                    member.id,
+                    &search(Some("parking"), Some(project.id), None, None),
+                    None,
+                )
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Opening a result shows its neighbours in the same conversation, oldest first.
+        let exchange = store
+            .exchange(admin.id, &apartment[1].message_id)
+            .await
+            .unwrap();
+        assert_eq!(exchange.conversation_id, apartment[0].conversation_id);
+        assert_eq!(
+            exchange
+                .messages
+                .iter()
+                .map(|message| message.content.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "Elm St has parking.",
+                "Oak Ave is cheaper.",
+                "Pine St is far."
+            ]
+        );
+        assert!(matches!(
+            store.exchange(member.id, &apartment[1].message_id).await,
+            Err(ConversationError::NotFound)
+        ));
+
+        // Deleting the conversation removes its exchanges and its project link.
+        store
+            .delete_conversation(admin.id, Some(&apartment[0].conversation_id), day_two)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .search_history(admin.id, &search(None, Some(project.id), None, None), None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(matches!(
+            store.exchange(admin.id, &apartment[1].message_id).await,
+            Err(ConversationError::NotFound)
+        ));
+        let details = projects.show(admin.id, project.id).await.unwrap();
+        assert!(details.resources.conversation_ids.is_empty());
     }
 
     #[tokio::test]

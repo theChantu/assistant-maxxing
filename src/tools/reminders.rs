@@ -860,6 +860,7 @@ mod tests {
                     user_id,
                     timezone: chrono_tz::America::New_York,
                     now: Utc.with_ymd_and_hms(2026, 10, 1, 0, 0, 0).single().unwrap(),
+                    source: None,
                 },
             )
             .await
@@ -914,6 +915,7 @@ mod tests {
             user_id,
             timezone: chrono_tz::America::New_York,
             now: timestamp(),
+            source: None,
         }
     }
 

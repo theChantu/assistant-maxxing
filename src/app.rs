@@ -218,8 +218,14 @@ impl App {
         )?;
         tools.register_routine_chat(automation_service.clone(), model_catalog.clone())?;
         tools.register(std::sync::Arc::new(
-            crate::tools::history::SearchConversations(conversation_store.clone()),
+            crate::tools::history::SearchConversations {
+                conversations: conversation_store.clone(),
+                projects: project_store.clone(),
+            },
         ))?;
+        tools.register(std::sync::Arc::new(crate::tools::history::OpenExchange(
+            conversation_store.clone(),
+        )))?;
         let conversations = ConversationService::new(
             conversation_store,
             memory_store.clone(),

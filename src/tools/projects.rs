@@ -609,6 +609,7 @@ fn details_value(details: &ProjectDetails) -> Value {
         details.resources.reminder_ids.len(),
         details.resources.memory_ids.len(),
         details.resources.routine_ids.len(),
+        details.resources.conversation_ids.len(),
     ]
     .into_iter()
     .any(|count| count > MAX_RESOURCE_IDS_PER_KIND);
@@ -619,6 +620,7 @@ fn details_value(details: &ProjectDetails) -> Value {
             "reminder_ids": bounded_ids(&details.resources.reminder_ids),
             "memory_ids": bounded_ids(&details.resources.memory_ids),
             "routine_ids": bounded_ids(&details.resources.routine_ids),
+            "conversation_ids": bounded_ids(&details.resources.conversation_ids),
             "truncated": truncated
         }
     })
@@ -816,10 +818,11 @@ mod tests {
             user_id: owner,
             timezone: chrono_tz::UTC,
             now: now(),
+            source: None,
         };
         let ToolPreparation::Bound { arguments, .. } = tool
             .prepare(
-                request,
+                request.clone(),
                 &json!({"project":"apartment SEARCH","new_name":"Moving"}),
             )
             .await
