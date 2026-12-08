@@ -235,7 +235,8 @@ impl App {
             inference_available.then_some(EXTRACTOR_VERSION),
             summary_alias.is_some(),
         )
-        .with_skills(skill_store.clone());
+        .with_skills(skill_store.clone())
+        .with_check_ins(proactive_store.clone());
         let services = ApplicationServices::new(
             api_tokens,
             conversations,

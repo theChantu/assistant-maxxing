@@ -534,6 +534,31 @@ delivery. Quiet hours and snooze gate initiation and enqueueing rather than retr
 queued message. Generation and delivery each allow at most five attempts. Delivery is at least once
 under the same duplicate caveat documented for reminders.
 
+### Follow-ups
+
+When you mention something coming up that matters to you, such as an interview, an exam, or seeing
+family, the assistant can offer to check in afterwards. It proposes `schedule_follow_up`, and the
+approval card names the event, the local time, and whether check-ins are on:
+
+```text
+Check in with you about "the job interview" around Thu 6 Aug, 16:00 (Europe/London).
+I'll ask how it went. It counts toward your check-in limits and waits out quiet hours.
+```
+
+At that time the worker writes a short message asking how it went, using what you said as context.
+Follow-ups come before todo check-ins but obey every rule above: they wait out quiet hours, snooze,
+low-energy mode, the daily limit, and the six-hour spacing. Each is asked at most once, and one
+that can't be asked within 48 hours of its time expires unsent. A follow-up must be between 10
+minutes and 30 days away, and you can have 20 scheduled at once.
+
+- `/follow_ups` lists scheduled follow-ups, then recently asked, cancelled, or expired ones.
+- `/follow_up_cancel <id>` cancels one. In chat, `list_follow_ups` and `cancel_follow_up` do the same.
+- `/proactive show` reports how many are scheduled.
+
+Delivered check-ins are not part of any conversation, so the assistant is shown the check-ins it
+sent in the last 24 hours (at most three). When you reply "It went really well!", it knows what you
+are answering.
+
 ## Reminders
 
 In interactive chat, ask “Snooze my dentist reminder until Friday at nine.” The assistant can look
@@ -773,8 +798,8 @@ local-input, authentication, conflict, and availability failures.
 ## User Data Lifecycle
 
 `data-export` downloads a schema-versioned portable archive capped at 10 MiB. It includes user
-settings, conversations and rolling summaries, memories and provenance, reminders, todos and status
-history, recurring automations, projects with their resource membership, and read-only calendar
+settings, conversations and rolling summaries, memories and provenance, reminders, follow-ups,
+todos and status history, recurring automations, projects with their resource membership, and read-only calendar
 source configuration. It intentionally excludes identities, API credentials,
 idempotency receipts, worker claims, delivery attempts, and observability telemetry.
 

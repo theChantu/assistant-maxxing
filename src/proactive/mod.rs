@@ -1,6 +1,6 @@
 use std::fmt;
 
-use chrono::{DateTime, NaiveTime, Utc};
+use chrono::{DateTime, NaiveTime, TimeDelta, Utc};
 use chrono_tz::Tz;
 use thiserror::Error;
 use uuid::Uuid;
@@ -142,6 +142,29 @@ impl fmt::Debug for ProactiveClaim {
             .finish()
     }
 }
+
+/// A check-in recently delivered to the owner, so the assistant understands a reply to it.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct RecentCheckIn {
+    pub(crate) sent_at: DateTime<Utc>,
+    /// The follow-up topic or todo title the check-in was about.
+    pub(crate) about: String,
+    pub(crate) message: String,
+}
+
+impl fmt::Debug for RecentCheckIn {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RecentCheckIn")
+            .field("sent_at", &self.sent_at)
+            .field("about", &"[REDACTED]")
+            .field("message", &"[REDACTED]")
+            .finish()
+    }
+}
+
+pub(crate) const RECENT_CHECK_IN_WINDOW: TimeDelta = TimeDelta::hours(24);
+pub(crate) const MAX_RECENT_CHECK_INS: u64 = 3;
 
 pub(crate) fn is_quiet(time: NaiveTime, start: NaiveTime, end: NaiveTime) -> bool {
     if start < end {

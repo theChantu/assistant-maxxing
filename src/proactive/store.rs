@@ -28,8 +28,9 @@ use crate::{
 };
 
 use super::{
-    MAX_DAILY_LIMIT, MAX_GENERATION_ATTEMPTS, MIN_DAILY_LIMIT, MIN_INTERVAL_HOURS, ProactiveClaim,
-    ProactiveError, ProactiveReason, ProactiveSettings, ProactiveSubject, is_quiet,
+    MAX_DAILY_LIMIT, MAX_GENERATION_ATTEMPTS, MAX_RECENT_CHECK_INS, MIN_DAILY_LIMIT,
+    MIN_INTERVAL_HOURS, ProactiveClaim, ProactiveError, ProactiveReason, ProactiveSettings,
+    ProactiveSubject, RECENT_CHECK_IN_WINDOW, RecentCheckIn, is_quiet,
 };
 
 const MAX_CANDIDATES: i64 = 100;
@@ -119,6 +120,50 @@ impl ProactiveStore {
                 ..Default::default()
             })
             .await?)
+    }
+
+    /// Check-ins delivered to the owner in the last day, newest first.
+    pub(crate) async fn recent_check_ins(
+        &self,
+        user_id: UserId,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<RecentCheckIn>, ProactiveError> {
+        let rows = RecentCheckInRow::find_by_statement(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            r#"
+            SELECT proactive_runs.terminal_at_unix AS sent_at_unix,
+                COALESCE(follow_ups.topic, proactive_runs.todo_title_snapshot) AS about,
+                delivery_outbox.text_content AS message
+            FROM proactive_runs
+            JOIN delivery_outbox ON delivery_outbox.proactive_run_id = proactive_runs.id
+                AND delivery_outbox.user_id = proactive_runs.user_id
+            LEFT JOIN follow_ups ON follow_ups.id = proactive_runs.follow_up_id
+                AND follow_ups.user_id = proactive_runs.user_id
+            WHERE proactive_runs.user_id = ? AND proactive_runs.status = 'delivered'
+                AND proactive_runs.terminal_at_unix >= ?
+            ORDER BY proactive_runs.terminal_at_unix DESC, proactive_runs.rowid DESC
+            LIMIT ?
+            "#,
+            [
+                user_id.as_i64().into(),
+                (now - RECENT_CHECK_IN_WINDOW).timestamp().into(),
+                MAX_RECENT_CHECK_INS.into(),
+            ],
+        ))
+        .all(&self.db)
+        .await?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(RecentCheckIn {
+                    sent_at: DateTime::from_timestamp(row.sent_at_unix, 0)
+                        .ok_or(ProactiveError::InvalidTimestamp)?,
+                    about: row
+                        .about
+                        .ok_or(ProactiveError::InvalidStoredValue("check-in subject"))?,
+                    message: row.message,
+                })
+            })
+            .collect()
     }
 
     pub(crate) async fn settings(
@@ -1354,6 +1399,13 @@ impl RetryRow {
             attempt,
         })
     }
+}
+
+#[derive(FromQueryResult)]
+struct RecentCheckInRow {
+    sent_at_unix: i64,
+    about: Option<String>,
+    message: String,
 }
 
 #[derive(FromQueryResult)]

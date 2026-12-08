@@ -322,6 +322,11 @@ temporary low-energy mode adds a gentle-response policy and suppresses proactive
 expires. Behavior policy is resolved through the shared conversation service so every interactive
 transport receives the same prompt contract. No sentiment classifier silently changes these settings.
 
+Follow-ups let the assistant check in after something the owner said matters to them, such as an
+interview. The assistant only proposes them; each is saved through an approval card that names the
+event and time, and is asked at most once through the proactive check-in policy. The assistant is
+shown the check-ins it sent in the last day so it understands a reply to one.
+
 ## Scheduling And Proactivity
 
 Reminders and deterministic recurring notifications remain separate domains while sharing the
@@ -355,10 +360,11 @@ loops, unattended writes, and unrestricted model-driven runs remain deferred.
 
 Proactive check-ins are opt-in and bounded by per-user overnight-capable quiet hours, local-day
 initiation limits, six-hour minimum spacing, snooze or disable controls, one nonterminal run per user,
-and one initiation per todo revision. Deterministic relevance admits only overdue medium/high todos
-or high-priority todos due within 24 hours. Runs retain an inspectable reason and invocation metadata;
+and one initiation per todo revision or follow-up. Deterministic relevance admits owner-approved
+follow-ups whose time has come (within 48 hours, after which they expire), then overdue medium/high
+todos or high-priority todos due within 24 hours. Runs retain an inspectable reason and invocation metadata;
 the static tool-free generation request cannot create schedules or authorize delivery. Policy and
-the exact todo revision are rechecked before durable enqueue.
+the exact todo revision or the follow-up's scheduled status are rechecked before durable enqueue.
 
 ## Initial Integrations
 
