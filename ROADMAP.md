@@ -558,6 +558,65 @@ deferred until their common shape is demonstrated.
 - Support headless operation and authenticated single-client local TUI reattachment.
 - Add metrics, audit views, retention controls, and account administration.
 
+## Direction: Companion First
+
+The assistant is first a companion: a consistent personality that remembers what matters to its
+owner, notices how they are doing, and follows up warmly. Tasks, projects, and routines support that
+relationship rather than define it. The phases below come before the remaining assistant work in
+Phases 16–19, starting with a refactor so each companion feature lands as one self-contained module.
+
+Channels stay as they are. There is one shared conversation across the terminal, Telegram, and HTTP.
+A reply goes only to the channel the message came from, and proactive messages go to the chosen
+delivery target.
+
+### Phase 20: Feature Modules
+
+Today a new feature touches about ten central files. This phase makes each feature own its pieces in
+its folder, so the companion phases below each add one module. There are no behaviour changes:
+command names, tool names, and every user-visible string stay the same.
+
+- **Commands:** each feature declares its command specs with their own parse functions, its command
+  enum, its handlers, and its presentation. The central parser and executor become dispatchers.
+- **Tools:** each feature lists its tools. Whether a routine may use a tool is declared on the tool
+  and defaults to never, instead of a hand-kept allow list.
+- **Context sections:** what the model sees beyond the persona (project, recent check-ins, skills,
+  and later the companion's self and mood) comes from small context sections.
+- **Wiring and export:** one application context builds every store once. Each feature exports,
+  validates, and restores its own part of the portable archive.
+- **Acceptance:** all existing tests pass unchanged apart from module paths. A new feature needs only
+  its folder plus one line in each feature list.
+
+### Phase 21: A Companion with a Self
+
+- Give the companion an owner-editable identity: a name, a few traits, and interests. Keep a short,
+  always-present "about you / about me" block that the companion may propose updates to; each update
+  needs owner approval and keeps provenance.
+- **Acceptance:** a renamed companion uses its new name on every channel. A proposed change to
+  "about you" is never saved without approval, and can be inspected and undone.
+
+### Phase 22: Shared Moments and Mood
+
+- Let the owner (or the companion, with approval) keep moments worth remembering and a light mood
+  check-in. Follow-ups and check-ins can refer back to them. Mood data is private, exportable, and
+  deletable, and is never used to pressure the owner.
+- **Acceptance:** "remember the hike with Sam" can be recalled weeks later with its date. A low-mood
+  week softens proactive check-ins without the companion stating why unless asked.
+
+### Phase 23: Smarter Recall
+
+- Add local embeddings alongside FTS5 for memories, moments, and conversation search. Measure the
+  recall gain on a fixed set of evaluation questions before making it the default.
+- **Acceptance:** paraphrased questions find the right memory where keyword search misses it, with
+  no data leaving the machine.
+
+### Phase 24: Voice and Images
+
+- Accept Telegram voice notes and photos. Transcribe voice before acting, and show uncertain
+  transcriptions before any action. Describe images with a capable model only when the owner sends
+  them.
+- **Acceptance:** a voice note that asks for a reminder shows the transcription in the approval card.
+  An image is never stored or sent to a model the owner has not allowed.
+
 ## Planned Assistant Work: Projects You Can Return To
 
 After a week away, an owner should be able to open a project, see what was decided, inspect the
