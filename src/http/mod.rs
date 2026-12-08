@@ -2532,17 +2532,7 @@ mod tests {
             memories.clone(),
             behaviors.clone(),
             Assistant::new(ModelGateway::new(catalog.clone())),
-            ToolRegistry::with_application_tools(
-                reminders.clone(),
-                memories.clone(),
-                todos.clone(),
-                automations.clone(),
-                crate::project::store::ProjectStore::new(pool.clone()),
-                crate::calendar::CalendarService::from_connection(
-                    sea_orm::SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone()),
-                ),
-            )
-            .unwrap(),
+            ToolRegistry::from_features(&crate::app_context::AppContext::for_tests(&pool)).unwrap(),
             None,
             false,
         );

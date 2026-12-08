@@ -35,6 +35,10 @@ impl Tool for WebSearchTool {
         ToolRisk::ReadOnly
     }
 
+    fn routine_access(&self) -> super::RoutineAccess {
+        super::RoutineAccess::Read
+    }
+
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: self.name().to_owned(),
@@ -102,6 +106,10 @@ impl Tool for WebFetchTool {
 
     fn risk(&self) -> ToolRisk {
         ToolRisk::ReadOnly
+    }
+
+    fn routine_access(&self) -> super::RoutineAccess {
+        super::RoutineAccess::Read
     }
 
     fn definition(&self) -> ToolDefinition {
@@ -211,6 +219,17 @@ fn map_web_error(error: WebError) -> ToolError {
         WebError::QuotaExceeded { .. } => ToolError::RateLimited,
         WebError::Provider | WebError::Database(_) => ToolError::Execution,
     }
+}
+
+/// The web tools, when web search is configured.
+pub(crate) fn tools(ctx: &crate::app_context::AppContext) -> Vec<std::sync::Arc<dyn super::Tool>> {
+    let Some(web) = ctx.web.as_ref() else {
+        return Vec::new();
+    };
+    vec![
+        std::sync::Arc::new(WebSearchTool::new(web.clone())),
+        std::sync::Arc::new(WebFetchTool::new(web.clone())),
+    ]
 }
 
 #[cfg(test)]

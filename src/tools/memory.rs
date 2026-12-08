@@ -511,6 +511,17 @@ impl Tool for WhyMemoriesTool {
     }
 }
 
+/// This feature's tools.
+pub(crate) fn tools(ctx: &crate::app_context::AppContext) -> Vec<std::sync::Arc<dyn super::Tool>> {
+    vec![
+        std::sync::Arc::new(RememberMemoryTool::new(
+            ctx.memories.clone(),
+            ctx.projects.clone(),
+        )),
+        std::sync::Arc::new(WhyMemoriesTool(ctx.memories.clone())),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::{TimeZone, Utc};
@@ -522,7 +533,6 @@ mod tests {
         identity::{IdentityStore, UserId},
         memory::{CreateMemoryOutcome, MemoryCategory, MemorySource, store::MemoryStore},
         model::types::ToolCall,
-        reminder::store::ReminderStore,
         storage::connect_with_options,
         tools::{ToolContext, ToolError, ToolRegistry, ToolRequestContext, ToolRisk},
         transport::{
@@ -934,18 +944,9 @@ Replaces: \"Prefers jasmine tea\" (general)"
             .unwrap();
         let store = MemoryStore::new(pool.clone());
         Fixture {
-            registry: ToolRegistry::with_application_tools(
-                ReminderStore::new(pool.clone()),
-                store.clone(),
-                crate::todo::service::TodoService::new(crate::todo::store::TodoStore::new(
-                    pool.clone(),
-                )),
-                crate::tools::test_automation_service(&pool),
-                crate::project::store::ProjectStore::new(pool.clone()),
-                crate::calendar::CalendarService::from_connection(
-                    sea_orm::SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone()),
-                ),
-            )
+            registry: ToolRegistry::from_features(&crate::app_context::AppContext::for_tests(
+                &pool,
+            ))
             .unwrap(),
             store,
             projects: crate::project::store::ProjectStore::new(pool.clone()),

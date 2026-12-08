@@ -17,14 +17,13 @@ use tokio::{
 
 use crate::{
     api_token::ApiTokenStore,
+    app_context::AppContext,
     application::{
         ApplicationMemory, ApplicationProductivity, ApplicationServices, ApplicationUserServices,
     },
     assistant::Assistant,
     automation::{
         AutomationError,
-        service::AutomationService,
-        store::AutomationStore,
         worker::{
             AgentRoutineWorker, AgentRoutineWorkerError, AutomationWorker, AutomationWorkerError,
         },
@@ -34,11 +33,9 @@ use crate::{
     conversation::{
         ConversationError,
         service::ConversationService,
-        store::ConversationStore,
         summary::{SummaryStore, SummaryWorker, SummaryWorkerError},
     },
     delivery::{
-        DeliveryOperationLocks,
         router::DeliveryRouter,
         store::{DeliveryStore, DeliveryStoreError},
         worker::DeliveryWorker,
@@ -47,7 +44,6 @@ use crate::{
     identity::{IdentityError, IdentityStore, User},
     memory::{
         EXTRACTOR_VERSION,
-        store::MemoryStore,
         worker::{MemoryWorker, MemoryWorkerError},
     },
     model::{
@@ -56,11 +52,9 @@ use crate::{
     },
     proactive::{
         ProactiveError,
-        store::ProactiveStore,
         worker::{ProactiveWorker, ProactiveWorkerError},
     },
-    project::store::ProjectStore,
-    reminder::{store::ReminderStore, worker::ReminderWorker},
+    reminder::worker::ReminderWorker,
     storage::{self, StorageError},
     telegram::{TelegramBot, TelegramError},
     terminal::{
@@ -68,7 +62,6 @@ use crate::{
         control::{LocalControlClient, LocalControlError, LocalControlServer},
         tui::TuiError,
     },
-    todo::{service::TodoService, store::TodoStore},
     tools::{ToolError, ToolRegistry},
     transport::{ExternalId, Principal, Transport},
     user_data::UserDataStore,
@@ -99,7 +92,10 @@ pub struct App {
 impl App {
     pub async fn new(config: Config) -> Result<Self, AppError> {
         let db = storage::connect(&config.storage).await?;
-        let behavior_store = crate::behavior::BehaviorStore::from_connection(db.clone());
+        let web = config
+            .web
+            .map(|settings| WebService::from_connection(db.clone(), settings));
+        let ctx = AppContext::new(db.clone(), web);
         let observability_store =
             crate::observability::ObservabilityStore::from_connection(db.clone());
         let user_data_store = UserDataStore::from_connection(db.clone());
@@ -119,7 +115,7 @@ impl App {
             chrono::Utc::now(),
         )
         .await?;
-        let model_catalog = ModelCatalogStore::from_connection(db.clone());
+        let model_catalog = ctx.model_catalog.clone();
         model_catalog
             .initialize(config.initial_model.as_ref(), chrono::Utc::now())
             .await?;
@@ -132,33 +128,18 @@ impl App {
         model_catalog
             .ensure_api_key_sources(chrono::Utc::now())
             .await?;
-        let conversation_store = ConversationStore::from_connection(db.clone());
-        conversation_store
+        ctx.conversations
             .recover_interrupted(chrono::Utc::now())
             .await?;
-        let reminder_store = ReminderStore::from_connection(db.clone());
         let delivery_store = DeliveryStore::from_connection(db.clone());
         let terminal_inbox = TerminalInboxStore::from_connection(db.clone());
-        let memory_store = MemoryStore::from_connection(db.clone());
-        let delivery_operation_locks = DeliveryOperationLocks::default();
-        let todo_service = TodoService::with_operation_locks(
-            TodoStore::from_connection(db.clone()),
-            delivery_operation_locks.clone(),
-        );
-        let automation_store = AutomationStore::from_connection(db.clone());
-        let proactive_store = ProactiveStore::from_connection(db.clone());
-        let project_store = ProjectStore::from_connection(db.clone());
-        let skill_store = crate::skill::store::SkillStore::from_connection(db.clone());
-        let calendar_service = crate::calendar::CalendarService::from_connection(db.clone());
-        let calendar_sync_worker = CalendarSyncWorker::new(calendar_service.clone());
-        let automation_service =
-            AutomationService::new(automation_store.clone(), delivery_operation_locks.clone());
+        let calendar_sync_worker = CalendarSyncWorker::new(ctx.calendars.clone());
         let model_gateway = ModelGateway::new(model_catalog.clone());
         let memory_alias =
             validated_memory_model_alias(&model_catalog, admin.id, config.memory.model_alias)
                 .await?;
         let memory_worker = memory_alias.as_ref().map(|alias| {
-            MemoryWorker::new(memory_store.clone(), model_gateway.clone(), alias.clone())
+            MemoryWorker::new(ctx.memories.clone(), model_gateway.clone(), alias.clone())
         });
         let summary_alias =
             validated_summary_model_alias(&model_catalog, admin.id, config.summary.model_alias)
@@ -174,95 +155,48 @@ impl App {
             validated_proactive_model_alias(&model_catalog, admin.id, config.proactive.model_alias)
                 .await?;
         let proactive_worker = proactive_alias.as_ref().map(|alias| {
-            ProactiveWorker::new(
-                proactive_store.clone(),
-                model_gateway.clone(),
-                alias.clone(),
-            )
+            ProactiveWorker::new(ctx.proactive.clone(), model_gateway.clone(), alias.clone())
         });
         let inference_available = memory_alias.is_some();
         let assistant = Assistant::new(model_gateway.clone());
-        let mut tools = if let Some(web_settings) = config.web {
-            ToolRegistry::with_web_application_tools(
-                reminder_store.clone(),
-                memory_store.clone(),
-                todo_service.clone(),
-                automation_service.clone(),
-                project_store.clone(),
-                calendar_service.clone(),
-                WebService::from_connection(db.clone(), web_settings),
-            )?
-        } else {
-            ToolRegistry::with_application_tools(
-                reminder_store.clone(),
-                memory_store.clone(),
-                todo_service.clone(),
-                automation_service.clone(),
-                project_store.clone(),
-                calendar_service.clone(),
-            )?
-        };
-        let routine_tools = tools.clone();
-        tools.register_skills(skill_store.clone())?;
-        tools.register_snooze(reminder_store.clone(), delivery_operation_locks.clone())?;
-        tools.register_project_chat(
-            project_store.clone(),
-            crate::today::TodayLoader {
-                todos: todo_service.clone(),
-                reminders: reminder_store.clone(),
-                conversations: conversation_store.clone(),
-                automations: automation_service.clone(),
-                projects: project_store.clone(),
-                calendars: calendar_service.clone(),
-            },
-        )?;
-        tools.register_routine_chat(automation_service.clone(), model_catalog.clone())?;
-        tools.register(std::sync::Arc::new(
-            crate::tools::history::SearchConversations {
-                conversations: conversation_store.clone(),
-                projects: project_store.clone(),
-            },
-        ))?;
-        tools.register(std::sync::Arc::new(crate::tools::history::OpenExchange(
-            conversation_store.clone(),
-        )))?;
+        let tools = ToolRegistry::from_features(&ctx)?;
         let conversations = ConversationService::new(
-            conversation_store,
-            memory_store.clone(),
-            behavior_store.clone(),
+            ctx.conversations.clone(),
+            ctx.memories.clone(),
+            ctx.behaviors.clone(),
             assistant,
-            tools,
+            tools.clone(),
             inference_available.then_some(EXTRACTOR_VERSION),
             summary_alias.is_some(),
         )
         .with_sections([
             Arc::new(crate::proactive::section::RecentCheckIns(
-                proactive_store.clone(),
+                ctx.proactive.clone(),
             )) as Arc<dyn crate::conversation::sections::ContextSection>,
-            Arc::new(crate::skill::section::SkillIndex(skill_store.clone())),
+            Arc::new(crate::skill::section::SkillIndex(ctx.skills.clone())),
         ]);
         let services = ApplicationServices::new(
             api_tokens,
             conversations,
             ApplicationUserServices::new(
                 identities,
-                behavior_store,
+                ctx.behaviors.clone(),
                 observability_store,
                 user_data_store,
             ),
             model_catalog,
-            ApplicationMemory::new(memory_store, memory_alias),
+            ApplicationMemory::new(ctx.memories.clone(), memory_alias),
             ApplicationProductivity::new(
-                reminder_store.clone(),
-                delivery_operation_locks.clone(),
-                todo_service,
-                automation_service,
-                proactive_store,
+                ctx.reminders.clone(),
+                ctx.delivery_locks.clone(),
+                ctx.todos.clone(),
+                ctx.automations.clone(),
+                ctx.proactive.clone(),
                 proactive_alias,
                 terminal_inbox.clone(),
-                project_store,
-                skill_store.clone(),
-                calendar_service,
+                ctx.projects.clone(),
+                ctx.skills.clone(),
+                ctx.calendars.clone(),
             ),
         );
         let telegram_bot = config.telegram.map(|telegram| {
@@ -274,12 +208,12 @@ impl App {
         });
         let reminder_worker = ReminderWorker::new(delivery_store.clone());
         let automation_worker = AutomationWorker::new(
-            automation_store.clone(),
+            ctx.automation_store.clone(),
             services.clone(),
-            delivery_operation_locks.clone(),
+            ctx.delivery_locks.clone(),
         );
         let agent_routine_worker =
-            AgentRoutineWorker::new(automation_store, model_gateway, routine_tools);
+            AgentRoutineWorker::new(ctx.automation_store.clone(), model_gateway, tools);
         let delivery_router = DeliveryRouter::new(
             telegram_bot.as_ref().map(TelegramBot::client),
             TerminalDelivery::new(terminal_inbox),
@@ -287,7 +221,7 @@ impl App {
         let delivery_worker = DeliveryWorker::with_operation_locks(
             delivery_store,
             delivery_router,
-            delivery_operation_locks,
+            ctx.delivery_locks.clone(),
         );
         let http_server = HttpServer::bind(services.clone(), config.http.bind_address).await?;
         let game_api_url: Arc<str> = local_game_api_url(http_server.local_addr()?).into();

@@ -45,6 +45,10 @@ impl Tool for ScheduleReminderTool {
         ToolRisk::InternalWrite
     }
 
+    fn routine_access(&self) -> super::RoutineAccess {
+        super::RoutineAccess::Write(super::RoutineArea::Reminders)
+    }
+
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: self.name().to_owned(),
@@ -172,6 +176,10 @@ impl Tool for ListRemindersTool {
         ToolRisk::ReadOnly
     }
 
+    fn routine_access(&self) -> super::RoutineAccess {
+        super::RoutineAccess::Read
+    }
+
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: self.name().to_owned(),
@@ -257,6 +265,10 @@ impl Tool for CancelReminderTool {
 
     fn risk(&self) -> ToolRisk {
         ToolRisk::Destructive
+    }
+
+    fn routine_access(&self) -> super::RoutineAccess {
+        super::RoutineAccess::Write(super::RoutineArea::Reminders)
     }
 
     fn definition(&self) -> ToolDefinition {
@@ -694,6 +706,19 @@ fn truncate(value: &str, max_bytes: usize) -> String {
     format!("{}...", &value[..end])
 }
 
+/// This feature's tools.
+pub(crate) fn tools(ctx: &crate::app_context::AppContext) -> Vec<std::sync::Arc<dyn super::Tool>> {
+    vec![
+        std::sync::Arc::new(ScheduleReminderTool::new(ctx.reminders.clone())),
+        std::sync::Arc::new(ListRemindersTool::new(ctx.reminders.clone())),
+        std::sync::Arc::new(CancelReminderTool::new(ctx.reminders.clone())),
+        std::sync::Arc::new(SnoozeReminderTool {
+            store: ctx.reminders.clone(),
+            locks: ctx.delivery_locks.clone(),
+        }),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::{TimeZone, Utc};
@@ -703,9 +728,7 @@ mod tests {
     use super::{ScheduleArguments, resolve_due_at};
     use crate::{
         identity::{IdentityStore, UserId},
-        memory::store::MemoryStore,
         model::types::ToolCall,
-        reminder::store::ReminderStore,
         storage::connect_with_options,
         tools::{ToolContext, ToolRegistry, ToolRequestContext, ToolRisk},
         transport::{test_delivery_target, test_principal},
@@ -893,19 +916,7 @@ mod tests {
             .await
             .unwrap();
         (
-            ToolRegistry::with_application_tools(
-                ReminderStore::new(pool.clone()),
-                MemoryStore::new(pool.clone()),
-                crate::todo::service::TodoService::new(crate::todo::store::TodoStore::new(
-                    pool.clone(),
-                )),
-                crate::tools::test_automation_service(&pool),
-                crate::project::store::ProjectStore::new(pool.clone()),
-                crate::calendar::CalendarService::from_connection(
-                    sea_orm::SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone()),
-                ),
-            )
-            .unwrap(),
+            ToolRegistry::from_features(&crate::app_context::AppContext::for_tests(&pool)).unwrap(),
             user.id,
         )
     }

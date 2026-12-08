@@ -699,6 +699,27 @@ pub(super) fn error_result(code: &str) -> Value {
     json!({"error": code})
 }
 
+/// This feature's tools.
+pub(crate) fn tools(ctx: &crate::app_context::AppContext) -> Vec<std::sync::Arc<dyn super::Tool>> {
+    vec![
+        std::sync::Arc::new(ListProjectsTool::new(ctx.projects.clone())),
+        std::sync::Arc::new(CreateProjectTool(ctx.projects.clone())),
+        std::sync::Arc::new(RenameProjectTool(ctx.projects.clone())),
+        std::sync::Arc::new(GetProjectTool::new(ctx.projects.clone())),
+        std::sync::Arc::new(ProjectDashboardTool::new(ctx.projects.clone())),
+        std::sync::Arc::new(ProjectReviewTool::new(ctx.projects.clone())),
+        std::sync::Arc::new(super::project_resources::ChangeProjectResourceTool(
+            ctx.projects.clone(),
+        )),
+        std::sync::Arc::new(super::project_notes::RecordProjectNoteTool(
+            ctx.projects.clone(),
+        )),
+        std::sync::Arc::new(super::project_notes::ProjectCatchUpTool(
+            ctx.projects.clone(),
+        )),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;

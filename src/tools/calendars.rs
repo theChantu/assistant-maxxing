@@ -211,6 +211,14 @@ fn map_error(error: CalendarError) -> ToolError {
     }
 }
 
+/// This feature's tools.
+pub(crate) fn tools(ctx: &crate::app_context::AppContext) -> Vec<std::sync::Arc<dyn super::Tool>> {
+    vec![
+        std::sync::Arc::new(ListCalendarSourcesTool::new(ctx.calendars.clone())),
+        std::sync::Arc::new(CalendarAgendaTool::new(ctx.calendars.clone())),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;

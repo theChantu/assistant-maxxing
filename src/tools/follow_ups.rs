@@ -417,6 +417,18 @@ fn error_result(code: &'static str) -> Value {
     json!({"error": {"code": code}})
 }
 
+/// This feature's tools.
+pub(crate) fn tools(ctx: &crate::app_context::AppContext) -> Vec<std::sync::Arc<dyn super::Tool>> {
+    vec![
+        std::sync::Arc::new(ScheduleFollowUpTool {
+            store: ctx.follow_ups.clone(),
+            proactive: ctx.proactive.clone(),
+        }),
+        std::sync::Arc::new(ListFollowUpsTool(ctx.follow_ups.clone())),
+        std::sync::Arc::new(CancelFollowUpTool(ctx.follow_ups.clone())),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;

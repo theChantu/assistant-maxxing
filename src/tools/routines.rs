@@ -686,6 +686,19 @@ fn run_value(run: &AgentRunActivity) -> Value {
     })
 }
 
+/// This feature's tools.
+pub(crate) fn tools(ctx: &crate::app_context::AppContext) -> Vec<std::sync::Arc<dyn super::Tool>> {
+    vec![
+        std::sync::Arc::new(ListRoutinesTool(ctx.automations.clone())),
+        std::sync::Arc::new(GetRoutineTool(ctx.automations.clone())),
+        std::sync::Arc::new(ChangeRoutineStateTool(ctx.automations.clone())),
+        std::sync::Arc::new(CreateRoutineTool {
+            service: ctx.automations.clone(),
+            models: ctx.model_catalog.clone(),
+        }),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -1077,10 +1090,16 @@ mod tests {
     #[tokio::test]
     async fn routines_never_see_the_routine_tools() {
         let fixture = fixture().await;
-        let mut registry = super::super::ToolRegistry::standard().unwrap();
-        registry
-            .register_routine_chat(fixture.service.clone(), fixture.models.clone())
-            .unwrap();
+        let registry = super::super::ToolRegistry::new(vec![
+            std::sync::Arc::new(ListRoutinesTool(fixture.service.clone())),
+            std::sync::Arc::new(GetRoutineTool(fixture.service.clone())),
+            std::sync::Arc::new(ChangeRoutineStateTool(fixture.service.clone())),
+            std::sync::Arc::new(CreateRoutineTool {
+                service: fixture.service.clone(),
+                models: fixture.models.clone(),
+            }),
+        ])
+        .unwrap();
         let interactive = registry
             .definitions()
             .into_iter()

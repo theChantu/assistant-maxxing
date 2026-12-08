@@ -1,5 +1,6 @@
 mod api_token;
 mod app;
+mod app_context;
 mod application;
 mod assistant;
 mod automation;

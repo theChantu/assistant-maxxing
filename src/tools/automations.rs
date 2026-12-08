@@ -44,6 +44,10 @@ impl Tool for CreateAutomationTool {
         ToolRisk::InternalWrite
     }
 
+    fn routine_access(&self) -> super::RoutineAccess {
+        super::RoutineAccess::Write(super::RoutineArea::Automations)
+    }
+
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: self.name().to_owned(),
@@ -176,6 +180,10 @@ impl Tool for ListAutomationsTool {
         ToolRisk::ReadOnly
     }
 
+    fn routine_access(&self) -> super::RoutineAccess {
+        super::RoutineAccess::Read
+    }
+
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: self.name().to_owned(),
@@ -242,6 +250,10 @@ impl Tool for GetAutomationTool {
 
     fn risk(&self) -> ToolRisk {
         ToolRisk::ReadOnly
+    }
+
+    fn routine_access(&self) -> super::RoutineAccess {
+        super::RoutineAccess::Read
     }
 
     fn definition(&self) -> ToolDefinition {
@@ -326,6 +338,10 @@ impl Tool for MutateAutomationTool {
             MutationKind::Cancel => ToolRisk::Destructive,
             MutationKind::Pause | MutationKind::Resume => ToolRisk::InternalWrite,
         }
+    }
+
+    fn routine_access(&self) -> super::RoutineAccess {
+        super::RoutineAccess::Write(super::RoutineArea::Automations)
     }
 
     fn definition(&self) -> ToolDefinition {
@@ -838,6 +854,18 @@ pub(super) fn truncate(value: &str, max_bytes: usize) -> String {
     format!("{}...", &value[..end])
 }
 
+/// This feature's tools.
+pub(crate) fn tools(ctx: &crate::app_context::AppContext) -> Vec<std::sync::Arc<dyn super::Tool>> {
+    vec![
+        std::sync::Arc::new(ListAutomationsTool::new(ctx.automations.clone())),
+        std::sync::Arc::new(GetAutomationTool::new(ctx.automations.clone())),
+        std::sync::Arc::new(CreateAutomationTool::new(ctx.automations.clone())),
+        std::sync::Arc::new(MutateAutomationTool::pause(ctx.automations.clone())),
+        std::sync::Arc::new(MutateAutomationTool::resume(ctx.automations.clone())),
+        std::sync::Arc::new(MutateAutomationTool::cancel(ctx.automations.clone())),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::{TimeZone, Utc};
@@ -851,10 +879,7 @@ mod tests {
         },
         delivery::DeliveryOperationLocks,
         identity::{IdentityStore, UserId},
-        memory::store::MemoryStore,
-        reminder::store::ReminderStore,
         storage::connect_with_options,
-        todo::{service::TodoService, store::TodoStore},
         transport::{test_delivery_target, test_principal},
     };
 
@@ -1243,21 +1268,12 @@ mod tests {
             )
             .await
             .unwrap();
-        let automation_service = AutomationService::new(
+        let _automation_service = AutomationService::new(
             AutomationStore::new(pool.clone()),
             DeliveryOperationLocks::default(),
         );
-        let registry = ToolRegistry::with_application_tools(
-            ReminderStore::new(pool.clone()),
-            MemoryStore::new(pool.clone()),
-            TodoService::new(TodoStore::new(pool.clone())),
-            automation_service,
-            crate::project::store::ProjectStore::new(pool.clone()),
-            crate::calendar::CalendarService::from_connection(
-                sea_orm::SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone()),
-            ),
-        )
-        .unwrap();
+        let registry =
+            ToolRegistry::from_features(&crate::app_context::AppContext::for_tests(&pool)).unwrap();
         (registry, user.id, pool)
     }
 

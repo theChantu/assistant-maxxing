@@ -47,6 +47,10 @@ impl Tool for ListTodosTool {
         ToolRisk::ReadOnly
     }
 
+    fn routine_access(&self) -> super::RoutineAccess {
+        super::RoutineAccess::Read
+    }
+
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: self.name().to_owned(),
@@ -145,6 +149,10 @@ impl Tool for GetTodoTool {
         ToolRisk::ReadOnly
     }
 
+    fn routine_access(&self) -> super::RoutineAccess {
+        super::RoutineAccess::Read
+    }
+
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: self.name().to_owned(),
@@ -196,6 +204,10 @@ impl Tool for CreateTodoTool {
 
     fn risk(&self) -> ToolRisk {
         ToolRisk::InternalWrite
+    }
+
+    fn routine_access(&self) -> super::RoutineAccess {
+        super::RoutineAccess::Write(super::RoutineArea::Todos)
     }
 
     fn definition(&self) -> ToolDefinition {
@@ -317,6 +329,10 @@ impl Tool for UpdateTodoTool {
 
     fn risk(&self) -> ToolRisk {
         ToolRisk::InternalWrite
+    }
+
+    fn routine_access(&self) -> super::RoutineAccess {
+        super::RoutineAccess::Write(super::RoutineArea::Todos)
     }
 
     fn definition(&self) -> ToolDefinition {
@@ -508,6 +524,10 @@ impl Tool for TransitionTodoTool {
 
     fn risk(&self) -> ToolRisk {
         self.transition.risk()
+    }
+
+    fn routine_access(&self) -> super::RoutineAccess {
+        super::RoutineAccess::Write(super::RoutineArea::Todos)
     }
 
     fn definition(&self) -> ToolDefinition {
@@ -1220,6 +1240,19 @@ const fn default_list_limit() -> u32 {
     DEFAULT_LIST_LIMIT
 }
 
+/// This feature's tools.
+pub(crate) fn tools(ctx: &crate::app_context::AppContext) -> Vec<std::sync::Arc<dyn super::Tool>> {
+    vec![
+        std::sync::Arc::new(ListTodosTool::new(ctx.todos.clone())),
+        std::sync::Arc::new(GetTodoTool::new(ctx.todos.clone())),
+        std::sync::Arc::new(CreateTodoTool::new(ctx.todos.clone())),
+        std::sync::Arc::new(UpdateTodoTool::new(ctx.todos.clone())),
+        std::sync::Arc::new(TransitionTodoTool::complete(ctx.todos.clone())),
+        std::sync::Arc::new(TransitionTodoTool::reopen(ctx.todos.clone())),
+        std::sync::Arc::new(TransitionTodoTool::cancel(ctx.todos.clone())),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::{TimeDelta, TimeZone, Utc};
@@ -1228,11 +1261,8 @@ mod tests {
 
     use crate::{
         identity::{IdentityStore, UserId},
-        memory::store::MemoryStore,
         model::types::ToolCall,
-        reminder::store::ReminderStore,
         storage::connect_with_options,
-        todo::{service::TodoService, store::TodoStore},
         tools::{ToolContext, ToolError, ToolRegistry, ToolRequestContext, ToolRisk},
         transport::{test_delivery_target, test_principal},
     };
@@ -1718,17 +1748,8 @@ mod tests {
             .foreign_keys(true);
         let pool = connect_with_options(options).await.unwrap();
         let user_id = add_user(&pool, "owner").await;
-        let registry = ToolRegistry::with_application_tools(
-            ReminderStore::new(pool.clone()),
-            MemoryStore::new(pool.clone()),
-            TodoService::new(TodoStore::new(pool.clone())),
-            crate::tools::test_automation_service(&pool),
-            crate::project::store::ProjectStore::new(pool.clone()),
-            crate::calendar::CalendarService::from_connection(
-                sea_orm::SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone()),
-            ),
-        )
-        .unwrap();
+        let registry =
+            ToolRegistry::from_features(&crate::app_context::AppContext::for_tests(&pool)).unwrap();
         Fixture {
             _directory: directory,
             pool,

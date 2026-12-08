@@ -48,6 +48,11 @@ impl Tool for GetTodayTool {
     }
 }
 
+/// This feature's tools.
+pub(crate) fn tools(ctx: &crate::app_context::AppContext) -> Vec<std::sync::Arc<dyn super::Tool>> {
+    vec![std::sync::Arc::new(GetTodayTool(ctx.today()))]
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;

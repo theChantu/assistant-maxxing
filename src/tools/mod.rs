@@ -7,15 +7,11 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::{
-    automation::{RoutineActionPolicy, RoutineActionScope, service::AutomationService},
+    automation::{RoutineActionPolicy, RoutineActionScope},
     identity::UserId,
-    memory::{MemorySource, store::MemoryStore},
+    memory::MemorySource,
     model::types::{ToolCall, ToolDefinition},
-    project::store::ProjectStore,
-    reminder::store::ReminderStore,
-    todo::service::TodoService,
     transport::DeliveryTarget,
-    web::WebService,
 };
 
 mod automations;
@@ -129,10 +125,32 @@ impl std::fmt::Debug for ToolPreparation {
     }
 }
 
+/// Whether an unattended routine may use a tool. New tools default to [`RoutineAccess::Never`], so
+/// a tool is only ever available to routines when it says so.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RoutineAccess {
+    Never,
+    /// A read-only lookup with nothing private enough to keep from routines.
+    Read,
+    /// A write that the routine's action policy and scope must both allow.
+    Write(RoutineArea),
+}
+
+/// The part of the owner's data a routine write touches, matched against the routine's scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RoutineArea {
+    Todos,
+    Reminders,
+    Automations,
+}
+
 pub(crate) trait Tool: Send + Sync {
     fn name(&self) -> &'static str;
     fn version(&self) -> u32;
     fn risk(&self) -> ToolRisk;
+    fn routine_access(&self) -> RoutineAccess {
+        RoutineAccess::Never
+    }
     fn definition(&self) -> ToolDefinition;
     fn validate(&self, arguments: &Value) -> Result<(), ToolError>;
     fn approval_summary(&self, arguments: &Value) -> Result<String, ToolError>;
@@ -154,6 +172,9 @@ pub(crate) trait Tool: Send + Sync {
     fn execute<'a>(&'a self, context: ToolContext, arguments: &'a Value) -> ToolFuture<'a>;
 }
 
+/// A feature's tool list, built from the shared application context.
+type FeatureTools = fn(&crate::app_context::AppContext) -> Vec<Arc<dyn Tool>>;
+
 #[derive(Clone)]
 pub(crate) struct ToolRegistry {
     tools: Arc<HashMap<String, Arc<dyn Tool>>>,
@@ -165,44 +186,36 @@ impl ToolRegistry {
         Self::new(vec![Arc::new(CurrentTimeTool)])
     }
 
-    pub(crate) fn with_application_tools(
-        reminder_store: ReminderStore,
-        memory_store: MemoryStore,
-        todo_service: TodoService,
-        automation_service: AutomationService,
-        project_store: ProjectStore,
-        calendar_service: crate::calendar::CalendarService,
-    ) -> Result<Self, ToolError> {
-        Self::new(application_tools(
-            reminder_store,
-            memory_store,
-            todo_service,
-            automation_service,
-            project_store,
-            calendar_service,
-        ))
-    }
-
-    pub(crate) fn with_web_application_tools(
-        reminder_store: ReminderStore,
-        memory_store: MemoryStore,
-        todo_service: TodoService,
-        automation_service: AutomationService,
-        project_store: ProjectStore,
-        calendar_service: crate::calendar::CalendarService,
-        web_service: WebService,
-    ) -> Result<Self, ToolError> {
-        let mut tools = application_tools(
-            reminder_store,
-            memory_store,
-            todo_service,
-            automation_service,
-            project_store,
-            calendar_service,
-        );
-        tools.push(Arc::new(web::WebSearchTool::new(web_service.clone())));
-        tools.push(Arc::new(web::WebFetchTool::new(web_service)));
-        Self::new(tools)
+    /// Every feature's tools. Unattended routines use the same registry: each tool declares
+    /// whether routines may use it.
+    pub(crate) fn from_features(ctx: &crate::app_context::AppContext) -> Result<Self, ToolError> {
+        let features: [FeatureTools; 11] = [
+            follow_ups::tools,
+            memory::tools,
+            reminders::tools,
+            todos::tools,
+            automations::tools,
+            routines::tools,
+            projects::tools,
+            calendars::tools,
+            history::tools,
+            today::tools,
+            web::tools,
+        ];
+        let mut registry = Self::new(vec![Arc::new(CurrentTimeTool)])?;
+        for tools in features {
+            for tool in tools(ctx) {
+                registry.register(tool)?;
+            }
+        }
+        // A skill's capabilities name existing tools, so the skill tools come last.
+        let known_tools = registry.tools.keys().cloned().collect();
+        registry.register(Arc::new(skills::ViewSkillTool(ctx.skills.clone())))?;
+        registry.register(Arc::new(skills::ProposeSkillTool {
+            store: ctx.skills.clone(),
+            known_tools,
+        }))?;
+        Ok(registry)
     }
 
     pub(crate) fn new(tools: Vec<Arc<dyn Tool>>) -> Result<Self, ToolError> {
@@ -222,60 +235,6 @@ impl ToolRegistry {
         }
         Arc::make_mut(&mut self.tools).insert(tool.name().to_owned(), tool);
         Ok(())
-    }
-
-    pub(crate) fn register_snooze(
-        &mut self,
-        store: ReminderStore,
-        locks: crate::delivery::DeliveryOperationLocks,
-    ) -> Result<(), ToolError> {
-        self.register(Arc::new(reminders::SnoozeReminderTool { store, locks }))
-    }
-
-    /// Adds the interactive project, project note, and Today tools. Routines don't get them:
-    /// Today includes pending approvals, and routine action scopes don't cover project changes.
-    pub(crate) fn register_project_chat(
-        &mut self,
-        projects: crate::project::store::ProjectStore,
-        today: crate::today::TodayLoader,
-    ) -> Result<(), ToolError> {
-        self.register(Arc::new(project_resources::ChangeProjectResourceTool(
-            projects.clone(),
-        )))?;
-        self.register(Arc::new(project_notes::RecordProjectNoteTool(
-            projects.clone(),
-        )))?;
-        self.register(Arc::new(project_notes::ProjectCatchUpTool(projects)))?;
-        self.register(Arc::new(today::GetTodayTool(today)))
-    }
-
-    /// Adds the interactive routine tools. Routines don't get them: a routine must not create,
-    /// pause, or resume routines, and changes to routines stay with the owner.
-    pub(crate) fn register_routine_chat(
-        &mut self,
-        automations: AutomationService,
-        models: crate::model::catalog::ModelCatalogStore,
-    ) -> Result<(), ToolError> {
-        self.register(Arc::new(routines::ListRoutinesTool(automations.clone())))?;
-        self.register(Arc::new(routines::GetRoutineTool(automations.clone())))?;
-        self.register(Arc::new(routines::ChangeRoutineStateTool(
-            automations.clone(),
-        )))?;
-        self.register(Arc::new(routines::CreateRoutineTool {
-            service: automations,
-            models,
-        }))
-    }
-
-    /// Adds the tools that load and propose the owner's skills.
-    pub(crate) fn register_skills(
-        &mut self,
-        store: crate::skill::store::SkillStore,
-    ) -> Result<(), ToolError> {
-        // Capabilities name the tools registered so far; skill tools themselves are not listed.
-        let known_tools = self.tools.keys().cloned().collect();
-        self.register(Arc::new(skills::ViewSkillTool(store.clone())))?;
-        self.register(Arc::new(skills::ProposeSkillTool { store, known_tools }))
     }
 
     pub(crate) fn definitions(&self) -> Vec<ToolDefinition> {
@@ -408,39 +367,23 @@ fn autonomous_tool_allowed(
     policy: RoutineActionPolicy,
     scope: RoutineActionScope,
 ) -> bool {
-    if matches!(
-        tool.name(),
-        "remember_memory"
-            | "search_conversations"
-            | "open_exchange"
-            | "list_projects"
-            | "get_project"
-            | "project_dashboard"
-            | "project_review"
-            | "list_calendar_sources"
-            | "calendar_agenda"
-            // Routines follow only the revision pinned with /routine skill.
-            | "view_skill"
-            | "get_today"
-            | "change_project_resource"
-            | "record_project_note"
-            | "project_catch_up"
-            | "why_memories"
-            | "list_routines"
-            | "get_routine"
-            | "change_routine_state"
-            | "create_routine"
-            | "schedule_follow_up"
-            | "list_follow_ups"
-            | "cancel_follow_up"
-    ) {
-        return false;
+    match tool.routine_access() {
+        RoutineAccess::Never => false,
+        RoutineAccess::Read => tool.risk() == ToolRisk::ReadOnly,
+        RoutineAccess::Write(area) => {
+            policy_allows(policy, tool.risk())
+                && match area {
+                    RoutineArea::Todos => scope.allows_todos(),
+                    RoutineArea::Reminders => scope.allows_reminders(),
+                    RoutineArea::Automations => scope.allows_automations(),
+                }
+        }
     }
-    if tool.risk() == ToolRisk::ReadOnly {
-        return true;
-    }
-    let risk_allowed = matches!(
-        (policy, tool.risk()),
+}
+
+fn policy_allows(policy: RoutineActionPolicy, risk: ToolRisk) -> bool {
+    matches!(
+        (policy, risk),
         (RoutineActionPolicy::InternalWrite, ToolRisk::InternalWrite)
             | (
                 RoutineActionPolicy::ExternalWrite,
@@ -450,90 +393,14 @@ fn autonomous_tool_allowed(
                 RoutineActionPolicy::Destructive,
                 ToolRisk::InternalWrite | ToolRisk::ExternalWrite | ToolRisk::Destructive,
             )
-    );
-    risk_allowed
-        && match tool.name() {
-            "create_todo" | "update_todo" | "complete_todo" | "reopen_todo" | "cancel_todo" => {
-                scope.allows_todos()
-            }
-            "schedule_reminder" | "cancel_reminder" => scope.allows_reminders(),
-            "create_automation" | "pause_automation" | "resume_automation"
-            | "cancel_automation" => scope.allows_automations(),
-            _ => false,
-        }
-}
-
-fn application_tools(
-    reminder_store: ReminderStore,
-    memory_store: MemoryStore,
-    todo_service: TodoService,
-    automation_service: AutomationService,
-    project_store: ProjectStore,
-    calendar_service: crate::calendar::CalendarService,
-) -> Vec<Arc<dyn Tool>> {
-    // Follow-ups and check-in settings live in the same database as projects.
-    let follow_up_store =
-        crate::follow_up::store::FollowUpStore::from_connection(project_store.connection());
-    let proactive_store =
-        crate::proactive::store::ProactiveStore::from_connection(project_store.connection());
-    let tools: Vec<Arc<dyn Tool>> = vec![
-        Arc::new(CurrentTimeTool),
-        Arc::new(follow_ups::ScheduleFollowUpTool {
-            store: follow_up_store.clone(),
-            proactive: proactive_store,
-        }),
-        Arc::new(follow_ups::ListFollowUpsTool(follow_up_store.clone())),
-        Arc::new(follow_ups::CancelFollowUpTool(follow_up_store)),
-        Arc::new(memory::RememberMemoryTool::new(
-            memory_store.clone(),
-            project_store.clone(),
-        )),
-        Arc::new(memory::WhyMemoriesTool(memory_store)),
-        Arc::new(reminders::ScheduleReminderTool::new(reminder_store.clone())),
-        Arc::new(reminders::ListRemindersTool::new(reminder_store.clone())),
-        Arc::new(reminders::CancelReminderTool::new(reminder_store)),
-        Arc::new(todos::ListTodosTool::new(todo_service.clone())),
-        Arc::new(todos::GetTodoTool::new(todo_service.clone())),
-        Arc::new(todos::CreateTodoTool::new(todo_service.clone())),
-        Arc::new(todos::UpdateTodoTool::new(todo_service.clone())),
-        Arc::new(todos::TransitionTodoTool::complete(todo_service.clone())),
-        Arc::new(todos::TransitionTodoTool::reopen(todo_service.clone())),
-        Arc::new(todos::TransitionTodoTool::cancel(todo_service)),
-        Arc::new(automations::ListAutomationsTool::new(
-            automation_service.clone(),
-        )),
-        Arc::new(automations::GetAutomationTool::new(
-            automation_service.clone(),
-        )),
-        Arc::new(automations::CreateAutomationTool::new(
-            automation_service.clone(),
-        )),
-        Arc::new(automations::MutateAutomationTool::pause(
-            automation_service.clone(),
-        )),
-        Arc::new(automations::MutateAutomationTool::resume(
-            automation_service.clone(),
-        )),
-        Arc::new(automations::MutateAutomationTool::cancel(
-            automation_service,
-        )),
-        Arc::new(projects::ListProjectsTool::new(project_store.clone())),
-        Arc::new(projects::CreateProjectTool(project_store.clone())),
-        Arc::new(projects::RenameProjectTool(project_store.clone())),
-        Arc::new(projects::GetProjectTool::new(project_store.clone())),
-        Arc::new(projects::ProjectDashboardTool::new(project_store.clone())),
-        Arc::new(projects::ProjectReviewTool::new(project_store)),
-        Arc::new(calendars::ListCalendarSourcesTool::new(
-            calendar_service.clone(),
-        )),
-        Arc::new(calendars::CalendarAgendaTool::new(calendar_service)),
-    ];
-    tools
+    )
 }
 
 #[cfg(test)]
-pub(crate) fn test_automation_service(pool: &sqlx::SqlitePool) -> AutomationService {
-    AutomationService::new(
+pub(crate) fn test_automation_service(
+    pool: &sqlx::SqlitePool,
+) -> crate::automation::service::AutomationService {
+    crate::automation::service::AutomationService::new(
         crate::automation::store::AutomationStore::new(pool.clone()),
         crate::delivery::DeliveryOperationLocks::default(),
     )
@@ -644,6 +511,10 @@ impl Tool for CurrentTimeTool {
         ToolRisk::ReadOnly
     }
 
+    fn routine_access(&self) -> RoutineAccess {
+        RoutineAccess::Read
+    }
+
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: self.name().to_owned(),
@@ -705,6 +576,64 @@ mod tests {
 
     use super::{ToolContext, ToolError, ToolRegistry, ToolRequestContext};
     use crate::{identity::UserId, model::types::ToolCall, transport::test_delivery_target};
+
+    /// The tools a routine may use, by name, under `policy` and `scope`.
+    async fn routine_tools(policy: &str, scope: &str) -> Vec<String> {
+        let directory = tempfile::tempdir().unwrap();
+        let pool = crate::storage::connect_with_options(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(directory.path().join("assistant.db"))
+                .create_if_missing(true)
+                .foreign_keys(true),
+        )
+        .await
+        .unwrap();
+        ToolRegistry::from_features(&crate::app_context::AppContext::for_tests(&pool))
+            .unwrap()
+            .autonomous_definitions(policy.parse().unwrap(), scope.parse().unwrap())
+            .into_iter()
+            .map(|definition| definition.name)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn routines_get_only_the_tools_that_allow_them() {
+        let reads = [
+            "current_time",
+            "get_automation",
+            "get_todo",
+            "list_automations",
+            "list_reminders",
+            "list_todos",
+        ];
+        assert_eq!(routine_tools("read_only", "all").await, reads);
+
+        let mut everything = reads.to_vec();
+        everything.extend([
+            "cancel_automation",
+            "cancel_reminder",
+            "cancel_todo",
+            "complete_todo",
+            "create_automation",
+            "create_todo",
+            "pause_automation",
+            "reopen_todo",
+            "resume_automation",
+            "schedule_reminder",
+            "update_todo",
+        ]);
+        everything.sort();
+        assert_eq!(routine_tools("destructive", "all").await, everything);
+
+        let mut todos_only = reads.to_vec();
+        todos_only.extend(["create_todo", "update_todo", "complete_todo", "reopen_todo"]);
+        todos_only.sort();
+        assert_eq!(
+            routine_tools("internal_write", "todos").await,
+            todos_only,
+            "cancelling is destructive and other areas are out of scope"
+        );
+    }
 
     #[tokio::test]
     async fn validates_and_executes_current_time_without_exposing_arguments() {

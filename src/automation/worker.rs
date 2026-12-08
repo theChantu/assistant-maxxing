@@ -655,11 +655,8 @@ mod agent_routine_tests {
         config::InitialModelSettings,
         delivery::DeliveryOperationLocks,
         identity::IdentityStore,
-        memory::store::MemoryStore,
         model::{ModelCapabilities, ProviderKind, catalog::ModelCatalogStore},
-        reminder::store::ReminderStore,
         storage::connect_with_options,
-        todo::{service::TodoService, store::TodoStore},
         tools::ToolRegistry,
         transport::{test_delivery_target, test_principal},
     };
@@ -860,19 +857,10 @@ mod agent_routine_tests {
             .await
             .unwrap();
         let automation_store = AutomationStore::new(pool.clone());
-        let automation_service =
+        let _automation_service =
             AutomationService::new(automation_store.clone(), DeliveryOperationLocks::default());
-        let tools = ToolRegistry::with_application_tools(
-            ReminderStore::new(pool.clone()),
-            MemoryStore::new(pool.clone()),
-            TodoService::new(TodoStore::new(pool.clone())),
-            automation_service,
-            crate::project::store::ProjectStore::new(pool.clone()),
-            crate::calendar::CalendarService::from_connection(
-                sea_orm::SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone()),
-            ),
-        )
-        .unwrap();
+        let tools =
+            ToolRegistry::from_features(&crate::app_context::AppContext::for_tests(&pool)).unwrap();
         let worker = AgentRoutineWorker::new(automation_store, ModelGateway::new(catalog), tools);
         let claim = AgentRunClaim {
             run_id: uuid::Uuid::new_v4().to_string(),

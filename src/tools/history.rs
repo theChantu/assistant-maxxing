@@ -217,6 +217,17 @@ impl Tool for OpenExchange {
     }
 }
 
+/// This feature's tools.
+pub(crate) fn tools(ctx: &crate::app_context::AppContext) -> Vec<std::sync::Arc<dyn super::Tool>> {
+    vec![
+        std::sync::Arc::new(SearchConversations {
+            conversations: ctx.conversations.clone(),
+            projects: ctx.projects.clone(),
+        }),
+        std::sync::Arc::new(OpenExchange(ctx.conversations.clone())),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

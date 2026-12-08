@@ -4552,44 +4552,9 @@ mod tests {
         let reminders = ReminderStore::new(pool.clone());
         let memories = MemoryStore::new(pool.clone());
         let todos = TodoService::new(TodoStore::new(pool.clone()));
-        let mut registry = ToolRegistry::with_application_tools(
-            reminders.clone(),
-            memories.clone(),
-            todos.clone(),
-            crate::tools::test_automation_service(&pool),
-            crate::project::store::ProjectStore::new(pool.clone()),
-            crate::calendar::CalendarService::from_connection(
-                sea_orm::SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone()),
-            ),
-        )
-        .unwrap();
-        registry
-            .register_snooze(reminders.clone(), Default::default())
-            .unwrap();
+        let registry =
+            ToolRegistry::from_features(&crate::app_context::AppContext::for_tests(&pool)).unwrap();
         let skills = crate::skill::store::SkillStore::new(pool.clone());
-        registry.register_skills(skills.clone()).unwrap();
-        let projects = crate::project::store::ProjectStore::new(pool.clone());
-        registry
-            .register_project_chat(
-                projects.clone(),
-                crate::today::TodayLoader {
-                    todos: todos.clone(),
-                    reminders: reminders.clone(),
-                    conversations: ConversationStore::new(pool.clone()),
-                    automations: crate::tools::test_automation_service(&pool),
-                    projects,
-                    calendars: crate::calendar::CalendarService::from_connection(
-                        sea_orm::SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone()),
-                    ),
-                },
-            )
-            .unwrap();
-        registry
-            .register_routine_chat(
-                crate::tools::test_automation_service(&pool),
-                catalog.clone(),
-            )
-            .unwrap();
         let assistant = Assistant::new(ModelGateway::new(catalog));
         (
             ConversationService::new(
