@@ -3016,6 +3016,15 @@ mod tests {
         assert_eq!(exported.projects[0].todo_ids.len(), 1);
         assert_eq!(exported.projects[0].reminder_ids.len(), 1);
         assert_eq!(exported.projects[0].memory_ids.len(), 1);
+        // The restored memory is still limited to its project.
+        let restored_memory = crate::memory::store::MemoryStore::from_connection(store.db.clone())
+            .show(user.id, exported.projects[0].memory_ids[0].parse().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            restored_memory.project.map(|project| project.name),
+            Some("private project".to_owned())
+        );
         assert_eq!(exported.projects[0].routine_ids.len(), 1);
         assert_eq!(
             exported.projects[0].conversation_ids,

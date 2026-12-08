@@ -222,7 +222,9 @@ unclear:
   the current conversation.
 - **Everywhere:** it proposes `remember_memory` with scope `general`; the card says so.
 
-A correction that replaces an earlier memory quotes that memory and its scope on the card.
+A correction that replaces an earlier memory quotes that memory and its scope on the card. Asking
+“Why did you say that?” lets the assistant use the read-only `why_memories` tool, which reports the
+same record as `/memory_why`.
 
 Memory commands are:
 
@@ -235,6 +237,11 @@ Memory commands are:
   memory as archived provenance. The replacement keeps the old memory's scope.
 - `/memory_expire <id> <days|never>` sets or clears retrieval expiration, up to 3,650 days.
 - `/memory_forget <id> confirm` permanently deletes a memory.
+- `/memory_why` lists the memories given to the model for the latest answer in the current
+  conversation, each with why it applied (it matched your message, or it is a standing preference of
+  the conversation's project) and whether it has since been replaced.
+- `/memory_undo <id> confirm` undoes a mistaken correction: the memories it replaced apply again and
+  the correction is deleted. Without a replaced memory it is the same as `/memory_forget`.
 - `/memory_export [id|all]` returns a size-bounded JSON export; no target exports all.
 - `/memory_inference [on|off]` displays or changes automatic inference.
 

@@ -1056,6 +1056,78 @@ pub(crate) fn memories(memories: &[MemoryRecord], now: DateTime<Utc>) -> String 
     output
 }
 
+/// Why each memory was given to the model for the latest answer.
+pub(crate) fn answer_memories(
+    answer: Option<&crate::memory::AnswerMemories>,
+    timezone: chrono_tz::Tz,
+) -> String {
+    use crate::memory::{MemoryReason, MemoryState};
+
+    let Some(answer) = answer else {
+        return "Nothing has been answered in this conversation yet.".to_owned();
+    };
+    let answered = answer
+        .answered_at
+        .with_timezone(&timezone)
+        .format("%Y-%m-%d %H:%M");
+    if answer.memories.is_empty() {
+        return format!("No memories were used for the answer of {answered}.");
+    }
+    let mut output = format!("Memories used for the answer of {answered}:");
+    for memory in &answer.memories {
+        let why = match (memory.reason, &memory.project) {
+            (MemoryReason::Project, Some(project)) => format!(
+                "standing preference of project \"{}\"",
+                safe_content(&project.name)
+            ),
+            (MemoryReason::Project, None) => "standing preference of a project".to_owned(),
+            (MemoryReason::Matched, Some(project)) => format!(
+                "matched your message; limited to project \"{}\"",
+                safe_content(&project.name)
+            ),
+            (MemoryReason::Matched, None) => "matched your message; general".to_owned(),
+        };
+        let since = match memory.state {
+            MemoryState::Active => "",
+            MemoryState::Superseded => " (since replaced)",
+            MemoryState::Expired => " (since expired)",
+        };
+        let preview = memory
+            .content
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        output.push_str(&format!(
+            "\n- {} | {why}{since} | remembered {} | {}",
+            memory.id,
+            memory
+                .created_at
+                .with_timezone(&timezone)
+                .format("%Y-%m-%d"),
+            truncate_chars(&safe_content(&preview), MEMORY_PREVIEW_CHARS)
+        ));
+    }
+    output.push_str("\nInspect one with /memory_show <id>; undo a mistaken correction with /memory_undo <id> confirm.");
+    truncate_utf8_bytes(output, MAX_MEMORY_LIST_BYTES)
+}
+
+pub(crate) fn undone_correction(
+    id: crate::memory::MemoryId,
+    undone: &crate::memory::UndoneCorrection,
+) -> String {
+    match undone.restored.as_slice() {
+        [] => format!("Deleted memory {id}. It replaced no earlier memory."),
+        restored => format!(
+            "Deleted memory {id}. These memories apply again: {}",
+            restored
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
 /// Where a memory applies: everywhere, or only in conversations of its project.
 fn memory_applies(memory: &MemoryRecord) -> String {
     match &memory.project {
@@ -2044,6 +2116,68 @@ mod tests {
         assert!(output.contains("2026-08-05T12:00:00-04:00"));
         assert!(output.contains("Call Mom"));
         assert_eq!(truncate_chars("🙂🙂🙂", 2), "🙂🙂...");
+    }
+
+    #[test]
+    fn explains_why_each_memory_applied_and_what_undo_restored() {
+        use crate::memory::{
+            AnswerMemories, AppliedMemory, MemoryProject, MemoryReason, MemoryState,
+            UndoneCorrection,
+        };
+
+        let at = Utc
+            .with_ymd_and_hms(2026, 8, 16, 12, 30, 0)
+            .single()
+            .unwrap();
+        let parking: MemoryId = "550e8400-e29b-41d4-a716-446655440000".parse().unwrap();
+        let balcony: MemoryId = "550e8400-e29b-41d4-a716-446655440001".parse().unwrap();
+        let answer = AnswerMemories {
+            answered_at: at,
+            memories: vec![
+                AppliedMemory {
+                    id: balcony,
+                    content: "Prefers a\nbalcony".into(),
+                    reason: MemoryReason::Matched,
+                    project: None,
+                    state: MemoryState::Superseded,
+                    created_at: at,
+                },
+                AppliedMemory {
+                    id: parking,
+                    content: "Parking matters".into(),
+                    reason: MemoryReason::Project,
+                    project: Some(MemoryProject {
+                        id: "550e8400-e29b-41d4-a716-446655440002".parse().unwrap(),
+                        name: "Apartment search".into(),
+                        active: true,
+                    }),
+                    state: MemoryState::Active,
+                    created_at: at,
+                },
+            ],
+        };
+        assert_eq!(
+            super::answer_memories(Some(&answer), chrono_tz::Europe::London),
+            format!(
+                "Memories used for the answer of 2026-08-16 13:30:\n\
+                 - {balcony} | matched your message; general (since replaced) | remembered 2026-08-16 | Prefers a balcony\n\
+                 - {parking} | standing preference of project \"Apartment search\" | remembered 2026-08-16 | Parking matters\n\
+                 Inspect one with /memory_show <id>; undo a mistaken correction with /memory_undo <id> confirm."
+            )
+        );
+        assert_eq!(
+            super::answer_memories(None, chrono_tz::UTC),
+            "Nothing has been answered in this conversation yet."
+        );
+        assert_eq!(
+            super::undone_correction(
+                parking,
+                &UndoneCorrection {
+                    restored: vec![balcony]
+                }
+            ),
+            format!("Deleted memory {parking}. These memories apply again: {balcony}")
+        );
     }
 
     #[test]

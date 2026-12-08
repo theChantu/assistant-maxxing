@@ -815,6 +815,24 @@ impl ApplicationServices {
             .await
     }
 
+    /// The memories used for the latest answer in the active conversation, and why.
+    pub(crate) async fn answer_memories(
+        &self,
+        user: &User,
+        now: DateTime<Utc>,
+    ) -> Result<Option<crate::memory::AnswerMemories>, MemoryError> {
+        self.memories.answer_memories(user.id, None, now).await
+    }
+
+    pub(crate) async fn undo_correction(
+        &self,
+        user: &User,
+        id: MemoryId,
+        now: DateTime<Utc>,
+    ) -> Result<crate::memory::UndoneCorrection, MemoryError> {
+        self.memories.undo_correction(user.id, id, now).await
+    }
+
     pub(crate) async fn forget_memory(
         &self,
         user: &User,

@@ -2890,6 +2890,298 @@ mod tests {
         assert!(!answer.contains("Maple"));
     }
 
+    /// ROADMAP Phase 14: "Parking matters only for this move" affects later comparisons in the
+    /// apartment project, including after returning to it, but not another project or general
+    /// preferences. A one-answer correction saves nothing, the owner can see why a memory
+    /// applied, and a mistaken correction can be undone.
+    #[tokio::test]
+    async fn a_project_correction_applies_only_in_its_project() {
+        use crate::{
+            memory::{CreateMemoryOutcome, MemoryCategory, MemoryScope, store::MemoryStore},
+            project::{ProjectMutationOutcome, ProjectResourceKind, store::ProjectStore},
+        };
+
+        let replaced_id = Arc::new(std::sync::Mutex::new(None::<String>));
+        let server = MockServer::start().await;
+        let shared_id = replaced_id.clone();
+        Mock::given(method("POST"))
+            .respond_with(move |request: &Request| {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let messages = body["messages"].as_array().unwrap();
+                let last = messages.last().unwrap();
+                let asked = messages
+                    .iter()
+                    .rev()
+                    .find(|message| message["role"] == "user")
+                    .and_then(|message| message["content"].as_str())
+                    .unwrap()
+                    .to_owned();
+                if last["role"] == "tool" {
+                    return chat_text(last["content"].as_str().unwrap());
+                }
+                if asked.starts_with("Parking matters only") {
+                    return chat_call(
+                        "remember_memory",
+                        json!({"content": "Parking matters for this move.", "scope": "project"}),
+                    );
+                }
+                if asked.starts_with("Actually, parking") {
+                    let id = shared_id.lock().unwrap().clone().unwrap();
+                    return chat_call(
+                        "remember_memory",
+                        json!({"content": "Parking doesn't matter.", "scope": "project",
+                            "supersedes_memory_id": id}),
+                    );
+                }
+                if asked.starts_with("Why") {
+                    return chat_call("why_memories", json!({}));
+                }
+                if asked.starts_with("Not that one") {
+                    return chat_text("Sorry, I meant the other listing.");
+                }
+                // Otherwise report what the request carried: the project line and memories.
+                let in_project = messages[0]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("This conversation belongs to a project.");
+                let memories = messages
+                    .iter()
+                    .filter(|message| message["role"] == "system")
+                    .filter_map(|message| message["content"].as_str())
+                    .find(|content| content.starts_with("User-controlled factual context"))
+                    .and_then(|content| content.split_once('\n'))
+                    .map_or("none", |(_, json)| json)
+                    .to_owned();
+                chat_text(&format!("in_project={in_project} {memories}"))
+            })
+            .mount(&server)
+            .await;
+        let (service, _, _, _, owner) = service_with_application_tools(&server).await;
+        let pool = service.store.pool.clone();
+        let projects = ProjectStore::new(pool.clone());
+        let memories = MemoryStore::new(pool.clone());
+        let project = async |name: &str| match projects
+            .create(owner, name, name, timestamp())
+            .await
+            .unwrap()
+        {
+            ProjectMutationOutcome::Applied(project) => project,
+            _ => panic!("project creation should apply"),
+        };
+        let apartment = project("Apartment search").await;
+        let moving = project("Moving").await;
+        // A general preference exists too and must stay unchanged.
+        let CreateMemoryOutcome::Created(general) = memories
+            .create_explicit(
+                owner,
+                "Prefers listings with a balcony",
+                MemoryCategory::Preference,
+                MemoryScope::General,
+                "general",
+                None,
+                timestamp(),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("general memory should be created");
+        };
+        let start_in = async |project: &crate::project::Project, revision, at| {
+            let id = service.new_conversation(owner, at).await.unwrap();
+            projects
+                .attach(
+                    owner,
+                    project.id,
+                    revision,
+                    ProjectResourceKind::Conversation,
+                    &id,
+                    &id,
+                    at,
+                )
+                .await
+                .unwrap();
+            id
+        };
+
+        let mut minute = 0;
+        let mut say = async |text: &str| {
+            minute += 1;
+            let at = timestamp() + chrono::Duration::minutes(minute);
+            let event = format!("event-{minute}");
+            match service
+                .respond(owner, origin(&event, text, chrono_tz::UTC, "1"), text, at)
+                .await
+                .unwrap()
+            {
+                TurnOutcome::AwaitingApproval(approvals) => {
+                    service
+                        .decide_approval(ApprovalRequest {
+                            user_id: owner,
+                            approval_id: &approvals[0].id,
+                            decision: ApprovalDecision::Approve,
+                            provenance: provenance(&service, owner, "1").await,
+                            now: at,
+                        })
+                        .await
+                        .unwrap();
+                    approvals[0].summary.clone()
+                }
+                answer => completed(answer).text,
+            }
+        };
+
+        // 1. In the apartment project, the correction is saved for this project only.
+        let apartment_conversation = start_in(&apartment, 1, timestamp()).await;
+        let card = say("Parking matters only for this move.").await;
+        assert_eq!(
+            card,
+            "Remember for project \"Apartment search\" only: \"Parking matters for this move.\"\nApplies in conversations attached to this project, not elsewhere."
+        );
+        let saved = memories
+            .list(owner, crate::memory::MemoryFilter::All, 10)
+            .await
+            .unwrap();
+        let parking = saved
+            .iter()
+            .find(|memory| memory.content == "Parking matters for this move.")
+            .unwrap();
+        assert_eq!(
+            parking.project.as_ref().map(|project| project.id),
+            Some(apartment.id)
+        );
+        *replaced_id.lock().unwrap() = Some(parking.id.to_string());
+
+        // 2. Elsewhere, then back in the apartment project: a comparison sees the preference.
+        let parking_json = r#"{"content":"Parking matters for this move.","scope":"project"}"#;
+        let balcony_json = r#"{"content":"Prefers listings with a balcony","scope":"general"}"#;
+        service
+            .new_conversation(owner, timestamp() + chrono::Duration::hours(1))
+            .await
+            .unwrap();
+        let unrelated = say("Compare these two listings with a balcony.").await;
+        assert_eq!(
+            unrelated,
+            format!("in_project=false {{\"memories\":[{balcony_json}]}}")
+        );
+        service
+            .activate_conversation(
+                owner,
+                &apartment_conversation,
+                timestamp() + chrono::Duration::days(3),
+            )
+            .await
+            .unwrap();
+        let compared = say("Compare these two listings.").await;
+        assert_eq!(
+            compared,
+            format!("in_project=true {{\"memories\":[{balcony_json},{parking_json}]}}")
+        );
+
+        // 3. Why did it apply? Because it is a standing preference of this project.
+        let why: serde_json::Value =
+            serde_json::from_str(&say("Why did you bring that up?").await).unwrap();
+        let applied = why["memories"].as_array().unwrap();
+        let reasons: Vec<_> = applied
+            .iter()
+            .map(|memory| (memory["memory_id"].clone(), memory["reason"].clone()))
+            .collect();
+        assert_eq!(
+            reasons,
+            [
+                (json!(general.id.to_string()), json!("matched")),
+                (json!(parking.id.to_string()), json!("project")),
+            ]
+        );
+        assert_eq!(applied[1]["project"]["name"], "Apartment search");
+        assert_eq!(applied[0]["scope"], "general");
+        let explained = memories
+            .answer_memories(owner, None, timestamp() + chrono::Duration::days(3))
+            .await
+            .unwrap()
+            .unwrap();
+        // /memory_why reads the same record for the latest answer: in the project, the standing
+        // preference was given to that turn too.
+        assert_eq!(
+            explained
+                .memories
+                .iter()
+                .map(|memory| (memory.id, memory.reason))
+                .collect::<Vec<_>>(),
+            [(parking.id, crate::memory::MemoryReason::Project)]
+        );
+
+        // 4. A one-answer correction saves nothing.
+        let before = memories
+            .list(owner, crate::memory::MemoryFilter::All, 10)
+            .await
+            .unwrap()
+            .len();
+        assert_eq!(
+            say("Not that one, the other listing.").await,
+            "Sorry, I meant the other listing."
+        );
+        assert_eq!(
+            memories
+                .list(owner, crate::memory::MemoryFilter::All, 10)
+                .await
+                .unwrap()
+                .len(),
+            before
+        );
+
+        // 5. In another project, or with no project, the preference doesn't apply.
+        start_in(&moving, 1, timestamp() + chrono::Duration::days(4)).await;
+        assert_eq!(
+            say("Compare these two listings.").await,
+            format!("in_project=true {{\"memories\":[{balcony_json}]}}")
+        );
+        service
+            .new_conversation(owner, timestamp() + chrono::Duration::days(5))
+            .await
+            .unwrap();
+        assert_eq!(
+            say("Compare these two listings.").await,
+            format!("in_project=false {{\"memories\":[{balcony_json}]}}")
+        );
+        let general_after = memories.show(owner, general.id).await.unwrap();
+        assert_eq!(general_after.project, None);
+        assert_eq!(general_after.content, "Prefers listings with a balcony");
+
+        // 6. A mistaken correction is undone, and the original applies again.
+        service
+            .activate_conversation(
+                owner,
+                &apartment_conversation,
+                timestamp() + chrono::Duration::days(6),
+            )
+            .await
+            .unwrap();
+        let card = say("Actually, parking doesn't matter.").await;
+        assert!(card.ends_with(
+            "\nReplaces: \"Parking matters for this move.\" (project \"Apartment search\")"
+        ));
+        let mistaken = memories
+            .list(owner, crate::memory::MemoryFilter::All, 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|memory| memory.content == "Parking doesn't matter.")
+            .unwrap();
+        assert_eq!(
+            mistaken.project.as_ref().map(|project| project.id),
+            Some(apartment.id)
+        );
+        let undone = memories
+            .undo_correction(owner, mistaken.id, timestamp() + chrono::Duration::days(6))
+            .await
+            .unwrap();
+        assert_eq!(undone.restored, [parking.id]);
+        assert_eq!(
+            say("Compare these two listings.").await,
+            format!("in_project=true {{\"memories\":[{balcony_json},{parking_json}]}}")
+        );
+    }
+
     fn chat_text(text: &str) -> ResponseTemplate {
         ResponseTemplate::new(200)
             .set_body_json(json!({"choices":[{"finish_reason":"stop","message":{"content":text}}]}))

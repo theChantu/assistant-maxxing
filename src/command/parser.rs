@@ -111,6 +111,10 @@ pub(crate) enum Command {
     ExpireMemory {
         arguments: String,
     },
+    UndoCorrection {
+        arguments: String,
+    },
+    ExplainMemories,
     ForgetMemory {
         arguments: String,
     },
@@ -352,6 +356,8 @@ impl fmt::Debug for Command {
             Self::SupersedeMemory { .. } => "SupersedeMemory",
             Self::ExpireMemory { .. } => "ExpireMemory",
             Self::ForgetMemory { .. } => "ForgetMemory",
+            Self::UndoCorrection { .. } => "UndoCorrection",
+            Self::ExplainMemories => "ExplainMemories",
             Self::ExportMemory { .. } => "ExportMemory",
             Self::MemoryInference { .. } => "MemoryInference",
             Self::CreateTodo { .. } => "CreateTodo",
@@ -459,6 +465,7 @@ impl Command {
             | Self::ListReminders { .. }
             | Self::ListMemories { .. }
             | Self::ShowMemory { .. }
+            | Self::ExplainMemories
             | Self::ExportMemory { .. }
             | Self::MemoryInference { value: None }
             | Self::ListTodos { .. }
@@ -615,6 +622,10 @@ pub(crate) fn parse(input: &str) -> ParsedInput {
         CommandKind::MemoryForget => Command::ForgetMemory {
             arguments: arguments.to_owned(),
         },
+        CommandKind::MemoryUndo => Command::UndoCorrection {
+            arguments: arguments.to_owned(),
+        },
+        CommandKind::MemoryWhy => Command::ExplainMemories,
         CommandKind::MemoryExport => Command::ExportMemory { target: first },
         CommandKind::MemoryInference => Command::MemoryInference { value: first },
         CommandKind::TodoCreate => Command::CreateTodo {

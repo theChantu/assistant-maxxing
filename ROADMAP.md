@@ -578,6 +578,13 @@ checked with a live model.
 
 ### Phase 14: Correct the Assistant in Context
 
+**Status: implemented.** A memory attached to a project applies only in that project's
+conversations; `remember_memory` proposes general or project scope with a card that says where the
+memory will apply, and a correction to one answer saves nothing. `/project_resume` returns to a
+project, `/memory_why` and `why_memories` show why each memory applied to an answer, and
+`/memory_undo` reverses a mistaken correction. The acceptance case is covered by tests against a
+scripted model; it has not yet been checked with a live model.
+
 - Let the owner apply a correction to **this answer**, **this project**, or **general preferences**.
   Preview its scope before saving. A one-answer correction creates no reusable preference.
 - Reuse memory provenance, supersession, inspection, export, and deletion. Let the owner see why a

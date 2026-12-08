@@ -41,6 +41,8 @@ pub(crate) enum CommandKind {
     MemorySupersede,
     MemoryExpire,
     MemoryForget,
+    MemoryUndo,
+    MemoryWhy,
     MemoryExport,
     MemoryInference,
     TodoCreate,
@@ -426,6 +428,18 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         "/memory_forget <id> confirm",
         CommandKind::MemoryForget,
         ArgumentCount::AtMost(2),
+    ),
+    spec(
+        "memory_undo",
+        "/memory_undo <id> confirm",
+        CommandKind::MemoryUndo,
+        ArgumentCount::AtMost(2),
+    ),
+    spec(
+        "memory_why",
+        "/memory_why",
+        CommandKind::MemoryWhy,
+        ArgumentCount::Exactly(0),
     ),
     spec(
         "memory_export",

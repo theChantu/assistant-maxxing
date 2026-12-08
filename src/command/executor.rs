@@ -1148,6 +1148,26 @@ pub(crate) async fn execute(
                 Err(error) => memory_failure(error),
             }
         }
+        Command::ExplainMemories => match services.answer_memories(user, context.now).await {
+            Ok(answer) => Ok(display(presentation::answer_memories(
+                answer.as_ref(),
+                user.timezone,
+            ))),
+            Err(error) => memory_failure(error),
+        },
+        Command::UndoCorrection { arguments } => {
+            let fields = arguments.split_whitespace().collect::<Vec<_>>();
+            let [id, "confirm"] = fields.as_slice() else {
+                return Ok(validation("Usage: /memory_undo <id> confirm"));
+            };
+            let Ok(id) = id.parse::<MemoryId>() else {
+                return Ok(validation("Usage: /memory_undo <id> confirm"));
+            };
+            match services.undo_correction(user, id, context.now).await {
+                Ok(undone) => Ok(mutated(presentation::undone_correction(id, &undone))),
+                Err(error) => memory_failure(error),
+            }
+        }
         Command::ForgetMemory { arguments } => {
             let fields = arguments.split_whitespace().collect::<Vec<_>>();
             let [id, "confirm"] = fields.as_slice() else {

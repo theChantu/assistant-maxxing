@@ -429,6 +429,45 @@ impl fmt::Debug for ContextMemory {
     }
 }
 
+/// The memories given to the model for one answer, and why each applied.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AnswerMemories {
+    pub(crate) answered_at: DateTime<Utc>,
+    pub(crate) memories: Vec<AppliedMemory>,
+}
+
+/// One memory as it was given to the model. Content is the snapshot the model saw.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct AppliedMemory {
+    pub(crate) id: MemoryId,
+    pub(crate) content: String,
+    pub(crate) reason: MemoryReason,
+    /// The project the memory was limited to at the time, if it still exists.
+    pub(crate) project: Option<MemoryProject>,
+    /// Its state now: a later correction may have superseded it.
+    pub(crate) state: MemoryState,
+    pub(crate) created_at: DateTime<Utc>,
+}
+
+impl fmt::Debug for AppliedMemory {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AppliedMemory")
+            .field("id", &self.id)
+            .field("content", &"[REDACTED]")
+            .field("reason", &self.reason)
+            .field("project", &self.project.as_ref().map(|project| project.id))
+            .field("state", &self.state)
+            .finish()
+    }
+}
+
+/// Undoing a correction: the correction is deleted and the memories it replaced apply again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UndoneCorrection {
+    pub(crate) restored: Vec<MemoryId>,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum CreateMemoryOutcome {
     Created(MemoryRecord),

@@ -30,12 +30,13 @@ use crate::{
 };
 
 use super::{
-    ClaimTransitionOutcome, ContextMemory, CreateMemoryOutcome, EditMemoryOutcome, ExportedMemory,
-    ExtractionClaim, ExtractionFailureKind, ExtractionFinishResult, ExtractionJob,
-    ExtractionJobStatus, FinishExtractionOutcome, InferredCandidate, MAX_CONTEXT_MEMORIES,
-    MAX_LIST_LIMIT, MAX_QUERY_BYTES, MemoryCategory, MemoryError, MemoryExport, MemoryFilter,
-    MemoryId, MemoryLifecycle, MemoryOrigin, MemoryProject, MemoryReason, MemoryRecord,
-    MemoryScope, MemorySource, SupersedeMemoryOutcome, validate_content,
+    AnswerMemories, AppliedMemory, ClaimTransitionOutcome, ContextMemory, CreateMemoryOutcome,
+    EditMemoryOutcome, ExportedMemory, ExtractionClaim, ExtractionFailureKind,
+    ExtractionFinishResult, ExtractionJob, ExtractionJobStatus, FinishExtractionOutcome,
+    InferredCandidate, MAX_CONTEXT_MEMORIES, MAX_LIST_LIMIT, MAX_QUERY_BYTES, MemoryCategory,
+    MemoryError, MemoryExport, MemoryFilter, MemoryId, MemoryLifecycle, MemoryOrigin,
+    MemoryProject, MemoryReason, MemoryRecord, MemoryScope, MemorySource, MemoryState,
+    SupersedeMemoryOutcome, UndoneCorrection, validate_content,
 };
 
 const MAX_EXPORT_RECORDS: i64 = 10_000;
@@ -413,6 +414,193 @@ impl MemoryStore {
             .await?;
         transaction.commit().await?;
         Ok(result.rows_affected == 1)
+    }
+
+    /// The memories pinned to the latest completed answer in a conversation (the owner's active
+    /// conversation when `conversation_id` is `None`). `None` when nothing has been answered yet.
+    /// Memories deleted since then are left out.
+    pub(crate) async fn answer_memories(
+        &self,
+        user_id: UserId,
+        conversation_id: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<Option<AnswerMemories>, MemoryError> {
+        #[derive(FromQueryResult)]
+        struct Answer {
+            id: String,
+            completed_at_unix: i64,
+        }
+        #[derive(FromQueryResult)]
+        struct Applied {
+            memory_id: String,
+            content_snapshot: String,
+            reason: String,
+            scope_project_id: Option<String>,
+            project_name: Option<String>,
+            project_status: Option<String>,
+            lifecycle_status: String,
+            expires_at_unix: Option<i64>,
+            created_at_unix: i64,
+        }
+        let transaction = self.db.begin().await?;
+        require_active_user_orm(&transaction, user_id).await?;
+        let answer = Answer::find_by_statement(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "SELECT mi.id, mi.completed_at_unix FROM model_invocations mi \
+             JOIN conversations c ON c.id = mi.conversation_id AND c.user_id = mi.user_id \
+             WHERE mi.user_id = ? AND mi.status = 'succeeded' \
+                 AND mi.completed_at_unix IS NOT NULL \
+                 AND (c.id = ? OR (? IS NULL AND c.status = 'active')) \
+             ORDER BY mi.completed_at_unix DESC, mi.started_at_unix DESC, mi.id DESC LIMIT 1",
+            [
+                user_id.as_i64().into(),
+                conversation_id.into(),
+                conversation_id.into(),
+            ],
+        ))
+        .one(&transaction)
+        .await?;
+        let Some(answer) = answer else {
+            transaction.commit().await?;
+            return Ok(None);
+        };
+        let rows = Applied::find_by_statement(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "SELECT pm.memory_id, pm.content_snapshot, pm.reason, pm.scope_project_id, \
+                 p.name AS project_name, p.status AS project_status, \
+                 m.lifecycle_status, m.expires_at_unix, m.created_at_unix \
+             FROM model_invocation_memories pm \
+             JOIN memories m ON m.id = pm.memory_id AND m.user_id = pm.user_id \
+             LEFT JOIN projects p ON p.id = pm.scope_project_id AND p.user_id = pm.user_id \
+             WHERE pm.model_invocation_id = ? AND pm.user_id = ? ORDER BY pm.ordinal",
+            [answer.id.into(), user_id.as_i64().into()],
+        ))
+        .all(&transaction)
+        .await?;
+        transaction.commit().await?;
+        let memories = rows
+            .into_iter()
+            .map(|row| {
+                let lifecycle = MemoryLifecycle::try_from(row.lifecycle_status.as_str())?;
+                let state = if lifecycle == MemoryLifecycle::Superseded {
+                    MemoryState::Superseded
+                } else if row.expires_at_unix.is_some_and(|at| at <= now.timestamp()) {
+                    MemoryState::Expired
+                } else {
+                    MemoryState::Active
+                };
+                let project = match (row.scope_project_id, row.project_name) {
+                    (Some(id), Some(name)) => Some(MemoryProject {
+                        id: id
+                            .parse()
+                            .map_err(|_| MemoryError::InvalidStoredValue("memory project"))?,
+                        name,
+                        active: row.project_status.as_deref() == Some("active"),
+                    }),
+                    _ => None,
+                };
+                Ok(AppliedMemory {
+                    id: row.memory_id.parse()?,
+                    content: row.content_snapshot,
+                    reason: MemoryReason::try_from(row.reason.as_str())?,
+                    project,
+                    state,
+                    created_at: timestamp(row.created_at_unix)?,
+                })
+            })
+            .collect::<Result<Vec<_>, MemoryError>>()?;
+        Ok(Some(AnswerMemories {
+            answered_at: timestamp(answer.completed_at_unix)?,
+            memories,
+        }))
+    }
+
+    /// Undoes a mistaken correction: the memories it superseded become active again, then the
+    /// correction is deleted. Without a superseded memory this is the same as forgetting it.
+    /// If a superseded memory's words are meanwhile active as another explicit memory, it stays
+    /// superseded, now by that memory.
+    pub(crate) async fn undo_correction(
+        &self,
+        user_id: UserId,
+        id: MemoryId,
+        now: DateTime<Utc>,
+    ) -> Result<UndoneCorrection, MemoryError> {
+        let transaction = self.begin_immediate().await?;
+        require_active_user_orm(&transaction, user_id).await?;
+        let user_id_value = user_id.as_i64();
+        let id_value = id.to_string();
+        memory_entity::Entity::find_by_id(&id_value)
+            .filter(memory_entity::Column::UserId.eq(user_id_value))
+            .one(&transaction)
+            .await?
+            .ok_or(MemoryError::NotFound)?;
+        let replaced = memory_entity::Entity::find()
+            .filter(memory_entity::Column::UserId.eq(user_id_value))
+            .filter(memory_entity::Column::SupersededByMemoryId.eq(&id_value))
+            .order_by_asc(memory_entity::Column::CreatedAtUnix)
+            .order_by_asc(memory_entity::Column::Id)
+            .all(&transaction)
+            .await?;
+        let mut restored = Vec::new();
+        for memory in replaced {
+            // Unlink first: deleting the correction would otherwise cascade to this memory.
+            let duplicate = if memory.current_origin == MemoryOrigin::Explicit.as_str() {
+                find_memory_id(
+                    &transaction,
+                    user_id_value,
+                    &memory.normalized_content_sha256,
+                    "explicit",
+                    None,
+                    None,
+                )
+                .await?
+                .filter(|duplicate| *duplicate != id_value)
+            } else {
+                None
+            };
+            let update = memory_entity::Entity::update_many()
+                .col_expr(
+                    memory_entity::Column::UpdatedAtUnix,
+                    Func::cust(Alias::new("MAX"))
+                        .arg(Expr::col(memory_entity::Column::UpdatedAtUnix))
+                        .arg(now.timestamp())
+                        .into(),
+                )
+                .filter(memory_entity::Column::Id.eq(&memory.id))
+                .filter(memory_entity::Column::UserId.eq(user_id_value));
+            match duplicate {
+                Some(duplicate) => {
+                    update
+                        .col_expr(
+                            memory_entity::Column::SupersededByMemoryId,
+                            Expr::value(duplicate),
+                        )
+                        .exec(&transaction)
+                        .await?;
+                }
+                None => {
+                    update
+                        .col_expr(
+                            memory_entity::Column::LifecycleStatus,
+                            Expr::value(MemoryLifecycle::Active.as_str()),
+                        )
+                        .col_expr(
+                            memory_entity::Column::SupersededByMemoryId,
+                            Expr::value(None::<String>),
+                        )
+                        .exec(&transaction)
+                        .await?;
+                    restored.push(memory.id.parse()?);
+                }
+            }
+        }
+        memory_entity::Entity::delete_many()
+            .filter(memory_entity::Column::Id.eq(&id_value))
+            .filter(memory_entity::Column::UserId.eq(user_id_value))
+            .exec(&transaction)
+            .await?;
+        transaction.commit().await?;
+        Ok(UndoneCorrection { restored })
     }
 
     pub(crate) async fn forget(&self, user_id: UserId, id: MemoryId) -> Result<bool, MemoryError> {
@@ -3543,6 +3731,90 @@ mod tests {
                 .await,
             Err(MemoryError::ProjectNotFound)
         ));
+    }
+
+    #[tokio::test]
+    async fn undoing_a_correction_restores_what_it_replaced() {
+        let (_directory, _, pool, user_id) = test_database().await;
+        let store = MemoryStore::new(pool.clone());
+        let created = async |content: &str, key: &str| match store
+            .create_explicit(
+                user_id,
+                content,
+                MemoryCategory::Preference,
+                MemoryScope::General,
+                key,
+                None,
+                now(),
+            )
+            .await
+            .unwrap()
+        {
+            CreateMemoryOutcome::Created(memory) => memory,
+            _ => panic!("memory should be created"),
+        };
+        let replaced = async |id, content: &str, key: &str| match store
+            .supersede(user_id, id, content, None, key, None, now())
+            .await
+            .unwrap()
+        {
+            SupersedeMemoryOutcome::Superseded { replacement, .. } => replacement,
+            _ => panic!("memory should be superseded"),
+        };
+        let state = async |id| store.show(user_id, id).await.unwrap().state_at(now());
+
+        // A mistaken correction is deleted and the original applies again.
+        let tea = created("Prefers jasmine tea", "tea").await;
+        let coffee = replaced(tea.id, "Prefers coffee", "coffee").await;
+        assert_eq!(state(tea.id).await, MemoryState::Superseded);
+        let undone = store
+            .undo_correction(user_id, coffee.id, now())
+            .await
+            .unwrap();
+        assert_eq!(undone.restored, [tea.id]);
+        assert_eq!(state(tea.id).await, MemoryState::Active);
+        assert_eq!(
+            store.show(user_id, tea.id).await.unwrap().superseded_by,
+            None
+        );
+        assert!(matches!(
+            store.show(user_id, coffee.id).await,
+            Err(MemoryError::NotFound)
+        ));
+
+        // If the original's words are active again as another memory, it stays replaced by that
+        // memory rather than duplicating it.
+        let water = replaced(tea.id, "Prefers water", "water").await;
+        let again = created("Prefers jasmine tea", "tea-again").await;
+        let undone = store
+            .undo_correction(user_id, water.id, now())
+            .await
+            .unwrap();
+        assert!(undone.restored.is_empty());
+        assert_eq!(
+            store.show(user_id, tea.id).await.unwrap().superseded_by,
+            Some(again.id)
+        );
+
+        // Without a replaced memory, undo is forgetting; unknown or foreign IDs are not found.
+        let plain = created("Prefers mornings", "plain").await;
+        assert!(
+            store
+                .undo_correction(user_id, plain.id, now())
+                .await
+                .unwrap()
+                .restored
+                .is_empty()
+        );
+        let other = add_user(&pool).await;
+        assert!(matches!(
+            store.undo_correction(other, again.id, now()).await,
+            Err(MemoryError::NotFound)
+        ));
+        assert_eq!(
+            store.answer_memories(user_id, None, now()).await.unwrap(),
+            None
+        );
     }
 
     #[tokio::test]

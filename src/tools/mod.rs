@@ -424,6 +424,7 @@ fn autonomous_tool_allowed(
             | "change_project_resource"
             | "record_project_note"
             | "project_catch_up"
+            | "why_memories"
             | "list_routines"
             | "get_routine"
             | "change_routine_state"
@@ -469,9 +470,10 @@ fn application_tools(
     let tools: Vec<Arc<dyn Tool>> = vec![
         Arc::new(CurrentTimeTool),
         Arc::new(memory::RememberMemoryTool::new(
-            memory_store,
+            memory_store.clone(),
             project_store.clone(),
         )),
+        Arc::new(memory::WhyMemoriesTool(memory_store)),
         Arc::new(reminders::ScheduleReminderTool::new(reminder_store.clone())),
         Arc::new(reminders::ListRemindersTool::new(reminder_store.clone())),
         Arc::new(reminders::CancelReminderTool::new(reminder_store)),
