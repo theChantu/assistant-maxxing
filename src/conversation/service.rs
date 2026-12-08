@@ -107,9 +107,18 @@ impl ConversationService {
         user_id: UserId,
         behavior: &BehaviorSettings,
         tools_available: bool,
+        project: Option<&(crate::project::ProjectId, String)>,
         now: DateTime<Utc>,
     ) -> Result<String, ConversationError> {
         let mut prompt = behavior.system_prompt(now);
+        if let Some((id, name)) = project {
+            prompt.push_str(
+                "
+
+",
+            );
+            prompt.push_str(&project_prompt(*id, name));
+        }
         if let Some(skills) = self.skills.as_ref().filter(|_| tools_available)
             && let Some(index) = crate::skill::prompt_index(&skills.list(user_id).await?)
         {
@@ -165,8 +174,18 @@ impl ConversationService {
         } else {
             Vec::new()
         };
+        let project = self
+            .store
+            .conversation_project(user_id, &inbound.conversation_id)
+            .await?;
         let system_prompt = self
-            .system_prompt(user_id, &behavior, !tool_definitions.is_empty(), now)
+            .system_prompt(
+                user_id,
+                &behavior,
+                !tool_definitions.is_empty(),
+                project.as_ref(),
+                now,
+            )
             .await?;
         let history = self
             .store
@@ -175,7 +194,13 @@ impl ConversationService {
         let requested_output_tokens = output_limit(prepared.max_output_tokens());
         let memory_candidates = self
             .memories
-            .search_context(user_id, bounded_retrieval_query(content), 5, now)
+            .search_context(
+                user_id,
+                bounded_retrieval_query(content),
+                project.as_ref().map(|(id, _)| *id),
+                5,
+                now,
+            )
             .await?;
         let context = match build_context(
             &system_prompt,
@@ -780,8 +805,18 @@ impl ConversationService {
             }
         };
         let behavior = self.behaviors.settings(user_id).await?;
+        let project = self
+            .store
+            .conversation_project(user_id, &claim.source.conversation_id)
+            .await?;
         let system_prompt = self
-            .system_prompt(user_id, &behavior, !tool_definitions.is_empty(), now)
+            .system_prompt(
+                user_id,
+                &behavior,
+                !tool_definitions.is_empty(),
+                project.as_ref(),
+                now,
+            )
             .await?;
         let context = match build_context(
             &system_prompt,
@@ -941,6 +976,18 @@ impl ConversationService {
         }
         Ok(())
     }
+}
+
+/// Tells the model which project the conversation belongs to. The name is owner data, so it is
+/// given as JSON rather than as part of the instructions.
+fn project_prompt(id: crate::project::ProjectId, name: &str) -> String {
+    format!(
+        "This conversation belongs to a project. Project memories apply only here. When the owner \
+         corrects you, decide whether the correction is for this answer only (just revise it; save \
+         nothing), for this project (remember_memory with scope \"project\"), or general \
+         (scope \"general\"); ask if unclear. Project data:\n{}",
+        serde_json::json!({ "project_id": id.to_string(), "name": name })
+    )
 }
 
 fn bounded_retrieval_query(content: &str) -> &str {
@@ -3637,7 +3684,7 @@ mod tests {
                             "type": "function",
                             "function": {
                                 "name": "remember_memory",
-                                "arguments": "{\"content\":\"Prefers jasmine tea\"}"
+                                "arguments": "{\"content\":\"Prefers jasmine tea\",\"scope\":\"general\"}"
                             }
                         }]}
                     }]
@@ -4173,6 +4220,7 @@ mod tests {
                 user_id,
                 content,
                 MemoryCategory::Fact,
+                crate::memory::MemoryScope::General,
                 idempotency_key,
                 None,
                 timestamp(),

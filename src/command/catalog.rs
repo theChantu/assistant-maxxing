@@ -54,6 +54,7 @@ pub(crate) enum CommandKind {
     Projects,
     ProjectShow,
     ProjectNotes,
+    ProjectResume,
     ProjectCatchUp,
     ProjectRename,
     ProjectArchive,
@@ -386,7 +387,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
     ),
     spec(
         "remember",
-        "/remember <text>",
+        "/remember [project=<project-id>] <text>",
         CommandKind::Remember,
         ArgumentCount::Any,
     ),
@@ -497,6 +498,12 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         "/project_show <project-id>",
         CommandKind::ProjectShow,
         ArgumentCount::AtMost(1),
+    ),
+    spec(
+        "project_resume",
+        "/project_resume <project-id>",
+        CommandKind::ProjectResume,
+        ArgumentCount::Exactly(1),
     ),
     spec(
         "project_notes",

@@ -7,6 +7,8 @@ use chrono::{DateTime, Utc};
 use serde::{Serialize, Serializer};
 use uuid::Uuid;
 
+use crate::project::ProjectId;
+
 pub(crate) const MAX_CONTENT_BYTES: usize = 4096;
 pub(crate) const MAX_QUERY_BYTES: usize = 512;
 pub(crate) const MAX_LIST_LIMIT: u32 = 100;
@@ -299,6 +301,17 @@ pub(crate) struct MemoryRecord {
     pub(crate) expires_at: Option<DateTime<Utc>>,
     pub(crate) created_at: DateTime<Utc>,
     pub(crate) updated_at: DateTime<Utc>,
+    /// The project this memory is limited to; `None` for a general memory.
+    pub(crate) project: Option<MemoryProject>,
+}
+
+/// The project a memory is attached to and therefore limited to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MemoryProject {
+    pub(crate) id: ProjectId,
+    pub(crate) name: String,
+    /// Archived projects keep their memories, but those memories don't apply anywhere.
+    pub(crate) active: bool,
 }
 
 impl MemoryRecord {
@@ -337,12 +350,69 @@ pub(crate) struct MemoryExport {
     pub(crate) memories: Vec<ExportedMemory>,
 }
 
+/// Where a memory applies: in every conversation, or only in conversations attached to one
+/// project. A memory is project-scoped exactly when it is attached to that project.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MemoryScope {
+    General,
+    Project(ProjectId),
+}
+
+impl MemoryScope {
+    pub(crate) const fn project(self) -> Option<ProjectId> {
+        match self {
+            Self::General => None,
+            Self::Project(id) => Some(id),
+        }
+    }
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::General => "general",
+            Self::Project(_) => "project",
+        }
+    }
+}
+
+/// Why a memory was given to the model for a turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum MemoryReason {
+    /// Its words matched the owner's message.
+    Matched,
+    /// It is a standing preference of the conversation's project.
+    Project,
+}
+
+impl MemoryReason {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Matched => "matched",
+            Self::Project => "project",
+        }
+    }
+}
+
+impl TryFrom<&str> for MemoryReason {
+    type Error = MemoryError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "matched" => Ok(Self::Matched),
+            "project" => Ok(Self::Project),
+            _ => Err(MemoryError::InvalidStoredValue("memory reason")),
+        }
+    }
+}
+
 #[derive(Clone, PartialEq)]
 pub(crate) struct ContextMemory {
     pub(crate) id: MemoryId,
     pub(crate) content: String,
     pub(crate) origin: MemoryOrigin,
     pub(crate) category: MemoryCategory,
+    pub(crate) scope: MemoryScope,
+    pub(crate) reason: MemoryReason,
 }
 
 impl fmt::Debug for ContextMemory {
@@ -353,6 +423,8 @@ impl fmt::Debug for ContextMemory {
             .field("content", &"[REDACTED]")
             .field("origin", &self.origin)
             .field("category", &self.category)
+            .field("scope", &self.scope)
+            .field("reason", &self.reason)
             .finish()
     }
 }
@@ -379,7 +451,7 @@ pub(crate) enum EditMemoryOutcome {
 pub(crate) enum SupersedeMemoryOutcome {
     Superseded {
         replaced_id: MemoryId,
-        replacement: MemoryRecord,
+        replacement: Box<MemoryRecord>,
     },
     AlreadySuperseded(MemoryId),
     NotFound,
@@ -650,6 +722,12 @@ pub(crate) enum MemoryError {
     TooManyCandidates,
     #[error("memory expiration must be in the future")]
     InvalidExpiration,
+    #[error("memory project was not found or is archived")]
+    ProjectNotFound,
+    #[error("memory project already has its maximum number of memories")]
+    ProjectMemoryLimit,
+    #[error("the same memory already exists in another scope")]
+    ScopeConflict(MemoryId),
 }
 
 impl fmt::Debug for MemoryError {
@@ -657,6 +735,9 @@ impl fmt::Debug for MemoryError {
         let kind = match self {
             Self::Orm(_) => "Orm",
             Self::Forbidden => "Forbidden",
+            Self::ProjectNotFound => "ProjectNotFound",
+            Self::ProjectMemoryLimit => "ProjectMemoryLimit",
+            Self::ScopeConflict(_) => "ScopeConflict",
             Self::NotFound => "NotFound",
             Self::InvalidContent => "InvalidContent",
             Self::ObviousSecret => "ObviousSecret",

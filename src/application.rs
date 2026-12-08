@@ -737,6 +737,7 @@ impl ApplicationServices {
         &self,
         user: &User,
         content: &str,
+        scope: crate::memory::MemoryScope,
         source: &SourceEvent,
         now: DateTime<Utc>,
     ) -> Result<CreateMemoryOutcome, MemoryError> {
@@ -746,6 +747,7 @@ impl ApplicationServices {
                 user.id,
                 content,
                 crate::memory::MemoryCategory::Other,
+                scope,
                 &idempotency_key,
                 None,
                 now,
@@ -793,6 +795,7 @@ impl ApplicationServices {
                 user.id,
                 id,
                 content,
+                None,
                 &memory_supersede_idempotency_key(source, id),
                 None,
                 now,
@@ -1316,6 +1319,54 @@ impl ApplicationServices {
         self.projects.show(user.id, id).await
     }
 
+    /// Returns to a project: reopens its most recently active conversation, or starts a new
+    /// conversation attached to it when it has none.
+    pub(crate) async fn resume_project(
+        &self,
+        user: &User,
+        id: ProjectId,
+        idempotency_key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<ResumedProject, ResumeProjectError> {
+        let project = self.projects.show(user.id, id).await?.project;
+        if project.status != crate::project::ProjectStatus::Active {
+            return Err(ResumeProjectError::Project(ProjectError::Archived));
+        }
+        if let Some((conversation_id, active_at)) =
+            self.projects.latest_conversation(user.id, id).await?
+        {
+            self.conversations
+                .activate_conversation(user.id, &conversation_id, now)
+                .await?;
+            return Ok(ResumedProject {
+                project,
+                conversation_id,
+                last_active_at: Some(active_at),
+            });
+        }
+        let conversation_id = self.conversations.new_conversation(user.id, now).await?;
+        let outcome = self
+            .projects
+            .attach(
+                user.id,
+                id,
+                project.revision,
+                ProjectResourceKind::Conversation,
+                &conversation_id,
+                idempotency_key,
+                now,
+            )
+            .await?;
+        let ProjectMutationOutcome::Applied(project) = outcome else {
+            return Err(ResumeProjectError::Conflict);
+        };
+        Ok(ResumedProject {
+            project,
+            conversation_id,
+            last_active_at: None,
+        })
+    }
+
     pub(crate) async fn project_notes(
         &self,
         user: &User,
@@ -1729,6 +1780,35 @@ fn memory_supersede_idempotency_key(source: &SourceEvent, id: MemoryId) -> Strin
         source.scope,
         source.operation_id.as_str()
     )
+}
+
+/// A project the owner returned to, and the conversation they are now in.
+pub(crate) struct ResumedProject {
+    pub(crate) project: crate::project::Project,
+    pub(crate) conversation_id: String,
+    /// When the reopened conversation was last active; `None` for a new conversation.
+    pub(crate) last_active_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug)]
+pub(crate) enum ResumeProjectError {
+    Project(ProjectError),
+    Conversation(ConversationError),
+    /// The new conversation could not be attached because the request was already handled
+    /// differently.
+    Conflict,
+}
+
+impl From<ProjectError> for ResumeProjectError {
+    fn from(error: ProjectError) -> Self {
+        Self::Project(error)
+    }
+}
+
+impl From<ConversationError> for ResumeProjectError {
+    fn from(error: ConversationError) -> Self {
+        Self::Conversation(error)
+    }
 }
 
 #[cfg(test)]

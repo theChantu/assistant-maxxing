@@ -79,7 +79,7 @@ fn summary(args: &Parsed, project: &Project, resource: &ProjectResourceInfo) -> 
         Action::Attach => ("Attach", "to"),
         Action::Detach => ("Detach", "from"),
     };
-    format!(
+    let mut summary = format!(
         "{verb} {} {:?} ({}) {preposition} project {:?} ({}; revision {}).",
         args.kind.as_str(),
         resource.label,
@@ -87,7 +87,15 @@ fn summary(args: &Parsed, project: &Project, resource: &ProjectResourceInfo) -> 
         project.name,
         project.id,
         project.revision
-    )
+    );
+    // A memory attached to a project applies only there; say what the change does to it.
+    if args.kind == ProjectResourceKind::Memory {
+        summary.push_str(match args.action {
+            Action::Attach => " It will then apply only in this project.",
+            Action::Detach => " It will apply in every conversation again.",
+        });
+    }
+    summary
 }
 
 /// Whether the change can apply as proposed, or the result explaining why not.
@@ -408,6 +416,64 @@ mod tests {
         let mut todo = attach.clone();
         todo["kind"] = json!("todo");
         assert!(tool.validate(&todo).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_memory_card_says_attaching_limits_it_to_the_project() {
+        let directory = tempfile::tempdir().unwrap();
+        let pool = connect_with_options(
+            SqliteConnectOptions::new()
+                .filename(directory.path().join("assistant.db"))
+                .create_if_missing(true)
+                .foreign_keys(true),
+        )
+        .await
+        .unwrap();
+        let owner = add_user(&pool, "owner").await;
+        let store = ProjectStore::new(pool.clone());
+        let project = add_project(&store, owner, "Apartment search").await;
+        let crate::memory::CreateMemoryOutcome::Created(memory) =
+            crate::memory::store::MemoryStore::new(pool.clone())
+                .create_explicit(
+                    owner,
+                    "Parking matters",
+                    crate::memory::MemoryCategory::Preference,
+                    crate::memory::MemoryScope::General,
+                    "memory",
+                    None,
+                    now(),
+                )
+                .await
+                .unwrap()
+        else {
+            panic!("memory should be created");
+        };
+        let tool = ChangeProjectResourceTool(store.clone());
+        let attach = json!({
+            "project": "Apartment search",
+            "action": "attach",
+            "kind": "memory",
+            "resource_id": memory.id.to_string()
+        });
+        let ToolPreparation::Bound { arguments, summary } =
+            tool.prepare(request(owner), &attach).await.unwrap()
+        else {
+            panic!("attaching a memory should bind");
+        };
+        assert!(summary.ends_with(" It will then apply only in this project."));
+        tool.execute(context(owner, "attach-memory"), &arguments)
+            .await
+            .unwrap();
+
+        let mut detach = attach.clone();
+        detach["action"] = json!("detach");
+        let ToolPreparation::Bound { summary, .. } =
+            tool.prepare(request(owner), &detach).await.unwrap()
+        else {
+            panic!("detaching a memory should bind");
+        };
+        assert!(summary.contains(&project.id.to_string()));
+        assert!(summary.ends_with(" It will apply in every conversation again."));
     }
 
     #[tokio::test]

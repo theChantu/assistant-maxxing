@@ -1032,8 +1032,14 @@ pub(crate) fn memories(memories: &[MemoryRecord], now: DateTime<Utc>) -> String 
             .collect::<Vec<_>>()
             .join(" ");
         let preview = safe_content(&preview);
+        let scope = memory.project.as_ref().map_or_else(String::new, |project| {
+            format!(
+                " | project {}",
+                truncate_chars(&safe_content(&project.name), MEMORY_PREVIEW_CHARS)
+            )
+        });
         let line = format!(
-            "\n{} | {} | {} | {} | updated {} | {}",
+            "\n{} | {} | {} | {}{scope} | updated {} | {}",
             memory.id,
             memory.state_at(now).as_str(),
             memory.current_origin.as_str(),
@@ -1050,6 +1056,23 @@ pub(crate) fn memories(memories: &[MemoryRecord], now: DateTime<Utc>) -> String 
     output
 }
 
+/// Where a memory applies: everywhere, or only in conversations of its project.
+fn memory_applies(memory: &MemoryRecord) -> String {
+    match &memory.project {
+        None => "Applies: everywhere".to_owned(),
+        Some(project) if project.active => format!(
+            "Applies: only in project \"{}\" ({})",
+            safe_content(&project.name),
+            project.id
+        ),
+        Some(project) => format!(
+            "Applies: nowhere while project \"{}\" ({}) is archived",
+            safe_content(&project.name),
+            project.id
+        ),
+    }
+}
+
 pub(crate) fn memory(memory: &MemoryRecord, now: DateTime<Utc>) -> String {
     let mut fields = vec![
         format!("Memory {}", memory.id),
@@ -1057,6 +1080,7 @@ pub(crate) fn memory(memory: &MemoryRecord, now: DateTime<Utc>) -> String {
         format!("Created origin: {}", memory.created_origin.as_str()),
         format!("Category: {}", memory.category.as_str()),
         format!("State: {}", memory.state_at(now).as_str()),
+        memory_applies(memory),
     ];
     if memory.current_origin == MemoryOrigin::Explicit {
         fields.push("Confidence: user-confirmed".to_owned());
@@ -1254,6 +1278,30 @@ pub(crate) fn skill_history(name: &str, revisions: &[SkillRevisionInfo], timezon
         ));
     }
     output
+}
+
+pub(crate) fn project_resumed(
+    resumed: &crate::application::ResumedProject,
+    timezone: chrono_tz::Tz,
+) -> String {
+    let project = &resumed.project;
+    let opened = match resumed.last_active_at {
+        Some(at) => format!(
+            "Resumed \"{}\" in its conversation last active {} ({}).",
+            safe_content(&project.name),
+            at.with_timezone(&timezone).format("%Y-%m-%d"),
+            resumed.conversation_id
+        ),
+        None => format!(
+            "Started a conversation for \"{}\" ({}); it is attached to the project.",
+            safe_content(&project.name),
+            resumed.conversation_id
+        ),
+    };
+    format!(
+        "{opened}\nThis project's memories apply here.\nCatch up: /project_catch_up {}",
+        project.id
+    )
 }
 
 /// One note line: its date, kind, status, quoted content, and where it came from.
@@ -2021,6 +2069,7 @@ mod tests {
             expires_at: None,
             created_at: now,
             updated_at: now,
+            project: None,
         };
 
         let list = memories(std::slice::from_ref(&record), now);

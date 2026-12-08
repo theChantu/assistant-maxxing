@@ -14,6 +14,8 @@ pub struct Model {
     pub origin: String,
     pub category: String,
     pub rank: f64,
+    pub scope_project_id: Option<String>,
+    pub reason: String,
     pub pinned_at_unix: i64,
 }
 

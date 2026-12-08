@@ -150,6 +150,9 @@ pub(crate) enum Command {
     ShowProjectNotes {
         id: Option<String>,
     },
+    ResumeProject {
+        id: Option<String>,
+    },
     ShowProjectCatchUp {
         id: Option<String>,
     },
@@ -362,6 +365,7 @@ impl fmt::Debug for Command {
             Self::ListProjects { .. } => "ListProjects",
             Self::ShowProject { .. } => "ShowProject",
             Self::ShowProjectNotes { .. } => "ShowProjectNotes",
+            Self::ResumeProject { .. } => "ResumeProject",
             Self::ShowProjectCatchUp { .. } => "ShowProjectCatchUp",
             Self::RenameProject { .. } => "RenameProject",
             Self::ArchiveProject { .. } => "ArchiveProject",
@@ -634,6 +638,7 @@ pub(crate) fn parse(input: &str) -> ParsedInput {
         CommandKind::Projects => Command::ListProjects { filter: first },
         CommandKind::ProjectShow => Command::ShowProject { id: first },
         CommandKind::ProjectNotes => Command::ShowProjectNotes { id: first },
+        CommandKind::ProjectResume => Command::ResumeProject { id: first },
         CommandKind::ProjectCatchUp => Command::ShowProjectCatchUp { id: first },
         CommandKind::ProjectRename => Command::RenameProject {
             arguments: arguments.to_owned(),

@@ -468,7 +468,10 @@ fn application_tools(
 ) -> Vec<Arc<dyn Tool>> {
     let tools: Vec<Arc<dyn Tool>> = vec![
         Arc::new(CurrentTimeTool),
-        Arc::new(memory::RememberMemoryTool::new(memory_store)),
+        Arc::new(memory::RememberMemoryTool::new(
+            memory_store,
+            project_store.clone(),
+        )),
         Arc::new(reminders::ScheduleReminderTool::new(reminder_store.clone())),
         Arc::new(reminders::ListRemindersTool::new(reminder_store.clone())),
         Arc::new(reminders::CancelReminderTool::new(reminder_store)),

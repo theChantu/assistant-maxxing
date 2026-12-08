@@ -1924,6 +1924,22 @@ impl ConversationStore {
         Ok(rows)
     }
 
+    /// The active project a conversation is attached to, with its name.
+    pub(crate) async fn conversation_project(
+        &self,
+        user_id: UserId,
+        conversation_id: &str,
+    ) -> Result<Option<(crate::project::ProjectId, String)>, ConversationError> {
+        let project = crate::project::store::ProjectStore::from_connection(self.db.clone())
+            .conversation_project(user_id, conversation_id)
+            .await
+            .map_err(|error| match error {
+                crate::project::ProjectError::Database(error) => ConversationError::Orm(error),
+                _ => ConversationError::InvalidStoredValue("conversation project"),
+            })?;
+        Ok(project.map(|project| (project.id, project.name)))
+    }
+
     /// Opens one of the owner's messages with up to two readable messages on each side of it.
     /// Messages that only carry tool calls are skipped.
     pub(crate) async fn exchange(

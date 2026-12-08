@@ -203,14 +203,36 @@ bounded JSON data, not instructions. At most five memories and 1,024 conservativ
 tokens are included, before older conversation history. Models without tool support still receive
 retrieved memory context.
 
+### Where a memory applies
+
+A memory is either general or limited to one project. A general memory can apply in any
+conversation. A memory attached to a project applies only in conversations attached to that
+project, and nowhere while the project is archived. In a project's conversations, the project's
+memories are included even when the message shares no words with them, after memories that match
+the message. Attaching an existing memory to a project (`/project_attach … memory <id>` or in chat)
+limits it to that project; detaching it makes it general again. The same wording can be one memory
+only, so a save that repeats a memory from another scope is refused and names the existing memory.
+
+When you correct the assistant, it decides how far the correction reaches and asks when that is
+unclear:
+
+- **This answer:** it revises the answer and saves nothing.
+- **This project:** it proposes `remember_memory` with scope `project`; the approval card names the
+  project and says the memory won't apply elsewhere. Without a named project it uses the project of
+  the current conversation.
+- **Everywhere:** it proposes `remember_memory` with scope `general`; the card says so.
+
+A correction that replaces an earlier memory quotes that memory and its scope on the card.
+
 Memory commands are:
 
-- `/remember <text>` immediately stores an explicit memory.
-- `/memories [all|explicit|inferred]` lists recent memories.
-- `/memory_show <id>` shows content and safe provenance.
+- `/remember [project=<project-id>] <text>` immediately stores an explicit memory, general or
+  limited to the project.
+- `/memories [all|explicit|inferred]` lists recent memories, naming the project of project memories.
+- `/memory_show <id>` shows content, where it applies, and safe provenance.
 - `/memory_edit <id> <replacement>` corrects a memory and promotes inferred content to explicit.
 - `/memory_supersede <id> <replacement>` records an explicit correction while retaining the old
-  memory as archived provenance.
+  memory as archived provenance. The replacement keeps the old memory's scope.
 - `/memory_expire <id> <days|never>` sets or clears retrieval expiration, up to 3,650 days.
 - `/memory_forget <id> confirm` permanently deletes a memory.
 - `/memory_export [id|all]` returns a size-bounded JSON export; no target exports all.
@@ -331,13 +353,17 @@ durable outbox entries, and the shared delivery worker sends them.
 Projects organize existing todos, reminders, memories, autonomous routines, and conversations around
 an outcome.
 They do not add execution authority: project dashboards are deterministic reads, and attaching a
-resource never changes that resource. A resource can belong to at most one project, with at most 100
+resource never changes that resource. The one effect of membership is on memories: an attached
+memory applies only in the project's conversations (see [Where a memory applies](#where-a-memory-applies)). A resource can belong to at most one project, with at most 100
 resources of each kind per project. Active projects are limited to 25 per user; archived projects
 and their membership are immutable.
 
 - `/project_create <name>` creates an active project.
 - `/projects [active|archived|all]` lists projects and current revisions.
 - `/project_show <project-id>` shows membership by owner-scoped resource ID.
+- `/project_resume <project-id>` returns to a project: it reopens the project's most recently active
+  conversation, or starts a conversation attached to the project when it has none. The project's
+  memories apply there.
 - `/project_rename <project-id> <revision> <name>` renames the expected revision.
 - `/project_attach <project-id> <revision> <todo|reminder|memory|routine|conversation> <resource-id>`
   attaches an owned resource. An attached conversation's exchanges are found by project search.

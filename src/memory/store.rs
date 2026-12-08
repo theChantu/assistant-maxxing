@@ -26,6 +26,7 @@ use crate::{
         query::active_user_ids, user_setting,
     },
     identity::UserId,
+    project::ProjectId,
 };
 
 use super::{
@@ -33,8 +34,8 @@ use super::{
     ExtractionClaim, ExtractionFailureKind, ExtractionFinishResult, ExtractionJob,
     ExtractionJobStatus, FinishExtractionOutcome, InferredCandidate, MAX_CONTEXT_MEMORIES,
     MAX_LIST_LIMIT, MAX_QUERY_BYTES, MemoryCategory, MemoryError, MemoryExport, MemoryFilter,
-    MemoryId, MemoryLifecycle, MemoryOrigin, MemoryRecord, MemorySource, SupersedeMemoryOutcome,
-    validate_content,
+    MemoryId, MemoryLifecycle, MemoryOrigin, MemoryProject, MemoryReason, MemoryRecord,
+    MemoryScope, MemorySource, SupersedeMemoryOutcome, validate_content,
 };
 
 const MAX_EXPORT_RECORDS: i64 = 10_000;
@@ -83,16 +84,21 @@ impl MemoryStore {
             .await?)
     }
 
+    /// Saves an explicit memory in `scope`. A project-scoped memory is attached to its project in
+    /// the same transaction; duplicates are only found within the same scope.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn create_explicit(
         &self,
         user_id: UserId,
         content: &str,
         category: MemoryCategory,
+        scope: MemoryScope,
         idempotency_key: &str,
         source: Option<&MemorySource>,
         now: DateTime<Utc>,
     ) -> Result<CreateMemoryOutcome, MemoryError> {
-        let request = CreateRequest::explicit(content, category, idempotency_key, source, now)?;
+        let request =
+            CreateRequest::explicit(content, category, scope, idempotency_key, source, now)?;
         let transaction = self.begin_immediate().await?;
         require_active_user_orm(&transaction, user_id).await?;
         let outcome = create_in_transaction_orm(&transaction, user_id, &request).await?;
@@ -282,6 +288,7 @@ impl MemoryStore {
         user_id: UserId,
         id: MemoryId,
         replacement_content: &str,
+        scope: Option<MemoryScope>,
         idempotency_key: &str,
         source: Option<&MemorySource>,
         now: DateTime<Utc>,
@@ -307,8 +314,23 @@ impl MemoryStore {
             return Ok(SupersedeMemoryOutcome::AlreadySuperseded(replacement));
         }
         let category = MemoryCategory::try_from(existing.category.as_str())?;
-        let request =
-            CreateRequest::explicit(replacement_content, category, idempotency_key, source, now)?;
+        // Without an explicit scope, the replacement keeps the scope of the memory it replaces.
+        let scope = match scope {
+            Some(scope) => scope,
+            None => memory_project(&transaction, user_id_value, &id_value)
+                .await?
+                .map_or(MemoryScope::General, |project| {
+                    MemoryScope::Project(project.id)
+                }),
+        };
+        let request = CreateRequest::explicit(
+            replacement_content,
+            category,
+            scope,
+            idempotency_key,
+            source,
+            now,
+        )?;
         let replacement = match create_in_transaction_orm(&transaction, user_id, &request).await? {
             CreateMemoryOutcome::Created(memory)
             | CreateMemoryOutcome::Existing(memory)
@@ -356,7 +378,7 @@ impl MemoryStore {
         transaction.commit().await?;
         Ok(SupersedeMemoryOutcome::Superseded {
             replaced_id: id,
-            replacement,
+            replacement: Box::new(replacement),
         })
     }
 
@@ -521,10 +543,15 @@ impl MemoryStore {
         Ok(())
     }
 
+    /// Memories for one turn. General memories and memories of `project` (when it is active) are
+    /// eligible; memories of other projects never are. Memories whose words match `query` come
+    /// first; remaining slots go to the project's other memories, most recently updated first, so
+    /// a project's standing preferences apply even when the message shares no words with them.
     pub(crate) async fn search_context(
         &self,
         user_id: UserId,
         query: &str,
+        project: Option<ProjectId>,
         limit: usize,
         now: DateTime<Utc>,
     ) -> Result<Vec<ContextMemory>, MemoryError> {
@@ -535,43 +562,71 @@ impl MemoryStore {
             return Err(MemoryError::InvalidContextLimit);
         }
         let fts_query = safe_fts_query(query);
-        if fts_query.is_empty() {
+        if fts_query.is_empty() && project.is_none() {
             require_active_user_orm(&self.db, user_id).await?;
             return Ok(Vec::new());
         }
+        // Without searchable words, only the project's standing memories can apply.
+        let match_filter = if fts_query.is_empty() {
+            "0"
+        } else {
+            "memories_fts MATCH ?3"
+        };
         let rows = ContextRow::find_by_statement(Statement::from_sql_and_values(
             DbBackend::Sqlite,
-            r#"WITH matched AS (
-                   SELECT memories.id, memories.content, memories.normalized_content_sha256,
+            format!(
+                r#"WITH eligible AS (
+                   SELECT memories.rowid AS memory_rowid, memories.id, memories.content,
+                          memories.normalized_content_sha256,
                           memories.current_origin AS origin, memories.category,
                           memories.confidence_millis, memories.updated_at_unix,
-                          bm25(memories_fts) AS search_rank
-                   FROM memories_fts
-                   JOIN memories ON memories.rowid = memories_fts.rowid
+                          pm.project_id AS scope_project_id
+                   FROM memories
                    JOIN users ON users.id = memories.user_id AND users.status = 'active'
                    JOIN user_settings ON user_settings.user_id = memories.user_id
-                    WHERE memories_fts MATCH ? AND memories.user_id = ?
-                        AND memories.lifecycle_status = 'active'
-                        AND (memories.expires_at_unix IS NULL OR memories.expires_at_unix > ?)
-                        AND (memories.current_origin = 'explicit'
-                            OR user_settings.memory_inference_enabled = 1)
+                   LEFT JOIN project_memories pm
+                       ON pm.memory_id = memories.id AND pm.user_id = memories.user_id
+                   LEFT JOIN projects p ON p.id = pm.project_id AND p.user_id = pm.user_id
+                   WHERE memories.user_id = ?1
+                       AND memories.lifecycle_status = 'active'
+                       AND (memories.expires_at_unix IS NULL OR memories.expires_at_unix > ?2)
+                       AND (memories.current_origin = 'explicit'
+                           OR user_settings.memory_inference_enabled = 1)
+                       AND (pm.project_id IS NULL
+                           OR (pm.project_id = ?4 AND p.status = 'active'))
+               ), matched AS (
+                   SELECT eligible.*, bm25(memories_fts) AS search_rank, 'matched' AS reason
+                   FROM memories_fts
+                   JOIN eligible ON eligible.memory_rowid = memories_fts.rowid
+                   WHERE {match_filter}
+               ), standing AS (
+                   SELECT eligible.*, 0.0 AS search_rank, 'project' AS reason
+                   FROM eligible
+                   WHERE eligible.scope_project_id IS NOT NULL
+                       AND eligible.id NOT IN (SELECT id FROM matched)
+               ), candidates AS (
+                   SELECT * FROM matched UNION ALL SELECT * FROM standing
                ), preferred AS (
                    SELECT *, ROW_NUMBER() OVER (
                        PARTITION BY normalized_content_sha256
-                       ORDER BY CASE origin WHEN 'explicit' THEN 0 ELSE 1 END,
+                       ORDER BY CASE reason WHEN 'matched' THEN 0 ELSE 1 END,
+                                CASE origin WHEN 'explicit' THEN 0 ELSE 1 END,
                                 confidence_millis DESC, updated_at_unix DESC, id
                    ) AS content_choice
-                   FROM matched
+                   FROM candidates
                )
-               SELECT id, content, origin, category
+               SELECT id, content, origin, category, scope_project_id, reason
                FROM preferred WHERE content_choice = 1
-               ORDER BY search_rank, CASE origin WHEN 'explicit' THEN 0 ELSE 1 END,
+               ORDER BY CASE reason WHEN 'matched' THEN 0 ELSE 1 END, search_rank,
+                        CASE origin WHEN 'explicit' THEN 0 ELSE 1 END,
                         confidence_millis DESC, updated_at_unix DESC, id
-                LIMIT ?"#,
+               LIMIT ?5"#
+            ),
             [
-                fts_query.into(),
                 user_id.as_i64().into(),
                 now.timestamp().into(),
+                fts_query.into(),
+                project.map(|id| id.to_string()).into(),
                 i64::try_from(limit)
                     .map_err(|_| MemoryError::InvalidContextLimit)?
                     .into(),
@@ -662,6 +717,8 @@ impl MemoryStore {
                     origin: memory.origin.as_str().to_owned(),
                     category: memory.category.as_str().to_owned(),
                     rank: ordinal as f64,
+                    scope_project_id: memory.scope.project().map(|id| id.to_string()),
+                    reason: memory.reason.as_str().to_owned(),
                     pinned_at_unix: now.timestamp(),
                 }
                 .into_active_model(),
@@ -716,6 +773,8 @@ impl MemoryStore {
                     content: row.content_snapshot,
                     origin: row.origin,
                     category: row.category,
+                    scope_project_id: row.scope_project_id,
+                    reason: row.reason,
                 })
             })
             .collect();
@@ -1143,6 +1202,7 @@ async fn cancel_claim_orm<C: ConnectionTrait>(
 struct CreateRequest<'a> {
     content: String,
     category: MemoryCategory,
+    scope: MemoryScope,
     idempotency_key: &'a str,
     source: Option<&'a MemorySource>,
     confidence_millis: Option<u16>,
@@ -1155,6 +1215,7 @@ impl<'a> CreateRequest<'a> {
     fn explicit(
         content: &str,
         category: MemoryCategory,
+        scope: MemoryScope,
         idempotency_key: &'a str,
         source: Option<&'a MemorySource>,
         now: DateTime<Utc>,
@@ -1163,6 +1224,7 @@ impl<'a> CreateRequest<'a> {
         Ok(Self {
             content: validate_content(content)?,
             category,
+            scope,
             idempotency_key,
             source,
             confidence_millis: None,
@@ -1191,6 +1253,7 @@ impl<'a> CreateRequest<'a> {
         Ok(Self {
             content: validate_content(content)?,
             category,
+            scope: MemoryScope::General,
             idempotency_key,
             source: Some(source),
             confidence_millis: Some(confidence_millis),
@@ -1241,6 +1304,9 @@ async fn create_in_transaction_orm<C: ConnectionTrait>(
             origin == MemoryOrigin::Inferred,
         )
         .await?;
+    }
+    if let MemoryScope::Project(project) = request.scope {
+        require_active_project(connection, user_id_value, project).await?;
     }
     let content_hash = normalized_content_hash(&request.content);
     let existing_id = if origin == MemoryOrigin::Explicit {
@@ -1358,6 +1424,27 @@ async fn create_in_transaction_orm<C: ConnectionTrait>(
     } else {
         insert_memory_orm(connection, user_id, request, &content_hash).await?
     };
+    let outcome = match outcome {
+        CreateMemoryOutcome::Created(mut record) => {
+            if let MemoryScope::Project(project) = request.scope {
+                attach_to_project(connection, user_id_value, project, &memory_id, request.now)
+                    .await?;
+                record.project = memory_project(connection, user_id_value, &memory_id).await?;
+            }
+            CreateMemoryOutcome::Created(record)
+        }
+        CreateMemoryOutcome::Existing(record)
+        | CreateMemoryOutcome::Reactivated(record)
+        | CreateMemoryOutcome::Promoted(record)
+            if origin == MemoryOrigin::Explicit
+                && record.project.as_ref().map(|project| project.id) != request.scope.project() =>
+        {
+            // The same words already form a memory in another scope (one active explicit memory
+            // per wording). Refusing rolls back any reactivation or promotion above.
+            return Err(MemoryError::ScopeConflict(record.id));
+        }
+        outcome => outcome,
+    };
     memory_creation_receipt::Entity::insert(
         memory_creation_receipt::Model {
             user_id: user_id_value,
@@ -1442,6 +1529,62 @@ async fn preferred_inferred_id<C: ConnectionTrait>(
     content_hash: &str,
 ) -> Result<Option<String>, MemoryError> {
     find_memory_id(connection, user_id, content_hash, "inferred", None, None).await
+}
+
+/// Checks that a project exists, belongs to the owner, and is active.
+async fn require_active_project<C: ConnectionTrait>(
+    connection: &C,
+    user_id: i64,
+    project: ProjectId,
+) -> Result<(), MemoryError> {
+    let found = connection
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "SELECT 1 FROM projects WHERE id = ? AND user_id = ? AND status = 'active'",
+            [project.to_string().into(), user_id.into()],
+        ))
+        .await?;
+    found.map(|_| ()).ok_or(MemoryError::ProjectNotFound)
+}
+
+/// Attaches a new memory to its project and bumps the project's revision.
+async fn attach_to_project<C: ConnectionTrait>(
+    connection: &C,
+    user_id: i64,
+    project: ProjectId,
+    memory_id: &str,
+    now: DateTime<Utc>,
+) -> Result<(), MemoryError> {
+    let project_id = project.to_string();
+    connection
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "INSERT INTO project_memories (project_id, user_id, memory_id, attached_at_unix) \
+             VALUES (?, ?, ?, ?)",
+            [
+                project_id.clone().into(),
+                user_id.into(),
+                memory_id.into(),
+                now.timestamp().into(),
+            ],
+        ))
+        .await
+        .map_err(|error| {
+            if error.to_string().contains("project resource limit") {
+                MemoryError::ProjectMemoryLimit
+            } else {
+                MemoryError::Orm(error)
+            }
+        })?;
+    connection
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "UPDATE projects SET revision = revision + 1, \
+             updated_at_unix = MAX(updated_at_unix, ?) WHERE id = ? AND user_id = ?",
+            [now.timestamp().into(), project_id.into(), user_id.into()],
+        ))
+        .await?;
+    Ok(())
 }
 
 async fn insert_memory_orm<C: ConnectionTrait>(
@@ -1548,7 +1691,8 @@ async fn memory_record<C: sea_orm::ConnectionTrait>(
         .filter(memory_source::Column::UserId.eq(row.user_id))
         .one(connection)
         .await?;
-    MemoryRecord::try_from(MemoryRow {
+    let user_id = row.user_id;
+    let mut record = MemoryRecord::try_from(MemoryRow {
         id: row.id,
         current_origin: row.current_origin,
         created_origin: row.created_origin,
@@ -1565,7 +1709,42 @@ async fn memory_record<C: sea_orm::ConnectionTrait>(
         updated_at_unix: row.updated_at_unix,
         source_conversation_id: source.as_ref().map(|source| source.conversation_id.clone()),
         source_message_id: source.map(|source| source.message_id),
+    })?;
+    record.project = memory_project(connection, user_id, &record.id.to_string()).await?;
+    Ok(record)
+}
+
+async fn memory_project<C: ConnectionTrait>(
+    connection: &C,
+    user_id: i64,
+    memory_id: &str,
+) -> Result<Option<MemoryProject>, MemoryError> {
+    #[derive(FromQueryResult)]
+    struct Row {
+        id: String,
+        name: String,
+        status: String,
+    }
+    let row = Row::find_by_statement(Statement::from_sql_and_values(
+        DbBackend::Sqlite,
+        "SELECT p.id, p.name, p.status FROM project_memories pm \
+         JOIN projects p ON p.id = pm.project_id AND p.user_id = pm.user_id \
+         WHERE pm.user_id = ? AND pm.memory_id = ?",
+        [user_id.into(), memory_id.into()],
+    ))
+    .one(connection)
+    .await?;
+    row.map(|row| {
+        Ok(MemoryProject {
+            id: row
+                .id
+                .parse()
+                .map_err(|_| MemoryError::InvalidStoredValue("memory project"))?,
+            name: row.name,
+            active: row.status == "active",
+        })
     })
+    .transpose()
 }
 
 #[derive(FromQueryResult)]
@@ -1623,6 +1802,7 @@ impl TryFrom<MemoryRow> for MemoryRecord {
             expires_at: row.expires_at_unix.map(timestamp).transpose()?,
             created_at: timestamp(row.created_at_unix)?,
             updated_at: timestamp(row.updated_at_unix)?,
+            project: None,
         })
     }
 }
@@ -1654,6 +1834,8 @@ struct ContextRow {
     content: String,
     origin: String,
     category: String,
+    scope_project_id: Option<String>,
+    reason: String,
 }
 
 impl TryFrom<ContextRow> for ContextMemory {
@@ -1665,6 +1847,14 @@ impl TryFrom<ContextRow> for ContextMemory {
             content: row.content,
             origin: MemoryOrigin::try_from(row.origin.as_str())?,
             category: MemoryCategory::try_from(row.category.as_str())?,
+            scope: match row.scope_project_id {
+                None => MemoryScope::General,
+                Some(id) => MemoryScope::Project(
+                    id.parse()
+                        .map_err(|_| MemoryError::InvalidStoredValue("memory scope"))?,
+                ),
+            },
+            reason: MemoryReason::try_from(row.reason.as_str())?,
         })
     }
 }
@@ -1785,6 +1975,8 @@ async fn invocation_selection_matches<C: ConnectionTrait>(
                 content: row.content_snapshot,
                 origin: row.origin,
                 category: row.category,
+                scope_project_id: row.scope_project_id,
+                reason: row.reason,
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -1846,6 +2038,10 @@ fn creation_payload_hash(request: &CreateRequest<'_>) -> String {
             .map_or_else(String::new, |confidence| confidence.to_string()),
         request.extractor_version.unwrap_or_default().to_owned(),
         request.extractor_model_alias.unwrap_or_default().to_owned(),
+        request
+            .scope
+            .project()
+            .map_or_else(String::new, |project| project.to_string()),
     ] {
         digest.update(value.len().to_be_bytes());
         digest.update(value.as_bytes());
@@ -1951,6 +2147,7 @@ mod tests {
                     user_id,
                     "Likes   green tea",
                     MemoryCategory::Preference,
+                    crate::memory::MemoryScope::General,
                     "first-key",
                     None,
                     now(),
@@ -1963,6 +2160,7 @@ mod tests {
                 user_id,
                 "likes green tea",
                 MemoryCategory::Preference,
+                crate::memory::MemoryScope::General,
                 "dedupe-key",
                 None,
                 now(),
@@ -1984,6 +2182,7 @@ mod tests {
                     user_id,
                     "Likes   green tea",
                     MemoryCategory::Preference,
+                    crate::memory::MemoryScope::General,
                     "first-key",
                     None,
                     now()
@@ -1998,6 +2197,7 @@ mod tests {
                     user_id,
                     "likes green tea",
                     MemoryCategory::Preference,
+                    crate::memory::MemoryScope::General,
                     "dedupe-key",
                     None,
                     now()
@@ -2012,6 +2212,7 @@ mod tests {
                     user_id,
                     "changed payload",
                     MemoryCategory::Preference,
+                    crate::memory::MemoryScope::General,
                     "dedupe-key",
                     None,
                     now()
@@ -2033,6 +2234,7 @@ mod tests {
                     user_id,
                     "I prefer jasmine tea",
                     MemoryCategory::Preference,
+                    crate::memory::MemoryScope::General,
                     "old-preference",
                     None,
                     now(),
@@ -2047,6 +2249,7 @@ mod tests {
                     other_id,
                     old.id,
                     "Other user's correction",
+                    None,
                     "cross-owner-replacement",
                     None,
                     now()
@@ -2067,6 +2270,7 @@ mod tests {
                 user_id,
                 old.id,
                 "I prefer coffee",
+                None,
                 "replace-preference",
                 None,
                 now() + Duration::seconds(1),
@@ -2085,14 +2289,20 @@ mod tests {
         );
         assert!(
             store
-                .search_context(user_id, "jasmine tea", 10, now() + Duration::seconds(2))
+                .search_context(
+                    user_id,
+                    "jasmine tea",
+                    None,
+                    10,
+                    now() + Duration::seconds(2)
+                )
                 .await
                 .unwrap()
                 .is_empty()
         );
         assert_eq!(
             store
-                .search_context(user_id, "coffee", 10, now() + Duration::seconds(2))
+                .search_context(user_id, "coffee", None, 10, now() + Duration::seconds(2))
                 .await
                 .unwrap()[0]
                 .id,
@@ -2104,6 +2314,7 @@ mod tests {
                     user_id,
                     old.id,
                     "ignored",
+                    None,
                     "another-key",
                     None,
                     now() + Duration::seconds(2)
@@ -2134,7 +2345,7 @@ mod tests {
         );
         assert!(
             store
-                .search_context(user_id, "coffee", 10, expires_at)
+                .search_context(user_id, "coffee", None, 10, expires_at)
                 .await
                 .unwrap()
                 .is_empty()
@@ -2158,6 +2369,7 @@ mod tests {
                 user_id,
                 "I prefer coffee",
                 MemoryCategory::Preference,
+                crate::memory::MemoryScope::General,
                 "reactivate-preference",
                 None,
                 expires_at,
@@ -2171,7 +2383,7 @@ mod tests {
         ));
         assert_eq!(
             store
-                .search_context(user_id, "coffee", 10, expires_at)
+                .search_context(user_id, "coffee", None, 10, expires_at)
                 .await
                 .unwrap()[0]
                 .id,
@@ -2248,6 +2460,7 @@ mod tests {
                 user_id,
                 "ALICE likes green tea",
                 MemoryCategory::Relationship,
+                crate::memory::MemoryScope::General,
                 "explicit-key",
                 None,
                 now() + Duration::seconds(1),
@@ -2289,7 +2502,7 @@ mod tests {
             1
         );
         let search = store
-            .search_context(user_id, "What does Alice like?", 10, now())
+            .search_context(user_id, "What does Alice like?", None, 10, now())
             .await
             .unwrap();
         assert_eq!(search.len(), 1);
@@ -2374,6 +2587,8 @@ mod tests {
                     content: second.content.clone(),
                     origin: second.current_origin,
                     category: second.category,
+                    scope: crate::memory::MemoryScope::General,
+                    reason: crate::memory::MemoryReason::Matched,
                 }],
                 now(),
             )
@@ -2385,6 +2600,7 @@ mod tests {
                     user_id,
                     "Temporary explicit value",
                     MemoryCategory::Other,
+                    crate::memory::MemoryScope::General,
                     "edit-explicit",
                     None,
                     now(),
@@ -2530,6 +2746,7 @@ mod tests {
                     other_id,
                     &format!("Alice likes other tea {index}"),
                     MemoryCategory::Fact,
+                    crate::memory::MemoryScope::General,
                     &format!("other-{index}"),
                     None,
                     now(),
@@ -2543,6 +2760,7 @@ mod tests {
                     user_id,
                     "Alice likes green tea",
                     MemoryCategory::Preference,
+                    crate::memory::MemoryScope::General,
                     "owner-search",
                     None,
                     now(),
@@ -2551,14 +2769,14 @@ mod tests {
                 .unwrap(),
         );
         let results = store
-            .search_context(user_id, "What does Alice like?", 1, now())
+            .search_context(user_id, "What does Alice like?", None, 1, now())
             .await
             .unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].id, owner.id);
         assert!(
             store
-                .search_context(user_id, "\" OR * ( Alice", 10, now())
+                .search_context(user_id, "\" OR * ( Alice", None, 10, now())
                 .await
                 .is_ok()
         );
@@ -2598,6 +2816,7 @@ mod tests {
                     user_id,
                     "snapshot before edit",
                     MemoryCategory::Fact,
+                    crate::memory::MemoryScope::General,
                     "pin-memory",
                     None,
                     now(),
@@ -2610,6 +2829,8 @@ mod tests {
             content: memory.content.clone(),
             origin: memory.current_origin,
             category: memory.category,
+            scope: crate::memory::MemoryScope::General,
+            reason: crate::memory::MemoryReason::Matched,
         };
         let edited = store
             .edit(user_id, memory.id, "authoritative value changed", now())
@@ -3027,6 +3248,7 @@ mod tests {
                     user_id,
                     "safe exported memory",
                     MemoryCategory::Other,
+                    crate::memory::MemoryScope::General,
                     "export-key",
                     Some(&source),
                     now(),
@@ -3054,6 +3276,7 @@ mod tests {
                     other_id,
                     "another user's memory",
                     MemoryCategory::Other,
+                    crate::memory::MemoryScope::General,
                     "other-export-key",
                     None,
                     now(),
@@ -3087,6 +3310,7 @@ mod tests {
                     user_id,
                     "I am Sikh and have diabetes",
                     MemoryCategory::Fact,
+                    crate::memory::MemoryScope::General,
                     "explicit-sensitive-fact",
                     None,
                     now()
@@ -3101,6 +3325,7 @@ mod tests {
                     user_id,
                     "safe value",
                     MemoryCategory::Other,
+                    crate::memory::MemoryScope::General,
                     "safe",
                     None,
                     now(),
@@ -3125,6 +3350,7 @@ mod tests {
                         user_id,
                         secret,
                         MemoryCategory::Other,
+                        crate::memory::MemoryScope::General,
                         &format!("secret-{index}"),
                         None,
                         now()
@@ -3172,6 +3398,199 @@ mod tests {
             CreateMemoryOutcome::Created(record) => record,
             _ => panic!("memory should be created"),
         }
+    }
+
+    #[tokio::test]
+    async fn project_memories_apply_only_in_their_active_project() {
+        use crate::project::{ProjectMutationOutcome, store::ProjectStore};
+
+        let (_directory, _, pool, user_id) = test_database().await;
+        let store = MemoryStore::new(pool.clone());
+        let projects = ProjectStore::new(pool.clone());
+        let project = |outcome| match outcome {
+            ProjectMutationOutcome::Applied(project) => project,
+            _ => panic!("project creation should apply"),
+        };
+        let apartment = project(
+            projects
+                .create(user_id, "Apartment", "p1", now())
+                .await
+                .unwrap(),
+        );
+        let moving = project(
+            projects
+                .create(user_id, "Moving", "p2", now())
+                .await
+                .unwrap(),
+        );
+        let remember = async |content: &str, scope: MemoryScope, key: &str| match store
+            .create_explicit(
+                user_id,
+                content,
+                MemoryCategory::Preference,
+                scope,
+                key,
+                None,
+                now(),
+            )
+            .await
+            .unwrap()
+        {
+            CreateMemoryOutcome::Created(memory) => memory,
+            _ => panic!("memory should be created"),
+        };
+        let parking = remember(
+            "Parking matters for this move",
+            MemoryScope::Project(apartment.id),
+            "parking",
+        )
+        .await;
+        remember("Prefers quiet streets", MemoryScope::General, "quiet").await;
+        // Saving into a project attaches the memory there and bumps the project revision.
+        let shown = projects.show(user_id, apartment.id).await.unwrap();
+        assert_eq!(shown.resources.memory_ids, [parking.id.to_string()]);
+        assert_eq!(shown.project.revision, 2);
+        assert_eq!(
+            store.show(user_id, parking.id).await.unwrap().project,
+            Some(MemoryProject {
+                id: apartment.id,
+                name: "Apartment".to_owned(),
+                active: true,
+            })
+        );
+        // The same words can't also be a general memory: moving scope is an attach or detach.
+        assert!(matches!(
+            store
+                .create_explicit(
+                    user_id,
+                    "parking matters for this move",
+                    MemoryCategory::Preference,
+                    MemoryScope::General,
+                    "general-parking",
+                    None,
+                    now(),
+                )
+                .await,
+            Err(MemoryError::ScopeConflict(id)) if id == parking.id
+        ));
+
+        let contents = async |query: &str, project: Option<ProjectId>| {
+            store
+                .search_context(user_id, query, project, 5, now())
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|memory| (memory.content, memory.scope, memory.reason))
+                .collect::<Vec<_>>()
+        };
+        // In the project, the preference applies even without a shared word, after matches.
+        assert_eq!(
+            contents("compare quiet listings", Some(apartment.id)).await,
+            [
+                (
+                    "Prefers quiet streets".to_owned(),
+                    MemoryScope::General,
+                    MemoryReason::Matched
+                ),
+                (
+                    "Parking matters for this move".to_owned(),
+                    MemoryScope::Project(apartment.id),
+                    MemoryReason::Project
+                ),
+            ]
+        );
+        assert_eq!(
+            contents("parking", Some(apartment.id)).await[0].2,
+            MemoryReason::Matched
+        );
+        // Elsewhere it never applies, even when its words match.
+        for project in [None, Some(moving.id)] {
+            assert_eq!(
+                contents("parking quiet", project).await,
+                [(
+                    "Prefers quiet streets".to_owned(),
+                    MemoryScope::General,
+                    MemoryReason::Matched
+                )]
+            );
+        }
+        // An archived project's memories apply nowhere.
+        project(
+            projects
+                .archive(user_id, apartment.id, 2, "archive", now())
+                .await
+                .unwrap(),
+        );
+        assert!(
+            contents("parking", Some(apartment.id))
+                .await
+                .iter()
+                .all(|(content, ..)| content != "Parking matters for this move")
+        );
+        // Another owner's project is refused.
+        let other = add_user(&pool).await;
+        assert!(matches!(
+            store
+                .create_explicit(
+                    other,
+                    "Not mine",
+                    MemoryCategory::Preference,
+                    MemoryScope::Project(moving.id),
+                    "other",
+                    None,
+                    now(),
+                )
+                .await,
+            Err(MemoryError::ProjectNotFound)
+        ));
+    }
+
+    #[tokio::test]
+    async fn superseding_keeps_the_scope_unless_a_new_one_is_given() {
+        use crate::project::{ProjectMutationOutcome, store::ProjectStore};
+
+        let (_directory, _, pool, user_id) = test_database().await;
+        let store = MemoryStore::new(pool.clone());
+        let ProjectMutationOutcome::Applied(apartment) = ProjectStore::new(pool.clone())
+            .create(user_id, "Apartment", "p1", now())
+            .await
+            .unwrap()
+        else {
+            panic!("project creation should apply");
+        };
+        let CreateMemoryOutcome::Created(parking) = store
+            .create_explicit(
+                user_id,
+                "Parking matters",
+                MemoryCategory::Preference,
+                MemoryScope::Project(apartment.id),
+                "parking",
+                None,
+                now(),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("memory should be created");
+        };
+        let replace = async |id, content: &str, scope, key: &str| match store
+            .supersede(user_id, id, content, scope, key, None, now())
+            .await
+            .unwrap()
+        {
+            SupersedeMemoryOutcome::Superseded { replacement, .. } => replacement,
+            _ => panic!("memory should be superseded"),
+        };
+        let kept = replace(parking.id, "Parking matters a lot", None, "kept").await;
+        assert_eq!(kept.project.map(|project| project.id), Some(apartment.id));
+        let widened = replace(
+            kept.id,
+            "Parking always matters",
+            Some(MemoryScope::General),
+            "widened",
+        )
+        .await;
+        assert_eq!(widened.project, None);
     }
 
     async fn test_database() -> (TempDir, SqliteConnectOptions, SqlitePool, UserId) {

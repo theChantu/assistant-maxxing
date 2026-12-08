@@ -264,6 +264,9 @@ CREATE TABLE model_invocation_memories (
         category IN ('preference', 'relationship', 'goal', 'fact', 'other')
     ),
     rank REAL NOT NULL,
+    -- Snapshot of the memory's scope and why it was selected, for "why did this apply?".
+    scope_project_id TEXT,
+    reason TEXT NOT NULL CHECK (reason IN ('matched', 'project')),
     pinned_at_unix INTEGER NOT NULL,
     PRIMARY KEY (model_invocation_id, ordinal),
     UNIQUE (model_invocation_id, memory_id),

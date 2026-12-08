@@ -6,7 +6,7 @@ use sea_orm::SqlxSqliteConnector;
 use sea_orm::{
     ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait,
     FromQueryResult, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, SqliteTransactionMode,
-    Statement, TransactionOptions, TransactionTrait,
+    Statement, TransactionOptions, TransactionTrait, sea_query::Expr,
 };
 use sha2::{Digest, Sha256};
 #[cfg(test)]
@@ -141,6 +141,59 @@ impl ProjectStore {
             .into_iter()
             .map(project_from_model)
             .collect()
+    }
+
+    /// The active project a conversation is attached to. A conversation in an archived project
+    /// belongs to no project: the project's memories no longer apply there.
+    pub(crate) async fn conversation_project(
+        &self,
+        user_id: UserId,
+        conversation_id: &str,
+    ) -> Result<Option<Project>, ProjectError> {
+        let attached = project_entity::Entity::find()
+            .filter(project_entity::Column::UserId.eq(user_id.as_i64()))
+            .filter(project_entity::Column::Status.eq("active"))
+            .filter(Expr::cust_with_values(
+                "id IN (SELECT project_id FROM project_conversations \
+                 WHERE user_id = ? AND conversation_id = ?)",
+                [
+                    sea_orm::Value::from(user_id.as_i64()),
+                    conversation_id.into(),
+                ],
+            ))
+            .one(&self.db)
+            .await?;
+        attached.map(project_from_model).transpose()
+    }
+
+    /// The project's most recently active attached conversation and when it was last active
+    /// (its latest message, or when it was attached if it has none).
+    pub(crate) async fn latest_conversation(
+        &self,
+        user_id: UserId,
+        project_id: ProjectId,
+    ) -> Result<Option<(String, DateTime<Utc>)>, ProjectError> {
+        #[derive(FromQueryResult)]
+        struct Row {
+            conversation_id: String,
+            active_at_unix: i64,
+        }
+        let row = Row::find_by_statement(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "SELECT pc.conversation_id, \
+             COALESCE(MAX(m.created_at_unix), pc.attached_at_unix) AS active_at_unix \
+             FROM project_conversations pc \
+             LEFT JOIN messages m ON m.conversation_id = pc.conversation_id \
+                 AND m.user_id = pc.user_id AND m.role IN ('user', 'assistant') \
+             WHERE pc.project_id = ? AND pc.user_id = ? \
+             GROUP BY pc.conversation_id, pc.attached_at_unix \
+             ORDER BY active_at_unix DESC, pc.conversation_id LIMIT 1",
+            [project_id.to_string().into(), user_id.as_i64().into()],
+        ))
+        .one(&self.db)
+        .await?;
+        row.map(|row| Ok((row.conversation_id, timestamp(row.active_at_unix)?)))
+            .transpose()
     }
 
     pub(crate) async fn show(

@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use crate::{
     api_token::{ApiTokenError, ApiTokenId},
-    application::ApplicationServices,
+    application::{ApplicationServices, ResumeProjectError},
     automation::{
         AutomationError, AutomationId, AutomationListFilter, AutomationMutationOutcome,
         AutomationStatus, CreateAutomationRequest, RecurrenceRule, ResumeResolution,
@@ -983,11 +983,11 @@ pub(crate) async fn execute(
             })
         }
         Command::Remember { content } => {
-            if content.is_empty() {
-                return Ok(validation("Usage: /remember <text>"));
-            }
+            let Some((scope, content)) = remember_arguments(&content) else {
+                return Ok(validation("Usage: /remember [project=<project-id>] <text>"));
+            };
             let outcome = match services
-                .remember(user, &content, &context.origin.source, context.now)
+                .remember(user, content, scope, &context.origin.source, context.now)
                 .await
             {
                 Ok(outcome) => outcome,
@@ -1410,6 +1410,26 @@ pub(crate) async fn execute(
                 Err(error) => return project_failure(error),
             };
             Ok(display(presentation::project(&details)))
+        }
+        Command::ResumeProject { id } => {
+            let Some(id) = id.and_then(|value| value.parse::<ProjectId>().ok()) else {
+                return Ok(validation("Usage: /project_resume <project-id>"));
+            };
+            let key = project_idempotency_key(&context.origin.source, "resume");
+            match services.resume_project(user, id, &key, context.now).await {
+                Ok(resumed) => Ok(mutated(presentation::project_resumed(
+                    &resumed,
+                    user.timezone,
+                ))),
+                Err(ResumeProjectError::Project(error)) => project_failure(error),
+                Err(ResumeProjectError::Conversation(ConversationError::NotFound)) => {
+                    Ok(not_found("Conversation not found."))
+                }
+                Err(ResumeProjectError::Conversation(error)) => Err(conversation_error(error)),
+                Err(ResumeProjectError::Conflict) => Ok(conflict(
+                    "The project changed while it was being resumed. Try again.",
+                )),
+            }
         }
         Command::ShowProjectNotes { id } => {
             let Some(id) = id.and_then(|value| value.parse::<ProjectId>().ok()) else {
@@ -2613,6 +2633,21 @@ fn catalog_failure(error: CatalogError) -> Result<CommandOutcome, CommandError> 
     }
 }
 
+/// Splits `/remember [project=<project-id>] <text>` into its scope and text.
+fn remember_arguments(arguments: &str) -> Option<(crate::memory::MemoryScope, &str)> {
+    use crate::memory::MemoryScope;
+
+    let arguments = arguments.trim();
+    let (scope, content) = match arguments.strip_prefix("project=") {
+        Some(rest) => {
+            let (id, content) = rest.split_once(char::is_whitespace)?;
+            (MemoryScope::Project(id.parse().ok()?), content.trim())
+        }
+        None => (MemoryScope::General, arguments),
+    };
+    (!content.is_empty()).then_some((scope, content))
+}
+
 fn memory_failure(error: MemoryError) -> Result<CommandOutcome, CommandError> {
     match error {
         MemoryError::InvalidContent
@@ -2629,6 +2664,13 @@ fn memory_failure(error: MemoryError) -> Result<CommandOutcome, CommandError> {
             Ok(validation("Memory input is invalid or exceeds its limit."))
         }
         MemoryError::NotFound => Ok(not_found("Memory not found.")),
+        MemoryError::ProjectNotFound => Ok(not_found("Project not found or archived.")),
+        MemoryError::ProjectMemoryLimit => Ok(conflict(
+            "This project already has its maximum number of attached memories.",
+        )),
+        MemoryError::ScopeConflict(id) => Ok(conflict(format!(
+            "Memory {id} already says this in another scope. Move it with /project_attach or /project_detach."
+        ))),
         MemoryError::Forbidden => Ok(forbidden("This memory operation is not permitted.")),
         MemoryError::ExportTooLarge => {
             Ok(input_too_large("Memory export exceeds the export limit."))
@@ -4805,6 +4847,96 @@ mod tests {
             super::skill_request(&skill, "")
                 .ends_with("Request: (none; follow the skill as written)")
         );
+    }
+
+    #[test]
+    fn remember_takes_an_optional_project_scope() {
+        use crate::memory::MemoryScope;
+
+        let id: crate::project::ProjectId = "550e8400-e29b-41d4-a716-446655440000".parse().unwrap();
+        assert_eq!(
+            super::remember_arguments("  Prefers tea "),
+            Some((MemoryScope::General, "Prefers tea"))
+        );
+        assert_eq!(
+            super::remember_arguments(&format!("project={id} Parking matters")),
+            Some((MemoryScope::Project(id), "Parking matters"))
+        );
+        for invalid in ["", "project=not-an-id text", &format!("project={id}"), "  "] {
+            assert_eq!(super::remember_arguments(invalid), None, "{invalid:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn resuming_a_project_reopens_its_latest_conversation_or_starts_one() {
+        let (_directory, services, user, _, _) = test_services(true).await;
+        execute(
+            &services,
+            Command::CreateProject {
+                name: "Apartment search".into(),
+            },
+            context(&user, "project-create"),
+        )
+        .await
+        .unwrap();
+        let project = services
+            .list_projects(&user, ProjectListFilter::Active, 10)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        let resume = async |operation: &str| {
+            execute(
+                &services,
+                Command::ResumeProject {
+                    id: Some(project.id.to_string()),
+                },
+                context(&user, operation),
+            )
+            .await
+            .unwrap()
+        };
+
+        // With no attached conversation, resuming starts one and attaches it.
+        let started = resume("resume-1").await;
+        assert!(started.mutation_performed);
+        let text = started.display.render();
+        assert!(text.starts_with("Started a conversation for \"Apartment search\""));
+        assert!(text.ends_with(&format!("/project_catch_up {}", project.id)));
+        let attached = services
+            .show_project(&user, project.id)
+            .await
+            .unwrap()
+            .resources
+            .conversation_ids;
+        assert_eq!(attached.len(), 1);
+
+        // After moving to another conversation, resuming returns to the attached one.
+        let elsewhere = services.new_conversation(&user, Utc::now()).await.unwrap();
+        assert_ne!(elsewhere, attached[0]);
+        let resumed = resume("resume-2").await.display.render();
+        assert!(
+            resumed.starts_with("Resumed \"Apartment search\" in its conversation last active")
+        );
+        assert!(resumed.contains(&attached[0]));
+        assert_eq!(
+            services
+                .show_project(&user, project.id)
+                .await
+                .unwrap()
+                .resources
+                .conversation_ids,
+            attached
+        );
+
+        let invalid = execute(
+            &services,
+            Command::ResumeProject { id: None },
+            context(&user, "resume-invalid"),
+        )
+        .await
+        .unwrap();
+        assert!(!invalid.mutation_performed);
     }
 
     #[tokio::test]
