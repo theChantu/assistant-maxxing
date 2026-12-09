@@ -1414,6 +1414,22 @@ struct CommandHints {
     argument_mode: bool,
 }
 
+impl CommandHints {
+    /// One row per hint: the command's full path, or its usage once arguments are being typed.
+    fn labels(&self) -> Vec<String> {
+        self.specs
+            .iter()
+            .map(|spec| {
+                if self.argument_mode {
+                    spec.usage.to_owned()
+                } else {
+                    format!("/{}", spec.name)
+                }
+            })
+            .collect()
+    }
+}
+
 fn command_hints(input: &str) -> Option<CommandHints> {
     let command = input.strip_prefix('/')?;
     if !command.contains(char::is_whitespace) {
@@ -1645,13 +1661,11 @@ fn draw(frame: &mut ratatui::Frame<'_>, state: &mut WorkspaceState) {
         };
         frame.render_widget(Paragraph::new(message), chunks[2]);
     } else if let Some(hints) = command_hints.as_ref() {
+        let labels = hints.labels();
         workspace_ui::choice_rows(
             frame,
             chunks[2],
-            hints
-                .specs
-                .iter()
-                .map(|s| s.usage.split_whitespace().next().unwrap_or(s.name)),
+            labels.iter().map(String::as_str),
             state.command_hint_index,
             Click::Command,
             &mut hits,
@@ -2679,6 +2693,19 @@ mod tests {
                 "routine action approve",
                 "routine action reject"
             ]
+        );
+        let model = command_hints("/model ").unwrap().labels();
+        assert!(model.contains(&"/model browse".to_owned()));
+        assert!(model.contains(&"/model use".to_owned()));
+        assert_eq!(
+            model.len(),
+            model.iter().collect::<std::collections::HashSet<_>>().len(),
+            "each action gets its own row: {model:?}"
+        );
+        assert_eq!(command_hints("/mem").unwrap().labels(), vec!["/memory"]);
+        assert_eq!(
+            command_hints("/memory show abc").unwrap().labels(),
+            vec!["/memory show <id>"]
         );
         let routine = command_hints("/routine ").unwrap();
         assert!(!routine.argument_mode);
