@@ -35,9 +35,7 @@ impl MarkdownRenderer {
             MarkdownEvent::Text(text) => self.push_text(&text, self.text_style()),
             MarkdownEvent::Code(code) => self.push_text(
                 &code,
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::DIM),
+                theme::fg(Role::Warning).bg(Role::CodeBackground.color()),
             ),
             MarkdownEvent::SoftBreak => self.push_text(" ", self.text_style()),
             MarkdownEvent::HardBreak => self.flush_line(),
@@ -45,23 +43,20 @@ impl MarkdownRenderer {
                 self.flush_line();
                 self.spans.push(Span::styled(
                     "────────────────────────",
-                    Style::default().fg(Color::DarkGray),
+                    theme::fg(Role::Border),
                 ));
                 self.flush_line();
             }
             MarkdownEvent::TaskListMarker(checked) => self.push_text(
                 if checked { "[x] " } else { "[ ] " },
-                Style::default().fg(Color::Cyan),
+                theme::fg(Role::Accent),
             ),
             MarkdownEvent::FootnoteReference(reference) => {
-                self.push_text(&format!("[{reference}]"), Style::default().fg(Color::Blue))
+                self.push_text(&format!("[{reference}]"), theme::fg(Role::Link))
             }
-            MarkdownEvent::Html(html) | MarkdownEvent::InlineHtml(html) => self.push_text(
-                &html,
-                Style::default()
-                    .fg(Color::DarkGray)
-                    .add_modifier(Modifier::DIM),
-            ),
+            MarkdownEvent::Html(html) | MarkdownEvent::InlineHtml(html) => {
+                self.push_text(&html, theme::muted())
+            }
             _ => {}
         }
     }
@@ -99,7 +94,7 @@ impl MarkdownRenderer {
                     _ => "• ".to_owned(),
                 };
                 self.spans
-                    .push(Span::styled(marker, Style::default().fg(Color::Cyan)));
+                    .push(Span::styled(marker, theme::fg(Role::Accent)));
             }
             Tag::Strong => self.strong_depth += 1,
             Tag::Emphasis => self.emphasis_depth += 1,
@@ -109,7 +104,7 @@ impl MarkdownRenderer {
             }
             Tag::TableCell if !self.spans.is_empty() => {
                 self.spans
-                    .push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
+                    .push(Span::styled(" │ ", theme::fg(Role::Border)));
             }
             _ => {}
         }
@@ -155,10 +150,7 @@ impl MarkdownRenderer {
                 if let Some(destination) = self.links.pop()
                     && !destination.is_empty()
                 {
-                    self.push_text(
-                        &format!(" ({destination})"),
-                        Style::default().fg(Color::Blue).add_modifier(Modifier::DIM),
-                    );
+                    self.push_text(&format!(" ({destination})"), theme::fg(Role::Link));
                 }
             }
             _ => {}
@@ -167,11 +159,11 @@ impl MarkdownRenderer {
 
     pub(super) fn text_style(&self) -> Style {
         let mut style = match self.heading {
-            Some(HeadingLevel::H1) => Style::default().fg(Color::Cyan),
-            Some(HeadingLevel::H2) => Style::default().fg(Color::Blue),
-            Some(_) => Style::default().fg(Color::Magenta),
-            None if self.code_block => Style::default().fg(Color::Yellow),
-            None if !self.links.is_empty() => Style::default().fg(Color::Blue),
+            Some(HeadingLevel::H1) => theme::fg(Role::Heading1),
+            Some(HeadingLevel::H2) => theme::fg(Role::Heading2),
+            Some(_) => theme::fg(Role::Heading3),
+            None if self.code_block => theme::fg(Role::Warning),
+            None if !self.links.is_empty() => theme::fg(Role::Link),
             None => Style::default(),
         };
         if self.heading.is_some() || self.strong_depth > 0 {
@@ -205,7 +197,7 @@ impl MarkdownRenderer {
         if self.spans.is_empty() && self.quote_depth > 0 {
             self.spans.push(Span::styled(
                 "│ ".repeat(self.quote_depth),
-                Style::default().fg(Color::DarkGray),
+                theme::fg(Role::Border),
             ));
         }
     }

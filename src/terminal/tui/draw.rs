@@ -9,7 +9,7 @@ pub(super) fn draw(frame: &mut ratatui::Frame<'_>, state: &mut WorkspaceState) {
             .split(frame.area());
         let block = Block::default()
             .borders(Borders::ALL)
-            .title(Span::styled("Approval requested", palette::attention()));
+            .title(Span::styled("Approval requested", theme::attention()));
         let inner = block.inner(areas[0]);
         let review = Paragraph::new(format!("{}\n\nRequest: {}", approval.text, approval.id))
             .wrap(Wrap { trim: false });
@@ -72,7 +72,7 @@ pub(super) fn draw(frame: &mut ratatui::Frame<'_>, state: &mut WorkspaceState) {
     };
     let block = Block::default()
         .borders(Borders::TOP)
-        .title(Span::styled(error_title.unwrap_or(""), palette::danger()));
+        .title(Span::styled(error_title.unwrap_or(""), theme::danger()));
     let inner = block.inner(chunks[1]);
     let dashboard = match state.tab {
         Tab::Today => Some(format_today(state)),
@@ -153,11 +153,13 @@ pub(super) fn draw(frame: &mut ratatui::Frame<'_>, state: &mut WorkspaceState) {
         );
     }
     let input_title = if state.provider_prompt.is_some() {
-        "Private API key · Enter to save · Esc to cancel"
+        Line::from("Private API key · Enter to save · Esc to cancel")
+    } else if let Some(activity) = state.activity {
+        activity_line(activity, activity.started.elapsed())
     } else if state.busy {
-        "Working..."
+        Line::from("Working…")
     } else {
-        ""
+        Line::default()
     };
     let input_display = match &state.provider_prompt {
         Some(prompt) if !prompt.key.is_empty() => "••••••••",
@@ -167,16 +169,13 @@ pub(super) fn draw(frame: &mut ratatui::Frame<'_>, state: &mut WorkspaceState) {
     let composer = Block::default().borders(Borders::TOP).title(input_title);
     let input_area = composer.inner(chunks[3]);
     let content = if input_display.is_empty() && state.provider_prompt.is_none() {
-        Span::styled("Type a message or /command", palette::muted())
+        Span::styled("Type a message or /command", theme::muted())
     } else {
         Span::raw(input_display)
     };
     frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled("› ", palette::user()),
-            content,
-        ]))
-        .block(composer),
+        Paragraph::new(Line::from(vec![Span::styled("› ", theme::user()), content]))
+            .block(composer),
         chunks[3],
     );
     if !state.busy && input_area.width > 2 && input_area.height > 0 {
@@ -192,4 +191,18 @@ pub(super) fn draw(frame: &mut ratatui::Frame<'_>, state: &mut WorkspaceState) {
     state.scroll = scroll;
     state.chat_max_scroll = chat_max_scroll;
     state.hits = hits;
+}
+
+/// "✻ Pondering… (4s)": the spinner, a shimmering verb and the time so far.
+pub(super) fn activity_line(activity: Activity, elapsed: std::time::Duration) -> Line<'static> {
+    let mut spans = vec![
+        Span::styled(motion::spinner(elapsed), theme::fg(Role::Accent)),
+        Span::raw(" "),
+    ];
+    spans.extend(motion::shimmer(&format!("{}…", activity.verb), elapsed));
+    spans.push(Span::styled(
+        format!(" ({})", motion::elapsed_label(elapsed)),
+        theme::muted(),
+    ));
+    Line::from(spans)
 }

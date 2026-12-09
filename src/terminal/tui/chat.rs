@@ -102,7 +102,7 @@ pub(super) fn render_chat(entries: &[ChatEntry], actions: Option<usize>) -> Chat
                 .map(|_| ChatTarget::Message(index));
             for (n, line) in input.split('\n').enumerate() {
                 lines.push(Line::from(vec![
-                    Span::styled(if n == 0 { "> " } else { "  " }, palette::user()),
+                    Span::styled(if n == 0 { "> " } else { "  " }, theme::user()),
                     Span::raw(line.to_owned()),
                 ]));
                 targets.push(target);
@@ -111,7 +111,7 @@ pub(super) fn render_chat(entries: &[ChatEntry], actions: Option<usize>) -> Chat
                 let retry = went_unanswered(entries, index);
                 let mut spans = vec![Span::raw("  ")];
                 for (label, _) in message_actions(retry) {
-                    spans.push(Span::styled(label, palette::control()));
+                    spans.push(Span::styled(label, theme::control()));
                     spans.push(Span::raw("  "));
                 }
                 lines.push(Line::from(spans));
@@ -125,9 +125,9 @@ pub(super) fn render_chat(entries: &[ChatEntry], actions: Option<usize>) -> Chat
             lines.extend(render_markdown(&entry.response));
         } else if !entry.response.is_empty() {
             let style = match entry.format {
-                ChatFormat::Pending => palette::muted(),
-                ChatFormat::Success => palette::success(),
-                ChatFormat::Error => palette::danger(),
+                ChatFormat::Pending => theme::muted(),
+                ChatFormat::Success => theme::success(),
+                ChatFormat::Error => theme::danger(),
                 _ => Style::default(),
             };
             lines.extend(

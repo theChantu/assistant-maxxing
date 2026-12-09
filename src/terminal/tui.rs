@@ -15,8 +15,9 @@ use std::{
 
 use crossterm::{
     event::{
-        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
-        KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+        DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+        MouseEventKind,
     },
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
@@ -26,7 +27,7 @@ use ratatui::{
     Terminal,
     backend::CrosstermBackend,
     layout::{Constraint, Direction, Layout, Rect},
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span, Text},
     widgets::{Block, Borders, Paragraph, Wrap},
 };
@@ -38,8 +39,10 @@ mod draw;
 mod game;
 mod keys;
 mod markdown;
+mod motion;
 mod operations;
-mod palette;
+mod theme;
+use theme::Role;
 mod refresh;
 mod run;
 mod state;
@@ -64,7 +67,6 @@ use super::control::{
     RoutineActionControlItem, RoutineDashboardControlItem, RoutineRunControlItem, TodayControlItem,
 };
 
-const EVENT_POLL: Duration = Duration::from_millis(100);
 const LIVE_REFRESH: Duration = Duration::from_secs(2);
 const TODAY_REFRESH: Duration = Duration::from_secs(30);
 const ATTACHMENT_HEARTBEAT: Duration = Duration::from_secs(2);
@@ -190,6 +192,12 @@ impl Tab {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct Activity {
+    started: std::time::Instant,
+    verb: &'static str,
+}
+
 struct ProviderPrompt {
     source: String,
     key: String,
@@ -238,6 +246,8 @@ struct WorkspaceState {
     scroll: u16,
     busy: bool,
     pending: Option<tokio::task::JoinHandle<PendingCommandResult>>,
+    /// When the in-flight command started and the verb its spinner shows.
+    activity: Option<Activity>,
     retry_operation_id: Option<String>,
     command_hint_index: usize,
     input_history: Vec<String>,
@@ -294,6 +304,7 @@ impl Default for WorkspaceState {
             scroll: 0,
             busy: false,
             pending: None,
+            activity: None,
             retry_operation_id: None,
             command_hint_index: 0,
             input_history: Vec::new(),

@@ -7,7 +7,9 @@ use super::{
     today_delivery_toggle_command, today_operation_command,
 };
 use crate::terminal::control::GameSessionLaunch;
-use ratatui::style::{Color, Modifier};
+use ratatui::style::Modifier;
+
+use super::theme::Role;
 
 #[test]
 fn tabs_cycle_in_both_directions() {
@@ -367,7 +369,7 @@ fn markdown_renderer_styles_common_chat_blocks() {
 
     assert!(spans.iter().any(|span| {
         span.content == "Heading"
-            && span.style.fg == Some(Color::Cyan)
+            && span.style.fg == Some(Role::Heading1.color())
             && span.style.add_modifier.contains(Modifier::BOLD)
     }));
     assert!(spans.iter().any(|span| {
@@ -379,7 +381,7 @@ fn markdown_renderer_styles_common_chat_blocks() {
     assert!(
         spans
             .iter()
-            .any(|span| { span.content == "code" && span.style.fg == Some(Color::Yellow) })
+            .any(|span| { span.content == "code" && span.style.fg == Some(Role::Warning.color()) })
     );
     assert_eq!(
         spans
@@ -942,4 +944,36 @@ fn action(id: &str, status: &str) -> RoutineActionControlItem {
         expires_at: "2026-09-25T12:00:00Z".to_owned(),
         created_at: "2026-09-24T12:00:00Z".to_owned(),
     }
+}
+
+#[test]
+fn a_running_command_shows_a_spinner_a_verb_and_the_time_so_far() {
+    let activity = super::Activity {
+        started: std::time::Instant::now(),
+        verb: "Pondering",
+    };
+    let elapsed = std::time::Duration::from_millis(4_200);
+    let line = super::activity_line(activity, elapsed);
+    let text = line
+        .spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect::<String>();
+    assert_eq!(
+        text,
+        format!("{} Pondering… (4s)", super::motion::spinner(elapsed))
+    );
+
+    let mut state = WorkspaceState::default();
+    assert!(!state.animating());
+    state.activity = Some(activity);
+    assert!(state.animating());
+}
+
+#[test]
+fn a_paste_lands_in_the_composer_as_one_line() {
+    let mut state = WorkspaceState::default();
+    state.input = "note: ".into();
+    state.paste("first\r\nsecond\nthird");
+    assert_eq!(state.input, "note: first second third");
 }

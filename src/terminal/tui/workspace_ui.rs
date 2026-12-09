@@ -73,7 +73,7 @@ pub(super) fn header(
         &mut area,
         &title,
         Click::Switcher,
-        palette::selected(palette::control(), state.workspace_menu.is_some()),
+        theme::selected(theme::control(), state.workspace_menu.is_some()),
         hits,
     );
     let approvals = state
@@ -89,7 +89,7 @@ pub(super) fn header(
             &approvals,
             Click::Workspace(Tab::Approvals),
             if state.approval_count.unwrap_or_default() > 0 {
-                palette::attention()
+                theme::attention()
             } else {
                 Style::default()
             },
@@ -100,7 +100,7 @@ pub(super) fn header(
             &mut right,
             "Docs",
             Click::Docs,
-            palette::control(),
+            theme::control(),
             hits,
         );
     }
@@ -130,7 +130,7 @@ pub(super) fn header(
                     &mut area,
                     "Review",
                     Click::Workspace(Tab::Approvals),
-                    palette::attention(),
+                    theme::attention(),
                     hits,
                 );
                 &[]
@@ -141,7 +141,7 @@ pub(super) fn header(
                     &mut area,
                     "Actions",
                     Click::Workspace(Tab::Actions),
-                    palette::control(),
+                    theme::control(),
                     hits,
                 );
                 &[]
@@ -153,13 +153,13 @@ pub(super) fn header(
     };
     for &(label, key) in actions {
         let style = match (state.tab, key) {
-            (Tab::Actions, KeyCode::F(7)) => palette::danger(),
+            (Tab::Actions, KeyCode::F(7)) => theme::danger(),
             (Tab::Today, KeyCode::F(6))
                 if state.selected_today().is_some_and(|i| i.kind == "reminder") =>
             {
-                palette::danger()
+                theme::danger()
             }
-            _ => palette::control(),
+            _ => theme::control(),
         };
         button(frame, &mut area, label, Click::Action(key), style, hits);
     }
@@ -180,11 +180,11 @@ pub(super) fn approval_buttons(
             &mut row,
             label,
             Click::Approval(index),
-            palette::selected(
+            theme::selected(
                 if index == 2 {
-                    palette::danger()
+                    theme::danger()
                 } else {
-                    palette::control()
+                    theme::control()
                 },
                 selected == index,
             ),
@@ -197,9 +197,9 @@ pub(super) fn approval_buttons(
         "Confirm",
         Click::Confirm,
         if selected == 2 {
-            palette::danger()
+            theme::danger()
         } else {
-            palette::control()
+            theme::control()
         },
         hits,
     );
@@ -218,9 +218,9 @@ pub(super) fn choice_rows<'a>(
     for (row, (i, label)) in labels.enumerate().skip(first).take(height).enumerate() {
         let rect = Rect::new(area.x, area.y + row as u16, area.width, 1);
         frame.render_widget(
-            Paragraph::new(label).style(palette::selected(
+            Paragraph::new(label).style(theme::selected(
                 if i == selected {
-                    palette::control()
+                    theme::control()
                 } else {
                     Style::default()
                 },
@@ -472,6 +472,7 @@ pub(super) async fn handle_mouse(
 mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
+    use ratatui::style::Color;
 
     #[test]
     fn the_header_uses_the_companions_name_once_it_has_one() {
@@ -591,7 +592,7 @@ mod tests {
     }
 
     #[test]
-    fn semantic_colors_preserve_light_and_dark_terminal_backgrounds() {
+    fn theme_roles_colour_the_workspace_and_plain_text_keeps_the_terminal_colours() {
         for (foreground, background) in [(Color::Black, Color::White), (Color::White, Color::Black)]
         {
             let mut state = WorkspaceState::default();
@@ -626,13 +627,12 @@ mod tests {
             };
             let before = render(&mut state);
             assert_eq!(cell_for(&before, "Approvals (0)").fg, foreground);
-            assert_eq!(cell_for(&before, "Docs").fg, Color::Cyan);
-            assert_eq!(cell_for(&before, "> question").fg, Color::Blue);
+            assert_eq!(cell_for(&before, "Docs").fg, Role::Control.color());
+            assert_eq!(cell_for(&before, "> question").fg, Role::Accent.color());
             assert_eq!(cell_for(&before, "question").fg, foreground);
-            assert!(
-                cell_for(&before, "Waiting for reply")
-                    .modifier
-                    .contains(Modifier::DIM)
+            assert_eq!(
+                cell_for(&before, "Waiting for reply").fg,
+                Role::Muted.color()
             );
             state.approval_count = Some(1);
             state.show_chat_turn(
@@ -646,9 +646,12 @@ mod tests {
                 ..ChatEntry::notice("Key saved")
             });
             let after = render(&mut state);
-            assert_eq!(cell_for(&after, "Approvals (1)").fg, Color::Yellow);
-            assert_eq!(cell_for(&after, "Error: unavailable").fg, Color::Red);
-            assert_eq!(cell_for(&after, "Key saved").fg, Color::Green);
+            assert_eq!(cell_for(&after, "Approvals (1)").fg, Role::Warning.color());
+            assert_eq!(
+                cell_for(&after, "Error: unavailable").fg,
+                Role::Danger.color()
+            );
+            assert_eq!(cell_for(&after, "Key saved").fg, Role::Success.color());
             assert_eq!(cell_for(&after, "Key saved").bg, background);
             state.queue_approvals(&[crate::terminal::control::ControlApproval {
                 id: "test".into(),
@@ -656,10 +659,13 @@ mod tests {
             }]);
             state.approval_selection = 2;
             let prompt = render(&mut state);
-            assert_eq!(cell_for(&prompt, "Approval requested").fg, Color::Yellow);
+            assert_eq!(
+                cell_for(&prompt, "Approval requested").fg,
+                Role::Warning.color()
+            );
             let reject = cell_for(&prompt, "Reject");
-            assert_eq!(reject.fg, Color::Red);
-            assert!(reject.modifier.contains(Modifier::REVERSED));
+            assert_eq!(reject.fg, Role::Danger.color());
+            assert_eq!(reject.bg, Role::SubtleBackground.color());
         }
     }
 

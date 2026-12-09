@@ -14,6 +14,7 @@ pub(super) async fn finish_pending(
     let (input, operation_id, destination, response) =
         state.pending.take().expect("pending task exists").await?;
     state.busy = false;
+    state.activity = None;
     let rewind = match crate::command::parse(&input) {
         crate::command::ParsedInput::Command(crate::command::Command::Conversation(command)) => {
             Some(command)

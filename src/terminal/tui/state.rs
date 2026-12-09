@@ -423,6 +423,10 @@ impl WorkspaceState {
         destination: Tab,
     ) {
         self.busy = true;
+        self.activity = Some(Activity {
+            started: std::time::Instant::now(),
+            verb: motion::verb(&operation_id),
+        });
         if destination == Tab::Chat && !input.trim_start().starts_with('/') {
             self.tab = Tab::Chat;
             self.scroll = 0;
@@ -571,5 +575,25 @@ impl WorkspaceState {
             task.abort();
         }
         self.busy = false;
+        self.activity = None;
+    }
+
+    /// Whether anything on screen moves, so the loop redraws at the frame rate.
+    pub(super) fn animating(&self) -> bool {
+        self.activity.is_some() || self.completions.pending.is_some()
+    }
+
+    /// A paste arrives as one piece of text. The composer is a single line, so line breaks
+    /// become spaces; the private-key prompt keeps only the first line.
+    pub(super) fn paste(&mut self, text: &str) {
+        if let Some(prompt) = &mut self.provider_prompt {
+            prompt
+                .key
+                .push_str(text.lines().next().unwrap_or_default().trim());
+        } else if self.active_approval().is_none() {
+            self.input
+                .push_str(&text.replace("\r\n", " ").replace(['\r', '\n'], " "));
+            self.command_hint_index = 0;
+        }
     }
 }

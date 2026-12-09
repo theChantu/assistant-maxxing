@@ -87,29 +87,6 @@ pub(super) fn format_today_item(item: &TodayControlItem, selected: bool) -> Stri
     )
 }
 
-pub(super) async fn refresh_routines(client: &LocalControlClient, state: &mut WorkspaceState) {
-    match client.routine_dashboard().await {
-        Ok(response) => {
-            if let Some(error) = response.error {
-                state.routines.clear();
-                state.routine_runs.clear();
-                state.selected_routine = 0;
-                state.routine_error = Some(error);
-            } else {
-                state.routine_error = None;
-                state.replace_routines(response.routines);
-                state.routine_runs = response.recent_runs;
-            }
-        }
-        Err(error) => {
-            state.routines.clear();
-            state.routine_runs.clear();
-            state.selected_routine = 0;
-            state.routine_error = Some(format!("Error: {error}"));
-        }
-    }
-}
-
 pub(super) fn format_routines(state: &WorkspaceState) -> Dashboard {
     let mut sections = Dashboard::default();
     if let Some(error) = state.routine_error.as_deref() {
