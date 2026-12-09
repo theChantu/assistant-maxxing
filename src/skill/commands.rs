@@ -1,19 +1,12 @@
 //! Skill commands: run, inspect, revise, import, and export taught procedures.
 
 use crate::{
-    application::ApplicationServices,
+    command::{catalog::complete_skill, outcome::NeutralArtifact, prelude::*},
+    conversation::commands::{append_turn_outcome, conversation_error},
     skill::{
         MAX_DESCRIPTION_BYTES, MAX_INSTRUCTIONS_BYTES, Skill, SkillError,
         file::{MAX_SKILL_FILE_BYTES, SkillFileError},
     },
-};
-
-use crate::command::{
-    CommandContext,
-    catalog::{ArgumentCount, CommandSpec, complete_skill, spec},
-    executor::*,
-    outcome::*,
-    parser::{Command, CommandClass},
 };
 
 pub(crate) const SPECS: &[CommandSpec] = &[

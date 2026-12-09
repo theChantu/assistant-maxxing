@@ -2,17 +2,12 @@
 
 use crate::{
     api_token::{ApiTokenError, ApiTokenId},
-    application::ApplicationServices,
+    command::{
+        outcome::{OnboardingLink, PlainDisplay, PresentedApiToken},
+        prelude::*,
+    },
     identity::IdentityError,
     transport::{ExternalId, Principal, Transport},
-};
-
-use crate::command::{
-    CommandContext,
-    catalog::{ArgumentCount, CommandSpec, spec},
-    executor::*,
-    outcome::*,
-    parser::{Command, CommandClass},
 };
 
 pub(crate) const SPECS: &[CommandSpec] = &[

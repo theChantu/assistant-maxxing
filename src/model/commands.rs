@@ -3,19 +3,14 @@
 use chrono::Utc;
 
 use crate::{
-    application::ApplicationServices,
-    model::{ModelCapabilities, NewModelProfile, NewProvider, ProviderKind, catalog::CatalogError},
-};
-
-use crate::command::{
-    CommandContext,
-    catalog::{
-        ArgumentCount, CommandSpec, complete_model_alias, complete_model_use, complete_provider,
-        complete_provider_second, complete_setup_target, spec,
+    command::{
+        catalog::{
+            complete_model_alias, complete_model_use, complete_provider, complete_provider_second,
+            complete_setup_target,
+        },
+        prelude::*,
     },
-    executor::*,
-    outcome::*,
-    parser::{Command, CommandClass},
+    model::{ModelCapabilities, NewModelProfile, NewProvider, ProviderKind, catalog::CatalogError},
 };
 
 pub(crate) const SPECS: &[CommandSpec] = &[

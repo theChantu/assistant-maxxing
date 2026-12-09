@@ -3,20 +3,11 @@
 use chrono::TimeDelta;
 
 use crate::{
-    application::ApplicationServices,
     behavior::{BehaviorError, CompanionProfile},
+    command::{account::identity_error, parser::shows_settings, prelude::*},
     observability::ObservabilityError,
+    proactive::commands::MAX_LOW_ENERGY_HOURS,
 };
-
-use crate::command::account::identity_error;
-use crate::command::{
-    CommandContext,
-    catalog::{ArgumentCount, CommandSpec, spec},
-    executor::*,
-    outcome::*,
-    parser::{Command, CommandClass, shows_settings},
-};
-use crate::proactive::commands::MAX_LOW_ENERGY_HOURS;
 
 pub(crate) const SPECS: &[CommandSpec] = &[
     spec(
@@ -240,4 +231,8 @@ pub(crate) fn observability_usage(all_users: bool) -> CommandOutcome {
     } else {
         "Usage: /usage [24h|7d|30d]"
     })
+}
+
+pub(crate) fn observability_error(error: ObservabilityError) -> CommandError {
+    CommandError::internal(error)
 }

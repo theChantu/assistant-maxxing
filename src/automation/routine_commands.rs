@@ -3,29 +3,21 @@
 use uuid::Uuid;
 
 use crate::{
-    application::ApplicationServices,
     automation::{
         AutomationError, AutomationId, AutomationListFilter, CreateAutomationRequest,
         RecurrenceRule, ResumeResolution, RoutineActionPolicy, RoutineActionScope,
+        commands::{
+            AUTOMATION_LIST_LIMIT, automation_failure, automation_idempotency_key,
+            automation_mutation_outcome, parse_automation_create, parse_recurrence_rule,
+        },
     },
-    model::catalog::CatalogError,
-};
-
-use crate::automation::commands::{
-    AUTOMATION_LIST_LIMIT, automation_idempotency_key, parse_automation_create,
-};
-use crate::command::{
-    CommandContext,
-    catalog::{
-        ArgumentCount, CommandSpec, ROUTINE_CREATE_USAGE, complete_model_alias_second,
-        complete_skill_second, spec,
+    command::{
+        catalog::{ROUTINE_CREATE_USAGE, complete_model_alias_second, complete_skill_second},
+        prelude::*,
     },
-    executor::*,
-    outcome::*,
-    parser::{Command, CommandClass},
+    model::{catalog::CatalogError, commands::catalog_failure},
+    skill::commands::skill_failure,
 };
-use crate::model::commands::catalog_failure;
-use crate::skill::commands::skill_failure;
 
 pub(crate) const SPECS: &[CommandSpec] = &[
     spec(

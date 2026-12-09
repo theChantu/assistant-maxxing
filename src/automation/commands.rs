@@ -1,20 +1,14 @@
 //! Automation commands: create, list, inspect, pause, resume, and cancel automations.
 
-use crate::{
-    application::ApplicationServices,
-    automation::{
-        AutomationId, AutomationListFilter, CreateAutomationRequest, RecurrenceRule,
-        ResumeResolution,
-    },
-    transport::SourceEvent,
-};
+use chrono::NaiveTime;
 
-use crate::command::{
-    CommandContext,
-    catalog::{ArgumentCount, CommandSpec, spec},
-    executor::*,
-    outcome::*,
-    parser::{Command, CommandClass},
+use crate::{
+    automation::{
+        AutomationError, AutomationId, AutomationListFilter, AutomationMutationOutcome,
+        CreateAutomationRequest, RecurrenceRule, ResumeResolution,
+    },
+    command::{args::productivity_idempotency_key, prelude::*},
+    transport::SourceEvent,
 };
 
 pub(crate) const SPECS: &[CommandSpec] = &[
@@ -259,4 +253,107 @@ pub(crate) fn parse_automation_create(arguments: &str) -> Option<(RecurrenceRule
 
 pub(crate) fn automation_idempotency_key(source: &SourceEvent, action: &str) -> String {
     productivity_idempotency_key("automation", source, action)
+}
+
+pub(crate) fn automation_failure(error: AutomationError) -> Result<CommandOutcome, CommandError> {
+    match error {
+        AutomationError::InvalidContent
+        | AutomationError::InvalidRecurrence
+        | AutomationError::InvalidIdempotencyKey
+        | AutomationError::InvalidListLimit => Ok(validation(
+            "Automation input is invalid or exceeds its limit.",
+        )),
+        AutomationError::AmbiguousLocalTime => Ok(conflict(
+            "That local time is ambiguous because of daylight saving time. Choose an unambiguous schedule time.",
+        )),
+        AutomationError::NonexistentLocalTime => Ok(conflict(
+            "That local time does not exist because of daylight saving time. Choose another schedule time.",
+        )),
+        AutomationError::ActiveLimit => {
+            Ok(conflict("The active automation limit has been reached."))
+        }
+        AutomationError::AgentRoutineLimit => Ok(conflict(
+            "The active autonomous routine limit has been reached.",
+        )),
+        AutomationError::AgentActionLimit => Ok(conflict(
+            "The pending autonomous action limit has been reached.",
+        )),
+        AutomationError::AgentRunUnavailable => Ok(conflict(
+            "This routine already has a run in progress or queued at this time.",
+        )),
+        AutomationError::AgentActionUnavailable => Ok(conflict(
+            "That autonomous action is unavailable or was already decided.",
+        )),
+        AutomationError::NotFound => Ok(not_found("Automation not found.")),
+        AutomationError::Forbidden => Ok(forbidden("This automation operation is not permitted.")),
+        AutomationError::InvalidTransition
+        | AutomationError::DeliveryBusy
+        | AutomationError::InvalidResolution
+        | AutomationError::StaleRevision { .. } => Ok(conflict(
+            "The automation operation conflicts with its current state.",
+        )),
+        AutomationError::Database(_)
+        | AutomationError::InvalidStoredValue(_)
+        | AutomationError::InvalidTimestamp
+        | AutomationError::InvalidId(_) => Err(CommandError::internal(error)),
+    }
+}
+
+pub(crate) fn automation_mutation_outcome(
+    outcome: AutomationMutationOutcome,
+    message: &str,
+) -> CommandOutcome {
+    match outcome {
+        AutomationMutationOutcome::Applied(automation)
+        | AutomationMutationOutcome::Replayed(automation) => {
+            mutated(format!("{message}: {}", automation.id))
+        }
+        AutomationMutationOutcome::PreviouslyHandled(id) => {
+            mutated(format!("Automation request was previously handled: {id}"))
+        }
+        AutomationMutationOutcome::IdempotencyConflict => {
+            conflict("This automation request conflicts with an earlier request.")
+        }
+    }
+}
+
+pub(crate) fn parse_recurrence_prefix(arguments: &str) -> Option<(RecurrenceRule, &str)> {
+    let (cadence, remainder) = split_argument(arguments)?;
+    let (time, remainder, weekdays) = match cadence {
+        "daily" => {
+            let (time, remainder) = split_argument(remainder)?;
+            (time, remainder, None)
+        }
+        "weekly" => {
+            let (weekdays, remainder) = split_argument(remainder)?;
+            let (time, remainder) = split_argument(remainder)?;
+            (time, remainder, Some(weekdays))
+        }
+        _ => return None,
+    };
+    let recurrence = parse_recurrence_rule(time, weekdays)?;
+    Some((recurrence, remainder))
+}
+
+pub(crate) fn parse_recurrence_rule(time: &str, weekdays: Option<&str>) -> Option<RecurrenceRule> {
+    let time = NaiveTime::parse_from_str(time, "%H:%M")
+        .or_else(|_| NaiveTime::parse_from_str(time, "%H:%M:%S"))
+        .ok()?;
+    let Some(weekdays) = weekdays else {
+        return Some(RecurrenceRule::daily(time));
+    };
+    let mut mask = 0_u8;
+    for weekday in weekdays.split(',') {
+        mask |= match weekday.to_ascii_lowercase().as_str() {
+            "mon" | "monday" => 1,
+            "tue" | "tuesday" => 1 << 1,
+            "wed" | "wednesday" => 1 << 2,
+            "thu" | "thursday" => 1 << 3,
+            "fri" | "friday" => 1 << 4,
+            "sat" | "saturday" => 1 << 5,
+            "sun" | "sunday" => 1 << 6,
+            _ => return None,
+        };
+    }
+    RecurrenceRule::weekly(time, mask).ok()
 }

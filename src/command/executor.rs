@@ -1,28 +1,19 @@
-use std::io::{self, Write};
-
-use chrono::{DateTime, NaiveTime, Utc};
-use sha2::{Digest, Sha256};
-use uuid::Uuid;
-
-use crate::{
-    application::ApplicationServices,
-    automation::{AutomationError, AutomationMutationOutcome, RecurrenceRule},
-    conversation::{ConversationError, InvocationOrigin, TurnOutcome},
-    identity::User,
-    model::gateway::ModelFailureKind,
-    observability::ObservabilityError,
-    transport::{ExternalId, SourceEvent},
-};
+use chrono::{DateTime, Utc};
 
 use super::{
-    outcome::{CommandError, CommandOutcome, CommandStatus},
+    outcome::{CommandError, CommandOutcome},
     parser::Command,
-    presentation,
 };
-
-pub(crate) const MAX_EXPORT_BYTES: usize = 10 * 1024 * 1024;
-pub(crate) const ASSISTANT_FAILURE_MESSAGE: &str =
-    "I couldn't reach the model just now. Please try again.";
+use crate::{
+    application::ApplicationServices,
+    command::outcome::{display, not_found, validation},
+    conversation::{
+        InvocationOrigin,
+        commands::{append_turn_outcome, conversation_error},
+    },
+    identity::User,
+    transport::ExternalId,
+};
 
 pub(crate) struct CommandContext<'a> {
     pub(crate) user: &'a User,
@@ -111,290 +102,8 @@ pub(crate) async fn execute(
     }
 }
 
-pub(crate) fn observability_error(error: ObservabilityError) -> CommandError {
-    CommandError::internal(error)
-}
-
-pub(crate) fn append_turn_outcome(
-    outcome: &mut CommandOutcome,
-    turn: TurnOutcome,
-    timezone: chrono_tz::Tz,
-) {
-    match turn {
-        TurnOutcome::Completed(response) => {
-            outcome.display.messages.push(response.text);
-            outcome.model_choices.extend(response.choices);
-        }
-        TurnOutcome::AwaitingApproval(approvals) => {
-            outcome
-                .approvals
-                .extend(presentation::approvals(approvals, timezone));
-        }
-    }
-}
-
-pub(crate) fn display(message: impl Into<String>) -> CommandOutcome {
-    CommandOutcome::display(message)
-}
-
-pub(crate) fn validation(message: impl Into<String>) -> CommandOutcome {
-    CommandOutcome::with_status(message, CommandStatus::Validation)
-}
-
-pub(crate) fn forbidden(message: impl Into<String>) -> CommandOutcome {
-    CommandOutcome::with_status(message, CommandStatus::Forbidden)
-}
-
-pub(crate) fn not_found(message: impl Into<String>) -> CommandOutcome {
-    CommandOutcome::with_status(message, CommandStatus::NotFound)
-}
-
-pub(crate) fn conflict(message: impl Into<String>) -> CommandOutcome {
-    CommandOutcome::with_status(message, CommandStatus::Conflict)
-}
-
-pub(crate) fn input_too_large(message: impl Into<String>) -> CommandOutcome {
-    CommandOutcome::with_status(message, CommandStatus::InputTooLarge)
-}
-
-pub(crate) fn mutated(message: impl Into<String>) -> CommandOutcome {
-    CommandOutcome::mutation(message)
-}
-
-pub(crate) fn automation_failure(error: AutomationError) -> Result<CommandOutcome, CommandError> {
-    match error {
-        AutomationError::InvalidContent
-        | AutomationError::InvalidRecurrence
-        | AutomationError::InvalidIdempotencyKey
-        | AutomationError::InvalidListLimit => Ok(validation(
-            "Automation input is invalid or exceeds its limit.",
-        )),
-        AutomationError::AmbiguousLocalTime => Ok(conflict(
-            "That local time is ambiguous because of daylight saving time. Choose an unambiguous schedule time.",
-        )),
-        AutomationError::NonexistentLocalTime => Ok(conflict(
-            "That local time does not exist because of daylight saving time. Choose another schedule time.",
-        )),
-        AutomationError::ActiveLimit => {
-            Ok(conflict("The active automation limit has been reached."))
-        }
-        AutomationError::AgentRoutineLimit => Ok(conflict(
-            "The active autonomous routine limit has been reached.",
-        )),
-        AutomationError::AgentActionLimit => Ok(conflict(
-            "The pending autonomous action limit has been reached.",
-        )),
-        AutomationError::AgentRunUnavailable => Ok(conflict(
-            "This routine already has a run in progress or queued at this time.",
-        )),
-        AutomationError::AgentActionUnavailable => Ok(conflict(
-            "That autonomous action is unavailable or was already decided.",
-        )),
-        AutomationError::NotFound => Ok(not_found("Automation not found.")),
-        AutomationError::Forbidden => Ok(forbidden("This automation operation is not permitted.")),
-        AutomationError::InvalidTransition
-        | AutomationError::DeliveryBusy
-        | AutomationError::InvalidResolution
-        | AutomationError::StaleRevision { .. } => Ok(conflict(
-            "The automation operation conflicts with its current state.",
-        )),
-        AutomationError::Database(_)
-        | AutomationError::InvalidStoredValue(_)
-        | AutomationError::InvalidTimestamp
-        | AutomationError::InvalidId(_) => Err(CommandError::internal(error)),
-    }
-}
-
-pub(crate) fn automation_mutation_outcome(
-    outcome: AutomationMutationOutcome,
-    message: &str,
-) -> CommandOutcome {
-    match outcome {
-        AutomationMutationOutcome::Applied(automation)
-        | AutomationMutationOutcome::Replayed(automation) => {
-            mutated(format!("{message}: {}", automation.id))
-        }
-        AutomationMutationOutcome::PreviouslyHandled(id) => {
-            mutated(format!("Automation request was previously handled: {id}"))
-        }
-        AutomationMutationOutcome::IdempotencyConflict => {
-            conflict("This automation request conflicts with an earlier request.")
-        }
-    }
-}
-
-pub(crate) fn parse_recurrence_prefix(arguments: &str) -> Option<(RecurrenceRule, &str)> {
-    let (cadence, remainder) = split_argument(arguments)?;
-    let (time, remainder, weekdays) = match cadence {
-        "daily" => {
-            let (time, remainder) = split_argument(remainder)?;
-            (time, remainder, None)
-        }
-        "weekly" => {
-            let (weekdays, remainder) = split_argument(remainder)?;
-            let (time, remainder) = split_argument(remainder)?;
-            (time, remainder, Some(weekdays))
-        }
-        _ => return None,
-    };
-    let recurrence = parse_recurrence_rule(time, weekdays)?;
-    Some((recurrence, remainder))
-}
-
-pub(crate) fn parse_recurrence_rule(time: &str, weekdays: Option<&str>) -> Option<RecurrenceRule> {
-    let time = NaiveTime::parse_from_str(time, "%H:%M")
-        .or_else(|_| NaiveTime::parse_from_str(time, "%H:%M:%S"))
-        .ok()?;
-    let Some(weekdays) = weekdays else {
-        return Some(RecurrenceRule::daily(time));
-    };
-    let mut mask = 0_u8;
-    for weekday in weekdays.split(',') {
-        mask |= match weekday.to_ascii_lowercase().as_str() {
-            "mon" | "monday" => 1,
-            "tue" | "tuesday" => 1 << 1,
-            "wed" | "wednesday" => 1 << 2,
-            "thu" | "thursday" => 1 << 3,
-            "fri" | "friday" => 1 << 4,
-            "sat" | "saturday" => 1 << 5,
-            "sun" | "sunday" => 1 << 6,
-            _ => return None,
-        };
-    }
-    RecurrenceRule::weekly(time, mask).ok()
-}
-
-pub(crate) fn split_argument(value: &str) -> Option<(&str, &str)> {
-    let value = value.trim_start();
-    let split_at = value.find(char::is_whitespace)?;
-    let remainder = value[split_at..].trim_start();
-    (!remainder.is_empty()).then_some((&value[..split_at], remainder))
-}
-
-pub(crate) fn productivity_idempotency_key(
-    domain: &str,
-    source: &SourceEvent,
-    action: &str,
-) -> String {
-    let mut hash = Sha256::new();
-    for field in [
-        action.as_bytes(),
-        source.transport.as_str().as_bytes(),
-        source.scope.as_str().as_bytes(),
-        source.operation_id.as_str().as_bytes(),
-    ] {
-        hash.update((field.len() as u64).to_be_bytes());
-        hash.update(field);
-    }
-    let digest = format!("{:x}", hash.finalize());
-    format!("{domain}:v1:{}", &digest[..32])
-}
-
-pub(crate) fn conversation_error(error: ConversationError) -> CommandError {
-    if matches!(error, ConversationError::InputTooLarge) {
-        return CommandError::input_too_large(
-            "That message is too large for the selected model's context window.",
-            error,
-        );
-    }
-    if matches!(error, ConversationError::NotFound) {
-        return CommandError::not_found("Conversation not found.", error);
-    }
-    if matches!(error, ConversationError::InvalidOrigin) {
-        return CommandError::forbidden("This operation is not permitted.", error);
-    }
-    let message = match &error {
-        ConversationError::TurnInProgress => "That message is already being processed.",
-        ConversationError::PreviousTurnFailed => {
-            "That message already failed. Send it again as a new message to retry."
-        }
-        ConversationError::ToolLimitExceeded => {
-            "The model requested too many tool calls. Please try again."
-        }
-        ConversationError::IdempotencyConflict => {
-            "That message identifier conflicts with an earlier request."
-        }
-        _ if error.model_failure_kind() == Some(ModelFailureKind::ModelUnavailable) => {
-            "Your selected model is unavailable. Use /model to choose another, or /model reset. Administrators can refresh the source with /model browse <source> --refresh."
-        }
-        _ => error
-            .model_user_message()
-            .unwrap_or(ASSISTANT_FAILURE_MESSAGE),
-    };
-    if matches!(
-        error,
-        ConversationError::TurnInProgress
-            | ConversationError::PreviousTurnFailed
-            | ConversationError::IdempotencyConflict
-            | ConversationError::PendingApproval
-            | ConversationError::ApprovalUnavailable
-    ) {
-        CommandError::conflict(message, error)
-    } else if error.model_failure_kind().is_some()
-        || matches!(
-            error,
-            ConversationError::ToolLimitExceeded | ConversationError::InvalidToolCall
-        )
-    {
-        CommandError::unavailable(message, error)
-    } else {
-        CommandError::internal(error)
-    }
-}
-
-pub(crate) fn valid_uuid(value: &str) -> bool {
-    Uuid::parse_str(value).is_ok()
-}
-
-pub(crate) fn positive_u32(value: &str) -> Option<u32> {
-    value.parse().ok().filter(|value| *value > 0)
-}
-
-pub(crate) fn serialize_export<T: serde::Serialize>(
-    export: &T,
-) -> Result<Option<Vec<u8>>, serde_json::Error> {
-    let mut writer = LimitedWriter::new(MAX_EXPORT_BYTES);
-    match serde_json::to_writer_pretty(&mut writer, export) {
-        Ok(()) => Ok(Some(writer.bytes)),
-        Err(_) if writer.exceeded => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
-struct LimitedWriter {
-    bytes: Vec<u8>,
-    limit: usize,
-    exceeded: bool,
-}
-
-impl LimitedWriter {
-    fn new(limit: usize) -> Self {
-        Self {
-            bytes: Vec::new(),
-            limit,
-            exceeded: false,
-        }
-    }
-}
-
-impl Write for LimitedWriter {
-    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        if self.bytes.len().saturating_add(buffer.len()) > self.limit {
-            self.exceeded = true;
-            return Err(io::Error::other("export limit exceeded"));
-        }
-        self.bytes.extend_from_slice(buffer);
-        Ok(buffer.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
 
     use chrono::{TimeDelta, TimeZone, Utc};
     use sqlx::sqlite::SqliteConnectOptions;
@@ -433,28 +142,18 @@ mod tests {
         },
     };
 
-    use super::{
-        Command, CommandContext, CommandStatus, LimitedWriter, MAX_EXPORT_BYTES,
-        conversation_error, execute, positive_u32, productivity_idempotency_key, valid_uuid,
-    };
+    use super::{Command, CommandContext, conversation_error, execute};
     use crate::automation::commands::parse_automation_create;
     use crate::automation::routine_commands::parse_routine_create;
     use crate::automation::routine_commands::parse_routine_schedule;
+    use crate::command::outcome::CommandStatus;
+    use crate::command::{args::productivity_idempotency_key, export::MAX_EXPORT_BYTES};
     use crate::memory::commands::memory_failure;
     use crate::model::commands::catalog_failure;
     use crate::todo::commands::parse_todo_filter;
     use crate::todo::commands::todo_failure;
     use crate::todo::commands::todo_idempotency_key;
     use crate::todo::commands::todo_mutation_outcome;
-
-    #[test]
-    fn validates_executor_arguments() {
-        assert!(valid_uuid("550e8400-e29b-41d4-a716-446655440000"));
-        assert!(!valid_uuid("550e8400"));
-        assert_eq!(positive_u32("42"), Some(42));
-        assert_eq!(positive_u32("0"), None);
-        assert_eq!(positive_u32("no"), None);
-    }
 
     #[test]
     fn parses_todo_filters_with_open_any_any_defaults() {
@@ -554,19 +253,19 @@ mod tests {
     fn maps_todo_failures_to_safe_outcomes() {
         assert_eq!(
             todo_failure(TodoError::InvalidTitle).unwrap().status,
-            super::CommandStatus::Validation
+            CommandStatus::Validation
         );
         assert_eq!(
             todo_failure(TodoError::NotFound).unwrap().status,
-            super::CommandStatus::NotFound
+            CommandStatus::NotFound
         );
         assert_eq!(
             todo_failure(TodoError::Forbidden).unwrap().status,
-            super::CommandStatus::Forbidden
+            CommandStatus::Forbidden
         );
         assert_eq!(
             todo_failure(TodoError::InvalidTransition).unwrap().status,
-            super::CommandStatus::Conflict
+            CommandStatus::Conflict
         );
         assert_eq!(
             todo_failure(TodoError::InvalidTimestamp)
@@ -612,15 +311,15 @@ mod tests {
             outcome.display.render(),
             "The active default model or its provider cannot be disabled."
         );
-        assert_eq!(outcome.status, super::CommandStatus::Conflict);
+        assert_eq!(outcome.status, CommandStatus::Conflict);
     }
 
     #[test]
     fn maps_memory_failures_without_debugging_private_state() {
         let validation = memory_failure(crate::memory::MemoryError::ObviousSecret).unwrap();
-        assert_eq!(validation.status, super::CommandStatus::Validation);
+        assert_eq!(validation.status, CommandStatus::Validation);
         let too_large = memory_failure(crate::memory::MemoryError::ExportTooLarge).unwrap();
-        assert_eq!(too_large.status, super::CommandStatus::InputTooLarge);
+        assert_eq!(too_large.status, CommandStatus::InputTooLarge);
 
         let internal = memory_failure(crate::memory::MemoryError::InvalidStoredValue(
             "private source content",
@@ -629,15 +328,6 @@ mod tests {
         let debug = format!("{internal:?}");
         assert!(!debug.contains("private source content"));
         assert_eq!(internal.code().as_str(), "internal");
-    }
-
-    #[test]
-    fn bounds_artifact_serialization_writes() {
-        let mut writer = LimitedWriter::new(3);
-        let error = writer.write_all(b"1234").unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::Other);
-        assert!(writer.exceeded);
-        assert!(writer.bytes.is_empty());
     }
 
     #[tokio::test]

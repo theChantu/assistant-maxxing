@@ -1,13 +1,9 @@
 //! Conversation commands: start a new conversation, and search, open, delete, or export history.
 
-use crate::{application::ApplicationServices, conversation::ConversationError};
-
-use crate::command::{
-    CommandContext,
-    catalog::{ArgumentCount, CommandSpec, spec},
-    executor::*,
-    outcome::*,
-    parser::{Command, CommandClass},
+use crate::{
+    command::{export::serialize_export, outcome::NeutralArtifact, prelude::*, presentation},
+    conversation::{ConversationError, TurnOutcome},
+    model::gateway::ModelFailureKind,
 };
 
 pub(crate) const SPECS: &[CommandSpec] = &[
@@ -223,3 +219,76 @@ pub(crate) async fn execute(
 }
 
 pub(crate) const HISTORY_LIMIT: u32 = 10;
+
+pub(crate) const ASSISTANT_FAILURE_MESSAGE: &str =
+    "I couldn't reach the model just now. Please try again.";
+
+pub(crate) fn conversation_error(error: ConversationError) -> CommandError {
+    if matches!(error, ConversationError::InputTooLarge) {
+        return CommandError::input_too_large(
+            "That message is too large for the selected model's context window.",
+            error,
+        );
+    }
+    if matches!(error, ConversationError::NotFound) {
+        return CommandError::not_found("Conversation not found.", error);
+    }
+    if matches!(error, ConversationError::InvalidOrigin) {
+        return CommandError::forbidden("This operation is not permitted.", error);
+    }
+    let message = match &error {
+        ConversationError::TurnInProgress => "That message is already being processed.",
+        ConversationError::PreviousTurnFailed => {
+            "That message already failed. Send it again as a new message to retry."
+        }
+        ConversationError::ToolLimitExceeded => {
+            "The model requested too many tool calls. Please try again."
+        }
+        ConversationError::IdempotencyConflict => {
+            "That message identifier conflicts with an earlier request."
+        }
+        _ if error.model_failure_kind() == Some(ModelFailureKind::ModelUnavailable) => {
+            "Your selected model is unavailable. Use /model to choose another, or /model reset. Administrators can refresh the source with /model browse <source> --refresh."
+        }
+        _ => error
+            .model_user_message()
+            .unwrap_or(ASSISTANT_FAILURE_MESSAGE),
+    };
+    if matches!(
+        error,
+        ConversationError::TurnInProgress
+            | ConversationError::PreviousTurnFailed
+            | ConversationError::IdempotencyConflict
+            | ConversationError::PendingApproval
+            | ConversationError::ApprovalUnavailable
+    ) {
+        CommandError::conflict(message, error)
+    } else if error.model_failure_kind().is_some()
+        || matches!(
+            error,
+            ConversationError::ToolLimitExceeded | ConversationError::InvalidToolCall
+        )
+    {
+        CommandError::unavailable(message, error)
+    } else {
+        CommandError::internal(error)
+    }
+}
+
+pub(crate) fn append_turn_outcome(
+    outcome: &mut CommandOutcome,
+    turn: TurnOutcome,
+    timezone: chrono_tz::Tz,
+) {
+    match turn {
+        TurnOutcome::Completed(response) => {
+            outcome.display.messages.push(response.text);
+            outcome.model_choices.extend(response.choices);
+        }
+        TurnOutcome::AwaitingApproval(approvals) => {
+            outcome
+                .approvals
+                .extend(presentation::approvals(approvals, timezone));
+        }
+    }
+}

@@ -1,17 +1,9 @@
 //! Calendar commands: add, refresh, sync, remove, and read calendar sources.
 
 use crate::{
-    application::ApplicationServices,
     calendar::{CalendarError, CalendarSourceId, CalendarSyncCadence, MAX_AGENDA_DAYS},
+    command::{args::productivity_idempotency_key, prelude::*},
     transport::SourceEvent,
-};
-
-use crate::command::{
-    CommandContext,
-    catalog::{ArgumentCount, CommandSpec, spec},
-    executor::*,
-    outcome::*,
-    parser::{Command, CommandClass},
 };
 
 pub(crate) const SPECS: &[CommandSpec] = &[

@@ -1,18 +1,12 @@
 //! Approval commands: list pending approvals, decide them, and audit past decisions.
 
 use crate::{
-    application::ApplicationServices,
-    conversation::{ApprovalProvenance, ConversationError},
+    command::prelude::*,
+    conversation::{
+        ApprovalDecision, ApprovalProvenance, ConversationError,
+        commands::{append_turn_outcome, conversation_error},
+    },
 };
-
-use crate::command::{
-    CommandContext,
-    catalog::{ArgumentCount, CommandSpec, spec},
-    executor::*,
-    outcome::*,
-    parser::{Command, CommandClass},
-};
-use crate::conversation::ApprovalDecision;
 
 pub(crate) const SPECS: &[CommandSpec] = &[
     spec("approval", "/approval", ArgumentCount::Exactly(0), |_| {

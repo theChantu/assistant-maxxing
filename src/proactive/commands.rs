@@ -2,14 +2,9 @@
 
 use chrono::NaiveTime;
 
-use crate::{application::ApplicationServices, proactive::ProactiveError};
-
-use crate::command::{
-    CommandContext,
-    catalog::{ArgumentCount, CommandSpec, spec},
-    executor::*,
-    outcome::*,
-    parser::{Command, CommandClass, shows_settings},
+use crate::{
+    command::{parser::shows_settings, prelude::*},
+    proactive::ProactiveError,
 };
 
 pub(crate) const SPECS: &[CommandSpec] = &[spec(

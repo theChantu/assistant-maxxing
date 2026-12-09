@@ -337,6 +337,34 @@ impl Error for CommandError {
     }
 }
 
+pub(crate) fn display(message: impl Into<String>) -> CommandOutcome {
+    CommandOutcome::display(message)
+}
+
+pub(crate) fn validation(message: impl Into<String>) -> CommandOutcome {
+    CommandOutcome::with_status(message, CommandStatus::Validation)
+}
+
+pub(crate) fn forbidden(message: impl Into<String>) -> CommandOutcome {
+    CommandOutcome::with_status(message, CommandStatus::Forbidden)
+}
+
+pub(crate) fn not_found(message: impl Into<String>) -> CommandOutcome {
+    CommandOutcome::with_status(message, CommandStatus::NotFound)
+}
+
+pub(crate) fn conflict(message: impl Into<String>) -> CommandOutcome {
+    CommandOutcome::with_status(message, CommandStatus::Conflict)
+}
+
+pub(crate) fn input_too_large(message: impl Into<String>) -> CommandOutcome {
+    CommandOutcome::with_status(message, CommandStatus::InputTooLarge)
+}
+
+pub(crate) fn mutated(message: impl Into<String>) -> CommandOutcome {
+    CommandOutcome::mutation(message)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as _;
