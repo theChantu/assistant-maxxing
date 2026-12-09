@@ -312,8 +312,11 @@ pub(crate) fn estimate_tools(tools: &[ToolDefinition]) -> u32 {
     })
 }
 
+/// A safe overestimate: English and code run about 4–5 bytes per token, CJK text about 3.
+const BYTES_PER_TOKEN: usize = 3;
+
 fn estimate_text(value: &str) -> u32 {
-    u32::try_from(value.len()).unwrap_or(u32::MAX)
+    u32::try_from(value.len().div_ceil(BYTES_PER_TOKEN)).unwrap_or(u32::MAX)
 }
 
 #[cfg(test)]
@@ -364,7 +367,7 @@ mod tests {
         let history = vec![
             message(ConversationRole::User, "old"),
             message(ConversationRole::Assistant, "old answer"),
-            message(ConversationRole::User, &"x".repeat(500)),
+            message(ConversationRole::User, &"x".repeat(1_500)),
             message(ConversationRole::Assistant, "recent answer"),
             message(ConversationRole::User, "current"),
         ];
@@ -389,7 +392,7 @@ mod tests {
 
     #[test]
     fn rejects_current_input_that_cannot_fit_without_truncation() {
-        let history = vec![message(ConversationRole::User, &"x".repeat(600))];
+        let history = vec![message(ConversationRole::User, &"x".repeat(1_800))];
 
         let error = build_context("system", None, &history, &[], &[], 800, 200).unwrap_err();
 
@@ -415,7 +418,8 @@ mod tests {
 
         let plan = build_context("é", None, &history, &[], &[], 1_000, 200).unwrap();
 
-        assert_eq!(plan.estimated_input_tokens, 22);
+        // "é" is 2 bytes and "🙂" 4, each rounded up to a whole token, plus message overhead.
+        assert_eq!(plan.estimated_input_tokens, 19);
     }
 
     #[test]
@@ -568,7 +572,7 @@ mod tests {
 
     #[test]
     fn memory_budget_is_bounded_and_omits_trailing_candidates() {
-        let candidates = vec![memory(&"x".repeat(850)), memory("must be omitted")];
+        let candidates = vec![memory(&"x".repeat(2_850)), memory("must be omitted")];
 
         let plan = build_context(
             "system",
@@ -588,8 +592,8 @@ mod tests {
     #[test]
     fn memory_has_priority_over_old_history() {
         let history = vec![
-            message(ConversationRole::User, &"h".repeat(300)),
-            message(ConversationRole::Assistant, &"a".repeat(300)),
+            message(ConversationRole::User, &"h".repeat(900)),
+            message(ConversationRole::Assistant, &"a".repeat(900)),
             message(ConversationRole::User, "current"),
         ];
 
@@ -598,7 +602,7 @@ mod tests {
             "system",
             None,
             &history,
-            &[memory(&"m".repeat(300))],
+            &[memory(&"m".repeat(900))],
             &[],
             1_100,
             100,
@@ -617,7 +621,7 @@ mod tests {
             "system",
             None,
             &[message(ConversationRole::User, "current")],
-            &[memory(&"x".repeat(1_024))],
+            &[memory(&"x".repeat(3_072))],
             &[],
             10_000,
             200,

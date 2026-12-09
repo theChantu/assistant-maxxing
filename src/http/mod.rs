@@ -2079,6 +2079,11 @@ mod tests {
         let error: ErrorResponse = json_from_response(blank).await;
         assert_eq!(error.error.code, "validation");
 
+        // A body-sized input fits the default window, so shrink the window to overflow it.
+        sqlx::query("UPDATE model_profiles SET context_window = 8192")
+            .execute(&fixture.pool)
+            .await
+            .unwrap();
         let response = fixture
             .execute("large-turn", json!({"input": "x".repeat(50_000)}))
             .await;

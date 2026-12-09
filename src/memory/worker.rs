@@ -1684,7 +1684,7 @@ mod tests {
         completion_mock(&server, "stop", json!({"memories": []})).await;
         let fixture = Fixture::new(&server).await;
         fixture
-            .enqueue(&format!("I enjoy {} tea", "🙂".repeat(600)), "boundary")
+            .enqueue(&format!("I enjoy {} tea", "🙂".repeat(1_800)), "boundary")
             .await;
         let claim = fixture
             .store
