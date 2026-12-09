@@ -48,28 +48,6 @@ impl ChatEntry {
     }
 }
 
-/// The chat as text, with what clicking each line does: a user message toggles its actions.
-pub(super) struct ChatView {
-    pub(super) text: Text<'static>,
-    pub(super) targets: Vec<Option<ChatTarget>>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ChatTarget {
-    Message(usize),
-    Actions { index: usize, retry: bool },
-}
-
-/// The buttons a message offers. Retry is only offered when the message went unanswered.
-pub(super) fn message_actions(retry: bool) -> Vec<(&'static str, MessageAction)> {
-    let mut actions = Vec::new();
-    if retry {
-        actions.push(("[Retry]", MessageAction::Retry));
-    }
-    actions.push(("[Revert]", MessageAction::Revert));
-    actions
-}
-
 /// Whether a message's turn failed. A message loaded from history that has no reply after it
 /// also failed, since failures aren't stored as replies.
 pub(super) fn went_unanswered(entries: &[ChatEntry], index: usize) -> bool {
@@ -85,37 +63,16 @@ pub(super) fn went_unanswered(entries: &[ChatEntry], index: usize) -> bool {
     }
 }
 
-pub(super) fn render_chat(entries: &[ChatEntry], actions: Option<usize>) -> ChatView {
-    if entries.is_empty() {
-        return ChatView {
-            text: Text::raw("Type a message or slash command below."),
-            targets: vec![None],
-        };
-    }
+/// The chat as styled lines: each message with its reply, separated by blank lines.
+pub(super) fn render_chat(entries: &[ChatEntry]) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
-    let mut targets = Vec::new();
     for (index, entry) in entries.iter().enumerate() {
         if let Some(input) = entry.input.as_deref() {
-            let target = entry
-                .message_id
-                .as_ref()
-                .map(|_| ChatTarget::Message(index));
             for (n, line) in input.split('\n').enumerate() {
                 lines.push(Line::from(vec![
                     Span::styled(if n == 0 { "> " } else { "  " }, theme::user()),
                     Span::raw(line.to_owned()),
                 ]));
-                targets.push(target);
-            }
-            if target.is_some() && actions == Some(index) {
-                let retry = went_unanswered(entries, index);
-                let mut spans = vec![Span::raw("  ")];
-                for (label, _) in message_actions(retry) {
-                    spans.push(Span::styled(label, theme::control()));
-                    spans.push(Span::raw("  "));
-                }
-                lines.push(Line::from(spans));
-                targets.push(Some(ChatTarget::Actions { index, retry }));
             }
             if !entry.response.is_empty() {
                 lines.push(Line::default());
@@ -139,12 +96,8 @@ pub(super) fn render_chat(entries: &[ChatEntry], actions: Option<usize>) -> Chat
         if index + 1 < entries.len() {
             lines.push(Line::default());
         }
-        targets.resize(lines.len(), None);
     }
-    ChatView {
-        text: Text::from(lines),
-        targets,
-    }
+    lines
 }
 
 pub(super) fn plain_lines(text: &str) -> Vec<Line<'static>> {
@@ -155,4 +108,28 @@ pub(super) fn plain_lines(text: &str) -> Vec<Line<'static>> {
 
 pub(super) fn render_markdown(markdown: &str) -> Vec<Line<'static>> {
     MarkdownRenderer::default().render(markdown)
+}
+
+/// The messages the rewind picker offers, newest first: the owner's messages that reached the
+/// assistant.
+pub(super) fn rewind_candidates(entries: &[ChatEntry]) -> Vec<usize> {
+    entries
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, entry)| entry.input.is_some() && entry.message_id.is_some())
+        .map(|(index, _)| index)
+        .take(20)
+        .collect()
+}
+
+/// "› what's on today?", marked when the message went unanswered and can be retried.
+pub(super) fn rewind_label(entries: &[ChatEntry], index: usize) -> String {
+    let input = entries[index].input.as_deref().unwrap_or_default();
+    let first_line = input.lines().next().unwrap_or_default();
+    let mut label = format!("› {first_line}");
+    if went_unanswered(entries, index) {
+        label.push_str("  · unanswered");
+    }
+    label
 }

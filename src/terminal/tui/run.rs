@@ -53,7 +53,7 @@ const IDLE_WAKE: Duration = Duration::from_millis(250);
 
 pub(super) async fn run_attached(client: &LocalControlClient) -> Result<Exit, TuiError> {
     theme::detect();
-    let mut terminal = TerminalGuard::enter()?;
+    let mut screens = Screens::enter()?;
     let mut state = WorkspaceState::default();
     state.reload_transcript(client).await;
     state.approval_count = client.approval_count().await.ok();
@@ -81,7 +81,7 @@ pub(super) async fn run_attached(client: &LocalControlClient) -> Result<Exit, Tu
             });
         }
         state.advance_frame();
-        terminal.draw(|frame| draw(frame, &mut state))?;
+        screens.render(&mut state)?;
         let wake = if state.animating() {
             motion::FRAME
         } else {
@@ -135,9 +135,13 @@ pub(super) async fn run_attached(client: &LocalControlClient) -> Result<Exit, Tu
                 continue;
             }
             drop(events);
-            drop(terminal);
+            // The conversation stays in the scrollback while the game runs; keep track of it so
+            // returning doesn't print it again.
+            let printer = std::mem::take(&mut screens.chat.printer);
+            drop(screens);
             let game_result = launch_game(client).await;
-            terminal = TerminalGuard::enter()?;
+            screens = Screens::enter()?;
+            screens.chat.printer = printer;
             events = EventStream::new();
             record_game_result(&mut state, game_result);
             last_live_refresh = tokio::time::Instant::now();
@@ -152,38 +156,22 @@ pub(super) async fn run_attached(client: &LocalControlClient) -> Result<Exit, Tu
     }
 }
 
-// Negative deltas move toward the top, including in chat where the offset is bottom-relative.
-pub(super) async fn scroll_view(
-    client: &LocalControlClient,
-    state: &mut WorkspaceState,
-    delta: i16,
-) {
+pub(super) fn scroll_view(state: &mut WorkspaceState, delta: i16) {
     if state.provider_prompt.is_some() {
         return;
     }
     if state.active_approval().is_some() {
         state.approval_scroll = state.approval_scroll.saturating_add_signed(delta);
-    } else if state.tab == Tab::Chat {
-        state.scroll = state.scroll.saturating_add_signed(-delta);
-        if delta < 0
-            && state.scroll >= state.chat_max_scroll
-            && let Some(cursor) = state.older.clone()
-        {
-            match client.active_transcript(Some(&cursor)).await {
-                Ok(page) => state.apply_transcript(page, Some(&cursor)),
-                Err(_) => {
-                    state.transcript_error =
-                        Some("Could not load older messages. Scroll up to retry.")
-                }
-            }
-        }
     } else {
         state.scroll = state.scroll.saturating_add_signed(delta);
     }
 }
 
-pub(super) struct TerminalGuard {
-    pub(super) terminal: Terminal<CrosstermBackend<io::Stdout>>,
+/// The terminal while the workspace is attached: the inline chat on the main screen, and the
+/// full-screen workspace on the alternate screen while a workspace tab is open.
+pub(super) struct Screens {
+    chat: ChatScreen,
+    workspace: Option<Terminal<CrosstermBackend<io::Stdout>>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -192,59 +180,63 @@ pub(super) enum Exit {
     Shutdown,
 }
 
-impl TerminalGuard {
+impl Screens {
     pub(super) fn enter() -> Result<Self, TuiError> {
         enable_raw_mode()?;
-        let mut stdout = io::stdout();
-        if let Err(error) = execute!(
-            stdout,
-            EnterAlternateScreen,
-            EnableMouseCapture,
-            EnableBracketedPaste
-        ) {
-            let _ = execute!(
-                stdout,
-                DisableBracketedPaste,
-                DisableMouseCapture,
-                LeaveAlternateScreen
-            );
+        if let Err(error) = execute!(io::stdout(), EnableBracketedPaste) {
             let _ = disable_raw_mode();
             return Err(error.into());
         }
-        match Terminal::new(CrosstermBackend::new(stdout)) {
-            Ok(terminal) => Ok(Self { terminal }),
+        match ChatScreen::new() {
+            Ok(chat) => Ok(Self {
+                chat,
+                workspace: None,
+            }),
             Err(error) => {
-                let mut stdout = io::stdout();
-                let _ = execute!(
-                    stdout,
-                    DisableBracketedPaste,
-                    DisableMouseCapture,
-                    LeaveAlternateScreen
-                );
+                let _ = execute!(io::stdout(), DisableBracketedPaste);
                 let _ = disable_raw_mode();
-                Err(error.into())
+                Err(error)
             }
         }
     }
 
-    pub(super) fn draw(
-        &mut self,
-        draw: impl FnOnce(&mut ratatui::Frame<'_>),
-    ) -> Result<(), TuiError> {
-        self.terminal.draw(draw)?;
+    /// Draws the chat inline, or the workspace full-screen when a workspace tab is open,
+    /// switching screens when the tab moves between them.
+    pub(super) fn render(&mut self, state: &mut WorkspaceState) -> Result<(), TuiError> {
+        if state.tab == Tab::Chat {
+            if let Some(mut workspace) = self.workspace.take() {
+                execute!(
+                    workspace.backend_mut(),
+                    DisableMouseCapture,
+                    LeaveAlternateScreen
+                )?;
+                self.chat.redraw()?;
+            }
+            return self.chat.render(state);
+        }
+        if self.workspace.is_none() {
+            let mut stdout = io::stdout();
+            execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+            self.workspace = Some(Terminal::new(CrosstermBackend::new(stdout))?);
+        }
+        if let Some(workspace) = &mut self.workspace {
+            workspace.draw(|frame| draw(frame, state))?;
+        }
         Ok(())
     }
 }
 
-impl Drop for TerminalGuard {
+impl Drop for Screens {
     fn drop(&mut self) {
-        let _ = execute!(
-            self.terminal.backend_mut(),
-            DisableBracketedPaste,
-            DisableMouseCapture,
-            LeaveAlternateScreen
-        );
+        if let Some(mut workspace) = self.workspace.take() {
+            let _ = execute!(
+                workspace.backend_mut(),
+                DisableMouseCapture,
+                LeaveAlternateScreen
+            );
+        }
+        let _ = self.chat.clear();
+        let _ = execute!(io::stdout(), DisableBracketedPaste);
         let _ = disable_raw_mode();
-        let _ = self.terminal.show_cursor();
     }
 }

@@ -9,6 +9,14 @@ pub(super) async fn handle_key(
         state.cancel_pending();
         return Ok(Some(Exit::Shutdown));
     }
+    if key.modifiers.contains(KeyModifiers::CONTROL)
+        && key.code == KeyCode::Char('d')
+        && state.input.is_empty()
+        && state.provider_prompt.is_none()
+    {
+        state.cancel_pending();
+        return Ok(Some(Exit::Detach));
+    }
     if let Some(prompt) = state.provider_prompt.as_mut() {
         match key.code {
             KeyCode::Esc => state.provider_prompt = None,
@@ -60,16 +68,34 @@ pub(super) async fn handle_key(
         }
         return Ok(None);
     }
+    if state.rewind.is_some() {
+        handle_rewind_key(client, state, key.code);
+        return Ok(None);
+    }
     if state.active_approval().is_some() {
-        match key.code {
+        let shortcut = match key.code {
+            KeyCode::Char('l') => Some(0),
+            KeyCode::Char('a') => Some(1),
+            KeyCode::Char('r') => Some(2),
+            _ => None,
+        };
+        if let Some(selection) = shortcut {
+            state.approval_selection = selection;
+        }
+        let key_code = if shortcut.is_some() {
+            KeyCode::Enter
+        } else {
+            key.code
+        };
+        match key_code {
             KeyCode::Left | KeyCode::Up => {
                 state.approval_selection = (state.approval_selection + 2) % 3
             }
             KeyCode::Right | KeyCode::Down => {
                 state.approval_selection = (state.approval_selection + 1) % 3
             }
-            KeyCode::PageUp => scroll_view(client, state, -10).await,
-            KeyCode::PageDown => scroll_view(client, state, 10).await,
+            KeyCode::PageUp => scroll_view(state, -10),
+            KeyCode::PageDown => scroll_view(state, 10),
             KeyCode::Esc => state.clear_approval_prompts(),
             KeyCode::Enter => {
                 let command = state.take_approval_decision();
@@ -96,7 +122,18 @@ pub(super) async fn handle_key(
         }
         return Ok(None);
     }
+    let double_escape = key.code == KeyCode::Esc
+        && state
+            .last_escape
+            .is_some_and(|at| at.elapsed() <= DOUBLE_ESCAPE);
+    state.last_escape = (key.code == KeyCode::Esc && !double_escape).then(std::time::Instant::now);
     match key.code {
+        KeyCode::F(2) if state.tab == Tab::Chat => {
+            state.tab = state.workspace_tab;
+            state.workspace_menu = Some(state.workspace_tab);
+            state.scroll = 0;
+            refresh_current(client, state).await;
+        }
         KeyCode::F(2) => state.workspace_menu = Some(state.tab),
         KeyCode::Up if state.picking_model() => {
             state.model_index = state.model_index.saturating_sub(1);
@@ -111,11 +148,20 @@ pub(super) async fn handle_key(
             state.reset_history_navigation();
         }
         KeyCode::Esc if state.picking_model() => state.model_choices.clear(),
-        KeyCode::Esc if state.message_actions.is_some() => state.message_actions = None,
-        KeyCode::Esc => {
-            state.cancel_pending();
-            return Ok(Some(Exit::Detach));
+        KeyCode::Esc if state.tab != Tab::Chat => {
+            state.workspace_tab = state.tab;
+            state.tab = Tab::Chat;
         }
+        KeyCode::Esc if double_escape && !state.input.is_empty() => {
+            state.input.clear();
+            state.retry_operation_id = None;
+            state.command_hint_index = 0;
+            state.reset_history_navigation();
+        }
+        KeyCode::Esc if double_escape && !rewind_candidates(&state.chat).is_empty() => {
+            state.rewind = Some(0);
+        }
+        KeyCode::Esc => {}
         KeyCode::Tab if state.complete_argument() || state.complete_command_hint() => {}
         KeyCode::BackTab if state.command_hints_active() => {
             state.select_previous_command_hint();
@@ -176,8 +222,8 @@ pub(super) async fn handle_key(
         KeyCode::Down if state.tab == Tab::Today => state.select_next_today(),
         KeyCode::Up => state.scroll = state.scroll.saturating_sub(1),
         KeyCode::Down => state.scroll = state.scroll.saturating_add(1),
-        KeyCode::PageUp => scroll_view(client, state, -10).await,
-        KeyCode::PageDown => scroll_view(client, state, 10).await,
+        KeyCode::PageUp => scroll_view(state, -10),
+        KeyCode::PageDown => scroll_view(state, 10),
         KeyCode::Backspace => {
             state.input.pop();
             state.retry_operation_id = None;
@@ -216,4 +262,44 @@ pub(super) async fn handle_key(
         _ => {}
     }
     Ok(None)
+}
+
+/// How quickly a second Esc must follow the first to rewind or clear the composer.
+const DOUBLE_ESCAPE: std::time::Duration = std::time::Duration::from_millis(600);
+
+/// Keys while the rewind picker is open: move, retry, revert or close.
+fn handle_rewind_key(client: &LocalControlClient, state: &mut WorkspaceState, code: KeyCode) {
+    let candidates = rewind_candidates(&state.chat);
+    let selected = state
+        .rewind
+        .unwrap_or_default()
+        .min(candidates.len().saturating_sub(1));
+    let action = match code {
+        KeyCode::Up => {
+            state.rewind = Some(selected.saturating_sub(1));
+            None
+        }
+        KeyCode::Down => {
+            state.rewind = Some((selected + 1).min(candidates.len().saturating_sub(1)));
+            None
+        }
+        KeyCode::Char('r') | KeyCode::Enter => Some(MessageAction::Retry),
+        KeyCode::Char('v') => Some(MessageAction::Revert),
+        KeyCode::Esc => {
+            state.rewind = None;
+            None
+        }
+        _ => None,
+    };
+    let (Some(action), Some(&index)) = (action, candidates.get(selected)) else {
+        return;
+    };
+    if action == MessageAction::Retry && !went_unanswered(&state.chat, index) {
+        state.append_chat(ChatEntry::notice(
+            "Only an unanswered message can be retried. Press v to revert it instead.",
+        ));
+        return;
+    }
+    state.rewind = None;
+    state.start_message_action(client, index, action);
 }

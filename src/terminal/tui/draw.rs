@@ -1,5 +1,10 @@
 use super::*;
 
+use ratatui::widgets::BorderType;
+
+use super::inline::{LiveView, approval_card};
+
+/// The full-screen workspace: every tab but the chat, which lives inline.
 pub(super) fn draw(frame: &mut ratatui::Frame<'_>, state: &mut WorkspaceState) {
     let mut hits = Vec::new();
     if let Some(approval) = state.active_approval() {
@@ -7,9 +12,7 @@ pub(super) fn draw(frame: &mut ratatui::Frame<'_>, state: &mut WorkspaceState) {
             .direction(Direction::Vertical)
             .constraints([Constraint::Min(1), Constraint::Length(3)])
             .split(frame.area());
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .title(Span::styled("Approval requested", theme::attention()));
+        let block = approval_card("Approval requested");
         let inner = block.inner(areas[0]);
         let review = Paragraph::new(format!("{}\n\nRequest: {}", approval.text, approval.id))
             .wrap(Wrap { trim: false });
@@ -28,32 +31,15 @@ pub(super) fn draw(frame: &mut ratatui::Frame<'_>, state: &mut WorkspaceState) {
         state.hits = hits;
         return;
     }
-    let area = frame.area();
-    let command_hints = command_hints(&state.input).filter(|h| !h.argument_mode);
-    let arguments = state.matching_arguments();
-    let hint_height = if state.picking_model() {
-        state.model_choices.len().min(MAX_COMMAND_HINTS) as u16
-    } else if !arguments.is_empty() {
-        arguments.len().min(MAX_COMMAND_HINTS) as u16
-    } else if matches!(
-        &state.completions.source,
-        Some(CompletionSource::CachedModels(_))
-    ) {
-        1
-    } else {
-        command_hints
-            .as_ref()
-            .map_or(0, |hints| hints.specs.len() as u16)
-    };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(1),
             Constraint::Min(4),
-            Constraint::Length(hint_height),
-            Constraint::Length(2),
+            Constraint::Length(popup_height(state)),
+            Constraint::Length(3),
         ])
-        .split(area);
+        .split(frame.area());
     workspace_ui::header(frame, chunks[0], state, &mut hits);
     if let Some(selected) = state
         .workspace_menu
@@ -64,7 +50,6 @@ pub(super) fn draw(frame: &mut ratatui::Frame<'_>, state: &mut WorkspaceState) {
         return;
     }
     let error_title = match state.tab {
-        Tab::Chat => state.transcript_error,
         Tab::Today if state.today_error.is_some() => Some("Today unavailable"),
         Tab::Actions if state.action_error.is_some() => Some("Actions unavailable"),
         Tab::Routines if state.routine_error.is_some() => Some("Routines unavailable"),
@@ -72,6 +57,7 @@ pub(super) fn draw(frame: &mut ratatui::Frame<'_>, state: &mut WorkspaceState) {
     };
     let block = Block::default()
         .borders(Borders::TOP)
+        .border_style(theme::fg(Role::Border))
         .title(Span::styled(error_title.unwrap_or(""), theme::danger()));
     let inner = block.inner(chunks[1]);
     let dashboard = match state.tab {
@@ -80,57 +66,227 @@ pub(super) fn draw(frame: &mut ratatui::Frame<'_>, state: &mut WorkspaceState) {
         Tab::Routines => Some(format_routines(state)),
         _ => None,
     };
-    let view = dashboard.as_ref().map_or_else(
-        || state.rendered_content(),
-        |d| ChatView {
-            text: Text::raw(d.text()),
-            targets: Vec::new(),
-        },
-    );
-    let paragraph = Paragraph::new(view.text.clone()).wrap(Wrap { trim: false });
-    let mut scroll = state.scroll;
-    let mut chat_max_scroll = state.chat_max_scroll;
-    let offset = if state.tab == Tab::Chat || scroll > 0 {
-        let overflow = paragraph
-            .line_count(inner.width)
-            .saturating_sub(usize::from(inner.height));
-        let bottom = u16::try_from(overflow).unwrap_or(u16::MAX);
-        scroll = scroll.min(bottom);
-        if state.tab == Tab::Chat {
-            chat_max_scroll = bottom;
-            bottom - scroll
-        } else {
-            scroll
-        }
-    } else {
-        scroll
-    };
-    frame.render_widget(paragraph.block(block).scroll((offset, 0)), chunks[1]);
+    let text = dashboard
+        .as_ref()
+        .map_or_else(|| state.content(), Dashboard::text);
+    let paragraph = Paragraph::new(text).wrap(Wrap { trim: false });
+    let overflow = paragraph
+        .line_count(inner.width)
+        .saturating_sub(usize::from(inner.height));
+    state.scroll = state
+        .scroll
+        .min(u16::try_from(overflow).unwrap_or(u16::MAX));
+    frame.render_widget(paragraph.block(block).scroll((state.scroll, 0)), chunks[1]);
     hits.push((inner, Click::Content));
-    workspace_ui::chat_rows(&view, inner, offset, &mut hits);
     if let Some(dashboard) = dashboard {
-        workspace_ui::dashboard_rows(&dashboard, inner, offset, &mut hits);
+        workspace_ui::dashboard_rows(&dashboard, inner, state.scroll, &mut hits);
     }
+    draw_popups(frame, chunks[2], state, &mut hits);
+    let title = match &state.activity {
+        Some(activity) if state.provider_prompt.is_none() => activity_line(
+            activity,
+            activity.started.elapsed(),
+            state.live.as_ref().and_then(LiveReply::current_tool),
+        ),
+        _ => Line::default(),
+    };
+    draw_composer(frame, chunks[3], state, title);
+    state.hits = hits;
+}
+
+/// The chat's live area, under what the scrollback already holds.
+pub(super) fn draw_chat(
+    frame: &mut ratatui::Frame<'_>,
+    state: &mut WorkspaceState,
+    view: &LiveView,
+) {
+    let layout = view.layout;
+    let areas = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(layout.reply),
+            Constraint::Length(layout.approval),
+            Constraint::Length(layout.activity),
+            Constraint::Length(layout.composer),
+            Constraint::Length(layout.popup),
+            Constraint::Length(layout.status),
+        ])
+        .split(frame.area());
+    if layout.reply > 0 {
+        // Only the newest lines of a long reply fit; the whole reply prints once it is done.
+        let reply = Paragraph::new(Text::from(view.reply.clone())).wrap(Wrap { trim: false });
+        let overflow = reply
+            .line_count(areas[0].width)
+            .saturating_sub(usize::from(areas[0].height));
+        frame.render_widget(
+            reply.scroll((u16::try_from(overflow).unwrap_or(u16::MAX), 0)),
+            areas[0],
+        );
+    }
+    if let Some(lines) = view.approval.as_ref().filter(|_| layout.approval > 0) {
+        draw_approval_card(frame, areas[1], state, lines);
+    }
+    if let Some(activity) = &state.activity {
+        let line = activity_line(
+            activity,
+            activity.started.elapsed(),
+            state.live.as_ref().and_then(LiveReply::current_tool),
+        );
+        let row = Rect::new(
+            areas[2].x,
+            areas[2].bottom().saturating_sub(1),
+            areas[2].width,
+            1,
+        );
+        frame.render_widget(Paragraph::new(line), row);
+    }
+    let mut hits = Vec::new();
+    draw_composer(frame, areas[3], state, Line::default());
+    draw_popups(frame, areas[4], state, &mut hits);
+    frame.render_widget(Paragraph::new(status_line(state)), areas[5]);
+}
+
+/// An approval in the chat: its summary in a rounded card, and the keys that decide it.
+fn draw_approval_card(
+    frame: &mut ratatui::Frame<'_>,
+    area: Rect,
+    state: &mut WorkspaceState,
+    lines: &[Line<'static>],
+) {
+    let card = approval_card("Approval requested");
+    let inner = card.inner(area);
+    frame.render_widget(card, area);
+    let body = Rect::new(
+        inner.x + 1,
+        inner.y,
+        inner.width.saturating_sub(2),
+        inner.height.saturating_sub(1),
+    );
+    let review = Paragraph::new(Text::from(lines.to_vec())).wrap(Wrap { trim: false });
+    let max_scroll = review
+        .line_count(body.width)
+        .saturating_sub(usize::from(body.height));
+    state.approval_scroll = state
+        .approval_scroll
+        .min(u16::try_from(max_scroll).unwrap_or(u16::MAX));
+    frame.render_widget(review.scroll((state.approval_scroll, 0)), body);
+    let mut keys = vec![Span::raw(" ")];
+    for (index, (key, label)) in [("l", "Later"), ("a", "Approve"), ("r", "Reject")]
+        .into_iter()
+        .enumerate()
+    {
+        let base = if index == 2 {
+            theme::danger()
+        } else {
+            theme::control()
+        };
+        keys.push(Span::styled(
+            format!(" {key} {label} "),
+            theme::selected(base, state.approval_selection == index),
+        ));
+        keys.push(Span::raw(" "));
+    }
+    keys.push(Span::styled("· Enter confirms", theme::muted()));
+    if max_scroll > 0 {
+        keys.push(Span::styled(" · PgUp/PgDn scroll", theme::muted()));
+    }
+    let row = Rect::new(inner.x, inner.bottom().saturating_sub(1), inner.width, 1);
+    frame.render_widget(Paragraph::new(Line::from(keys)), row);
+}
+
+/// "F2 workspace · Ctrl+D detach", and the approvals waiting, if any.
+pub(super) fn status_line(state: &WorkspaceState) -> Line<'static> {
+    let mut spans = vec![Span::styled(
+        "  F2 workspace · Esc Esc rewind · Ctrl+D detach",
+        theme::muted(),
+    )];
+    if let Some(error) = state.transcript_error {
+        spans.push(Span::styled(format!(" · {error}"), theme::danger()));
+    }
+    if let Some(count) = state.approval_count.filter(|count| *count > 0) {
+        spans.push(Span::styled(
+            format!(" · {count} approval{}", if count == 1 { "" } else { "s" }),
+            theme::attention(),
+        ));
+    }
+    Line::from(spans)
+}
+
+/// Rows of suggestions under the composer: models, argument values, commands or messages to
+/// rewind to.
+pub(super) fn popup_height(state: &WorkspaceState) -> u16 {
+    let rows = if state.rewind.is_some() {
+        rewind_candidates(&state.chat).len().min(MAX_COMMAND_HINTS) + 1
+    } else if state.picking_model() {
+        state.model_choices.len().min(MAX_COMMAND_HINTS)
+    } else if !state.matching_arguments().is_empty() {
+        state.matching_arguments().len().min(MAX_COMMAND_HINTS)
+    } else if matches!(
+        &state.completions.source,
+        Some(CompletionSource::CachedModels(_))
+    ) {
+        1
+    } else {
+        command_hints(&state.input)
+            .filter(|hints| !hints.argument_mode)
+            .map_or(0, |hints| hints.specs.len())
+    };
+    u16::try_from(rows).unwrap_or(u16::MAX)
+}
+
+fn draw_popups(
+    frame: &mut ratatui::Frame<'_>,
+    area: Rect,
+    state: &WorkspaceState,
+    hits: &mut Vec<Hit>,
+) {
+    if area.height == 0 {
+        return;
+    }
+    if let Some(selected) = state.rewind {
+        let candidates = rewind_candidates(&state.chat);
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                "  Rewind to a message · r retry · v revert · Esc close",
+                theme::muted(),
+            )),
+            Rect::new(area.x, area.y, area.width, 1),
+        );
+        let labels = candidates
+            .iter()
+            .map(|&index| rewind_label(&state.chat, index))
+            .collect::<Vec<_>>();
+        workspace_ui::choice_rows(
+            frame,
+            Rect::new(area.x, area.y + 1, area.width, area.height - 1),
+            labels.iter().map(String::as_str),
+            selected,
+            |_| Click::Content,
+            hits,
+        );
+        return;
+    }
+    let arguments = state.matching_arguments();
     if state.picking_model() {
         workspace_ui::choice_rows(
             frame,
-            chunks[2],
+            area,
             state.model_choices.iter().map(|(label, _)| label.as_str()),
             state.model_index,
             Click::Model,
-            &mut hits,
+            hits,
         );
     } else if !arguments.is_empty() {
         let selected = state.command_hint_index.min(arguments.len() - 1);
         workspace_ui::choice_rows(
             frame,
-            chunks[2],
+            area,
             arguments
                 .iter()
                 .map(|v| v.label.as_deref().unwrap_or(&v.value)),
             selected,
             Click::Argument,
-            &mut hits,
+            hits,
         );
     } else if let Some(CompletionSource::CachedModels(source)) = &state.completions.source {
         let message = if state.completions.pending.is_some() {
@@ -140,38 +296,44 @@ pub(super) fn draw(frame: &mut ratatui::Frame<'_>, state: &mut WorkspaceState) {
         } else {
             "No matching cached models.".into()
         };
-        frame.render_widget(Paragraph::new(message), chunks[2]);
-    } else if let Some(hints) = command_hints.as_ref() {
+        frame.render_widget(Paragraph::new(message).style(theme::muted()), area);
+    } else if let Some(hints) = command_hints(&state.input).filter(|h| !h.argument_mode) {
         let labels = hints.labels();
         workspace_ui::choice_rows(
             frame,
-            chunks[2],
+            area,
             labels.iter().map(String::as_str),
             state.command_hint_index,
             Click::Command,
-            &mut hits,
+            hits,
         );
     }
-    let input_title = if state.provider_prompt.is_some() {
-        Line::from("Private API key · Enter to save · Esc to cancel")
-    } else if let Some(activity) = state.activity {
-        activity_line(
-            activity,
-            activity.started.elapsed(),
-            state.live.as_ref().and_then(LiveReply::current_tool),
-        )
-    } else if state.busy {
-        Line::from("Working…")
+}
+
+/// The rounded input box. Its border turns to the accent colour while a command runs.
+fn draw_composer(
+    frame: &mut ratatui::Frame<'_>,
+    area: Rect,
+    state: &WorkspaceState,
+    title: Line<'static>,
+) {
+    let busy = state.activity.is_some();
+    let title = if state.provider_prompt.is_some() {
+        Line::from(" Private API key · Enter to save · Esc to cancel ")
     } else {
-        Line::default()
+        title
     };
+    let composer = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(theme::fg(if busy { Role::Accent } else { Role::Border }))
+        .title(title);
+    let input_area = composer.inner(area);
     let input_display = match &state.provider_prompt {
         Some(prompt) if !prompt.key.is_empty() => "••••••••",
         Some(_) => "",
         None => state.input.as_str(),
     };
-    let composer = Block::default().borders(Borders::TOP).title(input_title);
-    let input_area = composer.inner(chunks[3]);
     let content = if input_display.is_empty() && state.provider_prompt.is_none() {
         Span::styled("Type a message or /command", theme::muted())
     } else {
@@ -180,9 +342,9 @@ pub(super) fn draw(frame: &mut ratatui::Frame<'_>, state: &mut WorkspaceState) {
     frame.render_widget(
         Paragraph::new(Line::from(vec![Span::styled("› ", theme::user()), content]))
             .block(composer),
-        chunks[3],
+        area,
     );
-    if !state.busy && input_area.width > 2 && input_area.height > 0 {
+    if input_area.width > 2 && input_area.height > 0 {
         frame.set_cursor_position((
             input_area.x
                 + 2
@@ -192,15 +354,12 @@ pub(super) fn draw(frame: &mut ratatui::Frame<'_>, state: &mut WorkspaceState) {
             input_area.y,
         ));
     }
-    state.scroll = scroll;
-    state.chat_max_scroll = chat_max_scroll;
-    state.hits = hits;
 }
 
 /// "✻ Pondering… (4s)": the spinner, a shimmering verb and the time so far.
 /// The newest running tool follows, when there is one.
 pub(super) fn activity_line(
-    activity: Activity,
+    activity: &Activity,
     elapsed: std::time::Duration,
     tool: Option<&str>,
 ) -> Line<'static> {

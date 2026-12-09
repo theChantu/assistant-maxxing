@@ -87,7 +87,7 @@ pub(crate) async fn execute(
             }
             let commands = super::catalog::index();
             Ok(display(format!(
-                "Workspace guide\nClick the workspace name or press F2 to switch. Tab / Shift+Tab cycles workspaces. Click a suggestion or press Tab to fill it; Enter submits. Scroll with the wheel or PgUp/PgDn. F5 refreshes. F9 opens the game. Esc detaches; Ctrl+C shuts down.\n\nToday: select an item for its available actions. Actions: F6 approve, F7 reject. Routines: Enter history, F6 run, F7 pause, F8 resume. Inbox: Ctrl+R marks items read.\n\nCommands\nUse /docs <command> for its arguments. Administrator permissions still apply.\n\n{commands}"
+                "Workspace guide\nThe chat lives in your terminal's scrollback: scroll and copy it as usual. F2 opens the full-screen workspace (Today, Todos, Routines…); Esc returns to the chat. Tab / Shift+Tab cycles workspaces. Press Tab to fill a suggestion; Enter submits. Esc Esc clears your draft, or opens the rewind picker to retry or revert a message. F5 refreshes. F9 opens the game. Ctrl+D detaches; Ctrl+C shuts down.\n\nToday: select an item for its available actions. Actions: F6 approve, F7 reject. Routines: Enter history, F6 run, F7 pause, F8 resume. Inbox: Ctrl+R marks items read.\n\nCommands\nUse /docs <command> for its arguments. Administrator permissions still apply.\n\n{commands}"
             )))
         }
         Command::SubmitText { content } => {

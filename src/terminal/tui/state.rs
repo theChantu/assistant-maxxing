@@ -3,46 +3,38 @@ use super::*;
 impl WorkspaceState {
     pub(super) async fn reload_transcript(&mut self, client: &LocalControlClient) {
         match client.active_transcript(None).await {
-            Ok(page) => self.apply_transcript(page, None),
+            Ok(page) => self.apply_transcript(page),
             Err(_) => {
                 self.transcript_error = Some("Could not load conversation. Press F5 to retry.")
             }
         }
     }
 
-    pub(super) fn apply_transcript(
-        &mut self,
-        page: crate::conversation::TranscriptPage,
-        requested: Option<&crate::conversation::TranscriptCursor>,
-    ) {
-        let prepend =
-            requested.is_some_and(|c| Some(&c.conversation_id) == page.conversation_id.as_ref());
-        let entries = page.messages.into_iter().map(|message| {
-            if message.role == "user" {
-                ChatEntry {
-                    message_id: Some(message.id),
-                    ..ChatEntry::response(message.content, String::new(), ChatFormat::Plain)
+    /// Replaces the chat with the newest page of the active conversation.
+    pub(super) fn apply_transcript(&mut self, page: crate::conversation::TranscriptPage) {
+        self.chat = page
+            .messages
+            .into_iter()
+            .map(|message| {
+                if message.role == "user" {
+                    ChatEntry {
+                        message_id: Some(message.id),
+                        ..ChatEntry::response(message.content, String::new(), ChatFormat::Plain)
+                    }
+                } else {
+                    ChatEntry {
+                        operation_id: None,
+                        message_id: None,
+                        input: None,
+                        response: message.content,
+                        format: ChatFormat::Markdown,
+                    }
                 }
-            } else {
-                ChatEntry {
-                    operation_id: None,
-                    message_id: None,
-                    input: None,
-                    response: message.content,
-                    format: ChatFormat::Markdown,
-                }
-            }
-        });
-        self.message_actions = None;
-        if prepend {
-            self.chat.splice(0..0, entries);
-        } else {
-            self.chat = entries.collect();
-            self.scroll = 0;
-        }
-        self.older = page.older;
+            })
+            .collect();
         self.transcript_error = None;
     }
+
     pub(super) fn active_approval(&self) -> Option<&crate::terminal::control::ControlApproval> {
         if self.pending.is_some() || self.provider_prompt.is_some() {
             return None;
@@ -107,10 +99,6 @@ impl WorkspaceState {
         }
     }
 
-    pub(super) fn toggle_message_actions(&mut self, index: usize) {
-        self.message_actions = (self.message_actions != Some(index)).then_some(index);
-    }
-
     /// The command for a message's action. A retry clears what followed the message and waits
     /// for the new reply in its place.
     pub(super) fn message_action_command(
@@ -118,7 +106,6 @@ impl WorkspaceState {
         index: usize,
         action: MessageAction,
     ) -> Option<(String, String)> {
-        self.message_actions = None;
         if self.pending.is_some() {
             return None;
         }
@@ -166,7 +153,6 @@ impl WorkspaceState {
             }
             self.chat.truncate(index);
         }
-        self.message_actions = None;
         self.append_chat(ChatEntry {
             format: ChatFormat::Success,
             ..ChatEntry::notice(notice)
@@ -404,17 +390,6 @@ impl WorkspaceState {
         }
     }
 
-    pub(super) fn rendered_content(&self) -> ChatView {
-        if self.tab == Tab::Chat {
-            render_chat(&self.chat, self.message_actions)
-        } else {
-            ChatView {
-                text: Text::raw(self.content()),
-                targets: Vec::new(),
-            }
-        }
-    }
-
     pub(super) fn start_command(
         &mut self,
         client: &LocalControlClient,
@@ -424,6 +399,7 @@ impl WorkspaceState {
     ) {
         self.busy = true;
         self.activity = Some(Activity {
+            operation_id: operation_id.clone(),
             started: std::time::Instant::now(),
             verb: motion::verb(&operation_id),
         });

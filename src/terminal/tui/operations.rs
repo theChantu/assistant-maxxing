@@ -55,7 +55,6 @@ pub(super) async fn finish_pending(
                     )
                 ) {
                     state.chat.clear();
-                    state.older = None;
                     state.clear_approval_prompts();
                     state.reload_transcript(client).await;
                 }

@@ -16,9 +16,6 @@ pub(super) enum Click {
     Approval(usize),
     Confirm,
     Action(KeyCode),
-    /// A user message in the chat, by entry index.
-    Message(usize),
-    MessageAction(usize, MessageAction),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -284,52 +281,6 @@ pub(super) fn dashboard_rows(dashboard: &Dashboard, area: Rect, scroll: u16, hit
     }
 }
 
-/// Makes the visible lines of the user's messages, and their action buttons, clickable.
-pub(super) fn chat_rows(view: &ChatView, area: Rect, scroll: u16, hits: &mut Vec<Hit>) {
-    let top = usize::from(scroll);
-    let bottom = top + usize::from(area.height);
-    let mut start = 0usize;
-    for (line, target) in view.text.lines.iter().zip(&view.targets) {
-        if start >= bottom {
-            break;
-        }
-        let end = start
-            + Paragraph::new(line.clone())
-                .wrap(Wrap { trim: false })
-                .line_count(area.width);
-        let visible = start.max(top)..end.min(bottom);
-        if let Some(target) = target
-            && !visible.is_empty()
-        {
-            let y = area.y + (visible.start - top) as u16;
-            let height = visible.len() as u16;
-            match *target {
-                ChatTarget::Message(index) => {
-                    hits.push((
-                        Rect::new(area.x, y, area.width, height),
-                        Click::Message(index),
-                    ));
-                }
-                ChatTarget::Actions { index, retry } => {
-                    let mut x = area.x + 2;
-                    for (label, action) in message_actions(retry) {
-                        let width = Line::from(label).width() as u16;
-                        if x + width > area.right() {
-                            break;
-                        }
-                        hits.push((
-                            Rect::new(x, y, width, 1),
-                            Click::MessageAction(index, action),
-                        ));
-                        x += width + 2;
-                    }
-                }
-            }
-        }
-        start = end;
-    }
-}
-
 pub(super) async fn open_tab(client: &LocalControlClient, state: &mut WorkspaceState, tab: Tab) {
     state.workspace_menu = None;
     state.tab = tab;
@@ -380,7 +331,7 @@ pub(super) async fn handle_mouse(
                 }
             }
             Some(Click::Content | Click::Dashboard(_)) => {
-                scroll_view(client, state, if down { 3 } else { -3 }).await
+                scroll_view(state, if down { 3 } else { -3 })
             }
             _ => {}
         }
@@ -449,14 +400,6 @@ pub(super) async fn handle_mouse(
             None
         }
         Some(Click::Action(key)) => Some(key),
-        Some(Click::Message(index)) => {
-            state.toggle_message_actions(index);
-            None
-        }
-        Some(Click::MessageAction(index, action)) => {
-            state.start_message_action(client, index, action);
-            None
-        }
         _ => {
             state.workspace_menu = None;
             None
@@ -507,55 +450,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn clicking_a_sent_message_reveals_its_actions_and_clicking_again_hides_them() {
-        let mut state = WorkspaceState::default();
-        state.chat = vec![
-            ChatEntry::notice("Welcome"),
-            ChatEntry {
-                message_id: Some("message-1".into()),
-                ..ChatEntry::response("Hello".into(), "Hi".into(), ChatFormat::Markdown)
-            },
-            ChatEntry::response("/usage".into(), "Usage".into(), ChatFormat::Plain),
-        ];
-        let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
-        terminal.draw(|frame| draw(frame, &mut state)).unwrap();
-        assert!(
-            !state
-                .hits
-                .iter()
-                .any(|(_, hit)| matches!(hit, Click::Message(index) if *index != 1)),
-            "only messages that reached the assistant are clickable"
-        );
-        assert!(
-            !state
-                .hits
-                .iter()
-                .any(|(_, hit)| matches!(hit, Click::MessageAction(..)))
-        );
-
-        click(&mut state, Click::Message(1), 60, 20).await;
-        assert_eq!(state.message_actions, Some(1));
-        terminal.draw(|frame| draw(frame, &mut state)).unwrap();
-        let shows = |state: &WorkspaceState, action| {
-            state
-                .hits
-                .iter()
-                .any(|(_, hit)| *hit == Click::MessageAction(1, action))
-        };
-        assert!(shows(&state, MessageAction::Revert));
-        assert!(
-            !shows(&state, MessageAction::Retry),
-            "an answered message can't be retried"
-        );
-        state.chat[1].format = ChatFormat::Error;
-        terminal.draw(|frame| draw(frame, &mut state)).unwrap();
-        assert!(shows(&state, MessageAction::Retry) && shows(&state, MessageAction::Revert));
-
-        click(&mut state, Click::Message(1), 60, 20).await;
-        assert_eq!(state.message_actions, None);
-    }
-
-    #[tokio::test]
     async fn switcher_and_suggestions_respect_the_visible_rows_and_preserve_drafts() {
         let mut state = WorkspaceState::default();
         state.input = "/model d".into();
@@ -593,80 +487,71 @@ mod tests {
 
     #[test]
     fn theme_roles_colour_the_workspace_and_plain_text_keeps_the_terminal_colours() {
-        for (foreground, background) in [(Color::Black, Color::White), (Color::White, Color::Black)]
-        {
-            let mut state = WorkspaceState::default();
-            state.approval_count = Some(0);
-            state.show_chat_turn(
-                "question".into(),
-                "op",
-                "Waiting for reply…".into(),
-                ChatFormat::Pending,
-            );
-            let mut terminal = Terminal::new(TestBackend::new(70, 16)).unwrap();
-            let mut render = |state: &mut WorkspaceState| {
-                terminal
-                    .draw(|frame| {
-                        frame.render_widget(
-                            Block::default().style(Style::default().fg(foreground).bg(background)),
-                            frame.area(),
-                        );
-                        draw(frame, state);
-                    })
-                    .unwrap();
-                terminal.backend().buffer().clone()
-            };
-            let cell_for = |buffer: &ratatui::buffer::Buffer, needle: &str| {
-                for row in buffer.content.chunks(70) {
-                    let line = row.iter().map(|cell| cell.symbol()).collect::<String>();
-                    if let Some(i) = line.find(needle) {
-                        return row[line[..i].chars().count()].clone();
-                    }
+        let cell_for = |buffer: &ratatui::buffer::Buffer, needle: &str| {
+            let width = usize::from(buffer.area.width);
+            for row in buffer.content.chunks(width) {
+                let line = row.iter().map(|cell| cell.symbol()).collect::<String>();
+                if let Some(i) = line.find(needle) {
+                    return row[line[..i].chars().count()].clone();
                 }
-                panic!("missing text: {needle}");
-            };
-            let before = render(&mut state);
-            assert_eq!(cell_for(&before, "Approvals (0)").fg, foreground);
-            assert_eq!(cell_for(&before, "Docs").fg, Role::Control.color());
-            assert_eq!(cell_for(&before, "> question").fg, Role::Accent.color());
-            assert_eq!(cell_for(&before, "question").fg, foreground);
-            assert_eq!(
-                cell_for(&before, "Waiting for reply").fg,
-                Role::Muted.color()
-            );
-            state.approval_count = Some(1);
-            state.show_chat_turn(
-                "question".into(),
-                "op",
-                "Error: unavailable".into(),
-                ChatFormat::Error,
-            );
-            state.append_chat(ChatEntry {
-                format: ChatFormat::Success,
-                ..ChatEntry::notice("Key saved")
-            });
-            let after = render(&mut state);
-            assert_eq!(cell_for(&after, "Approvals (1)").fg, Role::Warning.color());
-            assert_eq!(
-                cell_for(&after, "Error: unavailable").fg,
-                Role::Danger.color()
-            );
-            assert_eq!(cell_for(&after, "Key saved").fg, Role::Success.color());
-            assert_eq!(cell_for(&after, "Key saved").bg, background);
-            state.queue_approvals(&[crate::terminal::control::ControlApproval {
-                id: "test".into(),
-                text: "Review".into(),
-            }]);
-            state.approval_selection = 2;
-            let prompt = render(&mut state);
-            assert_eq!(
-                cell_for(&prompt, "Approval requested").fg,
-                Role::Warning.color()
-            );
-            let reject = cell_for(&prompt, "Reject");
-            assert_eq!(reject.fg, Role::Danger.color());
-            assert_eq!(reject.bg, Role::SubtleBackground.color());
-        }
+            }
+            panic!("missing text: {needle}");
+        };
+        let mut state = WorkspaceState::default();
+        state.tab = Tab::Todos;
+        state.approval_count = Some(1);
+        let mut terminal = Terminal::new(TestBackend::new(70, 16)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut state)).unwrap();
+        let workspace = terminal.backend().buffer().clone();
+        assert_eq!(cell_for(&workspace, "Docs").fg, Role::Control.color());
+        assert_eq!(
+            cell_for(&workspace, "Approvals (1)").fg,
+            Role::Warning.color()
+        );
+
+        let mut state = WorkspaceState::default();
+        state.show_chat_turn(
+            "question".into(),
+            "op",
+            "Waiting for reply…".into(),
+            ChatFormat::Pending,
+        );
+        state.append_chat(ChatEntry::response(
+            "other".into(),
+            "Error: unavailable".into(),
+            ChatFormat::Error,
+        ));
+        state.append_chat(ChatEntry {
+            format: ChatFormat::Success,
+            ..ChatEntry::notice("Key saved")
+        });
+        let chat = super::super::inline::draw_live_for_test(&mut state, 0, 70, 30);
+        assert_eq!(cell_for(&chat, "> question").fg, Role::Accent.color());
+        assert_eq!(cell_for(&chat, "question").fg, Color::Reset);
+        assert_eq!(cell_for(&chat, "question").bg, Color::Reset);
+        assert_eq!(cell_for(&chat, "Waiting for reply").fg, Role::Muted.color());
+        assert_eq!(
+            cell_for(&chat, "Error: unavailable").fg,
+            Role::Danger.color()
+        );
+        assert_eq!(cell_for(&chat, "Key saved").fg, Role::Success.color());
+
+        let mut state = WorkspaceState::default();
+        state.tab = Tab::Todos;
+        state.queue_approvals(&[crate::terminal::control::ControlApproval {
+            id: "test".into(),
+            text: "Review".into(),
+        }]);
+        state.approval_selection = 2;
+        terminal.draw(|frame| draw(frame, &mut state)).unwrap();
+        let prompt = terminal.backend().buffer().clone();
+        assert_eq!(
+            cell_for(&prompt, "Approval requested").fg,
+            Role::Warning.color()
+        );
+        let reject = cell_for(&prompt, "Reject");
+        assert_eq!(reject.fg, Role::Danger.color());
+        assert_eq!(reject.bg, Role::SubtleBackground.color());
     }
 
     #[test]

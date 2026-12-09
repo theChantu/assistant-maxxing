@@ -7,6 +7,7 @@ use super::{
     today_delivery_toggle_command, today_operation_command,
 };
 use crate::terminal::control::GameSessionLaunch;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::Modifier;
 
 use super::theme::Role;
@@ -431,54 +432,41 @@ fn approval_prompt_decides_only_the_displayed_request_and_resets_to_later() {
 }
 
 #[test]
-fn loading_older_transcript_messages_preserves_scroll_and_a_switch_replaces_the_chat() {
-    use crate::conversation::{TranscriptCursor, TranscriptMessage, TranscriptPage};
-    let page = |id: &str, sequence, role: &str, text: &str| TranscriptPage {
+fn a_transcript_page_replaces_the_chat() {
+    use crate::conversation::{TranscriptMessage, TranscriptPage};
+    let page = |id: &str, role: &str, text: &str| TranscriptPage {
         conversation_id: Some(id.into()),
         older: None,
         messages: vec![TranscriptMessage {
-            id: format!("{id}-{sequence}"),
-            sequence,
+            id: format!("{id}-1"),
+            sequence: 1,
             role: role.into(),
             content: text.into(),
         }],
     };
-    let cursor = TranscriptCursor {
-        conversation_id: "first".into(),
-        before_sequence: 2,
-    };
     let mut state = WorkspaceState::default();
-    state.apply_transcript(page("first", 2, "assistant", "Final **reply**"), None);
-    state.scroll = 10;
-    state.apply_transcript(page("first", 1, "user", "Original question"), Some(&cursor));
-    assert_eq!(state.scroll, 10);
+    state.apply_transcript(page("first", "user", "Original question"));
     assert_eq!(state.chat[0].input.as_deref(), Some("Original question"));
-    assert!(state.chat[1].format == super::ChatFormat::Markdown && state.approval_queue.is_empty());
-    state.apply_transcript(
-        page("second", 1, "user", "Another conversation"),
-        Some(&cursor),
-    );
+    assert_eq!(state.chat[0].message_id.as_deref(), Some("first-1"));
+    state.apply_transcript(page("second", "assistant", "Final **reply**"));
     assert_eq!(state.chat.len(), 1);
-    assert_eq!(state.scroll, 0);
+    assert_eq!(state.chat[0].format, super::ChatFormat::Markdown);
 }
 
-#[tokio::test]
-async fn wheel_scrolls_chat_from_the_bottom_and_review_from_the_top() {
-    let client =
-        super::LocalControlClient::new("127.0.0.1:1".parse().unwrap(), "test".into()).unwrap();
+#[test]
+fn scrolling_moves_a_workspace_panel_or_an_open_review() {
     let mut state = WorkspaceState::default();
-    super::scroll_view(&client, &mut state, -3).await;
+    super::scroll_view(&mut state, 3);
     assert_eq!(state.scroll, 3);
-    super::scroll_view(&client, &mut state, 3).await;
+    super::scroll_view(&mut state, -10);
     assert_eq!(state.scroll, 0);
     state.queue_approvals(&[super::super::control::ControlApproval {
         id: "test".into(),
         text: "Review".into(),
     }]);
-    super::scroll_view(&client, &mut state, 3).await;
+    super::scroll_view(&mut state, 3);
     assert_eq!(state.approval_scroll, 3);
     assert_eq!(state.scroll, 0);
-    assert_eq!(state.approval_selection, 0);
 }
 
 fn sent(id: &str, input: &str, reply: &str) -> ChatEntry {
@@ -499,14 +487,12 @@ fn retrying_a_message_drops_what_followed_and_waits_in_its_place() {
         "an answered message can't be retried"
     );
     state.chat[0].format = super::ChatFormat::Error;
-    state.message_actions = Some(0);
 
     let (command, operation_id) = state
         .message_action_command(0, super::MessageAction::Retry)
         .unwrap();
 
     assert_eq!(command, "/retry one");
-    assert_eq!(state.message_actions, None);
     assert_eq!(state.chat.len(), 1);
     assert_eq!(state.chat[0].format, super::ChatFormat::Pending);
     state.show_chat_turn(
@@ -573,8 +559,7 @@ fn messages_without_an_id_have_no_actions() {
             .message_action_command(0, super::MessageAction::Retry)
             .is_none()
     );
-    let view = render_chat(&state.chat, Some(0));
-    assert!(view.targets.iter().all(Option::is_none));
+    assert!(super::rewind_candidates(&state.chat).is_empty());
 }
 
 #[test]
@@ -621,67 +606,90 @@ async fn submission_shows_message_before_request_finishes_and_retry_reuses_turn(
 }
 
 #[test]
-fn chat_appends_turns_and_follows_the_bottom_after_wrapping() {
-    use ratatui::{Terminal, backend::TestBackend};
+fn the_live_area_shows_the_reply_being_written_above_the_composer() {
     let mut state = WorkspaceState::default();
-    state.tab = super::Tab::Chat;
-    state.append_chat(ChatEntry::notice("oldest message"));
-    state.append_chat(ChatEntry::response(
+    state.append_chat(ChatEntry::notice("already printed"));
+    state.show_chat_turn(
         "question".into(),
-        format!("{}\n\nlatest reply", "wrapped words ".repeat(50)),
+        "op",
+        format!("{}\n\nlatest words", "streamed words ".repeat(40)),
         super::ChatFormat::Markdown,
-    ));
-    let history = state.content();
-    assert!(history.find("oldest message").unwrap() < history.find("question").unwrap());
-    let mut terminal = Terminal::new(TestBackend::new(36, 16)).unwrap();
-    let mut screen = |state: &mut WorkspaceState| {
-        terminal.draw(|frame| super::draw(frame, state)).unwrap();
-        terminal
-            .backend()
-            .buffer()
-            .content
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect::<String>()
-    };
-    assert!(screen(&mut state).contains("latest reply"));
-    state.scroll = u16::MAX;
-    let top = screen(&mut state);
-    assert!(top.contains("oldest message") && !top.contains("latest reply"));
-    state.append_chat(ChatEntry::notice("newest notice"));
-    assert!(screen(&mut state).contains("newest notice"));
+    );
+    state.activity = Some(super::Activity {
+        operation_id: "op".into(),
+        started: std::time::Instant::now(),
+        verb: "Pondering",
+    });
+    let mut printer = super::inline::Printer::default();
+    assert_eq!(
+        printer.take(&state.chat, Some("op")),
+        [ChatEntry::notice("already printed")]
+    );
+
+    let buffer = super::inline::draw_live_for_test(&mut state, printer.printed(), 36, 14);
+    let rows = buffer
+        .content
+        .chunks(36)
+        .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+        .collect::<Vec<_>>();
+    let screen = rows.join("\n");
+    assert!(!screen.contains("already printed"), "{screen}");
+    assert!(screen.contains("latest words"), "{screen}");
+    assert!(screen.contains("Pondering…"), "{screen}");
+    assert!(rows.iter().any(|row| row.starts_with("╭")), "{screen}");
+    assert!(
+        rows.iter().any(|row| row.contains("› Type a message")),
+        "{screen}"
+    );
+    assert!(rows.last().unwrap().contains("F2 workspace"), "{screen}");
+    assert_eq!(buffer.area.height, 14);
+}
+
+#[test]
+fn an_approval_waits_in_a_card_above_the_composer() {
+    let mut state = WorkspaceState::default();
+    state.queue_approvals(&[super::super::control::ControlApproval {
+        id: "first".into(),
+        text: "Create todo\nBuy milk".into(),
+    }]);
+    let buffer = super::inline::draw_live_for_test(&mut state, 0, 60, 20);
+    let screen = buffer
+        .content
+        .chunks(60)
+        .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(screen.contains("Approval requested"), "{screen}");
+    assert!(screen.contains("Buy milk"), "{screen}");
+    assert!(screen.contains("a Approve"), "{screen}");
 }
 
 #[test]
 fn chat_renders_markdown_only_for_assistant_responses() {
-    let text = render_chat(
-        &[
-            ChatEntry::response(
-                "show **literally**".to_owned(),
-                "This is **styled**.".to_owned(),
-                super::ChatFormat::Markdown,
-            ),
-            ChatEntry::response(
-                "/command".to_owned(),
-                "Keep **plain** markers.".to_owned(),
-                super::ChatFormat::Plain,
-            ),
-        ],
-        None,
-    )
-    .text;
+    let text = render_chat(&[
+        ChatEntry::response(
+            "show **literally**".to_owned(),
+            "This is **styled**.".to_owned(),
+            super::ChatFormat::Markdown,
+        ),
+        ChatEntry::response(
+            "/command".to_owned(),
+            "Keep **plain** markers.".to_owned(),
+            super::ChatFormat::Plain,
+        ),
+    ]);
 
     assert!(
-        text.lines[0]
+        text[0]
             .spans
             .iter()
             .any(|span| span.content.contains("**literally**")
                 && !span.style.add_modifier.contains(Modifier::BOLD))
     );
-    assert!(text.lines.iter().flat_map(|line| &line.spans).any(|span| {
+    assert!(text.iter().flat_map(|line| &line.spans).any(|span| {
         span.content == "styled" && span.style.add_modifier.contains(Modifier::BOLD)
     }));
-    assert!(text.lines.iter().flat_map(|line| &line.spans).any(|span| {
+    assert!(text.iter().flat_map(|line| &line.spans).any(|span| {
         span.content.contains("**plain**") && !span.style.add_modifier.contains(Modifier::BOLD)
     }));
 }
@@ -949,11 +957,12 @@ fn action(id: &str, status: &str) -> RoutineActionControlItem {
 #[test]
 fn a_running_command_shows_a_spinner_a_verb_and_the_time_so_far() {
     let activity = super::Activity {
+        operation_id: "op".into(),
         started: std::time::Instant::now(),
         verb: "Pondering",
     };
     let elapsed = std::time::Duration::from_millis(4_200);
-    let line = super::activity_line(activity, elapsed, Some("list_todos"));
+    let line = super::activity_line(&activity, elapsed, Some("list_todos"));
     let text = line
         .spans
         .iter()
@@ -1009,4 +1018,125 @@ fn streamed_text_fills_the_waiting_turn_until_the_reply_arrives() {
     assert_eq!(state.chat[0].response, "Hello there");
     assert_eq!(state.chat[0].format, ChatFormat::Markdown);
     assert!(!state.animating());
+}
+
+fn key(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+#[tokio::test]
+async fn esc_esc_opens_the_rewind_picker_and_r_retries_an_unanswered_message() {
+    let client =
+        super::LocalControlClient::new("127.0.0.1:1".parse().unwrap(), "test".into()).unwrap();
+    let mut state = WorkspaceState::default();
+    state.chat = vec![sent("one", "first", "a"), sent("two", "second", "b")];
+    state.chat[0].format = super::ChatFormat::Error;
+
+    super::handle_key(&client, &mut state, key(KeyCode::Esc))
+        .await
+        .unwrap();
+    assert_eq!(state.rewind, None);
+    super::handle_key(&client, &mut state, key(KeyCode::Esc))
+        .await
+        .unwrap();
+    assert_eq!(state.rewind, Some(0), "newest message first");
+
+    super::handle_key(&client, &mut state, key(KeyCode::Char('r')))
+        .await
+        .unwrap();
+    assert!(
+        state.pending.is_none(),
+        "an answered message can't be retried"
+    );
+    assert!(
+        state
+            .chat
+            .last()
+            .unwrap()
+            .response
+            .contains("Only an unanswered")
+    );
+
+    super::handle_key(&client, &mut state, key(KeyCode::Down))
+        .await
+        .unwrap();
+    super::handle_key(&client, &mut state, key(KeyCode::Char('r')))
+        .await
+        .unwrap();
+    assert_eq!(state.rewind, None);
+    assert!(state.pending.is_some());
+    assert_eq!(state.chat.len(), 1);
+    assert_eq!(state.chat[0].format, super::ChatFormat::Pending);
+    state.cancel_pending();
+}
+
+#[tokio::test]
+async fn v_in_the_rewind_picker_reverts_and_a_double_esc_clears_a_draft_first() {
+    let client =
+        super::LocalControlClient::new("127.0.0.1:1".parse().unwrap(), "test".into()).unwrap();
+    let mut state = WorkspaceState::default();
+    state.chat = vec![sent("one", "first", "a")];
+    state.input = "draft".into();
+    for _ in 0..2 {
+        super::handle_key(&client, &mut state, key(KeyCode::Esc))
+            .await
+            .unwrap();
+    }
+    assert!(state.input.is_empty() && state.rewind.is_none());
+
+    for _ in 0..2 {
+        super::handle_key(&client, &mut state, key(KeyCode::Esc))
+            .await
+            .unwrap();
+    }
+    super::handle_key(&client, &mut state, key(KeyCode::Char('v')))
+        .await
+        .unwrap();
+    assert!(state.pending.is_some());
+    assert_eq!(
+        state.chat.len(),
+        1,
+        "nothing changes until the server agrees"
+    );
+    state.cancel_pending();
+}
+
+#[tokio::test]
+async fn f2_opens_the_workspace_and_esc_returns_to_the_chat() {
+    let client =
+        super::LocalControlClient::new("127.0.0.1:1".parse().unwrap(), "test".into()).unwrap();
+    let mut state = WorkspaceState::default();
+    super::handle_key(&client, &mut state, key(KeyCode::F(2)))
+        .await
+        .unwrap();
+    assert_eq!(state.tab, Tab::Today);
+    assert_eq!(state.workspace_menu, Some(Tab::Today));
+    super::handle_key(&client, &mut state, key(KeyCode::Down))
+        .await
+        .unwrap();
+    super::handle_key(&client, &mut state, key(KeyCode::Enter))
+        .await
+        .unwrap();
+    assert_eq!(state.tab, Tab::Today.next());
+    super::handle_key(&client, &mut state, key(KeyCode::Esc))
+        .await
+        .unwrap();
+    assert_eq!(state.tab, Tab::Chat);
+    super::handle_key(&client, &mut state, key(KeyCode::F(2)))
+        .await
+        .unwrap();
+    assert_eq!(
+        state.tab,
+        Tab::Today.next(),
+        "F2 reopens the last workspace"
+    );
+
+    let detach = super::handle_key(
+        &client,
+        &mut state,
+        KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
+    )
+    .await
+    .unwrap();
+    assert_eq!(detach, Some(super::Exit::Detach));
 }

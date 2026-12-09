@@ -37,6 +37,7 @@ mod completion;
 mod dashboards;
 mod draw;
 mod game;
+mod inline;
 mod keys;
 mod live;
 mod markdown;
@@ -53,6 +54,7 @@ use completion::*;
 use dashboards::*;
 use draw::*;
 use game::*;
+use inline::ChatScreen;
 use keys::*;
 use live::LiveReply;
 use markdown::*;
@@ -194,8 +196,9 @@ impl Tab {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Activity {
+    operation_id: String,
     started: std::time::Instant,
     verb: &'static str,
 }
@@ -211,8 +214,6 @@ struct WorkspaceState {
     approval_count: Option<usize>,
     /// Shown in the header in place of "Assistant" once the owner names the companion.
     companion_name: Option<String>,
-    older: Option<crate::conversation::TranscriptCursor>,
-    chat_max_scroll: u16,
     transcript_error: Option<&'static str>,
     approval_queue: std::collections::VecDeque<super::control::ControlApproval>,
     approval_selection: usize,
@@ -224,9 +225,6 @@ struct WorkspaceState {
     tab: Tab,
     input: String,
     chat: Vec<ChatEntry>,
-    /// The chat entry whose Retry and Revert buttons are showing. Hidden until its message is
-    /// clicked, so they don't clutter the chat.
-    message_actions: Option<usize>,
     today_items: Vec<TodayControlItem>,
     selected_today: usize,
     today_date: String,
@@ -252,6 +250,12 @@ struct WorkspaceState {
     activity: Option<Activity>,
     /// The chat reply as it streams in, until the final reply replaces it.
     live: Option<LiveReply>,
+    /// The rewind picker's selection, among recent messages newest first, while it is open.
+    rewind: Option<usize>,
+    /// When Esc was last pressed in the chat, so a second press can open the rewind picker.
+    last_escape: Option<std::time::Instant>,
+    /// The workspace tab F2 opens from the chat.
+    workspace_tab: Tab,
     retry_operation_id: Option<String>,
     command_hint_index: usize,
     input_history: Vec<String>,
@@ -276,8 +280,6 @@ impl Default for WorkspaceState {
             workspace_menu: None,
             approval_count: None,
             companion_name: None,
-            older: None,
-            chat_max_scroll: 0,
             transcript_error: None,
             approval_queue: Default::default(),
             approval_selection: 0,
@@ -286,7 +288,6 @@ impl Default for WorkspaceState {
             model_index: 0,
             input: String::new(),
             chat: Vec::new(),
-            message_actions: None,
             today_items: Vec::new(),
             selected_today: 0,
             today_date: String::new(),
@@ -310,6 +311,9 @@ impl Default for WorkspaceState {
             pending: None,
             activity: None,
             live: None,
+            rewind: None,
+            last_escape: None,
+            workspace_tab: Tab::Today,
             retry_operation_id: None,
             command_hint_index: 0,
             input_history: Vec::new(),
