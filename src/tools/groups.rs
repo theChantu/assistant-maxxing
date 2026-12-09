@@ -21,10 +21,11 @@ pub(crate) enum ToolGroup {
     Web,
     History,
     Skills,
+    Companion,
 }
 
 impl ToolGroup {
-    const LOADABLE: [Self; 7] = [
+    const LOADABLE: [Self; 8] = [
         Self::Manage,
         Self::Projects,
         Self::Routines,
@@ -32,6 +33,7 @@ impl ToolGroup {
         Self::Web,
         Self::History,
         Self::Skills,
+        Self::Companion,
     ];
 
     pub(crate) const fn name(self) -> &'static str {
@@ -44,6 +46,7 @@ impl ToolGroup {
             Self::Web => "web",
             Self::History => "history",
             Self::Skills => "skills",
+            Self::Companion => "self",
         }
     }
 
@@ -61,6 +64,7 @@ impl ToolGroup {
             Self::Web => "search the web and fetch pages",
             Self::History => "search and open past conversations",
             Self::Skills => "propose a new reusable skill",
+            Self::Companion => "propose changes to your about-yourself or about-the-owner notes",
         }
     }
 
@@ -260,6 +264,7 @@ mod tests {
         );
         assert!(tool.validate(&json!({"groups": ["web"]})).is_ok());
         assert_eq!(ToolGroup::from_name("manage"), Some(ToolGroup::Manage));
+        assert_eq!(ToolGroup::from_name("self"), Some(ToolGroup::Companion));
         assert_eq!(ToolGroup::from_name("core"), None);
         for invalid in [
             json!({"groups": []}),
