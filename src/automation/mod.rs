@@ -7,7 +7,9 @@ use uuid::Uuid;
 
 use crate::{identity::UserId, transport::DeliveryTarget};
 
+pub(crate) mod commands;
 pub(crate) mod recurrence;
+pub(crate) mod routine_commands;
 pub(crate) mod routine_tools;
 pub(crate) mod service;
 pub(crate) mod store;

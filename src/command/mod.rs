@@ -1,8 +1,12 @@
+pub(crate) mod account;
+pub(crate) mod approval;
 pub(crate) mod catalog;
 pub(crate) mod executor;
 pub(crate) mod outcome;
 pub(crate) mod parser;
 pub(crate) mod presentation;
+pub(crate) mod settings;
+pub(crate) mod today;
 
 pub(crate) use executor::{CommandContext, execute};
 pub(crate) use outcome::CommandOutcome;

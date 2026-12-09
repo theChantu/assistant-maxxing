@@ -1,5 +1,4 @@
 use super::parser::Command;
-use crate::conversation::ApprovalDecision;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ArgumentCount {
@@ -135,448 +134,18 @@ pub(crate) fn complete_skill_second(preceding: &[&str]) -> Option<CompletionSour
     nth(preceding, 1, CompletionSource::Skills)
 }
 
-pub(super) const ROUTINE_CREATE_USAGE: &str =
+pub(crate) const ROUTINE_CREATE_USAGE: &str =
     "/routine create <daily HH:MM|weekly mon,wed HH:MM> [actions=<policy>] [tools=<scope>] <goal>";
 
 /// Commands that belong to no single feature.
-const CORE_COMMANDS: &[CommandSpec] = &[
-    spec(
-        "docs",
-        "/docs [command]",
-        ArgumentCount::AtMost(MAX_PATH_WORDS),
-        |args| Command::Docs { topic: args.optional_text() },
-    ),
-    spec(
-        "invite",
-        "/invite",
-        ArgumentCount::Exactly(0),
-        |_| Command::CreateInvite,
-    ),
-    spec(
-        "token create",
-        "/token create <label>",
-        ArgumentCount::Any,
-        |args| Command::CreateApiToken { label: args.text() },
-    ),
-    spec(
-        "token",
-        "/token",
-        ArgumentCount::Exactly(0),
-        |_| Command::ListApiTokens,
-    ),
-    spec(
-        "token list",
-        "/token list",
-        ArgumentCount::Exactly(0),
-        |_| Command::ListApiTokens,
-    ),
-    spec(
-        "token revoke",
-        "/token revoke <id> confirm",
-        ArgumentCount::AtMost(2),
-        |args| Command::RevokeApiToken { arguments: args.text() },
-    ),
-    spec(
-        "disable",
-        "/disable <telegram-user-id>",
-        ArgumentCount::AtMost(1),
-        |args| Command::DisableUser { external_id: args.first() },
-    ),
-    spec(
-        "new",
-        "/new",
-        ArgumentCount::Exactly(0),
-        |_| Command::NewConversation,
-    ),
-    spec(
-        "history",
-        "/history",
-        ArgumentCount::Exactly(0),
-        |_| Command::ListHistory,
-    ),
-    spec(
-        "history list",
-        "/history list",
-        ArgumentCount::Exactly(0),
-        |_| Command::ListHistory,
-    ),
-    spec(
-        "history search",
-        "/history search [project=<id>] [from=YYYY-MM-DD] [to=YYYY-MM-DD] [phrase]",
-        ArgumentCount::Any,
-        |args| Command::SearchHistory { query: args.text() },
-    ),
-    spec(
-        "history exchange",
-        "/history exchange <message-id>",
-        ArgumentCount::Exactly(1),
-        |args| Command::OpenExchange { message_id: args.first() },
-    ),
-    spec(
-        "history open",
-        "/history open [conversation-id]",
-        ArgumentCount::AtMost(1),
-        |args| Command::OpenHistory { conversation_id: args.first() },
-    ),
-    spec(
-        "history delete",
-        "/history delete <conversation-id|current> confirm",
-        ArgumentCount::AtMost(2),
-        |args| Command::DeleteHistory { arguments: args.text() },
-    ),
-    spec(
-        "history export",
-        "/history export [conversation-id|all]",
-        ArgumentCount::AtMost(1),
-        |args| Command::ExportHistory { target: args.first() },
-    ),
-    spec(
-        "provider",
-        "/provider",
-        ArgumentCount::Exactly(0),
-        |_| Command::ListProviders,
-    ),
-    spec(
-        "provider list",
-        "/provider list",
-        ArgumentCount::Exactly(0),
-        |_| Command::ListProviders,
-    ),
-    spec(
-        "model",
-        "/model",
-        ArgumentCount::Exactly(0),
-        |_| Command::ListModels,
-    ),
-    spec(
-        "model list",
-        "/model list",
-        ArgumentCount::Exactly(0),
-        |_| Command::ListModels,
-    ),
-    spec(
-        "model browse",
-        "/model browse [source] [--refresh] [--tools] [page=N] [search phrase]",
-        ArgumentCount::Any,
-        |args| Command::BrowseModels { arguments: args.text() },
-    )
-    .with_completion(complete_provider),
-    spec(
-        "model use",
-        "/model use <source> <model-id|choice> [alias] [context=N] [output=N] [caps=text,tools,...]",
-        ArgumentCount::Any,
-        |args| Command::UseDiscoveredModel { arguments: args.text() },
-    )
-    .with_completion(complete_model_use),
-    spec(
-        "model set",
-        "/model set <alias>",
-        ArgumentCount::AtMost(1),
-        |args| Command::SelectModel { alias: args.first() },
-    )
-    .with_completion(complete_model_alias),
-    spec(
-        "model reset",
-        "/model reset",
-        ArgumentCount::Exactly(0),
-        |_| Command::ResetModelSelection,
-    ),
-    spec(
-        "model catalog",
-        "/model catalog",
-        ArgumentCount::Exactly(0),
-        |_| Command::ListModelCatalog,
-    ),
-    spec(
-        "setup",
-        "/setup [target]",
-        ArgumentCount::AtMost(1),
-        |args| Command::Setup { target: args.first() },
-    )
-    .with_completion(complete_setup_target),
-    spec(
-        "provider add",
-        "/provider add <name> <kind> <base-url> [api-key-env|none]",
-        ArgumentCount::AtMost(4),
-        |args| Command::AddProvider { arguments: args.text() },
-    ),
-    spec(
-        "provider disable",
-        "/provider disable <name>",
-        ArgumentCount::AtMost(1),
-        |args| Command::DisableProvider { name: args.first() },
-    )
-    .with_completion(complete_provider),
-    spec(
-        "model add",
-        "/model add <alias> <provider> <model-id> <capabilities> <context> <max-output>",
-        ArgumentCount::AtMost(6),
-        |args| Command::AddModel { arguments: args.text() },
-    )
-    .with_completion(complete_provider_second),
-    spec(
-        "model default",
-        "/model default <alias>",
-        ArgumentCount::AtMost(1),
-        |args| Command::SetDefaultModel { alias: args.first() },
-    )
-    .with_completion(complete_model_alias),
-    spec(
-        "model disable",
-        "/model disable <alias>",
-        ArgumentCount::AtMost(1),
-        |args| Command::DisableModel { alias: args.first() },
-    )
-    .with_completion(complete_model_alias),
-    spec(
-        "approval",
-        "/approval",
-        ArgumentCount::Exactly(0),
-        |_| Command::ListApprovals,
-    ),
-    spec(
-        "approval list",
-        "/approval list",
-        ArgumentCount::Exactly(0),
-        |_| Command::ListApprovals,
-    ),
-    spec(
-        "approval audit",
-        "/approval audit [24h|7d|30d]",
-        ArgumentCount::AtMost(1),
-        |args| Command::ApprovalAudit { window: args.first(), all_users: false },
-    ),
-    spec(
-        "approval status",
-        "/approval status [24h|7d|30d]",
-        ArgumentCount::AtMost(1),
-        |args| Command::ApprovalAudit { window: args.first(), all_users: true },
-    ),
-    spec(
-        "approve",
-        "/approve [approval-id]",
-        ArgumentCount::AtMost(1),
-        |args| Command::DecideApproval { approval_id: args.first(), decision: ApprovalDecision::Approve },
-    ),
-    spec(
-        "reject",
-        "/reject [approval-id]",
-        ArgumentCount::AtMost(1),
-        |args| Command::DecideApproval { approval_id: args.first(), decision: ApprovalDecision::Reject },
-    ),
-    spec(
-        "automation create",
-        "/automation create <daily HH:MM|weekly mon,wed HH:MM> <text>",
-        ArgumentCount::Any,
-        |args| Command::CreateAutomation { arguments: args.text() },
-    ),
-    spec(
-        "automation",
-        "/automation [active|all]",
-        ArgumentCount::AtMost(1),
-        |args| Command::ListAutomations { filter: args.first() },
-    ),
-    spec(
-        "automation list",
-        "/automation list [active|all]",
-        ArgumentCount::AtMost(1),
-        |args| Command::ListAutomations { filter: args.first() },
-    ),
-    spec(
-        "automation show",
-        "/automation show <automation-id>",
-        ArgumentCount::AtMost(1),
-        |args| Command::ShowAutomation { id: args.first() },
-    ),
-    spec(
-        "automation pause",
-        "/automation pause <automation-id>",
-        ArgumentCount::AtMost(1),
-        |args| Command::PauseAutomation { id: args.first() },
-    ),
-    spec(
-        "automation resume",
-        "/automation resume <automation-id> [earlier|later|skip]",
-        ArgumentCount::AtMost(2),
-        |args| Command::ResumeAutomation { arguments: args.text() },
-    ),
-    spec(
-        "automation cancel",
-        "/automation cancel <automation-id> confirm",
-        ArgumentCount::AtMost(2),
-        |args| Command::CancelAutomation { arguments: args.text() },
-    ),
-    spec(
-        "routine create",
-        ROUTINE_CREATE_USAGE,
-        ArgumentCount::Any,
-        |args| Command::CreateRoutine { arguments: args.text() },
-    ),
-    spec(
-        "routine",
-        "/routine [active|all]",
-        ArgumentCount::AtMost(1),
-        |args| Command::ListRoutines { filter: args.first() },
-    ),
-    spec(
-        "routine list",
-        "/routine list [active|all]",
-        ArgumentCount::AtMost(1),
-        |args| Command::ListRoutines { filter: args.first() },
-    ),
-    spec(
-        "routine show",
-        "/routine show <routine-id>",
-        ArgumentCount::AtMost(1),
-        |args| Command::ShowRoutine { id: args.first() },
-    ),
-    spec(
-        "routine run",
-        "/routine run <routine-id>",
-        ArgumentCount::Exactly(1),
-        |args| Command::RunRoutine { id: args.first() },
-    ),
-    spec(
-        "routine runs",
-        "/routine runs <routine-id>",
-        ArgumentCount::Exactly(1),
-        |args| Command::ListRoutineRuns { id: args.first() },
-    ),
-    spec(
-        "routine runs show",
-        "/routine runs show <run-id>",
-        ArgumentCount::Exactly(1),
-        |args| Command::ShowRoutineRun { id: args.first() },
-    ),
-    spec(
-        "routine dashboard",
-        "/routine dashboard",
-        ArgumentCount::Exactly(0),
-        |_| Command::ShowRoutineDashboard,
-    ),
-    spec(
-        "routine policy",
-        "/routine policy <routine-id> <read_only|internal_write|external_write|destructive>",
-        ArgumentCount::Exactly(2),
-        |args| Command::SetRoutinePolicy { arguments: args.text() },
-    ),
-    spec(
-        "routine goal",
-        "/routine goal <routine-id> <goal>",
-        ArgumentCount::Any,
-        |args| Command::SetRoutineGoal { arguments: args.text() },
-    ),
-    spec(
-        "routine schedule",
-        "/routine schedule <routine-id> <daily HH:MM|weekly mon,wed HH:MM>",
-        ArgumentCount::Any,
-        |args| Command::SetRoutineSchedule { arguments: args.text() },
-    ),
-    spec(
-        "routine model",
-        "/routine model <routine-id> <model-alias>",
-        ArgumentCount::Exactly(2),
-        |args| Command::SetRoutineModel { arguments: args.text() },
-    )
-    .with_completion(complete_model_alias_second),
-    spec(
-        "routine skill",
-        "/routine skill <routine-id> <skill-name|none>",
-        ArgumentCount::AtMost(2),
-        |args| Command::SetRoutineSkill { arguments: args.text() },
-    )
-    .with_completion(complete_skill_second),
-    spec(
-        "routine scope",
-        "/routine scope <routine-id> <all|todos[,reminders,automations]>",
-        ArgumentCount::Exactly(2),
-        |args| Command::SetRoutineScope { arguments: args.text() },
-    ),
-    spec(
-        "routine pause",
-        "/routine pause <routine-id>",
-        ArgumentCount::AtMost(1),
-        |args| Command::PauseRoutine { id: args.first() },
-    ),
-    spec(
-        "routine resume",
-        "/routine resume <routine-id> [earlier|later|skip]",
-        ArgumentCount::AtMost(2),
-        |args| Command::ResumeRoutine { arguments: args.text() },
-    ),
-    spec(
-        "routine cancel",
-        "/routine cancel <routine-id> confirm",
-        ArgumentCount::AtMost(2),
-        |args| Command::CancelRoutine { arguments: args.text() },
-    ),
-    spec(
-        "routine actions",
-        "/routine actions [pending|all]",
-        ArgumentCount::AtMost(1),
-        |args| Command::ListRoutineActions { filter: args.first() },
-    ),
-    spec(
-        "routine action show",
-        "/routine action show <action-id>",
-        ArgumentCount::AtMost(1),
-        |args| Command::ShowRoutineAction { id: args.first() },
-    ),
-    spec(
-        "routine action approve",
-        "/routine action approve <action-id>",
-        ArgumentCount::AtMost(1),
-        |args| Command::DecideRoutineAction { id: args.first(), approve: true },
-    ),
-    spec(
-        "routine action reject",
-        "/routine action reject <action-id>",
-        ArgumentCount::AtMost(1),
-        |args| Command::DecideRoutineAction { id: args.first(), approve: false },
-    ),
-    spec(
-        "timezone",
-        "/timezone [iana-timezone]",
-        ArgumentCount::AtMost(1),
-        |args| Command::Timezone { value: args.first() },
-    ),
-    spec(
-        "proactive",
-        "/proactive [show|on|off|quiet <start> <end>|limit <1-3>|snooze <duration|off>]",
-        ArgumentCount::AtMost(3),
-        |args| Command::Proactive { arguments: args.text() },
-    ),
-    spec(
-        "companion",
-        "/companion [show|profile <balanced|warm|direct>|low_energy <hours|off>|reset]",
-        ArgumentCount::AtMost(2),
-        |args| Command::Companion { arguments: args.text() },
-    ),
-    spec(
-        "today",
-        "/today",
-        ArgumentCount::Exactly(0),
-        |_| Command::Today,
-    ),
-    spec(
-        "today delivery",
-        "/today delivery [show|set daily <time>|set weekly <days> <time>|pause|resume [earlier|later|skip]|off confirm]",
-        ArgumentCount::AtMost(4),
-        |args| Command::TodayDelivery { arguments: args.text() },
-    ),
-    spec(
-        "usage",
-        "/usage [24h|7d|30d]",
-        ArgumentCount::AtMost(1),
-        |args| Command::Usage { window: args.first(), all_users: false },
-    ),
-    spec(
-        "status",
-        "/status [24h|7d|30d]",
-        ArgumentCount::AtMost(1),
-        |args| Command::Usage { window: args.first(), all_users: true },
-    ),
-];
+const CORE_COMMANDS: &[CommandSpec] = &[spec(
+    "docs",
+    "/docs [command]",
+    ArgumentCount::AtMost(MAX_PATH_WORDS),
+    |args| Command::Docs {
+        topic: args.optional_text(),
+    },
+)];
 
 pub(crate) const fn spec(
     name: &'static str,
@@ -593,18 +162,28 @@ pub(crate) const fn spec(
     }
 }
 
-/// Every command: the core ones, then each feature's, in the order help and suggestions use.
+/// Every command, in the order help and suggestions list them: everyday companion commands first,
+/// administration last.
 pub(crate) fn commands() -> &'static [CommandSpec] {
     static ALL: std::sync::LazyLock<Vec<CommandSpec>> = std::sync::LazyLock::new(|| {
         [
             CORE_COMMANDS,
-            crate::reminder::commands::SPECS,
+            crate::conversation::commands::SPECS,
             crate::memory::commands::SPECS,
             crate::follow_up::commands::SPECS,
+            crate::reminder::commands::SPECS,
             crate::todo::commands::SPECS,
+            super::today::SPECS,
             crate::project::commands::SPECS,
             crate::skill::commands::SPECS,
             crate::calendar::commands::SPECS,
+            crate::automation::routine_commands::SPECS,
+            crate::automation::commands::SPECS,
+            super::approval::SPECS,
+            crate::proactive::commands::SPECS,
+            super::settings::SPECS,
+            crate::model::commands::SPECS,
+            super::account::SPECS,
         ]
         .concat()
     });
@@ -772,7 +351,7 @@ mod tests {
     #[test]
     fn docs_list_groups_and_explain_one_command_or_group() {
         let index = index();
-        assert!(index.starts_with("/docs  /invite"));
+        assert!(index.starts_with("/docs  /new  /remember"));
         assert!(index.lines().any(|line| line
             == "/memory: show, edit, supersede, expire, forget, undo, why, export, inference"));
         assert!(!index.contains("memory list"));
@@ -798,9 +377,9 @@ mod tests {
 
         assert_eq!(
             parsed(command, "all"),
-            Command::ExportHistory {
+            Command::Conversation(crate::conversation::commands::ConversationCommand::Export {
                 target: Some("all".into())
-            }
+            })
         );
         assert_eq!(command.arguments, ArgumentCount::AtMost(1));
         assert!(command.arguments.accepts(0));

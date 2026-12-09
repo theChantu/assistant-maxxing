@@ -436,9 +436,13 @@ async fn finish_pending(
                 if matches!(
                     parse(&input),
                     ParsedInput::Command(
-                        Command::NewConversation
-                            | Command::OpenHistory { .. }
-                            | Command::DeleteHistory { .. }
+                        Command::Conversation(
+                            crate::conversation::commands::ConversationCommand::New
+                        ) | Command::Conversation(
+                            crate::conversation::commands::ConversationCommand::Open { .. }
+                        ) | Command::Conversation(
+                            crate::conversation::commands::ConversationCommand::Delete { .. }
+                        )
                     )
                 ) {
                     state.chat.clear();
@@ -2667,7 +2671,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(usages("/mem"), vec!["memory"]);
-        assert_eq!(usages("/re"), vec!["reject", "reminder", "remember"]);
+        assert_eq!(usages("/re"), vec!["remember", "reminder", "reject"]);
         assert_eq!(
             usages("/routine action "),
             vec![

@@ -1,0 +1,225 @@
+//! Conversation commands: start a new conversation, and search, open, delete, or export history.
+
+use crate::{application::ApplicationServices, conversation::ConversationError};
+
+use crate::command::{
+    CommandContext,
+    catalog::{ArgumentCount, CommandSpec, spec},
+    executor::*,
+    outcome::*,
+    parser::{Command, CommandClass},
+};
+
+pub(crate) const SPECS: &[CommandSpec] = &[
+    spec("new", "/new", ArgumentCount::Exactly(0), |_| {
+        Command::Conversation(ConversationCommand::New)
+    }),
+    spec("history", "/history", ArgumentCount::Exactly(0), |_| {
+        Command::Conversation(ConversationCommand::List)
+    }),
+    spec(
+        "history list",
+        "/history list",
+        ArgumentCount::Exactly(0),
+        |_| Command::Conversation(ConversationCommand::List),
+    ),
+    spec(
+        "history search",
+        "/history search [project=<id>] [from=YYYY-MM-DD] [to=YYYY-MM-DD] [phrase]",
+        ArgumentCount::Any,
+        |args| Command::Conversation(ConversationCommand::Search { query: args.text() }),
+    ),
+    spec(
+        "history exchange",
+        "/history exchange <message-id>",
+        ArgumentCount::Exactly(1),
+        |args| {
+            Command::Conversation(ConversationCommand::Exchange {
+                message_id: args.first(),
+            })
+        },
+    ),
+    spec(
+        "history open",
+        "/history open [conversation-id]",
+        ArgumentCount::AtMost(1),
+        |args| {
+            Command::Conversation(ConversationCommand::Open {
+                conversation_id: args.first(),
+            })
+        },
+    ),
+    spec(
+        "history delete",
+        "/history delete <conversation-id|current> confirm",
+        ArgumentCount::AtMost(2),
+        |args| {
+            Command::Conversation(ConversationCommand::Delete {
+                arguments: args.text(),
+            })
+        },
+    ),
+    spec(
+        "history export",
+        "/history export [conversation-id|all]",
+        ArgumentCount::AtMost(1),
+        |args| {
+            Command::Conversation(ConversationCommand::Export {
+                target: args.first(),
+            })
+        },
+    ),
+];
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum ConversationCommand {
+    New,
+    List,
+    Open { conversation_id: Option<String> },
+    Search { query: String },
+    Exchange { message_id: Option<String> },
+    Delete { arguments: String },
+    Export { target: Option<String> },
+}
+
+impl ConversationCommand {
+    /// A content-free name for logs.
+    pub(crate) fn name(&self) -> &'static str {
+        match self {
+            Self::New => "NewConversation",
+            Self::List => "ListHistory",
+            Self::Open { .. } => "OpenHistory",
+            Self::Search { .. } => "SearchHistory",
+            Self::Exchange { .. } => "OpenExchange",
+            Self::Delete { .. } => "DeleteHistory",
+            Self::Export { .. } => "ExportHistory",
+        }
+    }
+
+    pub(crate) fn class(&self) -> CommandClass {
+        match self {
+            Self::List | Self::Export { .. } | Self::Exchange { .. } => CommandClass::Read,
+            _ => CommandClass::Mutation,
+        }
+    }
+}
+
+pub(crate) async fn execute(
+    services: &ApplicationServices,
+    command: ConversationCommand,
+    context: CommandContext<'_>,
+) -> Result<CommandOutcome, CommandError> {
+    let user = context.user;
+    match command {
+        ConversationCommand::New => {
+            let id = services
+                .new_conversation(user, context.now)
+                .await
+                .map_err(conversation_error)?;
+            Ok(mutated(format!("Started a new conversation: {id}")))
+        }
+        ConversationCommand::List => {
+            let history = services
+                .list_conversations(user, HISTORY_LIMIT)
+                .await
+                .map_err(conversation_error)?;
+            Ok(display(crate::command::presentation::history(&history)))
+        }
+        ConversationCommand::Search { query } => {
+            let Some(search) =
+                crate::conversation::search::HistorySearch::from_command(&query, user.timezone)
+            else {
+                return Ok(validation(
+                    "Usage: /history search [project=<id>] [from=YYYY-MM-DD] [to=YYYY-MM-DD] [phrase] \
+                     (at least one filter; phrases are 1–100 characters)",
+                ));
+            };
+            let matches = services
+                .search_history(user, &search)
+                .await
+                .map_err(conversation_error)?;
+            Ok(display(crate::command::presentation::history_matches(
+                &matches,
+            )))
+        }
+        ConversationCommand::Exchange { message_id } => {
+            let Some(id) = message_id.filter(|id| valid_uuid(id)) else {
+                return Ok(validation("Usage: /history exchange <message-id>"));
+            };
+            let exchange = services
+                .conversation_exchange(user, &id)
+                .await
+                .map_err(conversation_error)?;
+            Ok(display(crate::command::presentation::exchange(&exchange)))
+        }
+        ConversationCommand::Open { conversation_id } => {
+            let Some(id) = conversation_id.filter(|id| valid_uuid(id)) else {
+                return Ok(validation("/history open <conversation-id>"));
+            };
+            match services.activate_conversation(user, &id, context.now).await {
+                Ok(()) => Ok(mutated(format!("Resumed conversation: {id}"))),
+                Err(ConversationError::NotFound) => Ok(not_found("Conversation not found.")),
+                Err(error) => Err(conversation_error(error)),
+            }
+        }
+        ConversationCommand::Delete { arguments } => {
+            let fields = arguments.split_whitespace().collect::<Vec<_>>();
+            let [target, "confirm"] = fields.as_slice() else {
+                return Ok(validation(
+                    "/history delete <conversation-id|current> confirm",
+                ));
+            };
+            let target = if *target == "current" {
+                None
+            } else if valid_uuid(target) {
+                Some(*target)
+            } else {
+                return Ok(validation(
+                    "/history delete <conversation-id|current> confirm",
+                ));
+            };
+            match services.delete_conversation(user, target).await {
+                Ok(()) => Ok(mutated("Conversation permanently deleted.")),
+                Err(ConversationError::NotFound) => Ok(not_found("Conversation not found.")),
+                Err(error) => Err(conversation_error(error)),
+            }
+        }
+        ConversationCommand::Export { target } => {
+            let target = match target.as_deref() {
+                None | Some("all") => None,
+                Some(id) if valid_uuid(id) => Some(id),
+                Some(_) => return Ok(validation("/history export [conversation-id|all]")),
+            };
+            let export = match services.export_conversations(user, target).await {
+                Ok(export) => export,
+                Err(ConversationError::NotFound) => {
+                    return Ok(not_found("Conversation history is empty."));
+                }
+                Err(ConversationError::ExportTooLarge) => {
+                    return Ok(input_too_large(
+                        "Conversation export exceeds the export limit.",
+                    ));
+                }
+                Err(error) => return Err(conversation_error(error)),
+            };
+            let Some(bytes) = serialize_export(&export).map_err(CommandError::internal)? else {
+                return Ok(input_too_large(
+                    "Conversation export exceeds the 10 MiB export limit.",
+                ));
+            };
+            let file_name = target
+                .map(|id| format!("conversation-{id}.json"))
+                .unwrap_or_else(|| "conversation-history.json".to_owned());
+            Ok(CommandOutcome {
+                artifact: Some(NeutralArtifact {
+                    file_name,
+                    media_type: "application/json".to_owned(),
+                    bytes,
+                }),
+                ..CommandOutcome::default()
+            })
+        }
+    }
+}
+
+pub(crate) const HISTORY_LIMIT: u32 = 10;

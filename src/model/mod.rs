@@ -1,5 +1,6 @@
 pub(crate) mod catalog;
 pub(crate) mod chatgpt;
+pub(crate) mod commands;
 pub(crate) mod discovery;
 pub(crate) mod gateway;
 pub(crate) mod types;

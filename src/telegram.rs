@@ -417,22 +417,30 @@ fn parse_approval_callback(value: &str) -> Option<Command> {
         return None;
     }
     match action {
-        "approve" => Some(Command::DecideApproval {
-            approval_id: Some(approval_id.to_owned()),
-            decision: ApprovalDecision::Approve,
-        }),
-        "reject" => Some(Command::DecideApproval {
-            approval_id: Some(approval_id.to_owned()),
-            decision: ApprovalDecision::Reject,
-        }),
-        "routine_approve" => Some(Command::DecideRoutineAction {
-            id: Some(approval_id.to_owned()),
-            approve: true,
-        }),
-        "routine_reject" => Some(Command::DecideRoutineAction {
-            id: Some(approval_id.to_owned()),
-            approve: false,
-        }),
+        "approve" => Some(Command::Approval(
+            crate::command::approval::ApprovalCommand::Decide {
+                approval_id: Some(approval_id.to_owned()),
+                decision: ApprovalDecision::Approve,
+            },
+        )),
+        "reject" => Some(Command::Approval(
+            crate::command::approval::ApprovalCommand::Decide {
+                approval_id: Some(approval_id.to_owned()),
+                decision: ApprovalDecision::Reject,
+            },
+        )),
+        "routine_approve" => Some(Command::Routine(
+            crate::automation::routine_commands::RoutineCommand::DecideAction {
+                id: Some(approval_id.to_owned()),
+                approve: true,
+            },
+        )),
+        "routine_reject" => Some(Command::Routine(
+            crate::automation::routine_commands::RoutineCommand::DecideAction {
+                id: Some(approval_id.to_owned()),
+                approve: false,
+            },
+        )),
         _ => None,
     }
 }
@@ -662,25 +670,31 @@ mod tests {
         let id = "550e8400-e29b-41d4-a716-446655440000";
         assert_eq!(
             parse_approval_callback(&format!("approve:{id}")),
-            Some(Command::DecideApproval {
-                approval_id: Some(id.into()),
-                decision: ApprovalDecision::Approve,
-            })
+            Some(Command::Approval(
+                crate::command::approval::ApprovalCommand::Decide {
+                    approval_id: Some(id.into()),
+                    decision: ApprovalDecision::Approve,
+                }
+            ))
         );
         assert_eq!(parse_approval_callback("approve:not-a-uuid"), None);
         assert_eq!(
             parse_approval_callback(&format!("routine_approve:{id}")),
-            Some(Command::DecideRoutineAction {
-                id: Some(id.into()),
-                approve: true,
-            })
+            Some(Command::Routine(
+                crate::automation::routine_commands::RoutineCommand::DecideAction {
+                    id: Some(id.into()),
+                    approve: true,
+                }
+            ))
         );
         assert_eq!(
             parse_approval_callback(&format!("routine_reject:{id}")),
-            Some(Command::DecideRoutineAction {
-                id: Some(id.into()),
-                approve: false,
-            })
+            Some(Command::Routine(
+                crate::automation::routine_commands::RoutineCommand::DecideAction {
+                    id: Some(id.into()),
+                    approve: false,
+                }
+            ))
         );
     }
 
@@ -741,7 +755,9 @@ mod tests {
                 .unwrap();
         assert!(matches!(
             parse(&stripped),
-            ParsedInput::Command(Command::SelectModel { .. })
+            ParsedInput::Command(Command::Model(
+                crate::model::commands::ModelCommand::Select { .. }
+            ))
         ));
         assert!(strip_matching_command_target("/model@other companion", "assistant_bot").is_none());
         assert_eq!(

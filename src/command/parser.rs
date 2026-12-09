@@ -1,7 +1,5 @@
 use std::fmt;
 
-use crate::conversation::ApprovalDecision;
-
 use super::catalog::{Args, resolve};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -13,171 +11,8 @@ pub(crate) enum ParsedInput {
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum Command {
-    Docs {
-        topic: Option<String>,
-    },
-    CreateInvite,
-    CreateApiToken {
-        label: String,
-    },
-    ListApiTokens,
-    RevokeApiToken {
-        arguments: String,
-    },
-    DisableUser {
-        external_id: Option<String>,
-    },
-    NewConversation,
-    ListHistory,
-    OpenHistory {
-        conversation_id: Option<String>,
-    },
-    SearchHistory {
-        query: String,
-    },
-    OpenExchange {
-        message_id: Option<String>,
-    },
-    DeleteHistory {
-        arguments: String,
-    },
-    ExportHistory {
-        target: Option<String>,
-    },
-    ListProviders,
-    ListModels,
-    BrowseModels {
-        arguments: String,
-    },
-    UseDiscoveredModel {
-        arguments: String,
-    },
-    SelectModel {
-        alias: Option<String>,
-    },
-    ResetModelSelection,
-    ListModelCatalog,
-    AddProvider {
-        arguments: String,
-    },
-    DisableProvider {
-        name: Option<String>,
-    },
-    Setup {
-        target: Option<String>,
-    },
-    AddModel {
-        arguments: String,
-    },
-    SetDefaultModel {
-        alias: Option<String>,
-    },
-    DisableModel {
-        alias: Option<String>,
-    },
-    ListApprovals,
-    ApprovalAudit {
-        window: Option<String>,
-        all_users: bool,
-    },
-    DecideApproval {
-        approval_id: Option<String>,
-        decision: ApprovalDecision,
-    },
-    CreateAutomation {
-        arguments: String,
-    },
-    ListAutomations {
-        filter: Option<String>,
-    },
-    ShowAutomation {
-        id: Option<String>,
-    },
-    PauseAutomation {
-        id: Option<String>,
-    },
-    ResumeAutomation {
-        arguments: String,
-    },
-    CancelAutomation {
-        arguments: String,
-    },
-    CreateRoutine {
-        arguments: String,
-    },
-    ListRoutines {
-        filter: Option<String>,
-    },
-    ShowRoutine {
-        id: Option<String>,
-    },
-    RunRoutine {
-        id: Option<String>,
-    },
-    ListRoutineRuns {
-        id: Option<String>,
-    },
-    ShowRoutineRun {
-        id: Option<String>,
-    },
-    ShowRoutineDashboard,
-    SetRoutineGoal {
-        arguments: String,
-    },
-    SetRoutineSchedule {
-        arguments: String,
-    },
-    SetRoutineModel {
-        arguments: String,
-    },
-    SetRoutineSkill {
-        arguments: String,
-    },
-    SetRoutinePolicy {
-        arguments: String,
-    },
-    SetRoutineScope {
-        arguments: String,
-    },
-    PauseRoutine {
-        id: Option<String>,
-    },
-    ResumeRoutine {
-        arguments: String,
-    },
-    CancelRoutine {
-        arguments: String,
-    },
-    ListRoutineActions {
-        filter: Option<String>,
-    },
-    ShowRoutineAction {
-        id: Option<String>,
-    },
-    DecideRoutineAction {
-        id: Option<String>,
-        approve: bool,
-    },
-    Timezone {
-        value: Option<String>,
-    },
-    Proactive {
-        arguments: String,
-    },
-    Companion {
-        arguments: String,
-    },
-    Today,
-    TodayDelivery {
-        arguments: String,
-    },
-    Usage {
-        window: Option<String>,
-        all_users: bool,
-    },
-    SubmitText {
-        content: String,
-    },
+    Docs { topic: Option<String> },
+    SubmitText { content: String },
     Memory(crate::memory::commands::MemoryCommand),
     FollowUp(crate::follow_up::commands::FollowUpCommand),
     Reminder(crate::reminder::commands::ReminderCommand),
@@ -185,11 +20,29 @@ pub(crate) enum Command {
     Project(crate::project::commands::ProjectCommand),
     Skill(crate::skill::commands::SkillCommand),
     Calendar(crate::calendar::commands::CalendarCommand),
+    Automation(crate::automation::commands::AutomationCommand),
+    Routine(crate::automation::routine_commands::RoutineCommand),
+    Conversation(crate::conversation::commands::ConversationCommand),
+    Model(crate::model::commands::ModelCommand),
+    Proactive(crate::proactive::commands::ProactiveCommand),
+    Account(crate::command::account::AccountCommand),
+    Approval(crate::command::approval::ApprovalCommand),
+    Today(crate::command::today::TodayCommand),
+    Settings(crate::command::settings::SettingsCommand),
 }
 
 impl fmt::Debug for Command {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
+            Self::Settings(command) => command.name(),
+            Self::Today(command) => command.name(),
+            Self::Approval(command) => command.name(),
+            Self::Account(command) => command.name(),
+            Self::Proactive(command) => command.name(),
+            Self::Model(command) => command.name(),
+            Self::Conversation(command) => command.name(),
+            Self::Routine(command) => command.name(),
+            Self::Automation(command) => command.name(),
             Self::Calendar(command) => command.name(),
             Self::Skill(command) => command.name(),
             Self::Project(command) => command.name(),
@@ -197,66 +50,7 @@ impl fmt::Debug for Command {
             Self::Reminder(command) => command.name(),
             Self::FollowUp(command) => command.name(),
             Self::Memory(command) => command.name(),
-            Self::CreateInvite => "CreateInvite",
-            Self::CreateApiToken { .. } => "CreateApiToken",
-            Self::ListApiTokens => "ListApiTokens",
-            Self::RevokeApiToken { .. } => "RevokeApiToken",
-            Self::DisableUser { .. } => "DisableUser",
-            Self::NewConversation => "NewConversation",
-            Self::ListHistory => "ListHistory",
-            Self::OpenHistory { .. } => "OpenHistory",
-            Self::SearchHistory { .. } => "SearchHistory",
-            Self::OpenExchange { .. } => "OpenExchange",
-            Self::DeleteHistory { .. } => "DeleteHistory",
-            Self::ExportHistory { .. } => "ExportHistory",
-            Self::ListProviders => "ListProviders",
             Self::Docs { .. } => "Docs",
-            Self::ListModels => "ListModels",
-            Self::BrowseModels { .. } => "BrowseModels",
-            Self::UseDiscoveredModel { .. } => "UseDiscoveredModel",
-            Self::SelectModel { .. } => "SelectModel",
-            Self::ResetModelSelection => "ResetModelSelection",
-            Self::ListModelCatalog => "ListModelCatalog",
-            Self::AddProvider { .. } => "AddProvider",
-            Self::DisableProvider { .. } => "DisableProvider",
-            Self::Setup { .. } => "Setup",
-            Self::AddModel { .. } => "AddModel",
-            Self::SetDefaultModel { .. } => "SetDefaultModel",
-            Self::DisableModel { .. } => "DisableModel",
-            Self::ListApprovals => "ListApprovals",
-            Self::ApprovalAudit { .. } => "ApprovalAudit",
-            Self::DecideApproval { .. } => "DecideApproval",
-            Self::CreateAutomation { .. } => "CreateAutomation",
-            Self::ListAutomations { .. } => "ListAutomations",
-            Self::ShowAutomation { .. } => "ShowAutomation",
-            Self::PauseAutomation { .. } => "PauseAutomation",
-            Self::ResumeAutomation { .. } => "ResumeAutomation",
-            Self::CancelAutomation { .. } => "CancelAutomation",
-            Self::CreateRoutine { .. } => "CreateRoutine",
-            Self::ListRoutines { .. } => "ListRoutines",
-            Self::ShowRoutine { .. } => "ShowRoutine",
-            Self::RunRoutine { .. } => "RunRoutine",
-            Self::ListRoutineRuns { .. } => "ListRoutineRuns",
-            Self::ShowRoutineRun { .. } => "ShowRoutineRun",
-            Self::ShowRoutineDashboard => "ShowRoutineDashboard",
-            Self::SetRoutineGoal { .. } => "SetRoutineGoal",
-            Self::SetRoutineSchedule { .. } => "SetRoutineSchedule",
-            Self::SetRoutineModel { .. } => "SetRoutineModel",
-            Self::SetRoutineSkill { .. } => "SetRoutineSkill",
-            Self::SetRoutinePolicy { .. } => "SetRoutinePolicy",
-            Self::SetRoutineScope { .. } => "SetRoutineScope",
-            Self::PauseRoutine { .. } => "PauseRoutine",
-            Self::ResumeRoutine { .. } => "ResumeRoutine",
-            Self::CancelRoutine { .. } => "CancelRoutine",
-            Self::ListRoutineActions { .. } => "ListRoutineActions",
-            Self::ShowRoutineAction { .. } => "ShowRoutineAction",
-            Self::DecideRoutineAction { .. } => "DecideRoutineAction",
-            Self::Timezone { .. } => "Timezone",
-            Self::Proactive { .. } => "Proactive",
-            Self::Companion { .. } => "Companion",
-            Self::Today => "Today",
-            Self::TodayDelivery { .. } => "TodayDelivery",
-            Self::Usage { .. } => "Usage",
             Self::SubmitText { .. } => "SubmitText",
         })
     }
@@ -282,6 +76,15 @@ impl CommandClass {
 impl Command {
     pub(crate) fn class(&self) -> CommandClass {
         match self {
+            Self::Settings(command) => command.class(),
+            Self::Today(command) => command.class(),
+            Self::Approval(command) => command.class(),
+            Self::Account(command) => command.class(),
+            Self::Proactive(command) => command.class(),
+            Self::Model(command) => command.class(),
+            Self::Conversation(command) => command.class(),
+            Self::Routine(command) => command.class(),
+            Self::Automation(command) => command.class(),
             Self::Calendar(command) => command.class(),
             Self::Skill(command) => command.class(),
             Self::Project(command) => command.class(),
@@ -290,47 +93,14 @@ impl Command {
             Self::FollowUp(command) => command.class(),
             Self::Memory(command) => command.class(),
             Self::SubmitText { .. } => CommandClass::Turn,
-            Self::ListApiTokens
-            | Self::ListHistory
-            | Self::ExportHistory { .. }
-            | Self::ListProviders
-            | Self::Docs { .. }
-            | Self::Setup { .. }
-            | Self::BrowseModels { .. }
-            | Self::ListModels
-            | Self::ListModelCatalog
-            | Self::ListApprovals
-            | Self::ApprovalAudit { .. }
-            | Self::OpenExchange { .. }
-            | Self::ListAutomations { .. }
-            | Self::ShowAutomation { .. }
-            | Self::ListRoutines { .. }
-            | Self::ShowRoutine { .. }
-            | Self::ListRoutineRuns { .. }
-            | Self::ShowRoutineRun { .. }
-            | Self::ShowRoutineDashboard
-            | Self::ListRoutineActions { .. }
-            | Self::ShowRoutineAction { .. }
-            | Self::Timezone { value: None } => CommandClass::Read,
-            Self::Today | Self::Usage { .. } => CommandClass::Read,
-            Self::TodayDelivery { arguments }
-                if arguments.is_empty() || arguments.as_str() == "show" =>
-            {
-                CommandClass::Read
-            }
-            Self::Proactive { arguments }
-                if arguments.is_empty() || arguments.as_str() == "show" =>
-            {
-                CommandClass::Read
-            }
-            Self::Companion { arguments }
-                if arguments.is_empty() || arguments.as_str() == "show" =>
-            {
-                CommandClass::Read
-            }
-            _ => CommandClass::Mutation,
+            Self::Docs { .. } => CommandClass::Read,
         }
     }
+}
+
+/// Whether a settings command's arguments only show the current settings.
+pub(crate) fn shows_settings(arguments: &str) -> bool {
+    arguments.is_empty() || arguments == "show"
 }
 
 /// The text after the first `count` whitespace-separated words, with its spacing kept.
@@ -385,7 +155,10 @@ mod tests {
             .class(),
             CommandClass::Turn
         );
-        assert_eq!(Command::ListHistory.class(), CommandClass::Read);
+        assert_eq!(
+            Command::Conversation(crate::conversation::commands::ConversationCommand::List).class(),
+            CommandClass::Read
+        );
         assert_eq!(
             Command::Todo(crate::todo::commands::TodoCommand::List {
                 arguments: String::new()
@@ -403,10 +176,14 @@ mod tests {
             CommandClass::Read
         );
         assert_eq!(
-            Command::Timezone { value: None }.class(),
+            Command::Settings(crate::command::settings::SettingsCommand::Timezone { value: None })
+                .class(),
             CommandClass::Read
         );
-        assert_eq!(Command::NewConversation.class(), CommandClass::Mutation);
+        assert_eq!(
+            Command::Conversation(crate::conversation::commands::ConversationCommand::New).class(),
+            CommandClass::Mutation
+        );
         assert_eq!(
             Command::Memory(crate::memory::commands::MemoryCommand::Inference {
                 value: Some("on".into())
@@ -415,51 +192,51 @@ mod tests {
             CommandClass::Mutation
         );
         assert_eq!(
-            Command::Timezone {
+            Command::Settings(crate::command::settings::SettingsCommand::Timezone {
                 value: Some("UTC".into())
-            }
+            })
             .class(),
             CommandClass::Mutation
         );
         assert_eq!(
-            Command::Proactive {
+            Command::Proactive(crate::proactive::commands::ProactiveCommand::Settings {
                 arguments: "show".into()
-            }
+            })
             .class(),
             CommandClass::Read
         );
         assert_eq!(
-            Command::Proactive {
+            Command::Proactive(crate::proactive::commands::ProactiveCommand::Settings {
                 arguments: "on".into()
-            }
+            })
             .class(),
             CommandClass::Mutation
         );
         assert_eq!(
-            Command::Companion {
+            Command::Settings(crate::command::settings::SettingsCommand::Companion {
                 arguments: "show".into()
-            }
+            })
             .class(),
             CommandClass::Read
         );
         assert_eq!(
-            Command::Companion {
+            Command::Settings(crate::command::settings::SettingsCommand::Companion {
                 arguments: "profile warm".into()
-            }
+            })
             .class(),
             CommandClass::Mutation
         );
         assert_eq!(
-            Command::TodayDelivery {
+            Command::Today(crate::command::today::TodayCommand::Delivery {
                 arguments: "show".into()
-            }
+            })
             .class(),
             CommandClass::Read
         );
         assert_eq!(
-            Command::TodayDelivery {
+            Command::Today(crate::command::today::TodayCommand::Delivery {
                 arguments: "set daily 08:00".into()
-            }
+            })
             .class(),
             CommandClass::Mutation
         );
@@ -468,106 +245,133 @@ mod tests {
     #[test]
     fn parses_every_owned_command_family() {
         let cases = [
-            ("/invite", Command::CreateInvite),
+            (
+                "/invite",
+                Command::Account(crate::command::account::AccountCommand::Invite),
+            ),
             (
                 "/token create work laptop",
-                Command::CreateApiToken {
+                Command::Account(crate::command::account::AccountCommand::CreateToken {
                     label: "work laptop".into(),
-                },
+                }),
             ),
-            ("/token", Command::ListApiTokens),
+            (
+                "/token",
+                Command::Account(crate::command::account::AccountCommand::ListTokens),
+            ),
             (
                 "/token revoke 550e8400-e29b-41d4-a716-446655440000 confirm",
-                Command::RevokeApiToken {
+                Command::Account(crate::command::account::AccountCommand::RevokeToken {
                     arguments: "550e8400-e29b-41d4-a716-446655440000 confirm".into(),
-                },
+                }),
             ),
             (
                 "/disable 123",
-                Command::DisableUser {
+                Command::Account(crate::command::account::AccountCommand::DisableUser {
                     external_id: Some("123".into()),
-                },
+                }),
             ),
-            ("/new", Command::NewConversation),
-            ("/history", Command::ListHistory),
+            (
+                "/new",
+                Command::Conversation(crate::conversation::commands::ConversationCommand::New),
+            ),
+            (
+                "/history",
+                Command::Conversation(crate::conversation::commands::ConversationCommand::List),
+            ),
             (
                 "/history search parking is",
-                Command::SearchHistory {
+                Command::Conversation(crate::conversation::commands::ConversationCommand::Search {
                     query: "parking is".into(),
-                },
+                }),
             ),
             (
                 "/history open id",
-                Command::OpenHistory {
+                Command::Conversation(crate::conversation::commands::ConversationCommand::Open {
                     conversation_id: Some("id".into()),
-                },
+                }),
             ),
             (
                 "/history delete current confirm",
-                Command::DeleteHistory {
+                Command::Conversation(crate::conversation::commands::ConversationCommand::Delete {
                     arguments: "current confirm".into(),
-                },
+                }),
             ),
             (
                 "/history export all",
-                Command::ExportHistory {
+                Command::Conversation(crate::conversation::commands::ConversationCommand::Export {
                     target: Some("all".into()),
-                },
+                }),
             ),
-            ("/provider", Command::ListProviders),
-            ("/model", Command::ListModels),
+            (
+                "/provider",
+                Command::Model(crate::model::commands::ModelCommand::ListProviders),
+            ),
+            (
+                "/model",
+                Command::Model(crate::model::commands::ModelCommand::List),
+            ),
             (
                 "/model set companion",
-                Command::SelectModel {
+                Command::Model(crate::model::commands::ModelCommand::Select {
                     alias: Some("companion".into()),
-                },
+                }),
             ),
-            ("/model reset", Command::ResetModelSelection),
-            ("/model catalog", Command::ListModelCatalog),
+            (
+                "/model reset",
+                Command::Model(crate::model::commands::ModelCommand::Reset),
+            ),
+            (
+                "/model catalog",
+                Command::Model(crate::model::commands::ModelCommand::Catalog),
+            ),
             (
                 "/provider add args",
-                Command::AddProvider {
+                Command::Model(crate::model::commands::ModelCommand::AddProvider {
                     arguments: "args".into(),
-                },
+                }),
             ),
             (
                 "/provider disable local",
-                Command::DisableProvider {
+                Command::Model(crate::model::commands::ModelCommand::DisableProvider {
                     name: Some("local".into()),
-                },
+                }),
             ),
             (
                 "/model add args",
-                Command::AddModel {
+                Command::Model(crate::model::commands::ModelCommand::Add {
                     arguments: "args".into(),
-                },
+                }),
             ),
             (
                 "/model default fast",
-                Command::SetDefaultModel {
+                Command::Model(crate::model::commands::ModelCommand::SetDefault {
                     alias: Some("fast".into()),
-                },
+                }),
             ),
             (
                 "/model disable old",
-                Command::DisableModel {
+                Command::Model(crate::model::commands::ModelCommand::Disable {
                     alias: Some("old".into()),
-                },
+                }),
             ),
-            ("/approval", Command::ListApprovals),
+            (
+                "/approval",
+                Command::Approval(crate::command::approval::ApprovalCommand::List),
+            ),
             (
                 "/approval audit 24h",
-                Command::ApprovalAudit {
+                Command::Approval(crate::command::approval::ApprovalCommand::Audit {
                     window: Some("24h".into()),
                     all_users: false,
-                },
+                }),
             ),
             (
                 "/approval status 30d",
-                Command::ApprovalAudit {
+                Command::Approval(crate::command::approval::ApprovalCommand::Audit {
                     window: Some("30d".into()),
                     all_users: true,
-                },
+                }),
             ),
             (
                 "/reminder all",
@@ -785,111 +589,137 @@ mod tests {
             ),
             (
                 "/routine policy id external_write",
-                Command::SetRoutinePolicy {
-                    arguments: "id external_write".into(),
-                },
+                Command::Routine(
+                    crate::automation::routine_commands::RoutineCommand::SetPolicy {
+                        arguments: "id external_write".into(),
+                    },
+                ),
             ),
             (
                 "/routine goal id Review the next milestone",
-                Command::SetRoutineGoal {
-                    arguments: "id Review the next milestone".into(),
-                },
+                Command::Routine(
+                    crate::automation::routine_commands::RoutineCommand::SetGoal {
+                        arguments: "id Review the next milestone".into(),
+                    },
+                ),
             ),
             (
                 "/routine run id",
-                Command::RunRoutine {
+                Command::Routine(crate::automation::routine_commands::RoutineCommand::Run {
                     id: Some("id".into()),
-                },
+                }),
             ),
             (
                 "/routine runs id",
-                Command::ListRoutineRuns {
+                Command::Routine(crate::automation::routine_commands::RoutineCommand::Runs {
                     id: Some("id".into()),
-                },
+                }),
             ),
             (
                 "/routine runs show run-id",
-                Command::ShowRoutineRun {
-                    id: Some("run-id".into()),
-                },
+                Command::Routine(
+                    crate::automation::routine_commands::RoutineCommand::ShowRun {
+                        id: Some("run-id".into()),
+                    },
+                ),
             ),
-            ("/routine dashboard", Command::ShowRoutineDashboard),
+            (
+                "/routine dashboard",
+                Command::Routine(crate::automation::routine_commands::RoutineCommand::Dashboard),
+            ),
             (
                 "/routine schedule id weekly mon,fri 17:00",
-                Command::SetRoutineSchedule {
-                    arguments: "id weekly mon,fri 17:00".into(),
-                },
+                Command::Routine(
+                    crate::automation::routine_commands::RoutineCommand::SetSchedule {
+                        arguments: "id weekly mon,fri 17:00".into(),
+                    },
+                ),
             ),
             (
                 "/routine model id local-tools",
-                Command::SetRoutineModel {
-                    arguments: "id local-tools".into(),
-                },
+                Command::Routine(
+                    crate::automation::routine_commands::RoutineCommand::SetModel {
+                        arguments: "id local-tools".into(),
+                    },
+                ),
             ),
             (
                 "/routine scope id todos,reminders",
-                Command::SetRoutineScope {
-                    arguments: "id todos,reminders".into(),
-                },
+                Command::Routine(
+                    crate::automation::routine_commands::RoutineCommand::SetScope {
+                        arguments: "id todos,reminders".into(),
+                    },
+                ),
             ),
             (
                 "/routine actions all",
-                Command::ListRoutineActions {
-                    filter: Some("all".into()),
-                },
+                Command::Routine(
+                    crate::automation::routine_commands::RoutineCommand::Actions {
+                        filter: Some("all".into()),
+                    },
+                ),
             ),
             (
                 "/routine action show id",
-                Command::ShowRoutineAction {
-                    id: Some("id".into()),
-                },
+                Command::Routine(
+                    crate::automation::routine_commands::RoutineCommand::ShowAction {
+                        id: Some("id".into()),
+                    },
+                ),
             ),
             (
                 "/routine action approve id",
-                Command::DecideRoutineAction {
-                    id: Some("id".into()),
-                    approve: true,
-                },
+                Command::Routine(
+                    crate::automation::routine_commands::RoutineCommand::DecideAction {
+                        id: Some("id".into()),
+                        approve: true,
+                    },
+                ),
             ),
             (
                 "/routine action reject id",
-                Command::DecideRoutineAction {
-                    id: Some("id".into()),
-                    approve: false,
-                },
+                Command::Routine(
+                    crate::automation::routine_commands::RoutineCommand::DecideAction {
+                        id: Some("id".into()),
+                        approve: false,
+                    },
+                ),
             ),
             (
                 "/timezone UTC",
-                Command::Timezone {
+                Command::Settings(crate::command::settings::SettingsCommand::Timezone {
                     value: Some("UTC".into()),
-                },
+                }),
             ),
             (
                 "/companion profile warm",
-                Command::Companion {
+                Command::Settings(crate::command::settings::SettingsCommand::Companion {
                     arguments: "profile warm".into(),
-                },
+                }),
             ),
-            ("/today", Command::Today),
+            (
+                "/today",
+                Command::Today(crate::command::today::TodayCommand::Show),
+            ),
             (
                 "/today delivery set weekly mon,fri 08:30",
-                Command::TodayDelivery {
+                Command::Today(crate::command::today::TodayCommand::Delivery {
                     arguments: "set weekly mon,fri 08:30".into(),
-                },
+                }),
             ),
             (
                 "/usage 30d",
-                Command::Usage {
+                Command::Settings(crate::command::settings::SettingsCommand::Usage {
                     window: Some("30d".into()),
                     all_users: false,
-                },
+                }),
             ),
             (
                 "/status 24h",
-                Command::Usage {
+                Command::Settings(crate::command::settings::SettingsCommand::Usage {
                     window: Some("24h".into()),
                     all_users: true,
-                },
+                }),
             ),
         ];
 
@@ -902,17 +732,21 @@ mod tests {
     fn creates_the_same_owned_approval_command_for_text_input() {
         assert_eq!(
             parse("/approve 550e8400-e29b-41d4-a716-446655440000"),
-            ParsedInput::Command(Command::DecideApproval {
-                approval_id: Some("550e8400-e29b-41d4-a716-446655440000".into()),
-                decision: ApprovalDecision::Approve,
-            })
+            ParsedInput::Command(Command::Approval(
+                crate::command::approval::ApprovalCommand::Decide {
+                    approval_id: Some("550e8400-e29b-41d4-a716-446655440000".into()),
+                    decision: ApprovalDecision::Approve,
+                }
+            ))
         );
         assert_eq!(
             parse("/reject"),
-            ParsedInput::Command(Command::DecideApproval {
-                approval_id: None,
-                decision: ApprovalDecision::Reject,
-            })
+            ParsedInput::Command(Command::Approval(
+                crate::command::approval::ApprovalCommand::Decide {
+                    approval_id: None,
+                    decision: ApprovalDecision::Reject,
+                }
+            ))
         );
     }
 
@@ -928,16 +762,18 @@ mod tests {
     fn parses_proactive_policy_commands_without_exposing_arguments_in_debug() {
         assert_eq!(
             parse("/proactive quiet 22:00 08:00"),
-            ParsedInput::Command(Command::Proactive {
-                arguments: "quiet 22:00 08:00".into()
-            })
+            ParsedInput::Command(Command::Proactive(
+                crate::proactive::commands::ProactiveCommand::Settings {
+                    arguments: "quiet 22:00 08:00".into()
+                }
+            ))
         );
         assert_eq!(
             format!(
                 "{:?}",
-                Command::Proactive {
+                Command::Proactive(crate::proactive::commands::ProactiveCommand::Settings {
                     arguments: "private value".into()
-                }
+                })
             ),
             "Proactive"
         );
@@ -1050,16 +886,20 @@ mod tests {
             ),
             (
                 "/routine runs show run-id",
-                Command::ShowRoutineRun {
-                    id: Some("run-id".into()),
-                },
+                Command::Routine(
+                    crate::automation::routine_commands::RoutineCommand::ShowRun {
+                        id: Some("run-id".into()),
+                    },
+                ),
             ),
             (
                 "/routine  action   approve  action-id",
-                Command::DecideRoutineAction {
-                    id: Some("action-id".into()),
-                    approve: true,
-                },
+                Command::Routine(
+                    crate::automation::routine_commands::RoutineCommand::DecideAction {
+                        id: Some("action-id".into()),
+                        approve: true,
+                    },
+                ),
             ),
             (
                 "/docs memory show",

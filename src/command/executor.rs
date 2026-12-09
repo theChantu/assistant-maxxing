@@ -1,48 +1,25 @@
 use std::io::{self, Write};
 
-use chrono::{DateTime, NaiveTime, TimeDelta, Utc};
+use chrono::{DateTime, NaiveTime, Utc};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{
-    api_token::{ApiTokenError, ApiTokenId},
     application::ApplicationServices,
-    automation::{
-        AutomationError, AutomationId, AutomationListFilter, AutomationMutationOutcome,
-        AutomationStatus, CreateAutomationRequest, RecurrenceRule, ResumeResolution,
-        RoutineActionPolicy, RoutineActionScope,
-    },
-    behavior::{BehaviorError, CompanionProfile},
-    conversation::{ApprovalProvenance, ConversationError, InvocationOrigin, TurnOutcome},
-    identity::{IdentityError, User},
-    model::{
-        ModelCapabilities, NewModelProfile, NewProvider, ProviderKind, catalog::CatalogError,
-        gateway::ModelFailureKind,
-    },
+    automation::{AutomationError, AutomationMutationOutcome, RecurrenceRule},
+    conversation::{ConversationError, InvocationOrigin, TurnOutcome},
+    identity::User,
+    model::gateway::ModelFailureKind,
     observability::ObservabilityError,
-    proactive::ProactiveError,
-    today::TodayError,
-    transport::{ExternalId, Principal, SourceEvent, Transport},
-};
-
-use crate::{
-    calendar::commands::calendar_failure, project::commands::project_failure,
-    skill::commands::skill_failure, todo::commands::todo_failure,
+    transport::{ExternalId, SourceEvent},
 };
 
 use super::{
-    outcome::{
-        CommandError, CommandOutcome, CommandStatus, NeutralArtifact, OnboardingLink, PlainDisplay,
-        PresentedApiToken,
-    },
+    outcome::{CommandError, CommandOutcome, CommandStatus},
     parser::Command,
     presentation,
 };
 
-pub(crate) const HISTORY_LIMIT: u32 = 10;
-pub(crate) const MAX_LOW_ENERGY_HOURS: u32 = 168;
-pub(crate) const AUTOMATION_LIST_LIMIT: u32 = 20;
-pub(crate) const ROUTINE_RUN_LIST_LIMIT: u32 = 20;
 pub(crate) const MAX_EXPORT_BYTES: usize = 10 * 1024 * 1024;
 pub(crate) const ASSISTANT_FAILURE_MESSAGE: &str =
     "I couldn't reach the model just now. Please try again.";
@@ -63,6 +40,31 @@ pub(crate) async fn execute(
 ) -> Result<CommandOutcome, CommandError> {
     let user = context.user;
     match command {
+        Command::Settings(command) => {
+            crate::command::settings::execute(services, command, context).await
+        }
+        Command::Today(command) => crate::command::today::execute(services, command, context).await,
+        Command::Approval(command) => {
+            crate::command::approval::execute(services, command, context).await
+        }
+        Command::Account(command) => {
+            crate::command::account::execute(services, command, context).await
+        }
+        Command::Proactive(command) => {
+            crate::proactive::commands::execute(services, command, context).await
+        }
+        Command::Model(command) => {
+            crate::model::commands::execute(services, command, context).await
+        }
+        Command::Conversation(command) => {
+            crate::conversation::commands::execute(services, command, context).await
+        }
+        Command::Routine(command) => {
+            crate::automation::routine_commands::execute(services, command, context).await
+        }
+        Command::Automation(command) => {
+            crate::automation::commands::execute(services, command, context).await
+        }
         Command::Calendar(command) => {
             crate::calendar::commands::execute(services, command, context).await
         }
@@ -82,212 +84,6 @@ pub(crate) async fn execute(
         Command::Memory(command) => {
             crate::memory::commands::execute(services, command, context).await
         }
-        Command::CreateInvite => {
-            if !user.is_admin() {
-                return Ok(forbidden("Only administrators can create invitations."));
-            }
-            let invite = services
-                .create_invite(user, context.now)
-                .await
-                .map_err(identity_error)?;
-            Ok(CommandOutcome {
-                display: PlainDisplay {
-                    messages: vec![format!(
-                        "One-time invitation (expires {}):",
-                        invite.expires_at.to_rfc3339()
-                    )],
-                    onboarding_link: Some(OnboardingLink {
-                        token: invite.token,
-                    }),
-                    api_token: None,
-                },
-                mutation_performed: true,
-                ..CommandOutcome::default()
-            })
-        }
-        Command::CreateApiToken { label } => {
-            if label.is_empty() {
-                return Ok(validation("Usage: /token create <label>"));
-            }
-            let created = match services.create_api_token(user, &label, context.now).await {
-                Ok(created) => created,
-                Err(ApiTokenError::InvalidLabel) => {
-                    return Ok(validation(
-                        "Token labels must be 1-100 characters without control characters.",
-                    ));
-                }
-                Err(ApiTokenError::ActiveTokenLimit) => {
-                    return Ok(conflict(
-                        "You already have 5 active API tokens. Revoke one before creating another.",
-                    ));
-                }
-                Err(error) => return Err(api_token_error(error)),
-            };
-            Ok(CommandOutcome {
-                display: PlainDisplay {
-                    messages: vec![format!(
-                        "API token created: {} (expires {}). This secret is shown only once.",
-                        created.metadata.id,
-                        created.metadata.expires_at.to_rfc3339()
-                    )],
-                    onboarding_link: None,
-                    api_token: Some(PresentedApiToken {
-                        token: created.token,
-                    }),
-                },
-                mutation_performed: true,
-                ..CommandOutcome::default()
-            })
-        }
-        Command::ListApiTokens => {
-            let tokens = services
-                .list_api_tokens(user)
-                .await
-                .map_err(api_token_error)?;
-            Ok(display(presentation::api_tokens(&tokens, context.now)))
-        }
-        Command::RevokeApiToken { arguments } => {
-            let fields = arguments.split_whitespace().collect::<Vec<_>>();
-            let [id, "confirm"] = fields.as_slice() else {
-                return Ok(validation("Usage: /token revoke <id> confirm"));
-            };
-            let Ok(id) = ApiTokenId::try_from(*id) else {
-                return Ok(validation("Usage: /token revoke <id> confirm"));
-            };
-            match services.revoke_api_token(user, id, context.now).await {
-                Ok(()) => Ok(mutated("API token revoked.")),
-                Err(ApiTokenError::NotFound) => Ok(not_found("API token not found.")),
-                Err(error) => Err(api_token_error(error)),
-            }
-        }
-        Command::DisableUser { external_id } => {
-            if !user.is_admin() {
-                return Ok(forbidden("Only administrators can disable users."));
-            }
-            let Some(external_id) = external_id.and_then(|value| ExternalId::new(value).ok())
-            else {
-                return Ok(validation("Usage: /disable <telegram-user-id>"));
-            };
-            let principal = Principal::new(Transport::telegram(), external_id);
-            let Some(target) = services
-                .resolve_principal(&principal)
-                .await
-                .map_err(identity_error)?
-            else {
-                return Ok(not_found("No registered user has that Telegram ID."));
-            };
-            match services.disable_user(user, &target, context.now).await {
-                Ok(()) => Ok(mutated("User disabled.")),
-                Err(IdentityError::Forbidden) => Ok(forbidden("That user cannot be disabled.")),
-                Err(error) => Err(identity_error(error)),
-            }
-        }
-        Command::NewConversation => {
-            let id = services
-                .new_conversation(user, context.now)
-                .await
-                .map_err(conversation_error)?;
-            Ok(mutated(format!("Started a new conversation: {id}")))
-        }
-        Command::ListHistory => {
-            let history = services
-                .list_conversations(user, HISTORY_LIMIT)
-                .await
-                .map_err(conversation_error)?;
-            Ok(display(presentation::history(&history)))
-        }
-        Command::SearchHistory { query } => {
-            let Some(search) =
-                crate::conversation::search::HistorySearch::from_command(&query, user.timezone)
-            else {
-                return Ok(validation(
-                    "Usage: /history search [project=<id>] [from=YYYY-MM-DD] [to=YYYY-MM-DD] [phrase] \
-                     (at least one filter; phrases are 1–100 characters)",
-                ));
-            };
-            let matches = services
-                .search_history(user, &search)
-                .await
-                .map_err(conversation_error)?;
-            Ok(display(presentation::history_matches(&matches)))
-        }
-        Command::OpenExchange { message_id } => {
-            let Some(id) = message_id.filter(|id| valid_uuid(id)) else {
-                return Ok(validation("Usage: /history exchange <message-id>"));
-            };
-            let exchange = services
-                .conversation_exchange(user, &id)
-                .await
-                .map_err(conversation_error)?;
-            Ok(display(presentation::exchange(&exchange)))
-        }
-        Command::OpenHistory { conversation_id } => {
-            let Some(id) = conversation_id.filter(|id| valid_uuid(id)) else {
-                return Ok(validation("/history open <conversation-id>"));
-            };
-            match services.activate_conversation(user, &id, context.now).await {
-                Ok(()) => Ok(mutated(format!("Resumed conversation: {id}"))),
-                Err(ConversationError::NotFound) => Ok(not_found("Conversation not found.")),
-                Err(error) => Err(conversation_error(error)),
-            }
-        }
-        Command::DeleteHistory { arguments } => {
-            let fields = arguments.split_whitespace().collect::<Vec<_>>();
-            let [target, "confirm"] = fields.as_slice() else {
-                return Ok(validation(
-                    "/history delete <conversation-id|current> confirm",
-                ));
-            };
-            let target = if *target == "current" {
-                None
-            } else if valid_uuid(target) {
-                Some(*target)
-            } else {
-                return Ok(validation(
-                    "/history delete <conversation-id|current> confirm",
-                ));
-            };
-            match services.delete_conversation(user, target).await {
-                Ok(()) => Ok(mutated("Conversation permanently deleted.")),
-                Err(ConversationError::NotFound) => Ok(not_found("Conversation not found.")),
-                Err(error) => Err(conversation_error(error)),
-            }
-        }
-        Command::ExportHistory { target } => {
-            let target = match target.as_deref() {
-                None | Some("all") => None,
-                Some(id) if valid_uuid(id) => Some(id),
-                Some(_) => return Ok(validation("/history export [conversation-id|all]")),
-            };
-            let export = match services.export_conversations(user, target).await {
-                Ok(export) => export,
-                Err(ConversationError::NotFound) => {
-                    return Ok(not_found("Conversation history is empty."));
-                }
-                Err(ConversationError::ExportTooLarge) => {
-                    return Ok(input_too_large(
-                        "Conversation export exceeds the export limit.",
-                    ));
-                }
-                Err(error) => return Err(conversation_error(error)),
-            };
-            let Some(bytes) = serialize_export(&export).map_err(CommandError::internal)? else {
-                return Ok(input_too_large(
-                    "Conversation export exceeds the 10 MiB export limit.",
-                ));
-            };
-            let file_name = target
-                .map(|id| format!("conversation-{id}.json"))
-                .unwrap_or_else(|| "conversation-history.json".to_owned());
-            Ok(CommandOutcome {
-                artifact: Some(NeutralArtifact {
-                    file_name,
-                    media_type: "application/json".to_owned(),
-                    bytes,
-                }),
-                ..CommandOutcome::default()
-            })
-        }
         Command::Docs { topic } => {
             if let Some(topic) = topic {
                 return Ok(match super::catalog::usage(&topic) {
@@ -299,1354 +95,6 @@ pub(crate) async fn execute(
             Ok(display(format!(
                 "Workspace guide\nClick the workspace name or press F2 to switch. Tab / Shift+Tab cycles workspaces. Click a suggestion or press Tab to fill it; Enter submits. Scroll with the wheel or PgUp/PgDn. F5 refreshes. F9 opens the game. Esc detaches; Ctrl+C shuts down.\n\nToday: select an item for its available actions. Actions: F6 approve, F7 reject. Routines: Enter history, F6 run, F7 pause, F8 resume. Inbox: Ctrl+R marks items read.\n\nCommands\nUse /docs <command> for its arguments. Administrator permissions still apply.\n\n{commands}"
             )))
-        }
-        Command::ListProviders => {
-            if !user.is_admin() {
-                return Ok(forbidden("Only administrators can manage models."));
-            }
-            let providers = services.list_providers(user).await.map_err(catalog_error)?;
-            Ok(display(format!(
-                "{}\nSet up or replace a key in the terminal: /setup <source>",
-                presentation::providers(&providers)
-            )))
-        }
-        Command::ListModels => {
-            let models = services
-                .selectable_models(user)
-                .await
-                .map_err(catalog_error)?;
-            let mut text = presentation::selectable_models(&models);
-            if user.is_admin() {
-                text.push_str("\nBrowse models by source: /model browse");
-            }
-            let mut outcome = display(text);
-            outcome.menu_text = Some(presentation::selectable_models_heading(&models).to_owned());
-            if user.is_admin() {
-                outcome
-                    .model_choices
-                    .push(("Browse provider catalogs".into(), "/model browse".into()));
-            }
-            outcome.model_choices.extend(models.models.iter().map(|m| {
-                (
-                    presentation::selectable_model(m),
-                    format!("/model set {}", m.alias),
-                )
-            }));
-            Ok(outcome)
-        }
-        Command::BrowseModels { arguments } => {
-            if !user.is_admin() {
-                return Ok(forbidden(
-                    "Only administrators can browse provider catalogs.",
-                ));
-            }
-            let mut fields = arguments.split_whitespace();
-            let Some(source) = fields.next() else {
-                let sources = services.list_providers(user).await.map_err(catalog_error)?;
-                let lines = sources
-                    .iter()
-                    .filter(|p| p.enabled)
-                    .map(|p| format!("/model browse {} ({})", p.name, p.kind.as_str()))
-                    .collect::<Vec<_>>();
-                let mut outcome =
-                    display(format!("Choose a configured source:\n{}", lines.join("\n")));
-                outcome.menu_text = Some("Choose a configured source:".into());
-                outcome.model_choices = sources
-                    .into_iter()
-                    .filter(|p| p.enabled)
-                    .map(|p| {
-                        (
-                            format!("{} ({})", p.name, p.kind.as_str()),
-                            format!("/model browse {}", p.name),
-                        )
-                    })
-                    .collect();
-                return Ok(outcome);
-            };
-            let mut refresh = false;
-            let mut tools = false;
-            let mut page = 1usize;
-            let mut terms = Vec::new();
-            for field in fields {
-                match field {
-                    "--refresh" => refresh = true,
-                    "--tools" => tools = true,
-                    _ if field.starts_with("page=") => {
-                        let Some(n) = field[5..].parse::<usize>().ok().filter(|n| *n > 0) else {
-                            return Ok(validation("Use page=1 or higher."));
-                        };
-                        page = n;
-                    }
-                    _ => terms.push(field),
-                }
-            }
-            match services
-                .browse_models(user, source, refresh, context.now)
-                .await
-            {
-                Ok(list) => {
-                    let enabled = services
-                        .selectable_models(user)
-                        .await
-                        .map_err(catalog_error)?;
-                    Ok(presentation::discovered_models(
-                        source,
-                        &list,
-                        &terms.join(" "),
-                        tools,
-                        page,
-                        &enabled,
-                    ))
-                }
-                Err(error) => catalog_failure(error),
-            }
-        }
-        Command::UseDiscoveredModel { arguments } => {
-            if !user.is_admin() {
-                return Ok(forbidden("Only administrators can enable models."));
-            }
-            let mut fields = arguments.split_whitespace().peekable();
-            let (Some(source), Some(choice)) = (fields.next(), fields.next()) else {
-                return Ok(validation(
-                    "/model use <source> <model-id|choice> [alias] [context=N] [output=N] [caps=text,tools,...]",
-                ));
-            };
-            let alias = fields.next_if(|field| !field.contains('='));
-            let Some(options) = crate::model::discovery::Overrides::parse(fields) else {
-                return Ok(validation(
-                    "Invalid options. Use context=N, output=N, or caps=text,tools,...",
-                ));
-            };
-            match services
-                .enable_model_choice(user, source, choice, alias, options, context.now)
-                .await
-            {
-                Ok(alias) => Ok(mutated(format!(
-                    "Enabled and selected {alias} from {source}. The deployment default is unchanged."
-                ))),
-                Err(error) => catalog_failure(error),
-            }
-        }
-        Command::SelectModel { alias } => {
-            let Some(alias) = alias else {
-                return Ok(validation("Usage: /model set <alias>"));
-            };
-            match services.select_model(user, &alias, context.now).await {
-                Ok(()) => Ok(mutated(format!("Model selected: {alias}"))),
-                Err(CatalogError::ModelUnavailable) => Ok(not_found(
-                    "That model alias is unavailable. Use /model to see available choices.",
-                )),
-                Err(error) => Err(catalog_error(error)),
-            }
-        }
-        Command::ResetModelSelection => {
-            services
-                .reset_model_selection(user, context.now)
-                .await
-                .map_err(catalog_error)?;
-            Ok(mutated(
-                "Model selection reset. You now follow the administrator default.",
-            ))
-        }
-        Command::ListModelCatalog => {
-            if !user.is_admin() {
-                return Ok(forbidden("Only administrators can manage models."));
-            }
-            let (default, models) = services.model_catalog(user).await.map_err(catalog_error)?;
-            Ok(display(presentation::model_catalog(&default, &models)))
-        }
-        Command::Setup { target } => {
-            let providers = services.list_providers(user).await;
-            let providers = match providers {
-                Ok(values) => values,
-                Err(error) => return catalog_failure(error),
-            };
-            let mut targets = crate::model::ModelProvider::setup_targets(&providers).into_iter();
-            let Some(target) = target else {
-                let choices: Vec<_> = targets
-                    .map(|(name, provider)| {
-                        (
-                            if provider.kind == ProviderKind::ChatGpt {
-                                "Continue with ChatGPT".into()
-                            } else {
-                                name.to_owned()
-                            },
-                            format!("/setup {name}"),
-                        )
-                    })
-                    .collect();
-                let mut text = String::from("Choose a setup target:");
-                for (_, command) in &choices {
-                    text.push('\n');
-                    text.push_str(command);
-                }
-                if choices.is_empty() {
-                    text.push_str("\nNo enabled providers. Add one with /provider add.");
-                }
-                let mut outcome = display(text);
-                outcome.menu_text = Some("Choose a setup target:".into());
-                outcome.model_choices = choices;
-                return Ok(outcome);
-            };
-            let Some((_, provider)) = targets.find(|(name, _)| *name == target) else {
-                return Ok(not_found(
-                    "Unknown setup target. Run /setup to see available choices.",
-                ));
-            };
-            if provider.kind == ProviderKind::ChatGpt {
-                if context.origin.source.transport != crate::transport::Transport::terminal() {
-                    return Ok(validation(
-                        "Open the local terminal and run /setup chatgpt to sign in.",
-                    ));
-                }
-                if let Err(message) = crate::model::chatgpt::login(provider, user.id).await {
-                    return Ok(validation(message));
-                }
-                let list = match services
-                    .browse_models(user, &provider.name, true, Utc::now())
-                    .await
-                {
-                    Ok(list) => list,
-                    Err(error) => return catalog_failure(error),
-                };
-                let enabled = services
-                    .selectable_models(user)
-                    .await
-                    .map_err(catalog_error)?;
-                let mut outcome =
-                    presentation::discovered_models(&provider.name, &list, "", false, 1, &enabled);
-                let connected = "Connected to your ChatGPT plan. Choose a model below. Manage usage: https://chatgpt.com/settings/usage";
-                outcome.display.messages.insert(0, connected.into());
-                if let Some(menu) = &mut outcome.menu_text {
-                    *menu = format!("{connected}\n\n{menu}");
-                }
-                return Ok(outcome);
-            }
-            let instructions = if provider.credential_id.is_some() {
-                "A key is already saved. Enter a new key to replace it, or Esc to keep it."
-            } else if provider.kind == ProviderKind::OpenRouter
-                || provider.api_key_env.is_some()
-                || provider.base_url.host_str() == Some("api.groq.com")
-            {
-                "Enter the provider's API key for chat."
-            } else {
-                "If your endpoint requires a bearer API key, enter it. For a keyless endpoint, press Esc; no setup is needed."
-            };
-            let mut outcome = display(format!(
-                "Setup for {} at {}\n{instructions}\nUse the private prompt in the attached terminal. Never send a key as a command or chat message.",
-                provider.name, provider.base_url
-            ));
-            outcome.credential_prompt = Some(provider.name.clone());
-            Ok(outcome)
-        }
-        Command::AddProvider { arguments } => {
-            if !user.is_admin() {
-                return Ok(forbidden("Only administrators can manage models."));
-            }
-            let fields = arguments.split_whitespace().collect::<Vec<_>>();
-            let [name, kind, base_url, rest @ ..] = fields.as_slice() else {
-                return Ok(validation(
-                    "/provider add <name> <openrouter|openai_compatible> <base-url> [api-key-env|none]",
-                ));
-            };
-            let api_key_env = rest.first().copied().unwrap_or("none");
-            if api_key_env != "none" && std::env::var_os(api_key_env).is_none() {
-                return Ok(validation(
-                    "The API-key environment variable is not available to this process.",
-                ));
-            }
-            let provider = ProviderKind::try_from(*kind)
-                .ok()
-                .zip(reqwest::Url::parse(base_url).ok())
-                .and_then(|(kind, url)| {
-                    NewProvider::new(
-                        *name,
-                        kind,
-                        url,
-                        (api_key_env != "none").then(|| api_key_env.to_owned()),
-                    )
-                    .ok()
-                });
-            let Some(provider) = provider else {
-                return Ok(validation("Provider configuration is invalid."));
-            };
-            match services.add_provider(user, &provider, context.now).await {
-                Ok(()) => Ok(mutated(format!(
-                    "Provider added. If it requires an API key, run /setup {name} in the terminal."
-                ))),
-                Err(error) => catalog_failure(error),
-            }
-        }
-        Command::DisableProvider { name } => {
-            if !user.is_admin() {
-                return Ok(forbidden("Only administrators can manage models."));
-            }
-            let Some(name) = name else {
-                return Ok(validation("/provider disable <name>"));
-            };
-            match services.disable_provider(user, &name, context.now).await {
-                Ok(()) => Ok(mutated("Provider disabled.")),
-                Err(error) => catalog_failure(error),
-            }
-        }
-        Command::AddModel { arguments } => {
-            if !user.is_admin() {
-                return Ok(forbidden("Only administrators can manage models."));
-            }
-            let fields = arguments.split_whitespace().collect::<Vec<_>>();
-            let [
-                alias,
-                provider,
-                model_id,
-                capabilities,
-                context_window,
-                max_output_tokens,
-            ] = fields.as_slice()
-            else {
-                return Ok(validation(
-                    "/model add <alias> <provider> <model-id> <capabilities> <context> <max-output>",
-                ));
-            };
-            let model = ModelCapabilities::parse(capabilities)
-                .ok()
-                .zip(positive_u32(context_window))
-                .zip(positive_u32(max_output_tokens))
-                .and_then(|((capabilities, context_window), max_output_tokens)| {
-                    NewModelProfile::new(
-                        *alias,
-                        *provider,
-                        *model_id,
-                        capabilities,
-                        context_window,
-                        max_output_tokens,
-                    )
-                    .ok()
-                });
-            let Some(model) = model else {
-                return Ok(validation("Model configuration is invalid."));
-            };
-            match services.add_model(user, &model, context.now).await {
-                Ok(()) => Ok(mutated("Model alias added.")),
-                Err(error) => catalog_failure(error),
-            }
-        }
-        Command::SetDefaultModel { alias } => {
-            if !user.is_admin() {
-                return Ok(forbidden("Only administrators can manage models."));
-            }
-            let Some(alias) = alias else {
-                return Ok(validation("/model default <alias>"));
-            };
-            match services.set_default_model(user, &alias, context.now).await {
-                Ok(()) => Ok(mutated("Default model updated.")),
-                Err(error) => catalog_failure(error),
-            }
-        }
-        Command::DisableModel { alias } => {
-            if !user.is_admin() {
-                return Ok(forbidden("Only administrators can manage models."));
-            }
-            let Some(alias) = alias else {
-                return Ok(validation("/model disable <alias>"));
-            };
-            match services.disable_model(user, &alias, context.now).await {
-                Ok(()) => Ok(mutated("Model alias disabled.")),
-                Err(error) => catalog_failure(error),
-            }
-        }
-        Command::ListApprovals => {
-            let approvals = services
-                .pending_approvals(user, context.now)
-                .await
-                .map_err(conversation_error)?;
-            if approvals.is_empty() {
-                Ok(display("No actions are waiting for approval."))
-            } else {
-                Ok(CommandOutcome {
-                    approvals: presentation::approvals(approvals, user.timezone),
-                    ..CommandOutcome::default()
-                })
-            }
-        }
-        Command::ApprovalAudit { window, all_users } => {
-            if all_users && !user.is_admin() {
-                return Ok(forbidden(
-                    "Only administrators can view system approval events.",
-                ));
-            }
-            let (days, label) = match window.as_deref().unwrap_or("7d") {
-                "24h" => (1, "24h"),
-                "7d" => (7, "7d"),
-                "30d" => (30, "30d"),
-                _ => return Ok(approval_audit_usage(all_users)),
-            };
-            let events = services
-                .approval_audit(user, all_users, days, context.now)
-                .await
-                .map_err(conversation_error)?;
-            Ok(display(presentation::approval_audit(
-                &events,
-                label,
-                all_users,
-                user.timezone,
-            )))
-        }
-        Command::DecideApproval {
-            approval_id,
-            decision,
-        } => {
-            let Some(approval_id) = approval_id.filter(|id| valid_uuid(id)) else {
-                return Ok(validation(
-                    "Usage: /approve <approval-id> or /reject <approval-id>",
-                ));
-            };
-            let result = match services
-                .decide_approval(
-                    user,
-                    &approval_id,
-                    decision,
-                    ApprovalProvenance {
-                        identity_id: user.identity_id.clone(),
-                        transport: user.principal.transport.clone(),
-                        method: context.approval_method,
-                    },
-                    context.now,
-                )
-                .await
-            {
-                Ok(result) => result,
-                Err(ConversationError::ApprovalUnavailable) => {
-                    return Ok(conflict(
-                        "That approval is unavailable or was already decided.",
-                    ));
-                }
-                Err(error) => return Err(conversation_error(error)),
-            };
-            let mut outcome = if result.approved {
-                mutated("Action approved.")
-            } else {
-                mutated("Action rejected or expired.")
-            };
-            if let Some(turn) = result.outcome {
-                append_turn_outcome(&mut outcome, turn, user.timezone);
-            }
-            Ok(outcome)
-        }
-        Command::Today => {
-            let snapshot = match services.today(user, context.now).await {
-                Ok(snapshot) => snapshot,
-                Err(error) => return today_failure(error),
-            };
-            Ok(display(presentation::today(&snapshot)))
-        }
-        Command::TodayDelivery { arguments } => {
-            let fields = arguments.split_whitespace().collect::<Vec<_>>();
-            match fields.as_slice() {
-                [] | ["show"] => {
-                    let delivery = match services.today_delivery(user).await {
-                        Ok(delivery) => delivery,
-                        Err(error) => return automation_failure(error),
-                    };
-                    Ok(display(presentation::today_delivery_settings(
-                        delivery.as_ref(),
-                    )))
-                }
-                ["set", "daily", time] => {
-                    let Some(recurrence) = parse_recurrence_rule(time, None) else {
-                        return Ok(today_delivery_usage());
-                    };
-                    let delivery = match services
-                        .set_today_delivery(
-                            user,
-                            &context.origin.delivery_target,
-                            recurrence,
-                            context.now,
-                        )
-                        .await
-                    {
-                        Ok(delivery) => delivery,
-                        Err(error) => return automation_failure(error),
-                    };
-                    Ok(mutated(format!(
-                        "Scheduled Today delivery updated. Next delivery: {}.",
-                        delivery
-                            .next_run_at
-                            .map(|value| value.to_rfc3339())
-                            .unwrap_or_else(|| "needs attention".to_owned())
-                    )))
-                }
-                ["set", "weekly", weekdays, time] => {
-                    let Some(recurrence) = parse_recurrence_rule(time, Some(weekdays)) else {
-                        return Ok(today_delivery_usage());
-                    };
-                    let delivery = match services
-                        .set_today_delivery(
-                            user,
-                            &context.origin.delivery_target,
-                            recurrence,
-                            context.now,
-                        )
-                        .await
-                    {
-                        Ok(delivery) => delivery,
-                        Err(error) => return automation_failure(error),
-                    };
-                    Ok(mutated(format!(
-                        "Scheduled Today delivery updated. Next delivery: {}.",
-                        delivery
-                            .next_run_at
-                            .map(|value| value.to_rfc3339())
-                            .unwrap_or_else(|| "needs attention".to_owned())
-                    )))
-                }
-                ["pause"] => {
-                    let Some(delivery) = (match services.today_delivery(user).await {
-                        Ok(delivery) => delivery,
-                        Err(error) => return automation_failure(error),
-                    }) else {
-                        return Ok(not_found("Scheduled Today delivery is off."));
-                    };
-                    let key = automation_idempotency_key(&context.origin.source, "today-pause");
-                    let outcome = match services
-                        .pause_automation(
-                            user,
-                            delivery.id,
-                            Some(delivery.revision),
-                            &key,
-                            context.now,
-                        )
-                        .await
-                    {
-                        Ok(outcome) => outcome,
-                        Err(error) => return automation_failure(error),
-                    };
-                    Ok(automation_mutation_outcome(
-                        outcome,
-                        "Scheduled Today delivery paused",
-                    ))
-                }
-                ["resume"] | ["resume", "earlier" | "later" | "skip"] => {
-                    let resolution = fields.get(1).map(|value| {
-                        value
-                            .parse::<ResumeResolution>()
-                            .expect("matched resolution")
-                    });
-                    let Some(delivery) = (match services.today_delivery(user).await {
-                        Ok(delivery) => delivery,
-                        Err(error) => return automation_failure(error),
-                    }) else {
-                        return Ok(not_found("Scheduled Today delivery is off."));
-                    };
-                    let key = automation_idempotency_key(&context.origin.source, "today-resume");
-                    let outcome = match services
-                        .resume_automation(
-                            user,
-                            delivery.id,
-                            Some(delivery.revision),
-                            resolution,
-                            &key,
-                            context.now,
-                        )
-                        .await
-                    {
-                        Ok(outcome) => outcome,
-                        Err(error) => return automation_failure(error),
-                    };
-                    Ok(automation_mutation_outcome(
-                        outcome,
-                        "Scheduled Today delivery resumed",
-                    ))
-                }
-                ["off", "confirm"] => {
-                    let Some(delivery) = (match services.today_delivery(user).await {
-                        Ok(delivery) => delivery,
-                        Err(error) => return automation_failure(error),
-                    }) else {
-                        return Ok(mutated("Scheduled Today delivery is already off."));
-                    };
-                    if delivery.status == AutomationStatus::Cancelled {
-                        return Ok(mutated("Scheduled Today delivery is already off."));
-                    }
-                    let key = automation_idempotency_key(&context.origin.source, "today-off");
-                    let outcome = match services
-                        .cancel_automation(
-                            user,
-                            delivery.id,
-                            Some(delivery.revision),
-                            &key,
-                            context.now,
-                        )
-                        .await
-                    {
-                        Ok(outcome) => outcome,
-                        Err(error) => return automation_failure(error),
-                    };
-                    Ok(automation_mutation_outcome(
-                        outcome,
-                        "Scheduled Today delivery turned off",
-                    ))
-                }
-                _ => Ok(today_delivery_usage()),
-            }
-        }
-        Command::CreateAutomation { arguments } => {
-            let Some(recurrence_and_content) = parse_automation_create(&arguments) else {
-                return Ok(automation_create_usage());
-            };
-            let request = CreateAutomationRequest {
-                content: recurrence_and_content.1,
-                delivery_target: context.origin.delivery_target.clone(),
-                timezone: user.timezone,
-                recurrence: recurrence_and_content.0,
-                agent_model_alias: None,
-                agent_action_policy: None,
-                agent_action_scope: None,
-            };
-            let key = automation_idempotency_key(&context.origin.source, "create");
-            let outcome = match services
-                .create_automation(user, &request, &key, context.now)
-                .await
-            {
-                Ok(outcome) => outcome,
-                Err(error) => return automation_failure(error),
-            };
-            Ok(automation_mutation_outcome(outcome, "Automation created"))
-        }
-        Command::ListAutomations { filter } => {
-            let filter = match filter.as_deref().unwrap_or("active") {
-                "active" => AutomationListFilter::Active,
-                "all" => AutomationListFilter::All,
-                _ => return Ok(validation("Usage: /automation [active|all]")),
-            };
-            let automations = match services
-                .list_automations(user, filter, AUTOMATION_LIST_LIMIT)
-                .await
-            {
-                Ok(automations) => automations,
-                Err(error) => return automation_failure(error),
-            };
-            Ok(display(presentation::automations(&automations)))
-        }
-        Command::ShowAutomation { id } => {
-            let Some(id) = id.and_then(|value| value.parse::<AutomationId>().ok()) else {
-                return Ok(validation("Usage: /automation show <automation-id>"));
-            };
-            let automation = match services.show_automation(user, id).await {
-                Ok(automation) => automation,
-                Err(error) => return automation_failure(error),
-            };
-            Ok(display(presentation::automation(&automation)))
-        }
-        Command::PauseAutomation { id } => {
-            let Some(id) = id.and_then(|value| value.parse::<AutomationId>().ok()) else {
-                return Ok(validation("Usage: /automation pause <automation-id>"));
-            };
-            let key = automation_idempotency_key(&context.origin.source, "pause");
-            let outcome = match services
-                .pause_automation(user, id, None, &key, context.now)
-                .await
-            {
-                Ok(outcome) => outcome,
-                Err(error) => return automation_failure(error),
-            };
-            Ok(automation_mutation_outcome(outcome, "Automation paused"))
-        }
-        Command::ResumeAutomation { arguments } => {
-            let fields = arguments.split_whitespace().collect::<Vec<_>>();
-            let (id, resolution) = match fields.as_slice() {
-                [id] => (*id, None),
-                [id, resolution] => {
-                    let Ok(resolution) = resolution.parse::<ResumeResolution>() else {
-                        return Ok(automation_resume_usage());
-                    };
-                    (*id, Some(resolution))
-                }
-                _ => return Ok(automation_resume_usage()),
-            };
-            let Ok(id) = id.parse::<AutomationId>() else {
-                return Ok(automation_resume_usage());
-            };
-            let key = automation_idempotency_key(&context.origin.source, "resume");
-            let outcome = match services
-                .resume_automation(user, id, None, resolution, &key, context.now)
-                .await
-            {
-                Ok(outcome) => outcome,
-                Err(error) => return automation_failure(error),
-            };
-            Ok(automation_mutation_outcome(outcome, "Automation resumed"))
-        }
-        Command::CancelAutomation { arguments } => {
-            let fields = arguments.split_whitespace().collect::<Vec<_>>();
-            let [id, "confirm"] = fields.as_slice() else {
-                return Ok(validation(
-                    "Usage: /automation cancel <automation-id> confirm",
-                ));
-            };
-            let Ok(id) = id.parse::<AutomationId>() else {
-                return Ok(validation(
-                    "Usage: /automation cancel <automation-id> confirm",
-                ));
-            };
-            let key = automation_idempotency_key(&context.origin.source, "cancel");
-            let outcome = match services
-                .cancel_automation(user, id, None, &key, context.now)
-                .await
-            {
-                Ok(outcome) => outcome,
-                Err(error) => return automation_failure(error),
-            };
-            Ok(automation_mutation_outcome(outcome, "Automation cancelled"))
-        }
-        Command::CreateRoutine { arguments } => {
-            let Some((recurrence, action_policy, action_scope, goal)) =
-                parse_routine_create(&arguments)
-            else {
-                return Ok(routine_create_usage());
-            };
-            let model_alias = match services.selected_model_alias(user).await {
-                Ok(alias) => alias,
-                Err(error) => return catalog_failure(error),
-            };
-            let request = CreateAutomationRequest {
-                content: goal,
-                delivery_target: context.origin.delivery_target.clone(),
-                timezone: user.timezone,
-                recurrence,
-                agent_model_alias: Some(model_alias),
-                agent_action_policy: Some(action_policy),
-                agent_action_scope: Some(action_scope),
-            };
-            let key = automation_idempotency_key(&context.origin.source, "routine_create");
-            let outcome = match services
-                .create_agent_routine(user, &request, &key, context.now)
-                .await
-            {
-                Ok(outcome) => outcome,
-                Err(error) => return automation_failure(error),
-            };
-            Ok(automation_mutation_outcome(
-                outcome,
-                &format!(
-                    "Routine created (actions {}, tools {})",
-                    action_policy.as_str(),
-                    action_scope.as_str()
-                ),
-            ))
-        }
-        Command::ListRoutines { filter } => {
-            let filter = match filter.as_deref().unwrap_or("active") {
-                "active" => AutomationListFilter::Active,
-                "all" => AutomationListFilter::All,
-                _ => return Ok(validation("Usage: /routine [active|all]")),
-            };
-            let routines = match services
-                .list_agent_routines(user, filter, AUTOMATION_LIST_LIMIT)
-                .await
-            {
-                Ok(routines) => routines,
-                Err(error) => return automation_failure(error),
-            };
-            Ok(display(presentation::agent_routines(&routines)))
-        }
-        Command::ShowRoutine { id } => {
-            let Some(id) = id.and_then(|value| value.parse::<AutomationId>().ok()) else {
-                return Ok(validation("Usage: /routine show <routine-id>"));
-            };
-            let routine = match services.show_agent_routine(user, id).await {
-                Ok(routine) => routine,
-                Err(error) => return automation_failure(error),
-            };
-            Ok(display(presentation::agent_routine(&routine)))
-        }
-        Command::RunRoutine { id } => {
-            let Some(id) = id.and_then(|value| value.parse::<AutomationId>().ok()) else {
-                return Ok(validation("Usage: /routine run <routine-id>"));
-            };
-            match services.run_agent_routine_now(user, id, context.now).await {
-                Ok(_) => Ok(mutated("Routine run queued.")),
-                Err(error) => automation_failure(error),
-            }
-        }
-        Command::ListRoutineRuns { id } => {
-            let Some(id) = id.and_then(|value| value.parse::<AutomationId>().ok()) else {
-                return Ok(validation("Usage: /routine runs <routine-id>"));
-            };
-            let runs = match services
-                .list_agent_runs(user, Some(id), ROUTINE_RUN_LIST_LIMIT)
-                .await
-            {
-                Ok(runs) => runs,
-                Err(error) => return automation_failure(error),
-            };
-            Ok(display(presentation::agent_runs(&runs)))
-        }
-        Command::ShowRoutineRun { id } => {
-            let Some(id) = id.filter(|value| Uuid::parse_str(value).is_ok()) else {
-                return Ok(validation("Usage: /routine runs show <run-id>"));
-            };
-            let run = match services.show_agent_run(user, &id).await {
-                Ok(run) => run,
-                Err(error) => return automation_failure(error),
-            };
-            Ok(display(presentation::agent_run(&run)))
-        }
-        Command::ShowRoutineDashboard => {
-            let dashboard = match services.agent_routine_dashboard(user, context.now).await {
-                Ok(dashboard) => dashboard,
-                Err(error) => return automation_failure(error),
-            };
-            Ok(display(presentation::agent_routine_dashboard(&dashboard)))
-        }
-        Command::SetRoutineGoal { arguments } => {
-            let Some((id, goal)) = split_argument(&arguments) else {
-                return Ok(routine_goal_usage());
-            };
-            let Ok(id) = id.parse::<AutomationId>() else {
-                return Ok(routine_goal_usage());
-            };
-            let routine = match services
-                .set_agent_routine_goal(user, id, goal, context.now)
-                .await
-            {
-                Ok(routine) => routine,
-                Err(error) => return automation_failure(error),
-            };
-            Ok(mutated(format!(
-                "Routine goal updated (revision {}).",
-                routine.automation.revision
-            )))
-        }
-        Command::SetRoutineSchedule { arguments } => {
-            let Some((id, recurrence)) = parse_routine_schedule(&arguments) else {
-                return Ok(routine_schedule_usage());
-            };
-            let routine = match services
-                .set_agent_routine_schedule(user, id, recurrence, context.now)
-                .await
-            {
-                Ok(routine) => routine,
-                Err(error) => return automation_failure(error),
-            };
-            Ok(mutated(format!(
-                "Routine schedule updated (revision {}).",
-                routine.automation.revision
-            )))
-        }
-        Command::SetRoutineModel { arguments } => {
-            let fields = arguments.split_whitespace().collect::<Vec<_>>();
-            let [id, alias] = fields.as_slice() else {
-                return Ok(routine_model_usage());
-            };
-            let Ok(id) = id.parse::<AutomationId>() else {
-                return Ok(routine_model_usage());
-            };
-            match services.validate_model_alias(user, alias).await {
-                Ok(()) => {}
-                Err(CatalogError::ModelUnavailable) => {
-                    return Ok(not_found("Model alias is unavailable."));
-                }
-                Err(error) => return catalog_failure(error),
-            }
-            let routine = match services
-                .set_agent_routine_model(user, id, alias, context.now)
-                .await
-            {
-                Ok(routine) => routine,
-                Err(error) => return automation_failure(error),
-            };
-            Ok(mutated(format!(
-                "Routine model set to {} (revision {}).",
-                routine.model_alias, routine.automation.revision
-            )))
-        }
-        Command::SetRoutineSkill { arguments } => {
-            let usage = || validation("Usage: /routine skill <routine-id> <skill-name|none>");
-            let fields = arguments.split_whitespace().collect::<Vec<_>>();
-            let [id, name] = fields.as_slice() else {
-                return Ok(usage());
-            };
-            let Ok(id) = id.parse::<AutomationId>() else {
-                return Ok(usage());
-            };
-            // Pin the skill's current revision; later edits don't change the routine.
-            let pin = if name.eq_ignore_ascii_case("none") {
-                None
-            } else {
-                match services.show_skill(user, name, None).await {
-                    Ok(skill) => Some(crate::automation::SkillPin {
-                        name: skill.name,
-                        revision: skill.revision,
-                    }),
-                    Err(error) => return skill_failure(error),
-                }
-            };
-            let routine = match services
-                .set_agent_routine_skill(user, id, pin.as_ref(), context.now)
-                .await
-            {
-                Ok(routine) => routine,
-                Err(error) => return automation_failure(error),
-            };
-            Ok(mutated(match routine.skill {
-                Some(pin) => format!(
-                    "Routine now follows skill {} at revision {} (routine revision {}). Later edits to the skill don't apply until you run this again.",
-                    pin.name, pin.revision, routine.automation.revision
-                ),
-                None => format!(
-                    "Routine no longer uses a skill (revision {}).",
-                    routine.automation.revision
-                ),
-            }))
-        }
-        Command::SetRoutinePolicy { arguments } => {
-            let fields = arguments.split_whitespace().collect::<Vec<_>>();
-            let [id, policy] = fields.as_slice() else {
-                return Ok(validation(
-                    "Usage: /routine policy <routine-id> <read_only|internal_write|external_write|destructive>",
-                ));
-            };
-            let (Ok(id), Ok(policy)) = (
-                id.parse::<AutomationId>(),
-                policy.parse::<RoutineActionPolicy>(),
-            ) else {
-                return Ok(validation(
-                    "Usage: /routine policy <routine-id> <read_only|internal_write|external_write|destructive>",
-                ));
-            };
-            let routine = match services
-                .set_agent_routine_action_policy(user, id, policy, context.now)
-                .await
-            {
-                Ok(routine) => routine,
-                Err(error) => return automation_failure(error),
-            };
-            Ok(mutated(format!(
-                "Routine action policy set to {} (revision {}).",
-                routine.action_policy.as_str(),
-                routine.automation.revision
-            )))
-        }
-        Command::SetRoutineScope { arguments } => {
-            let fields = arguments.split_whitespace().collect::<Vec<_>>();
-            let [id, scope] = fields.as_slice() else {
-                return Ok(routine_scope_usage());
-            };
-            let (Ok(id), Ok(scope)) = (
-                id.parse::<AutomationId>(),
-                scope.parse::<RoutineActionScope>(),
-            ) else {
-                return Ok(routine_scope_usage());
-            };
-            let routine = match services
-                .set_agent_routine_action_scope(user, id, scope, context.now)
-                .await
-            {
-                Ok(routine) => routine,
-                Err(error) => return automation_failure(error),
-            };
-            Ok(mutated(format!(
-                "Routine action tools set to {} (revision {}).",
-                routine.action_scope.as_str(),
-                routine.automation.revision
-            )))
-        }
-        Command::PauseRoutine { id } => {
-            let Some(id) = id.and_then(|value| value.parse::<AutomationId>().ok()) else {
-                return Ok(validation("Usage: /routine pause <routine-id>"));
-            };
-            if let Err(error) = services.show_agent_routine(user, id).await {
-                return automation_failure(error);
-            }
-            let key = automation_idempotency_key(&context.origin.source, "routine_pause");
-            let outcome = match services
-                .pause_automation(user, id, None, &key, context.now)
-                .await
-            {
-                Ok(outcome) => outcome,
-                Err(error) => return automation_failure(error),
-            };
-            Ok(automation_mutation_outcome(outcome, "Routine paused"))
-        }
-        Command::ResumeRoutine { arguments } => {
-            let fields = arguments.split_whitespace().collect::<Vec<_>>();
-            let (id, resolution) = match fields.as_slice() {
-                [id] => (*id, None),
-                [id, resolution] => {
-                    let Ok(resolution) = resolution.parse::<ResumeResolution>() else {
-                        return Ok(validation(
-                            "Usage: /routine resume <routine-id> [earlier|later|skip]",
-                        ));
-                    };
-                    (*id, Some(resolution))
-                }
-                _ => {
-                    return Ok(validation(
-                        "Usage: /routine resume <routine-id> [earlier|later|skip]",
-                    ));
-                }
-            };
-            let Ok(id) = id.parse::<AutomationId>() else {
-                return Ok(validation(
-                    "Usage: /routine resume <routine-id> [earlier|later|skip]",
-                ));
-            };
-            if let Err(error) = services.show_agent_routine(user, id).await {
-                return automation_failure(error);
-            }
-            let key = automation_idempotency_key(&context.origin.source, "routine_resume");
-            let outcome = match services
-                .resume_automation(user, id, None, resolution, &key, context.now)
-                .await
-            {
-                Ok(outcome) => outcome,
-                Err(error) => return automation_failure(error),
-            };
-            Ok(automation_mutation_outcome(outcome, "Routine resumed"))
-        }
-        Command::CancelRoutine { arguments } => {
-            let fields = arguments.split_whitespace().collect::<Vec<_>>();
-            let [id, "confirm"] = fields.as_slice() else {
-                return Ok(validation("Usage: /routine cancel <routine-id> confirm"));
-            };
-            let Ok(id) = id.parse::<AutomationId>() else {
-                return Ok(validation("Usage: /routine cancel <routine-id> confirm"));
-            };
-            if let Err(error) = services.show_agent_routine(user, id).await {
-                return automation_failure(error);
-            }
-            let key = automation_idempotency_key(&context.origin.source, "routine_cancel");
-            let outcome = match services
-                .cancel_automation(user, id, None, &key, context.now)
-                .await
-            {
-                Ok(outcome) => outcome,
-                Err(error) => return automation_failure(error),
-            };
-            Ok(automation_mutation_outcome(outcome, "Routine cancelled"))
-        }
-        Command::ListRoutineActions { filter } => {
-            let active_only = match filter.as_deref().unwrap_or("pending") {
-                "pending" => true,
-                "all" => false,
-                _ => return Ok(validation("Usage: /routine actions [pending|all]")),
-            };
-            let actions = match services
-                .list_agent_actions(user, active_only, AUTOMATION_LIST_LIMIT, context.now)
-                .await
-            {
-                Ok(actions) => actions,
-                Err(error) => return agent_action_failure(error),
-            };
-            Ok(display(presentation::agent_actions(
-                &actions,
-                user.timezone,
-            )))
-        }
-        Command::ShowRoutineAction { id } => {
-            let Some(id) = id.filter(|id| valid_uuid(id)) else {
-                return Ok(validation("Usage: /routine action show <action-id>"));
-            };
-            let action = match services.show_agent_action(user, &id, context.now).await {
-                Ok(action) => action,
-                Err(error) => return agent_action_failure(error),
-            };
-            Ok(display(presentation::agent_action(&action, user.timezone)))
-        }
-        Command::DecideRoutineAction { id, approve } => {
-            let usage = if approve {
-                "Usage: /routine action approve <action-id>"
-            } else {
-                "Usage: /routine action reject <action-id>"
-            };
-            let Some(id) = id.filter(|id| valid_uuid(id)) else {
-                return Ok(validation(usage));
-            };
-            match services
-                .decide_agent_action(
-                    user,
-                    &id,
-                    approve,
-                    context.approval_method.as_str(),
-                    context.now,
-                )
-                .await
-            {
-                Ok(()) if approve => Ok(mutated("Routine action approved for execution.")),
-                Ok(()) => Ok(mutated("Routine action rejected.")),
-                Err(error) => agent_action_failure(error),
-            }
-        }
-        Command::Timezone { value } => {
-            let Some(value) = value else {
-                return Ok(display(format!(
-                    "Your timezone is {}.",
-                    user.timezone.name()
-                )));
-            };
-            let Ok(timezone) = value.parse::<chrono_tz::Tz>() else {
-                return Ok(validation(
-                    "Invalid IANA timezone. Example: /timezone America/New_York",
-                ));
-            };
-            services
-                .update_timezone(user, timezone, context.now)
-                .await
-                .map_err(identity_error)?;
-            Ok(mutated(format!("Timezone updated to {}.", timezone.name())))
-        }
-        Command::Proactive { arguments } => {
-            let fields = arguments.split_whitespace().collect::<Vec<_>>();
-            match fields.as_slice() {
-                [] | ["show"] => {
-                    let settings = match services.proactive_settings(user).await {
-                        Ok(settings) => settings,
-                        Err(error) => return proactive_failure(error),
-                    };
-                    let follow_ups = services
-                        .scheduled_follow_ups(user)
-                        .await
-                        .map_err(CommandError::internal)?;
-                    Ok(display(presentation::proactive(
-                        &settings,
-                        follow_ups,
-                        user.timezone,
-                        context.now,
-                    )))
-                }
-                ["on"] => {
-                    let applied = match services
-                        .set_proactive_enabled(
-                            user,
-                            true,
-                            &context.origin.delivery_target,
-                            context.occurred_at,
-                            context.event_sequence,
-                            context.now,
-                        )
-                        .await
-                    {
-                        Ok(applied) => applied,
-                        Err(error) => return proactive_failure(error),
-                    };
-                    Ok(proactive_mutation_outcome(
-                        applied,
-                        "Proactive check-ins enabled.",
-                    ))
-                }
-                ["off"] => {
-                    let applied = match services
-                        .set_proactive_enabled(
-                            user,
-                            false,
-                            &context.origin.delivery_target,
-                            context.occurred_at,
-                            context.event_sequence,
-                            context.now,
-                        )
-                        .await
-                    {
-                        Ok(applied) => applied,
-                        Err(error) => return proactive_failure(error),
-                    };
-                    Ok(proactive_mutation_outcome(
-                        applied,
-                        "Proactive check-ins disabled.",
-                    ))
-                }
-                ["quiet", start, end] => {
-                    let Some((start, end)) = parse_quiet_hours(start, end) else {
-                        return Ok(proactive_usage());
-                    };
-                    let applied = match services
-                        .set_proactive_quiet_hours(
-                            user,
-                            start,
-                            end,
-                            context.occurred_at,
-                            context.event_sequence,
-                            context.now,
-                        )
-                        .await
-                    {
-                        Ok(applied) => applied,
-                        Err(error) => return proactive_failure(error),
-                    };
-                    Ok(proactive_mutation_outcome(
-                        applied,
-                        format!(
-                            "Proactive quiet hours updated to {}-{} {}.",
-                            start.format("%H:%M"),
-                            end.format("%H:%M"),
-                            user.timezone.name()
-                        ),
-                    ))
-                }
-                ["limit", limit] => {
-                    let Some(limit) = limit
-                        .parse::<u8>()
-                        .ok()
-                        .filter(|value| (1..=3).contains(value))
-                    else {
-                        return Ok(proactive_usage());
-                    };
-                    let applied = match services
-                        .set_proactive_daily_limit(
-                            user,
-                            limit,
-                            context.occurred_at,
-                            context.event_sequence,
-                            context.now,
-                        )
-                        .await
-                    {
-                        Ok(applied) => applied,
-                        Err(error) => return proactive_failure(error),
-                    };
-                    Ok(proactive_mutation_outcome(
-                        applied,
-                        format!("Proactive daily limit updated to {limit}."),
-                    ))
-                }
-                ["snooze", "off"] => {
-                    let applied = match services
-                        .set_proactive_snoozed_until(
-                            user,
-                            None,
-                            context.occurred_at,
-                            context.event_sequence,
-                            context.now,
-                        )
-                        .await
-                    {
-                        Ok(applied) => applied,
-                        Err(error) => return proactive_failure(error),
-                    };
-                    Ok(proactive_mutation_outcome(
-                        applied,
-                        "Proactive snooze cleared.",
-                    ))
-                }
-                ["snooze", duration] => {
-                    let Some(duration) = crate::reminder::commands::parse_snooze_duration(duration)
-                    else {
-                        return Ok(proactive_usage());
-                    };
-                    let until = context.occurred_at + duration;
-                    let applied = match services
-                        .set_proactive_snoozed_until(
-                            user,
-                            Some(until),
-                            context.occurred_at,
-                            context.event_sequence,
-                            context.now,
-                        )
-                        .await
-                    {
-                        Ok(applied) => applied,
-                        Err(error) => return proactive_failure(error),
-                    };
-                    Ok(proactive_mutation_outcome(
-                        applied,
-                        format!(
-                            "Proactive check-ins snoozed until {}.",
-                            until.with_timezone(&user.timezone).to_rfc3339()
-                        ),
-                    ))
-                }
-                _ => Ok(proactive_usage()),
-            }
-        }
-        Command::Companion { arguments } => {
-            let fields = arguments.split_whitespace().collect::<Vec<_>>();
-            match fields.as_slice() {
-                [] | ["show"] => {
-                    let settings = match services.behavior_settings(user).await {
-                        Ok(settings) => settings,
-                        Err(error) => return behavior_failure(error),
-                    };
-                    Ok(display(presentation::companion(&settings, context.now)))
-                }
-                ["profile", profile] => {
-                    let Ok(profile) = CompanionProfile::try_from(*profile) else {
-                        return Ok(companion_usage());
-                    };
-                    match services
-                        .set_companion_profile(user, profile, context.now)
-                        .await
-                    {
-                        Ok(()) => Ok(mutated(format!(
-                            "Companion profile set to {}.",
-                            profile.as_str()
-                        ))),
-                        Err(error) => behavior_failure(error),
-                    }
-                }
-                ["low_energy", "off"] => {
-                    match services.set_low_energy_until(user, None, context.now).await {
-                        Ok(()) => Ok(mutated("Low-energy mode turned off.")),
-                        Err(error) => behavior_failure(error),
-                    }
-                }
-                ["low_energy", hours] => {
-                    let Some(hours) = hours
-                        .parse::<u32>()
-                        .ok()
-                        .filter(|hours| (1..=MAX_LOW_ENERGY_HOURS).contains(hours))
-                    else {
-                        return Ok(companion_usage());
-                    };
-                    let until = context.occurred_at + TimeDelta::hours(i64::from(hours));
-                    match services
-                        .set_low_energy_until(user, Some(until), context.now)
-                        .await
-                    {
-                        Ok(()) => Ok(mutated(format!(
-                            "Low-energy mode enabled until {}.",
-                            until.with_timezone(&user.timezone).to_rfc3339()
-                        ))),
-                        Err(error) => behavior_failure(error),
-                    }
-                }
-                ["reset"] => match services.reset_companion_behavior(user, context.now).await {
-                    Ok(()) => Ok(mutated("Companion behavior reset to balanced.")),
-                    Err(error) => behavior_failure(error),
-                },
-                _ => Ok(companion_usage()),
-            }
-        }
-        Command::Usage { window, all_users } => {
-            if all_users && !user.is_admin() {
-                return Ok(forbidden(
-                    "Only administrators can view system reliability.",
-                ));
-            }
-            let window = match window.as_deref().unwrap_or("7d").try_into() {
-                Ok(window) => window,
-                Err(ObservabilityError::InvalidWindow) => {
-                    return Ok(observability_usage(all_users));
-                }
-                Err(error) => return Err(observability_error(error)),
-            };
-            let report = match services
-                .usage_report(user, window, all_users, context.now)
-                .await
-            {
-                Ok(report) => report,
-                Err(ObservabilityError::Forbidden) => {
-                    return Ok(forbidden(if all_users {
-                        "Only administrators can view system reliability."
-                    } else {
-                        "Usage is unavailable."
-                    }));
-                }
-                Err(error) => return Err(observability_error(error)),
-            };
-            if all_users {
-                Ok(display(presentation::reliability(&report)))
-            } else {
-                Ok(display(presentation::usage(&report)))
-            }
         }
         Command::SubmitText { content } => {
             if content.trim().is_empty() {
@@ -1663,46 +111,8 @@ pub(crate) async fn execute(
     }
 }
 
-pub(crate) fn companion_usage() -> CommandOutcome {
-    validation(
-        "Usage: /companion [show|profile <balanced|warm|direct>|low_energy <1-168|off>|reset]",
-    )
-}
-
-pub(crate) fn today_delivery_usage() -> CommandOutcome {
-    validation(
-        "Usage: /today delivery [show|set daily <HH:MM>|set weekly <mon,tue,...> <HH:MM>|pause|resume [earlier|later|skip]|off confirm]",
-    )
-}
-
-pub(crate) fn observability_usage(all_users: bool) -> CommandOutcome {
-    validation(if all_users {
-        "Usage: /status [24h|7d|30d]"
-    } else {
-        "Usage: /usage [24h|7d|30d]"
-    })
-}
-
-pub(crate) fn approval_audit_usage(all_users: bool) -> CommandOutcome {
-    validation(if all_users {
-        "Usage: /approval status [24h|7d|30d]"
-    } else {
-        "Usage: /approval audit [24h|7d|30d]"
-    })
-}
-
 pub(crate) fn observability_error(error: ObservabilityError) -> CommandError {
     CommandError::internal(error)
-}
-
-pub(crate) fn behavior_failure(error: BehaviorError) -> Result<CommandOutcome, CommandError> {
-    match error {
-        BehaviorError::InvalidDuration => Ok(companion_usage()),
-        BehaviorError::Forbidden => Ok(forbidden("Companion settings are unavailable.")),
-        BehaviorError::Orm(_) | BehaviorError::InvalidProfile | BehaviorError::InvalidTimestamp => {
-            Err(CommandError::internal(error))
-        }
-    }
 }
 
 pub(crate) fn append_turn_outcome(
@@ -1751,66 +161,6 @@ pub(crate) fn mutated(message: impl Into<String>) -> CommandOutcome {
     CommandOutcome::mutation(message)
 }
 
-pub(crate) fn catalog_failure(error: CatalogError) -> Result<CommandOutcome, CommandError> {
-    match error {
-        CatalogError::DiscoveryUnavailable(reason) => Err(CommandError::unavailable(reason, error)),
-        CatalogError::Discovery(message) => Ok(validation(message)),
-        CatalogError::NotFound => Ok(not_found("Catalog entry was not found.")),
-        CatalogError::CannotDisableDefault => Ok(conflict(
-            "The active default model or its provider cannot be disabled.",
-        )),
-        CatalogError::Forbidden => Ok(forbidden("Only administrators can manage models.")),
-        CatalogError::InvalidConfiguration(_) => {
-            Ok(validation("Catalog configuration is invalid."))
-        }
-        error => Err(catalog_error(error)),
-    }
-}
-
-pub(crate) fn proactive_failure(error: ProactiveError) -> Result<CommandOutcome, CommandError> {
-    match error {
-        ProactiveError::Unavailable => Ok(conflict(
-            "Proactive check-ins are unavailable because their configured model is missing, disabled, or unsupported.",
-        )),
-        ProactiveError::InvalidSetting => Ok(proactive_usage()),
-        ProactiveError::Forbidden => Ok(forbidden("This proactive operation is not permitted.")),
-        ProactiveError::TransitionConflict => Ok(conflict(
-            "The proactive operation conflicts with its current state.",
-        )),
-        ProactiveError::Orm(_)
-        | ProactiveError::Catalog(_)
-        | ProactiveError::Identity(_)
-        | ProactiveError::InvalidStoredValue(_)
-        | ProactiveError::InvalidTimestamp
-        | ProactiveError::InvalidId(_)
-        | ProactiveError::InvalidDeliveryTarget(_) => Err(CommandError::internal(error)),
-    }
-}
-
-pub(crate) fn proactive_mutation_outcome(
-    applied: bool,
-    message: impl Into<String>,
-) -> CommandOutcome {
-    if applied {
-        mutated(message)
-    } else {
-        display("Ignored because a newer proactive policy change is already in effect.")
-    }
-}
-
-pub(crate) fn proactive_usage() -> CommandOutcome {
-    validation(
-        "Usage: /proactive [show|on|off|quiet <HH:MM> <HH:MM>|limit <1-3>|snooze <Nh|Nd|off>]",
-    )
-}
-
-pub(crate) fn parse_quiet_hours(start: &str, end: &str) -> Option<(NaiveTime, NaiveTime)> {
-    let parse = |value| NaiveTime::parse_from_str(value, "%H:%M").ok();
-    let start = parse(start)?;
-    let end = parse(end)?;
-    (start != end).then_some((start, end))
-}
-
 pub(crate) fn automation_failure(error: AutomationError) -> Result<CommandOutcome, CommandError> {
     match error {
         AutomationError::InvalidContent
@@ -1852,27 +202,6 @@ pub(crate) fn automation_failure(error: AutomationError) -> Result<CommandOutcom
         | AutomationError::InvalidStoredValue(_)
         | AutomationError::InvalidTimestamp
         | AutomationError::InvalidId(_) => Err(CommandError::internal(error)),
-    }
-}
-
-pub(crate) fn today_failure(error: TodayError) -> Result<CommandOutcome, CommandError> {
-    match error {
-        TodayError::Todo(error) => todo_failure(error),
-        TodayError::Reminder(error) => Err(CommandError::internal(error)),
-        TodayError::Conversation(error) => Err(conversation_error(error)),
-        TodayError::Automation(error) => automation_failure(error),
-        TodayError::Project(error) => project_failure(error),
-        TodayError::Calendar(error) => calendar_failure(error),
-    }
-}
-
-pub(crate) fn agent_action_failure(error: AutomationError) -> Result<CommandOutcome, CommandError> {
-    match error {
-        AutomationError::NotFound => Ok(not_found("Routine action not found.")),
-        AutomationError::AgentActionUnavailable => Ok(conflict(
-            "That routine action is unavailable or was already decided.",
-        )),
-        other => automation_failure(other),
     }
 }
 
@@ -1935,102 +264,11 @@ pub(crate) fn parse_recurrence_rule(time: &str, weekdays: Option<&str>) -> Optio
     RecurrenceRule::weekly(time, mask).ok()
 }
 
-pub(crate) fn parse_automation_create(arguments: &str) -> Option<(RecurrenceRule, String)> {
-    let (recurrence, content) = parse_recurrence_prefix(arguments)?;
-    let content = content.trim().to_owned();
-    if content.is_empty() {
-        return None;
-    }
-    Some((recurrence, content))
-}
-
-pub(crate) fn parse_routine_schedule(arguments: &str) -> Option<(AutomationId, RecurrenceRule)> {
-    let fields = arguments.split_whitespace().collect::<Vec<_>>();
-    match fields.as_slice() {
-        [id, "daily", time] => Some((id.parse().ok()?, parse_recurrence_rule(time, None)?)),
-        [id, "weekly", weekdays, time] => Some((
-            id.parse().ok()?,
-            parse_recurrence_rule(time, Some(weekdays))?,
-        )),
-        _ => None,
-    }
-}
-
-pub(crate) fn parse_routine_create(
-    arguments: &str,
-) -> Option<(
-    RecurrenceRule,
-    RoutineActionPolicy,
-    RoutineActionScope,
-    String,
-)> {
-    let (recurrence, content) = parse_automation_create(arguments)?;
-    let mut policy = RoutineActionPolicy::default();
-    let mut scope = RoutineActionScope::default();
-    let mut saw_policy = false;
-    let mut saw_scope = false;
-    let mut remainder = content.as_str();
-    loop {
-        let first = remainder.split_whitespace().next()?;
-        if let Some(value) = first.strip_prefix("actions=") {
-            if saw_policy {
-                return None;
-            }
-            policy = value.parse().ok()?;
-            saw_policy = true;
-        } else if let Some(value) = first.strip_prefix("tools=") {
-            if saw_scope {
-                return None;
-            }
-            scope = value.parse().ok()?;
-            saw_scope = true;
-        } else {
-            return Some((recurrence, policy, scope, remainder.to_owned()));
-        }
-        let (_, next) = split_argument(remainder)?;
-        remainder = next;
-    }
-}
-
-pub(crate) fn routine_create_usage() -> CommandOutcome {
-    validation(format!("Usage: {}", super::catalog::ROUTINE_CREATE_USAGE))
-}
-
-pub(crate) fn routine_goal_usage() -> CommandOutcome {
-    validation("Usage: /routine goal <routine-id> <goal>")
-}
-
-pub(crate) fn routine_schedule_usage() -> CommandOutcome {
-    validation("Usage: /routine schedule <routine-id> <daily HH:MM|weekly mon,wed HH:MM>")
-}
-
-pub(crate) fn routine_model_usage() -> CommandOutcome {
-    validation("Usage: /routine model <routine-id> <model-alias>")
-}
-
-pub(crate) fn routine_scope_usage() -> CommandOutcome {
-    validation("Usage: /routine scope <routine-id> <all|todos[,reminders,automations]>")
-}
-
-pub(crate) fn automation_create_usage() -> CommandOutcome {
-    validation(
-        "Usage: /automation create daily <HH:MM> <text> or /automation create weekly <mon,wed> <HH:MM> <text>",
-    )
-}
-
-pub(crate) fn automation_resume_usage() -> CommandOutcome {
-    validation("Usage: /automation resume <automation-id> [earlier|later|skip]")
-}
-
 pub(crate) fn split_argument(value: &str) -> Option<(&str, &str)> {
     let value = value.trim_start();
     let split_at = value.find(char::is_whitespace)?;
     let remainder = value[split_at..].trim_start();
     (!remainder.is_empty()).then_some((&value[..split_at], remainder))
-}
-
-pub(crate) fn automation_idempotency_key(source: &SourceEvent, action: &str) -> String {
-    productivity_idempotency_key("automation", source, action)
 }
 
 pub(crate) fn productivity_idempotency_key(
@@ -2050,37 +288,6 @@ pub(crate) fn productivity_idempotency_key(
     }
     let digest = format!("{:x}", hash.finalize());
     format!("{domain}:v1:{}", &digest[..32])
-}
-
-pub(crate) fn catalog_error(error: CatalogError) -> CommandError {
-    match error {
-        CatalogError::NotFound | CatalogError::ModelUnavailable => {
-            CommandError::not_found("Catalog entry was not found.", error)
-        }
-        CatalogError::Forbidden => {
-            CommandError::forbidden("Only administrators can manage models.", error)
-        }
-        _ => CommandError::internal(error),
-    }
-}
-
-pub(crate) fn identity_error(error: IdentityError) -> CommandError {
-    match error {
-        IdentityError::Forbidden => {
-            CommandError::forbidden("This operation is not permitted.", error)
-        }
-        _ => CommandError::internal(error),
-    }
-}
-
-pub(crate) fn api_token_error(error: ApiTokenError) -> CommandError {
-    match error {
-        ApiTokenError::NotFound => CommandError::not_found("API token not found.", error),
-        ApiTokenError::Forbidden => {
-            CommandError::forbidden("This operation is not permitted.", error)
-        }
-        _ => CommandError::internal(error),
-    }
 }
 
 pub(crate) fn conversation_error(error: ConversationError) -> CommandError {
@@ -2227,11 +434,14 @@ mod tests {
     };
 
     use super::{
-        Command, CommandContext, CommandStatus, LimitedWriter, MAX_EXPORT_BYTES, catalog_failure,
-        conversation_error, execute, parse_automation_create, parse_routine_create,
-        parse_routine_schedule, positive_u32, productivity_idempotency_key, valid_uuid,
+        Command, CommandContext, CommandStatus, LimitedWriter, MAX_EXPORT_BYTES,
+        conversation_error, execute, positive_u32, productivity_idempotency_key, valid_uuid,
     };
+    use crate::automation::commands::parse_automation_create;
+    use crate::automation::routine_commands::parse_routine_create;
+    use crate::automation::routine_commands::parse_routine_schedule;
     use crate::memory::commands::memory_failure;
+    use crate::model::commands::catalog_failure;
     use crate::todo::commands::parse_todo_filter;
     use crate::todo::commands::todo_failure;
     use crate::todo::commands::todo_idempotency_key;
@@ -2434,9 +644,13 @@ mod tests {
     async fn executes_conversation_and_export_commands_into_typed_outcomes() {
         let (_directory, services, user, _, _) = test_services(true).await;
 
-        let created = execute(&services, Command::NewConversation, context(&user, "new"))
-            .await
-            .unwrap();
+        let created = execute(
+            &services,
+            Command::Conversation(crate::conversation::commands::ConversationCommand::New),
+            context(&user, "new"),
+        )
+        .await
+        .unwrap();
         assert!(
             created
                 .display
@@ -2448,9 +662,9 @@ mod tests {
 
         let exported = execute(
             &services,
-            Command::ExportHistory {
+            Command::Conversation(crate::conversation::commands::ConversationCommand::Export {
                 target: Some("all".into()),
-            },
+            }),
             context(&user, "export"),
         )
         .await
@@ -2670,7 +884,7 @@ mod tests {
             .unwrap();
         let menu = execute(
             &services,
-            Command::Setup { target: None },
+            Command::Model(crate::model::commands::ModelCommand::Setup { target: None }),
             context(&user, "setup-list"),
         )
         .await
@@ -2682,9 +896,9 @@ mod tests {
         );
         let selected = execute(
             &services,
-            Command::Setup {
+            Command::Model(crate::model::commands::ModelCommand::Setup {
                 target: Some("openrouter".into()),
-            },
+            }),
             context(&user, "setup-router"),
         )
         .await
@@ -2720,7 +934,7 @@ mod tests {
         let (_directory, services, user, _, _) = test_services(true).await;
         let menu = execute(
             &services,
-            Command::Setup { target: None },
+            Command::Model(crate::model::commands::ModelCommand::Setup { target: None }),
             context(&user, "setup-list"),
         )
         .await
@@ -2732,9 +946,9 @@ mod tests {
         assert_eq!(menu.menu_text.as_deref(), Some("Choose a setup target:"));
         let selected = execute(
             &services,
-            Command::Setup {
+            Command::Model(crate::model::commands::ModelCommand::Setup {
                 target: Some(name.clone()),
-            },
+            }),
             context(&user, "setup-selected"),
         )
         .await
@@ -2742,9 +956,9 @@ mod tests {
         assert_eq!(selected.credential_prompt.as_ref(), Some(name));
         let missing = execute(
             &services,
-            Command::Setup {
+            Command::Model(crate::model::commands::ModelCommand::Setup {
                 target: Some("unknown-fixture".into()),
-            },
+            }),
             context(&user, "setup-missing"),
         )
         .await
@@ -2757,17 +971,21 @@ mod tests {
     async fn executes_identity_catalog_and_validation_without_delivery_details() {
         let (_directory, services, user, _, _) = test_services(true).await;
 
-        let invite = execute(&services, Command::CreateInvite, context(&user, "invite"))
-            .await
-            .unwrap();
+        let invite = execute(
+            &services,
+            Command::Account(crate::command::account::AccountCommand::Invite),
+            context(&user, "invite"),
+        )
+        .await
+        .unwrap();
         assert!(invite.display.render().contains("Invitation token:"));
         assert!(invite.display.onboarding_link.is_some());
 
         let created_token = execute(
             &services,
-            Command::CreateApiToken {
+            Command::Account(crate::command::account::AccountCommand::CreateToken {
                 label: "work laptop".into(),
-            },
+            }),
             context(&user, "api-token-create"),
         )
         .await
@@ -2790,7 +1008,7 @@ mod tests {
 
         let listed = execute(
             &services,
-            Command::ListApiTokens,
+            Command::Account(crate::command::account::AccountCommand::ListTokens),
             context(&user, "api-tokens"),
         )
         .await
@@ -2801,9 +1019,9 @@ mod tests {
         let token_id = credential.split('.').nth(1).unwrap();
         let revoked = execute(
             &services,
-            Command::RevokeApiToken {
+            Command::Account(crate::command::account::AccountCommand::RevokeToken {
                 arguments: format!("{token_id} confirm"),
-            },
+            }),
             context(&user, "api-token-revoke"),
         )
         .await
@@ -2812,7 +1030,7 @@ mod tests {
 
         let providers = execute(
             &services,
-            Command::ListProviders,
+            Command::Model(crate::model::commands::ModelCommand::ListProviders),
             context(&user, "providers"),
         )
         .await
@@ -2826,9 +1044,9 @@ mod tests {
 
         let invalid = execute(
             &services,
-            Command::Timezone {
+            Command::Settings(crate::command::settings::SettingsCommand::Timezone {
                 value: Some("Not/A_Timezone".into()),
-            },
+            }),
             context(&user, "timezone"),
         )
         .await
@@ -2879,9 +1097,9 @@ mod tests {
 
         let shown = execute(
             &services,
-            Command::Companion {
+            Command::Settings(crate::command::settings::SettingsCommand::Companion {
                 arguments: "show".into(),
-            },
+            }),
             context(&user, "companion-show"),
         )
         .await
@@ -2893,9 +1111,9 @@ mod tests {
 
         let profile = execute(
             &services,
-            Command::Companion {
+            Command::Settings(crate::command::settings::SettingsCommand::Companion {
                 arguments: "profile warm".into(),
-            },
+            }),
             context(&user, "companion-profile"),
         )
         .await
@@ -2911,9 +1129,9 @@ mod tests {
         let expected_until = low_energy_context.occurred_at + TimeDelta::hours(4);
         let low_energy = execute(
             &services,
-            Command::Companion {
+            Command::Settings(crate::command::settings::SettingsCommand::Companion {
                 arguments: "low_energy 4".into(),
-            },
+            }),
             low_energy_context,
         )
         .await
@@ -2934,9 +1152,9 @@ mod tests {
 
         execute(
             &services,
-            Command::Companion {
+            Command::Settings(crate::command::settings::SettingsCommand::Companion {
                 arguments: "reset".into(),
-            },
+            }),
             context(&user, "companion-reset"),
         )
         .await
@@ -2947,9 +1165,9 @@ mod tests {
 
         let invalid = execute(
             &services,
-            Command::Companion {
+            Command::Settings(crate::command::settings::SettingsCommand::Companion {
                 arguments: "low_energy 169".into(),
-            },
+            }),
             context(&user, "companion-invalid"),
         )
         .await
@@ -2966,10 +1184,10 @@ mod tests {
 
         let usage = execute(
             &services,
-            Command::Usage {
+            Command::Settings(crate::command::settings::SettingsCommand::Usage {
                 window: None,
                 all_users: false,
-            },
+            }),
             context(&user, "usage"),
         )
         .await
@@ -2979,10 +1197,10 @@ mod tests {
 
         let status = execute(
             &services,
-            Command::Usage {
+            Command::Settings(crate::command::settings::SettingsCommand::Usage {
                 window: Some("24h".to_owned()),
                 all_users: true,
-            },
+            }),
             context(&user, "status"),
         )
         .await
@@ -2994,10 +1212,10 @@ mod tests {
         member.role = crate::identity::UserRole::Member;
         let forbidden_status = execute(
             &services,
-            Command::Usage {
+            Command::Settings(crate::command::settings::SettingsCommand::Usage {
                 window: None,
                 all_users: true,
-            },
+            }),
             context(&member, "forbidden-status"),
         )
         .await
@@ -3006,10 +1224,10 @@ mod tests {
 
         let approval_audit = execute(
             &services,
-            Command::ApprovalAudit {
+            Command::Approval(crate::command::approval::ApprovalCommand::Audit {
                 window: None,
                 all_users: false,
-            },
+            }),
             context(&user, "approval-audit"),
         )
         .await
@@ -3022,10 +1240,10 @@ mod tests {
 
         let forbidden_approval_status = execute(
             &services,
-            Command::ApprovalAudit {
+            Command::Approval(crate::command::approval::ApprovalCommand::Audit {
                 window: None,
                 all_users: true,
-            },
+            }),
             context(&member, "forbidden-approval-status"),
         )
         .await
@@ -3034,10 +1252,10 @@ mod tests {
 
         let invalid = execute(
             &services,
-            Command::Usage {
+            Command::Settings(crate::command::settings::SettingsCommand::Usage {
                 window: Some("all".to_owned()),
                 all_users: false,
-            },
+            }),
             context(&user, "invalid-usage-window"),
         )
         .await
@@ -3052,9 +1270,9 @@ mod tests {
 
         let initial = execute(
             &services,
-            Command::TodayDelivery {
+            Command::Today(crate::command::today::TodayCommand::Delivery {
                 arguments: "show".into(),
-            },
+            }),
             context(&user, "today-delivery-show"),
         )
         .await
@@ -3063,9 +1281,9 @@ mod tests {
 
         let configured = execute(
             &services,
-            Command::TodayDelivery {
+            Command::Today(crate::command::today::TodayCommand::Delivery {
                 arguments: "set weekly mon,fri 08:30".into(),
-            },
+            }),
             context(&user, "today-delivery-set"),
         )
         .await
@@ -3074,9 +1292,9 @@ mod tests {
 
         let shown = execute(
             &services,
-            Command::TodayDelivery {
+            Command::Today(crate::command::today::TodayCommand::Delivery {
                 arguments: "show".into(),
-            },
+            }),
             context(&user, "today-delivery-show-configured"),
         )
         .await
@@ -3090,9 +1308,9 @@ mod tests {
         ] {
             let outcome = execute(
                 &services,
-                Command::TodayDelivery {
+                Command::Today(crate::command::today::TodayCommand::Delivery {
                     arguments: arguments.into(),
-                },
+                }),
                 context(&user, operation),
             )
             .await
@@ -3102,9 +1320,9 @@ mod tests {
 
         let disabled = execute(
             &services,
-            Command::TodayDelivery {
+            Command::Today(crate::command::today::TodayCommand::Delivery {
                 arguments: String::new(),
-            },
+            }),
             context(&user, "today-delivery-show-off"),
         )
         .await
@@ -3122,9 +1340,9 @@ mod tests {
         let (_directory, services, user, _, _) = test_services(true).await;
         let shown = execute(
             &services,
-            Command::Proactive {
+            Command::Proactive(crate::proactive::commands::ProactiveCommand::Settings {
                 arguments: "show".into(),
-            },
+            }),
             context(&user, "proactive-show"),
         )
         .await
@@ -3140,9 +1358,9 @@ mod tests {
         ] {
             let outcome = execute(
                 &services,
-                Command::Proactive {
+                Command::Proactive(crate::proactive::commands::ProactiveCommand::Settings {
                     arguments: arguments.into(),
-                },
+                }),
                 context(&user, operation),
             )
             .await
@@ -3163,9 +1381,9 @@ mod tests {
         replay_context.now += chrono::TimeDelta::hours(1);
         execute(
             &services,
-            Command::Proactive {
+            Command::Proactive(crate::proactive::commands::ProactiveCommand::Settings {
                 arguments: "snooze 6h".into(),
-            },
+            }),
             replay_context,
         )
         .await
@@ -3185,9 +1403,9 @@ mod tests {
         off_context.now += chrono::TimeDelta::seconds(1);
         let off = execute(
             &services,
-            Command::Proactive {
+            Command::Proactive(crate::proactive::commands::ProactiveCommand::Settings {
                 arguments: "off".into(),
-            },
+            }),
             off_context,
         )
         .await
@@ -3200,9 +1418,9 @@ mod tests {
         stale_on.now += chrono::TimeDelta::seconds(2);
         let stale = execute(
             &services,
-            Command::Proactive {
+            Command::Proactive(crate::proactive::commands::ProactiveCommand::Settings {
                 arguments: "on".into(),
-            },
+            }),
             stale_on,
         )
         .await
@@ -3216,9 +1434,9 @@ mod tests {
         cross_transport_on.now += chrono::TimeDelta::seconds(3);
         let cross_transport = execute(
             &services,
-            Command::Proactive {
+            Command::Proactive(crate::proactive::commands::ProactiveCommand::Settings {
                 arguments: "on".into(),
-            },
+            }),
             cross_transport_on,
         )
         .await
@@ -3232,9 +1450,9 @@ mod tests {
         same_second_telegram.now += chrono::TimeDelta::seconds(4);
         let lower_rank = execute(
             &services,
-            Command::Proactive {
+            Command::Proactive(crate::proactive::commands::ProactiveCommand::Settings {
                 arguments: "off".into(),
-            },
+            }),
             same_second_telegram,
         )
         .await
@@ -3652,9 +1870,9 @@ mod tests {
         assert!(listed.contains(" | the job interview | scheduled"));
         let shown = execute(
             &services,
-            Command::Proactive {
+            Command::Proactive(crate::proactive::commands::ProactiveCommand::Settings {
                 arguments: "show".into(),
-            },
+            }),
             context(&user, "proactive-show"),
         )
         .await
@@ -3843,11 +2061,15 @@ mod tests {
         assert!(dashboard.contains("open 1"));
         assert!(dashboard.contains("Release launch"));
 
-        let today = execute(&services, Command::Today, context(&user, "project-today"))
-            .await
-            .unwrap()
-            .display
-            .render();
+        let today = execute(
+            &services,
+            Command::Today(crate::command::today::TodayCommand::Show),
+            context(&user, "project-today"),
+        )
+        .await
+        .unwrap()
+        .display
+        .render();
         assert!(today.contains("PROJECT REVIEW"));
         assert!(today.contains("Release launch"));
 
@@ -3944,9 +2166,13 @@ mod tests {
         .await
         .unwrap();
         assert!(agenda.display.render().contains("Planning session"));
-        let today = execute(&services, Command::Today, context(&user, "calendar-today"))
-            .await
-            .unwrap();
+        let today = execute(
+            &services,
+            Command::Today(crate::command::today::TodayCommand::Show),
+            context(&user, "calendar-today"),
+        )
+        .await
+        .unwrap();
         assert!(today.display.render().contains("Planning session"));
     }
 

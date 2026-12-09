@@ -7,6 +7,7 @@ use uuid::Uuid;
 
 use crate::{follow_up::FollowUpId, identity::UserId, todo::TodoId, transport::DeliveryTarget};
 
+pub(crate) mod commands;
 pub(crate) mod section;
 pub(crate) mod store;
 pub(crate) mod worker;
