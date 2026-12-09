@@ -588,6 +588,13 @@ command names, tool names, and every user-visible string stay the same.
 
 ### Phase 21: A Companion with a Self
 
+**Status: implemented.** An owner-edited name, traits, interests, and "about me" / "about you"
+notes, sent after the persona when set. The companion proposes note changes through an approval
+card showing old and new text. Every change is a revision with its source, so history, rollback,
+undo, and export and restore cover it. The name appears in replies, the terminal header,
+deliveries, and the Telegram bot name. Covered by tests against a scripted model; not yet checked
+live.
+
 - Give the companion an owner-editable identity: a name, a few traits, and interests. Keep a short,
   always-present "about you / about me" block that the companion may propose updates to; each update
   needs owner approval and keeps provenance.

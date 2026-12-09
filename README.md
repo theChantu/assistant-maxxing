@@ -158,7 +158,7 @@ To keep every call small, chat turns are offered only the core tools, the ones t
 things (time, today, remembering, scheduling reminders and follow-ups, creating todos, and viewing
 skills), plus `use_tools`. The model calls `use_tools` to load another group for the rest of the
 turn: manage (list, update, snooze or cancel existing todos, reminders and follow-ups), projects,
-routines, calendar, web, history, or skills.
+routines, calendar, web, history, skills, or self (propose changes to the companion's notes).
 A conversation attached to a project starts with the project tools, and a message containing a link
 starts with the web tools.
 
@@ -302,6 +302,46 @@ one manageable next step unless more is requested, and avoid guilt, urgency, uns
 or motivational coaching. It also suppresses new proactive check-ins. The mode expires automatically
 and is never inferred or converted into durable memory. The shared application policy applies
 identically to terminal, Telegram, HTTP, and CLI conversations.
+
+### The Companion's Self
+
+The owner can give the companion a name, a few traits and interests, and two short notes: "about
+me" (how the companion sees itself) and "about you" (what it holds about the owner). Nothing is set
+by default. Once anything is set, a small block (at most about 1,600 bytes) follows the persona on
+every turn, passed to the model as data rather than instructions.
+
+```text
+/companion name Juno
+/companion traits curious, dry humour
+/companion interests astronomy, long walks
+/companion about me I like slow mornings and honest questions.
+/companion about you Training for a marathon in May.
+/companion name off
+/companion history
+/companion show 3
+/companion undo
+/companion rollback 2
+```
+
+Names are one line of at most 32 characters; traits and interests are at most five short items;
+"about me" is at most 400 bytes and "about you" at most 600. `off` clears a field. `/companion reset`
+resets only the tone settings above.
+
+The companion cannot edit its self directly. When the owner shares something lasting, it may load
+the `self` tools and call `propose_companion_update` with new text for either note. The approval
+card shows the old and new text, and nothing is saved until the owner approves. If the self changed
+in the meantime, the approval is stale and nothing is saved. Routines can never use this tool.
+
+Every change, by the owner or an approved proposal, is a new revision recording who made it and
+when. `/companion history` lists the revisions and what each changed. `/companion undo` restores the
+state before the latest change, and running it again steps further back. `/companion rollback
+<revision>` restores any earlier revision (0 is the empty self). Restores are new revisions too, so
+history never loses text. The full history is part of the portable export and restore.
+
+The name is used on every channel. Replies use it through the prompt. The terminal header shows
+"Juno / Chat". Reminders, check-ins and other deliveries start with "Juno: ". The Telegram bot's
+display name follows the administrator's companion name: it is checked every 30 seconds and sent
+to Telegram only after a change. Clearing the name restores the name set in BotFather.
 
 ## Usage And Reliability
 
@@ -812,8 +852,8 @@ local-input, authentication, conflict, and availability failures.
 
 `data-export` downloads a schema-versioned portable archive capped at 10 MiB. It includes user
 settings, conversations and rolling summaries, memories and provenance, reminders, follow-ups,
-todos and status history, recurring automations, projects with their resource membership, and read-only calendar
-source configuration. It intentionally excludes identities, API credentials,
+todos and status history, recurring automations, projects with their resource membership, skills,
+the companion's self with its revision history, and read-only calendar source configuration. It intentionally excludes identities, API credentials,
 idempotency receipts, worker claims, delivery attempts, and observability telemetry.
 
 `data-restore` validates the complete archive before atomically replacing the authenticated user's
