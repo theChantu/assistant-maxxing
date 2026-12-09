@@ -9,6 +9,7 @@ use super::{
     MAX_DELIVERY_ATTEMPTS,
     store::{DeliveryStore, DeliveryStoreError},
 };
+use crate::{companion::store::CompanionStore, identity::UserId};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const CLAIM_LEASE: TimeDelta = TimeDelta::minutes(5);
@@ -21,6 +22,9 @@ pub(crate) struct DeliveryWorker<S> {
     adapter: S,
     clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
     operation_locks: DeliveryOperationLocks,
+    /// When set, deliveries start with the companion's name, read at send time so a rename
+    /// also applies to queued messages.
+    companions: Option<CompanionStore>,
 }
 
 impl<S> DeliveryWorker<S>
@@ -37,7 +41,14 @@ where
             adapter,
             clock: Arc::new(Utc::now),
             operation_locks,
+            companions: None,
         }
+    }
+
+    /// Signs each delivery with the owner's companion name, when it has one.
+    pub(crate) fn with_companion_names(mut self, companions: CompanionStore) -> Self {
+        self.companions = Some(companions);
+        self
     }
 
     #[cfg(test)]
@@ -51,6 +62,7 @@ where
             adapter,
             clock: Arc::new(clock),
             operation_locks: DeliveryOperationLocks::default(),
+            companions: None,
         }
     }
 
@@ -103,11 +115,12 @@ where
             attempt = claim.attempt_number,
             "sending outbox delivery"
         );
+        let content = self.signed(claim.user_id, &claim.content).await;
         let delivery = DeliveryEnvelope {
             id: claim.outbox_id,
             user_id: claim.user_id,
             target: &claim.delivery_target,
-            content: &claim.content,
+            content: &content,
             interaction: (!claim.pending_action_ids.is_empty()).then_some(
                 DeliveryInteraction::RoutineActionDecision {
                     action_ids: &claim.pending_action_ids,
@@ -180,8 +193,43 @@ fn retry_delay(attempt_count: u32, retry_after: Option<Duration>) -> Duration {
     )
 }
 
+impl<S> DeliveryWorker<S> {
+    async fn signed(&self, user_id: UserId, content: &str) -> String {
+        let Some(companions) = &self.companions else {
+            return content.to_owned();
+        };
+        match companions.current(user_id).await {
+            Ok(current) => signed_content(current.fields.name.as_deref(), content),
+            Err(error) => {
+                warn!(error = %error, "could not read the companion's name for a delivery");
+                content.to_owned()
+            }
+        }
+    }
+}
+
+/// `"Juno: content"`, or the content alone for an unnamed companion.
+fn signed_content(name: Option<&str>, content: &str) -> String {
+    match name {
+        Some(name) => format!("{name}: {content}"),
+        None => content.to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn deliveries_are_signed_with_the_companions_name_when_it_has_one() {
+        assert_eq!(
+            super::signed_content(Some("Juno"), "Time to stretch."),
+            "Juno: Time to stretch."
+        );
+        assert_eq!(
+            super::signed_content(None, "Time to stretch."),
+            "Time to stretch."
+        );
+    }
+
     use std::{
         collections::VecDeque,
         future::pending,

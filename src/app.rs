@@ -208,6 +208,7 @@ impl App {
                 services.clone(),
                 config.user_defaults.timezone,
             )
+            .with_name_owner(admin.clone())
         });
         let reminder_worker = ReminderWorker::new(delivery_store.clone());
         let automation_worker = AutomationWorker::new(
@@ -225,7 +226,8 @@ impl App {
             delivery_store,
             delivery_router,
             ctx.delivery_locks.clone(),
-        );
+        )
+        .with_companion_names(ctx.companions.clone());
         let http_server = HttpServer::bind(services.clone(), config.http.bind_address).await?;
         let game_api_url: Arc<str> = local_game_api_url(http_server.local_addr()?).into();
         let (shutdown_request_tx, shutdown_request_rx) = mpsc::channel(1);

@@ -47,17 +47,27 @@ fn button(
     remaining.width -= used;
 }
 
+/// "Juno / Chat ▾" (or "Assistant / …" before the companion has a name); just the tab when
+/// the terminal is narrow.
+fn header_title(name: Option<&str>, tab: &str, width: u16) -> String {
+    if width >= 50 {
+        format!("{} / {tab} ▾", name.unwrap_or("Assistant"))
+    } else {
+        format!("{tab} ▾")
+    }
+}
+
 pub(super) fn header(
     frame: &mut ratatui::Frame<'_>,
     mut area: Rect,
     state: &WorkspaceState,
     hits: &mut Vec<Hit>,
 ) {
-    let title = if area.width >= 50 {
-        format!("Assistant / {} ▾", state.tab.title())
-    } else {
-        format!("{} ▾", state.tab.title())
-    };
+    let title = header_title(
+        state.companion_name.as_deref(),
+        state.tab.title(),
+        area.width,
+    );
     button(
         frame,
         &mut area,
@@ -462,6 +472,13 @@ pub(super) async fn handle_mouse(
 mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
+
+    #[test]
+    fn the_header_uses_the_companions_name_once_it_has_one() {
+        assert_eq!(header_title(Some("Juno"), "Chat", 80), "Juno / Chat ▾");
+        assert_eq!(header_title(None, "Chat", 80), "Assistant / Chat ▾");
+        assert_eq!(header_title(Some("Juno"), "Chat", 40), "Chat ▾");
+    }
 
     async fn click(state: &mut WorkspaceState, target: Click, width: u16, height: u16) {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();

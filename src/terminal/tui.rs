@@ -101,6 +101,7 @@ async fn run_attached(client: &LocalControlClient) -> Result<Exit, TuiError> {
     let mut state = WorkspaceState::default();
     state.reload_transcript(client).await;
     state.approval_count = client.approval_count().await.ok();
+    state.companion_name = client.companion_name().await.ok().flatten();
     let mut count_refreshed = tokio::time::Instant::now();
     refresh_current(client, &mut state).await;
     let mut last_live_refresh = tokio::time::Instant::now();
@@ -442,6 +443,7 @@ async fn finish_pending(
     let mut message_id = None;
     let mut reverted = None;
     state.approval_count = client.approval_count().await.ok();
+    state.companion_name = client.companion_name().await.ok().flatten();
     let (text, format) = match response {
         Ok(mut response) => {
             message_id = response.message_id.take();
@@ -2043,6 +2045,8 @@ struct WorkspaceState {
     hits: Vec<Hit>,
     workspace_menu: Option<Tab>,
     approval_count: Option<usize>,
+    /// Shown in the header in place of "Assistant" once the owner names the companion.
+    companion_name: Option<String>,
     older: Option<crate::conversation::TranscriptCursor>,
     chat_max_scroll: u16,
     transcript_error: Option<&'static str>,
@@ -2103,6 +2107,7 @@ impl Default for WorkspaceState {
             hits: Vec::new(),
             workspace_menu: None,
             approval_count: None,
+            companion_name: None,
             older: None,
             chat_max_scroll: 0,
             transcript_error: None,

@@ -3,7 +3,7 @@ use teloxide::{
     dispatching::{UpdateFilterExt, UpdateHandler},
     dptree,
     error_handlers::LoggingErrorHandler,
-    payloads::{EditMessageReplyMarkupSetters, SendMessageSetters},
+    payloads::{EditMessageReplyMarkupSetters, SendMessageSetters, SetMyNameSetters},
     prelude::{Bot, Dispatcher, Message, Requester, Update},
     types::{CallbackQuery, ChatId, InlineKeyboardButton, InlineKeyboardMarkup, InputFile, UserId},
     update_listeners,
@@ -31,11 +31,16 @@ use crate::{
 const TELEGRAM_MESSAGE_LIMIT: usize = 4096;
 const ACCESS_REQUIRED_MESSAGE: &str = "This assistant is invitation-only.";
 const INVALID_INVITE_MESSAGE: &str = "That invitation is invalid or expired.";
+/// How often the bot's display name is checked against the owner's companion name.
+const BOT_NAME_SYNC_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub(crate) struct TelegramBot {
     bot: Bot,
     services: ApplicationServices,
     default_timezone: chrono_tz::Tz,
+    /// The owner whose companion name the bot displays. Everyone who talks to the bot sees the
+    /// same name, so only one owner's name can drive it.
+    name_owner: Option<User>,
 }
 
 impl TelegramBot {
@@ -48,7 +53,14 @@ impl TelegramBot {
             bot: Bot::new(bot_token),
             services,
             default_timezone,
+            name_owner: None,
         }
+    }
+
+    /// Shows `owner`'s companion name as the bot's name.
+    pub(crate) fn with_name_owner(mut self, owner: User) -> Self {
+        self.name_owner = Some(owner);
+        self
     }
 
     pub(crate) fn client(&self) -> Bot {
@@ -66,6 +78,14 @@ impl TelegramBot {
         };
         let bot_username = bot_info.username().to_owned();
         info!(bot_username, "connected to Telegram");
+        if let Some(owner) = self.name_owner {
+            tokio::spawn(sync_bot_name(
+                bot.clone(),
+                self.services.clone(),
+                owner,
+                shutdown.clone(),
+            ));
+        }
 
         let mut dispatcher = Dispatcher::builder(bot.clone(), message_handler())
             .dependencies(dptree::deps![
@@ -97,6 +117,60 @@ impl TelegramBot {
             }
         }
         Ok(())
+    }
+}
+
+/// Keeps the bot's display name equal to the owner's companion name. An unnamed companion
+/// clears the dedicated name, so Telegram shows the name set in BotFather.
+async fn sync_bot_name(
+    bot: Bot,
+    services: ApplicationServices,
+    owner: User,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut sync = BotNameSync::default();
+    loop {
+        match services.companion_self(&owner).await {
+            Ok(current) => {
+                if let Some(name) = sync.pending(current.fields.name) {
+                    match bot
+                        .set_my_name()
+                        .name(name.clone().unwrap_or_default())
+                        .await
+                    {
+                        Ok(_) => {
+                            info!("updated the Telegram bot name");
+                            sync.applied(name);
+                        }
+                        Err(error) => {
+                            warn!(error = %error, "could not update the Telegram bot name")
+                        }
+                    }
+                }
+            }
+            Err(error) => warn!(error = %error, "could not read the companion name for Telegram"),
+        }
+        tokio::select! {
+            () = tokio::time::sleep(BOT_NAME_SYNC_INTERVAL) => {}
+            () = shutdown_requested(&mut shutdown) => return,
+        }
+    }
+}
+
+/// Remembers the last name Telegram accepted, so the bot is only renamed after a change.
+#[derive(Default)]
+struct BotNameSync {
+    applied: Option<Option<String>>,
+}
+
+impl BotNameSync {
+    /// The name to send, if it differs from the last one applied. `Some(None)` clears it.
+    fn pending(&self, current: Option<String>) -> Option<Option<String>> {
+        (self.applied.as_ref() != Some(&current)).then_some(current)
+    }
+
+    fn applied(&mut self, name: Option<String>) {
+        self.applied = Some(name);
     }
 }
 
@@ -740,6 +814,22 @@ pub(crate) enum TelegramError {
 #[cfg(test)]
 mod tests {
     use teloxide::{ApiError, RequestError};
+
+    #[test]
+    fn the_bot_is_renamed_only_after_the_companion_name_changes() {
+        let mut sync = super::BotNameSync::default();
+        assert_eq!(
+            sync.pending(None),
+            Some(None),
+            "the first check always applies"
+        );
+        sync.applied(None);
+        assert_eq!(sync.pending(None), None);
+        assert_eq!(sync.pending(Some("Juno".into())), Some(Some("Juno".into())));
+        sync.applied(Some("Juno".into()));
+        assert_eq!(sync.pending(Some("Juno".into())), None);
+        assert_eq!(sync.pending(None), Some(None));
+    }
 
     use crate::{
         api_token::ApiTokenSecret,

@@ -146,6 +146,7 @@ impl LocalControlServer {
         let active_session = Router::new()
             .route("/execute", post(execute_input))
             .route("/approval-count", get(approval_count))
+            .route("/companion-name", get(companion_name))
             .route("/transcript", post(active_transcript))
             .route("/completion-values", post(completion_values))
             .route("/provider-key", post(save_provider_key))
@@ -626,6 +627,24 @@ async fn approval_count(State(state): State<ControlState>) -> Result<Json<usize>
             .filter(|a| a.status == "pending_decision")
             .count(),
     ))
+}
+
+/// The companion's name for the header, or `null` when it has none.
+async fn companion_name(
+    State(state): State<ControlState>,
+) -> Result<Json<Option<String>>, StatusCode> {
+    let user = state
+        .services
+        .resolve_principal(&state.principal)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::FORBIDDEN)?;
+    state
+        .services
+        .companion_self(&user)
+        .await
+        .map(|current| Json(current.fields.name))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 async fn completion_values(
@@ -1201,6 +1220,15 @@ impl LocalControlClient {
     pub(crate) async fn approval_count(&self) -> Result<usize, LocalControlError> {
         decode(
             self.authenticated(self.client.get(self.url("approval-count")?))?
+                .send()
+                .await?,
+        )
+        .await
+    }
+
+    pub(crate) async fn companion_name(&self) -> Result<Option<String>, LocalControlError> {
+        decode(
+            self.authenticated(self.client.get(self.url("companion-name")?))?
                 .send()
                 .await?,
         )
