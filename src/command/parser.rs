@@ -19,6 +19,7 @@ pub(crate) enum Command {
     Todo(crate::todo::commands::TodoCommand),
     Project(crate::project::commands::ProjectCommand),
     Skill(crate::skill::commands::SkillCommand),
+    Companion(crate::companion::commands::CompanionCommand),
     Calendar(crate::calendar::commands::CalendarCommand),
     Automation(crate::automation::commands::AutomationCommand),
     Routine(crate::automation::routine_commands::RoutineCommand),
@@ -45,6 +46,7 @@ impl fmt::Debug for Command {
             Self::Automation(command) => command.name(),
             Self::Calendar(command) => command.name(),
             Self::Skill(command) => command.name(),
+            Self::Companion(command) => command.name(),
             Self::Project(command) => command.name(),
             Self::Todo(command) => command.name(),
             Self::Reminder(command) => command.name(),
@@ -87,6 +89,7 @@ impl Command {
             Self::Automation(command) => command.class(),
             Self::Calendar(command) => command.class(),
             Self::Skill(command) => command.class(),
+            Self::Companion(command) => command.class(),
             Self::Project(command) => command.class(),
             Self::Todo(command) => command.class(),
             Self::Reminder(command) => command.class(),
@@ -213,15 +216,15 @@ mod tests {
             CommandClass::Mutation
         );
         assert_eq!(
-            Command::Settings(crate::command::settings::SettingsCommand::Companion {
-                arguments: "show".into()
+            Command::Companion(crate::companion::commands::CompanionCommand::Show {
+                revision: None
             })
             .class(),
             CommandClass::Read
         );
         assert_eq!(
-            Command::Settings(crate::command::settings::SettingsCommand::Companion {
-                arguments: "profile warm".into()
+            Command::Companion(crate::companion::commands::CompanionCommand::Profile {
+                value: Some("warm".into())
             })
             .class(),
             CommandClass::Mutation
@@ -711,8 +714,50 @@ mod tests {
             ),
             (
                 "/companion profile warm",
-                Command::Settings(crate::command::settings::SettingsCommand::Companion {
-                    arguments: "profile warm".into(),
+                Command::Companion(crate::companion::commands::CompanionCommand::Profile {
+                    value: Some("warm".into()),
+                }),
+            ),
+            (
+                "/companion",
+                Command::Companion(crate::companion::commands::CompanionCommand::Show {
+                    revision: None,
+                }),
+            ),
+            (
+                "/companion show 3",
+                Command::Companion(crate::companion::commands::CompanionCommand::Show {
+                    revision: Some("3".into()),
+                }),
+            ),
+            (
+                "/companion low_energy off",
+                Command::Companion(crate::companion::commands::CompanionCommand::LowEnergy {
+                    value: Some("off".into()),
+                }),
+            ),
+            (
+                "/companion about you Training for a marathon, in May",
+                Command::Companion(crate::companion::commands::CompanionCommand::Edit {
+                    field: crate::companion::commands::SelfField::AboutYou,
+                    value: "Training for a marathon, in May".into(),
+                }),
+            ),
+            (
+                "/companion traits curious, dry humour",
+                Command::Companion(crate::companion::commands::CompanionCommand::Edit {
+                    field: crate::companion::commands::SelfField::Traits,
+                    value: "curious, dry humour".into(),
+                }),
+            ),
+            (
+                "/companion undo",
+                Command::Companion(crate::companion::commands::CompanionCommand::Undo),
+            ),
+            (
+                "/companion rollback 2",
+                Command::Companion(crate::companion::commands::CompanionCommand::Rollback {
+                    revision: Some("2".into()),
                 }),
             ),
             (

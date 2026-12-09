@@ -20,6 +20,7 @@ use uuid::Uuid;
 use crate::{
     automation::archive::ArchivedAutomation,
     calendar::archive::ArchivedCalendarSource,
+    companion::archive::ArchivedSelfRevision,
     conversation::archive::ArchivedConversation,
     follow_up::archive::{ArchivedFollowUp, MAX_SCHEDULED_FOLLOW_UPS},
     identity::UserId,
@@ -30,7 +31,7 @@ use crate::{
     todo::archive::ArchivedTodo,
 };
 
-pub(crate) const ARCHIVE_SCHEMA: &str = "assistant-maxxing.user-data.v6";
+pub(crate) const ARCHIVE_SCHEMA: &str = "assistant-maxxing.user-data.v7";
 pub(crate) const MAX_ARCHIVE_BYTES: usize = 10 * 1024 * 1024;
 pub(crate) const MAX_RECORDS_PER_SECTION: usize = 10_000;
 
@@ -89,6 +90,7 @@ impl UserDataStore {
         let projects = crate::project::archive::export(&transaction, user_id).await?;
         let calendar_sources = crate::calendar::archive::export(&transaction, user_id).await?;
         let skills = crate::skill::archive::export(&transaction, user_id).await?;
+        let companion = crate::companion::archive::export(&transaction, user_id).await?;
         transaction.commit().await?;
 
         let archive = UserDataArchive {
@@ -104,6 +106,7 @@ impl UserDataStore {
             projects,
             skills,
             calendar_sources,
+            companion,
         };
         let encoded = serde_json::to_vec(&archive)
             .map_err(|_| UserDataError::InvalidArchive("serialization"))?;
@@ -280,6 +283,7 @@ impl UserDataStore {
         )
         .await?;
         crate::skill::archive::restore(&transaction, user_id_value, &archive.skills).await?;
+        crate::companion::archive::restore(&transaction, user_id_value, &archive.companion).await?;
         crate::calendar::archive::restore(&transaction, user_id_value, &archive.calendar_sources)
             .await?;
         restore_proactive(
@@ -346,6 +350,8 @@ pub(crate) struct UserDataArchive {
     pub(crate) projects: Vec<ArchivedProject>,
     pub(crate) skills: Vec<ArchivedSkill>,
     pub(crate) calendar_sources: Vec<ArchivedCalendarSource>,
+    /// Every revision of the companion's self, oldest first.
+    pub(crate) companion: Vec<ArchivedSelfRevision>,
 }
 
 impl fmt::Debug for UserDataArchive {
@@ -363,6 +369,7 @@ impl fmt::Debug for UserDataArchive {
             .field("project_count", &self.projects.len())
             .field("skill_count", &self.skills.len())
             .field("calendar_source_count", &self.calendar_sources.len())
+            .field("companion_revision_count", &self.companion.len())
             .finish()
     }
 }
@@ -381,6 +388,7 @@ impl UserDataArchive {
             self.automations.len(),
             self.projects.len(),
             self.calendar_sources.len(),
+            self.companion.len(),
         ] {
             if count > MAX_RECORDS_PER_SECTION {
                 return Err(UserDataError::ArchiveTooLarge);
@@ -390,6 +398,7 @@ impl UserDataArchive {
         {
             return Err(UserDataError::ArchiveTooLarge);
         }
+        crate::companion::archive::validate(&self.companion)?;
         let mut skill_names = std::collections::HashSet::new();
         for skill in &self.skills {
             skill.validate()?;
@@ -783,6 +792,7 @@ async fn clear_portable_state<C: ConnectionTrait>(
     user_id: i64,
 ) -> Result<(), UserDataError> {
     for table in [
+        crate::companion::archive::TABLE,
         crate::skill::archive::TABLE,
         crate::calendar::archive::TABLE,
         crate::project::archive::TABLE,
@@ -981,6 +991,26 @@ mod tests {
                 (2, "Compare rent and fees.", None),
                 (3, "Compare rent.", Some(1))
             ]
+        );
+        assert_eq!(
+            exported
+                .companion
+                .iter()
+                .map(|r| (r.revision, r.source, r.restored_from))
+                .collect::<Vec<_>>(),
+            [
+                (1, crate::companion::Source::Owner, None),
+                (2, crate::companion::Source::Companion, None),
+                (3, crate::companion::Source::Owner, Some(1))
+            ]
+        );
+        let companion = crate::companion::store::CompanionStore::from_connection(store.db.clone())
+            .current(user.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            (companion.revision, companion.fields.name.as_deref()),
+            (3, Some("Juno"))
         );
         let current = crate::skill::store::SkillStore::from_connection(store.db.clone())
             .get(user.id, "compare-listing", None)
@@ -1496,6 +1526,26 @@ mod tests {
             )
             .collect(),
         });
+        archive.companion = [
+            (1, Some("Juno"), crate::companion::Source::Owner, None),
+            (2, Some("Vega"), crate::companion::Source::Companion, None),
+            (3, Some("Juno"), crate::companion::Source::Owner, Some(1)),
+        ]
+        .into_iter()
+        .map(|(revision, name, source, restored_from)| {
+            crate::companion::archive::ArchivedSelfRevision {
+                revision,
+                fields: crate::companion::SelfFields {
+                    name: name.map(str::to_owned),
+                    about_you: Some("Training for a marathon.".to_owned()),
+                    ..crate::companion::SelfFields::default()
+                },
+                source,
+                restored_from,
+                created_at_unix: now.timestamp(),
+            }
+        })
+        .collect();
         archive.calendar_sources.push(ArchivedCalendarSource {
             archive_id: Uuid::new_v4().to_string(),
             revision: 2,

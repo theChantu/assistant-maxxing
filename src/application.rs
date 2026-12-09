@@ -19,6 +19,10 @@ use crate::{
         CalendarAgenda, CalendarError, CalendarService, CalendarSource, CalendarSourceId,
         CalendarSyncCadence,
     },
+    companion::{
+        CompanionError, CompanionSelf, SaveOutcome, SelfFields, SelfRevision, Source,
+        store::CompanionStore,
+    },
     conversation::{
         ApprovalAuditEvent, ApprovalDecision, ApprovalProvenance, ApprovalResult, ApprovalSummary,
         ConversationError, ConversationExport, ConversationSummary, InvocationOrigin, TurnOutcome,
@@ -82,6 +86,7 @@ pub(crate) struct ApplicationServices {
     projects: ProjectStore,
     follow_ups: FollowUpStore,
     skills: SkillStore,
+    companions: CompanionStore,
     calendars: CalendarService,
     user_data: UserDataStore,
     game_sessions: GameSessionStore,
@@ -189,6 +194,7 @@ impl ApplicationServices {
             proactive_model_alias: productivity.proactive_model_alias,
             terminal_inbox: productivity.terminal_inbox,
             follow_ups: FollowUpStore::from_connection(productivity.projects.connection()),
+            companions: CompanionStore::from_connection(productivity.projects.connection()),
             projects: productivity.projects,
             skills: productivity.skills,
             calendars: productivity.calendars,
@@ -346,6 +352,63 @@ impl ApplicationServices {
         now: DateTime<Utc>,
     ) -> Result<(), BehaviorError> {
         self.behaviors.reset(user.id, now).await
+    }
+
+    pub(crate) async fn companion_self(
+        &self,
+        user: &User,
+    ) -> Result<CompanionSelf, CompanionError> {
+        self.companions.current(user.id).await
+    }
+
+    pub(crate) async fn companion_revision(
+        &self,
+        user: &User,
+        revision: u64,
+    ) -> Result<SelfRevision, CompanionError> {
+        self.companions.revision(user.id, revision).await
+    }
+
+    pub(crate) async fn companion_history(
+        &self,
+        user: &User,
+    ) -> Result<Vec<SelfRevision>, CompanionError> {
+        self.companions.history(user.id).await
+    }
+
+    /// Saves an owner edit made against `expected_revision`.
+    pub(crate) async fn save_companion_self(
+        &self,
+        user: &User,
+        fields: SelfFields,
+        expected_revision: u64,
+        now: DateTime<Utc>,
+    ) -> Result<CompanionSelf, CompanionError> {
+        match self
+            .companions
+            .save(user.id, fields, expected_revision, Source::Owner, None, now)
+            .await?
+        {
+            SaveOutcome::Applied(saved) | SaveOutcome::Replayed(saved) => Ok(saved),
+            SaveOutcome::IdempotencyConflict => Err(CompanionError::InvalidIdempotencyKey),
+        }
+    }
+
+    pub(crate) async fn undo_companion_self(
+        &self,
+        user: &User,
+        now: DateTime<Utc>,
+    ) -> Result<CompanionSelf, CompanionError> {
+        self.companions.undo(user.id, now).await
+    }
+
+    pub(crate) async fn rollback_companion_self(
+        &self,
+        user: &User,
+        to_revision: u64,
+        now: DateTime<Utc>,
+    ) -> Result<CompanionSelf, CompanionError> {
+        self.companions.rollback(user.id, to_revision, now).await
     }
 
     pub(crate) async fn usage_report(

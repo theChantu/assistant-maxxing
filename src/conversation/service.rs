@@ -120,6 +120,13 @@ impl ConversationService {
         }
     }
 
+    /// Puts the companion's self ahead of every other section, so it reads as part of the
+    /// persona.
+    pub(crate) fn with_self_section(mut self, section: Arc<dyn ContextSection>) -> Self {
+        self.sections.insert(0, section);
+        self
+    }
+
     /// Adds context sections after the built-in project section, in the order given.
     pub(crate) fn with_sections(
         mut self,
@@ -1199,6 +1206,61 @@ mod tests {
         assert!(prompt.contains("temporary low-energy mode"));
         assert!(prompt.contains("at most one manageable next step"));
         assert!(!prompt.contains("I feel drained"));
+    }
+
+    #[tokio::test]
+    async fn the_companions_self_follows_the_persona_in_every_prompt() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "self-request",
+                "model": "actual-model",
+                "choices": [{"finish_reason": "stop", "message": {"content": "I'm Juno."}}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (service, user_id) = service(&server).await;
+        let companions = crate::companion::store::CompanionStore::new(service.store.pool.clone());
+        let service = service.with_self_section(Arc::new(crate::companion::section::SelfSection(
+            companions.clone(),
+        )));
+        companions
+            .save(
+                user_id,
+                crate::companion::SelfFields {
+                    name: Some("Juno".into()),
+                    ..Default::default()
+                },
+                0,
+                crate::companion::Source::Owner,
+                None,
+                timestamp(),
+            )
+            .await
+            .unwrap();
+
+        service
+            .respond(
+                user_id,
+                origin("self", "who are you?", chrono_tz::UTC, "original"),
+                "who are you?",
+                timestamp(),
+            )
+            .await
+            .unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        let prompt = body["messages"][0]["content"].as_str().unwrap();
+        assert!(
+            prompt.starts_with(
+                "You are a helpful personal assistant. Respond clearly and concisely.\n\nWho you are"
+            ),
+            "{prompt}"
+        );
+        assert!(prompt.contains(r#"{"your_name":"Juno"}"#), "{prompt}");
     }
 
     #[tokio::test]

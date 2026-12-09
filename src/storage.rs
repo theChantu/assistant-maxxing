@@ -151,6 +151,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0033_cached_prompt_tokens",
         include_str!("../migrations/0033_cached_prompt_tokens.sql"),
     ),
+    (
+        "0034_create_companion_self",
+        include_str!("../migrations/0034_create_companion_self.sql"),
+    ),
 ];
 
 pub(crate) async fn connect(

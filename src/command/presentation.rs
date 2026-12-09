@@ -8,7 +8,6 @@ use super::outcome::{PlainDisplay, PresentedApproval};
 use crate::{
     api_token::ApiTokenMetadata,
     automation::{Automation, AutomationStatus},
-    behavior::BehaviorSettings,
     calendar::CalendarEvent,
     conversation::{ApprovalAuditEvent, ApprovalSummary},
     observability::{UsageGroup, UsageReport},
@@ -279,23 +278,6 @@ fn push_today_section(output: &mut String, title: &str, lines: &[String], limit:
     if lines.len() > limit {
         output.push_str(&format!("\n- …and {} more", lines.len() - limit));
     }
-}
-
-pub(crate) fn companion(settings: &BehaviorSettings, now: DateTime<Utc>) -> String {
-    let low_energy = settings.low_energy_until.map_or_else(
-        || "off".to_owned(),
-        |until| {
-            if settings.low_energy_active(now) {
-                format!("on until {}", until.to_rfc3339())
-            } else {
-                "off".to_owned()
-            }
-        },
-    );
-    format!(
-        "Companion profile: {}\nLow-energy mode: {low_energy}",
-        settings.profile.as_str()
-    )
 }
 
 pub(crate) fn usage(report: &UsageReport) -> String {

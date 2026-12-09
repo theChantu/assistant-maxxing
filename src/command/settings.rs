@@ -1,12 +1,8 @@
-//! Settings commands: time zone, companion profile, and usage.
-
-use chrono::TimeDelta;
+//! Settings commands: time zone and usage.
 
 use crate::{
-    behavior::{BehaviorError, CompanionProfile},
-    command::{account::identity_error, parser::shows_settings, prelude::*},
+    command::{account::identity_error, prelude::*},
     observability::ObservabilityError,
-    proactive::commands::MAX_LOW_ENERGY_HOURS,
 };
 
 pub(crate) const SPECS: &[CommandSpec] = &[
@@ -17,16 +13,6 @@ pub(crate) const SPECS: &[CommandSpec] = &[
         |args| {
             Command::Settings(SettingsCommand::Timezone {
                 value: args.first(),
-            })
-        },
-    ),
-    spec(
-        "companion",
-        "/companion [show|profile <balanced|warm|direct>|low_energy <hours|off>|reset]",
-        ArgumentCount::AtMost(2),
-        |args| {
-            Command::Settings(SettingsCommand::Companion {
-                arguments: args.text(),
             })
         },
     ),
@@ -59,9 +45,6 @@ pub(crate) enum SettingsCommand {
     Timezone {
         value: Option<String>,
     },
-    Companion {
-        arguments: String,
-    },
     Usage {
         window: Option<String>,
         all_users: bool,
@@ -73,7 +56,6 @@ impl SettingsCommand {
     pub(crate) fn name(&self) -> &'static str {
         match self {
             Self::Timezone { .. } => "Timezone",
-            Self::Companion { .. } => "Companion",
             Self::Usage { .. } => "Usage",
         }
     }
@@ -81,7 +63,6 @@ impl SettingsCommand {
     pub(crate) fn class(&self) -> CommandClass {
         match self {
             Self::Usage { .. } | Self::Timezone { value: None } => CommandClass::Read,
-            Self::Companion { arguments } if shows_settings(arguments) => CommandClass::Read,
             _ => CommandClass::Mutation,
         }
     }
@@ -111,67 +92,6 @@ pub(crate) async fn execute(
                 .await
                 .map_err(identity_error)?;
             Ok(mutated(format!("Timezone updated to {}.", timezone.name())))
-        }
-        SettingsCommand::Companion { arguments } => {
-            let fields = arguments.split_whitespace().collect::<Vec<_>>();
-            match fields.as_slice() {
-                [] | ["show"] => {
-                    let settings = match services.behavior_settings(user).await {
-                        Ok(settings) => settings,
-                        Err(error) => return behavior_failure(error),
-                    };
-                    Ok(display(crate::command::presentation::companion(
-                        &settings,
-                        context.now,
-                    )))
-                }
-                ["profile", profile] => {
-                    let Ok(profile) = CompanionProfile::try_from(*profile) else {
-                        return Ok(companion_usage());
-                    };
-                    match services
-                        .set_companion_profile(user, profile, context.now)
-                        .await
-                    {
-                        Ok(()) => Ok(mutated(format!(
-                            "Companion profile set to {}.",
-                            profile.as_str()
-                        ))),
-                        Err(error) => behavior_failure(error),
-                    }
-                }
-                ["low_energy", "off"] => {
-                    match services.set_low_energy_until(user, None, context.now).await {
-                        Ok(()) => Ok(mutated("Low-energy mode turned off.")),
-                        Err(error) => behavior_failure(error),
-                    }
-                }
-                ["low_energy", hours] => {
-                    let Some(hours) = hours
-                        .parse::<u32>()
-                        .ok()
-                        .filter(|hours| (1..=MAX_LOW_ENERGY_HOURS).contains(hours))
-                    else {
-                        return Ok(companion_usage());
-                    };
-                    let until = context.occurred_at + TimeDelta::hours(i64::from(hours));
-                    match services
-                        .set_low_energy_until(user, Some(until), context.now)
-                        .await
-                    {
-                        Ok(()) => Ok(mutated(format!(
-                            "Low-energy mode enabled until {}.",
-                            until.with_timezone(&user.timezone).to_rfc3339()
-                        ))),
-                        Err(error) => behavior_failure(error),
-                    }
-                }
-                ["reset"] => match services.reset_companion_behavior(user, context.now).await {
-                    Ok(()) => Ok(mutated("Companion behavior reset to balanced.")),
-                    Err(error) => behavior_failure(error),
-                },
-                _ => Ok(companion_usage()),
-            }
         }
         SettingsCommand::Usage { window, all_users } => {
             if all_users && !user.is_admin() {
@@ -205,22 +125,6 @@ pub(crate) async fn execute(
             } else {
                 Ok(display(crate::command::presentation::usage(&report)))
             }
-        }
-    }
-}
-
-pub(crate) fn companion_usage() -> CommandOutcome {
-    validation(
-        "Usage: /companion [show|profile <balanced|warm|direct>|low_energy <1-168|off>|reset]",
-    )
-}
-
-pub(crate) fn behavior_failure(error: BehaviorError) -> Result<CommandOutcome, CommandError> {
-    match error {
-        BehaviorError::InvalidDuration => Ok(companion_usage()),
-        BehaviorError::Forbidden => Ok(forbidden("Companion settings are unavailable.")),
-        BehaviorError::Orm(_) | BehaviorError::InvalidProfile | BehaviorError::InvalidTimestamp => {
-            Err(CommandError::internal(error))
         }
     }
 }

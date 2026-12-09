@@ -8,6 +8,7 @@ use crate::{
     automation::{service::AutomationService, store::AutomationStore},
     behavior::BehaviorStore,
     calendar::CalendarService,
+    companion::store::CompanionStore,
     conversation::store::ConversationStore,
     delivery::DeliveryOperationLocks,
     follow_up::store::FollowUpStore,
@@ -38,6 +39,7 @@ pub(crate) struct AppContext {
     pub(crate) follow_ups: FollowUpStore,
     pub(crate) proactive: ProactiveStore,
     pub(crate) skills: SkillStore,
+    pub(crate) companions: CompanionStore,
     pub(crate) calendars: CalendarService,
     /// Present only when web search is configured.
     pub(crate) web: Option<WebService>,
@@ -63,6 +65,7 @@ impl AppContext {
             follow_ups: FollowUpStore::from_connection(db.clone()),
             proactive: ProactiveStore::from_connection(db.clone()),
             skills: SkillStore::from_connection(db.clone()),
+            companions: CompanionStore::from_connection(db.clone()),
             calendars: CalendarService::from_connection(db.clone()),
             web,
             delivery_locks,

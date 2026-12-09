@@ -547,6 +547,9 @@ pub(crate) enum ConversationError {
     Skill(#[from] crate::skill::SkillError),
 
     #[error(transparent)]
+    Companion(#[from] crate::companion::CompanionError),
+
+    #[error(transparent)]
     CheckIns(#[from] crate::proactive::ProactiveError),
 
     #[error(transparent)]

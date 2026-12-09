@@ -174,7 +174,10 @@ impl App {
                 ctx.proactive.clone(),
             )) as Arc<dyn crate::conversation::sections::ContextSection>,
             Arc::new(crate::skill::section::SkillIndex(ctx.skills.clone())),
-        ]);
+        ])
+        .with_self_section(Arc::new(crate::companion::section::SelfSection(
+            ctx.companions.clone(),
+        )));
         let services = ApplicationServices::new(
             api_tokens,
             conversations,

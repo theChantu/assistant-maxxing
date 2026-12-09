@@ -62,6 +62,9 @@ pub(crate) async fn execute(
         Command::Skill(command) => {
             crate::skill::commands::execute(services, command, context).await
         }
+        Command::Companion(command) => {
+            crate::companion::commands::execute(services, command, context).await
+        }
         Command::Project(command) => {
             crate::project::commands::execute(services, command, context).await
         }
@@ -791,8 +794,8 @@ mod tests {
 
         let shown = execute(
             &services,
-            Command::Settings(crate::command::settings::SettingsCommand::Companion {
-                arguments: "show".into(),
+            Command::Companion(crate::companion::commands::CompanionCommand::Show {
+                revision: None,
             }),
             context(&user, "companion-show"),
         )
@@ -800,13 +803,14 @@ mod tests {
         .unwrap();
         assert_eq!(
             shown.display.render(),
-            "Companion profile: balanced\nLow-energy mode: off"
+            "Companion profile: balanced\nLow-energy mode: off\n\n\
+             No name or self yet. Try /companion name <name>."
         );
 
         let profile = execute(
             &services,
-            Command::Settings(crate::command::settings::SettingsCommand::Companion {
-                arguments: "profile warm".into(),
+            Command::Companion(crate::companion::commands::CompanionCommand::Profile {
+                value: Some("warm".into()),
             }),
             context(&user, "companion-profile"),
         )
@@ -823,8 +827,8 @@ mod tests {
         let expected_until = low_energy_context.occurred_at + TimeDelta::hours(4);
         let low_energy = execute(
             &services,
-            Command::Settings(crate::command::settings::SettingsCommand::Companion {
-                arguments: "low_energy 4".into(),
+            Command::Companion(crate::companion::commands::CompanionCommand::LowEnergy {
+                value: Some("4".into()),
             }),
             low_energy_context,
         )
@@ -846,9 +850,7 @@ mod tests {
 
         execute(
             &services,
-            Command::Settings(crate::command::settings::SettingsCommand::Companion {
-                arguments: "reset".into(),
-            }),
+            Command::Companion(crate::companion::commands::CompanionCommand::Reset),
             context(&user, "companion-reset"),
         )
         .await
@@ -859,8 +861,8 @@ mod tests {
 
         let invalid = execute(
             &services,
-            Command::Settings(crate::command::settings::SettingsCommand::Companion {
-                arguments: "low_energy 169".into(),
+            Command::Companion(crate::companion::commands::CompanionCommand::LowEnergy {
+                value: Some("169".into()),
             }),
             context(&user, "companion-invalid"),
         )
@@ -869,6 +871,81 @@ mod tests {
         assert_eq!(
             invalid.status,
             crate::command::outcome::CommandStatus::Validation
+        );
+    }
+
+    #[tokio::test]
+    async fn the_owner_edits_the_companions_self_and_can_review_and_undo_changes() {
+        use crate::companion::commands::{CompanionCommand, SelfField};
+        let (_directory, services, user, _memories, _conversations) = test_services(false).await;
+        let run = |command: CompanionCommand, operation: &'static str| {
+            let services = services.clone();
+            let user = user.clone();
+            async move {
+                execute(
+                    &services,
+                    Command::Companion(command),
+                    context(&user, operation),
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let edit = |field: SelfField, value: &str| CompanionCommand::Edit {
+            field,
+            value: value.into(),
+        };
+
+        let named = run(edit(SelfField::Name, " Juno "), "name").await;
+        assert!(named.mutation_performed);
+        assert_eq!(named.display.render(), "Name saved as revision 1.");
+        run(edit(SelfField::Traits, "curious, dry humour"), "traits").await;
+        let unchanged = run(edit(SelfField::Name, "Juno"), "same-name").await;
+        assert!(!unchanged.mutation_performed);
+        let invalid = run(edit(SelfField::Name, &"x".repeat(40)), "long-name").await;
+        assert_eq!(
+            invalid.status,
+            crate::command::outcome::CommandStatus::Validation
+        );
+        assert_eq!(
+            invalid.display.render(),
+            "A name is one line of at most 32 characters."
+        );
+
+        let shown = run(CompanionCommand::Show { revision: None }, "show").await;
+        let shown = shown.display.render();
+        assert!(
+            shown.contains("Name: Juno\nTraits: curious, dry humour"),
+            "{shown}"
+        );
+        assert!(shown.contains("Revision 2"), "{shown}");
+
+        let undone = run(CompanionCommand::Undo, "undo").await;
+        assert!(undone.mutation_performed);
+        let current = services.companion_self(&user).await.unwrap();
+        assert_eq!(current.revision, 3);
+        assert!(current.fields.traits.is_empty());
+        assert_eq!(current.fields.name.as_deref(), Some("Juno"));
+
+        let history = run(CompanionCommand::History, "history").await;
+        assert!(
+            history
+                .display
+                .render()
+                .starts_with("Revision 3 · 2026-08-06 12:00 · owner restored revision 1"),
+            "{}",
+            history.display.render()
+        );
+        let missing = run(
+            CompanionCommand::Rollback {
+                revision: Some("9".into()),
+            },
+            "rollback",
+        )
+        .await;
+        assert_eq!(
+            missing.status,
+            crate::command::outcome::CommandStatus::NotFound
         );
     }
 

@@ -8,6 +8,7 @@ mod behavior;
 mod calendar;
 pub mod cli;
 mod command;
+mod companion;
 mod config;
 mod conversation;
 mod delivery;
