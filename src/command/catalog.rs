@@ -98,20 +98,20 @@ fn nth(preceding: &[&str], index: usize, source: CompletionSource) -> Option<Com
     }
 }
 
-fn complete_setup_target(preceding: &[&str]) -> Option<CompletionSource> {
+pub(crate) fn complete_setup_target(preceding: &[&str]) -> Option<CompletionSource> {
     nth(preceding, 0, CompletionSource::SetupTargets)
 }
 
-fn complete_provider(preceding: &[&str]) -> Option<CompletionSource> {
+pub(crate) fn complete_provider(preceding: &[&str]) -> Option<CompletionSource> {
     nth(preceding, 0, CompletionSource::Providers)
 }
 
-fn complete_provider_second(preceding: &[&str]) -> Option<CompletionSource> {
+pub(crate) fn complete_provider_second(preceding: &[&str]) -> Option<CompletionSource> {
     nth(preceding, 1, CompletionSource::Providers)
 }
 
 /// `/model use <source> <model>`: the source, then that source's cached models.
-fn complete_model_use(preceding: &[&str]) -> Option<CompletionSource> {
+pub(crate) fn complete_model_use(preceding: &[&str]) -> Option<CompletionSource> {
     match preceding {
         [] => Some(CompletionSource::Providers),
         [source] => Some(CompletionSource::CachedModels((*source).into())),
@@ -119,19 +119,19 @@ fn complete_model_use(preceding: &[&str]) -> Option<CompletionSource> {
     }
 }
 
-fn complete_model_alias(preceding: &[&str]) -> Option<CompletionSource> {
+pub(crate) fn complete_model_alias(preceding: &[&str]) -> Option<CompletionSource> {
     nth(preceding, 0, CompletionSource::ModelAliases)
 }
 
-fn complete_model_alias_second(preceding: &[&str]) -> Option<CompletionSource> {
+pub(crate) fn complete_model_alias_second(preceding: &[&str]) -> Option<CompletionSource> {
     nth(preceding, 1, CompletionSource::ModelAliases)
 }
 
-fn complete_skill(preceding: &[&str]) -> Option<CompletionSource> {
+pub(crate) fn complete_skill(preceding: &[&str]) -> Option<CompletionSource> {
     nth(preceding, 0, CompletionSource::Skills)
 }
 
-fn complete_skill_second(preceding: &[&str]) -> Option<CompletionSource> {
+pub(crate) fn complete_skill_second(preceding: &[&str]) -> Option<CompletionSource> {
     nth(preceding, 1, CompletionSource::Skills)
 }
 
@@ -363,241 +363,6 @@ const CORE_COMMANDS: &[CommandSpec] = &[
         "/reject [approval-id]",
         ArgumentCount::AtMost(1),
         |args| Command::DecideApproval { approval_id: args.first(), decision: ApprovalDecision::Reject },
-    ),
-    spec(
-        "todo create",
-        "/todo create <title>",
-        ArgumentCount::Any,
-        |args| Command::CreateTodo { title: args.text() },
-    ),
-    spec(
-        "todo",
-        "/todo [open|completed|cancelled|all] [any|none|low|medium|high] [any|upcoming|overdue|no_due]",
-        ArgumentCount::AtMost(3),
-        |args| Command::ListTodos { arguments: args.text() },
-    ),
-    spec(
-        "todo list",
-        "/todo list [open|completed|cancelled|all] [any|none|low|medium|high] [any|upcoming|overdue|no_due]",
-        ArgumentCount::AtMost(3),
-        |args| Command::ListTodos { arguments: args.text() },
-    ),
-    spec(
-        "todo show",
-        "/todo show <todo-id>",
-        ArgumentCount::AtMost(1),
-        |args| Command::ShowTodo { id: args.first() },
-    ),
-    spec(
-        "todo update",
-        "/todo update <todo-id> <title|notes|priority|due_at|notification> <value>",
-        ArgumentCount::Any,
-        |args| Command::UpdateTodo { arguments: args.text() },
-    ),
-    spec(
-        "todo complete",
-        "/todo complete <todo-id>",
-        ArgumentCount::AtMost(1),
-        |args| Command::CompleteTodo { id: args.first() },
-    ),
-    spec(
-        "todo reopen",
-        "/todo reopen <todo-id>",
-        ArgumentCount::AtMost(1),
-        |args| Command::ReopenTodo { id: args.first() },
-    ),
-    spec(
-        "todo cancel",
-        "/todo cancel <todo-id> confirm",
-        ArgumentCount::AtMost(2),
-        |args| Command::CancelTodo { arguments: args.text() },
-    ),
-    spec(
-        "project create",
-        "/project create <name>",
-        ArgumentCount::Any,
-        |args| Command::CreateProject { name: args.text() },
-    ),
-    spec(
-        "project",
-        "/project [active|archived|all]",
-        ArgumentCount::AtMost(1),
-        |args| Command::ListProjects { filter: args.first() },
-    ),
-    spec(
-        "project list",
-        "/project list [active|archived|all]",
-        ArgumentCount::AtMost(1),
-        |args| Command::ListProjects { filter: args.first() },
-    ),
-    spec(
-        "project show",
-        "/project show <project-id>",
-        ArgumentCount::AtMost(1),
-        |args| Command::ShowProject { id: args.first() },
-    ),
-    spec(
-        "project resume",
-        "/project resume <project-id>",
-        ArgumentCount::Exactly(1),
-        |args| Command::ResumeProject { id: args.first() },
-    ),
-    spec(
-        "project notes",
-        "/project notes <project-id>",
-        ArgumentCount::Exactly(1),
-        |args| Command::ShowProjectNotes { id: args.first() },
-    ),
-    spec(
-        "project catchup",
-        "/project catchup <project-id>",
-        ArgumentCount::Exactly(1),
-        |args| Command::ShowProjectCatchUp { id: args.first() },
-    ),
-    spec(
-        "project rename",
-        "/project rename <project-id> <revision> <name>",
-        ArgumentCount::Any,
-        |args| Command::RenameProject { arguments: args.text() },
-    ),
-    spec(
-        "project archive",
-        "/project archive <project-id> <revision> confirm",
-        ArgumentCount::AtMost(3),
-        |args| Command::ArchiveProject { arguments: args.text() },
-    ),
-    spec(
-        "project attach",
-        "/project attach <project-id> <revision> <todo|reminder|memory|routine|conversation> <resource-id>",
-        ArgumentCount::AtMost(4),
-        |args| Command::AttachProjectResource { arguments: args.text() },
-    ),
-    spec(
-        "project detach",
-        "/project detach <project-id> <revision> <todo|reminder|memory|routine|conversation> <resource-id>",
-        ArgumentCount::AtMost(4),
-        |args| Command::DetachProjectResource { arguments: args.text() },
-    ),
-    spec(
-        "project dashboard",
-        "/project dashboard",
-        ArgumentCount::Exactly(0),
-        |_| Command::ShowProjectDashboard,
-    ),
-    spec(
-        "project review",
-        "/project review",
-        ArgumentCount::Exactly(0),
-        |_| Command::ShowProjectReview,
-    ),
-    spec(
-        "skill",
-        "/skill",
-        ArgumentCount::Exactly(0),
-        |_| Command::ListSkills,
-    ),
-    spec(
-        "skill list",
-        "/skill list",
-        ArgumentCount::Exactly(0),
-        |_| Command::ListSkills,
-    ),
-    spec(
-        "skill run",
-        "/skill run <name> [request]",
-        ArgumentCount::Any,
-        |args| Command::RunSkill { arguments: args.text() },
-    )
-    .with_completion(complete_skill),
-    spec(
-        "skill show",
-        "/skill show <name> [revision]",
-        ArgumentCount::AtMost(2),
-        |args| Command::ShowSkill { arguments: args.text() },
-    )
-    .with_completion(complete_skill),
-    spec(
-        "skill history",
-        "/skill history <name>",
-        ArgumentCount::AtMost(1),
-        |args| Command::SkillHistory { name: args.first() },
-    )
-    .with_completion(complete_skill),
-    spec(
-        "skill rollback",
-        "/skill rollback <name> <revision>",
-        ArgumentCount::AtMost(2),
-        |args| Command::RollbackSkill { arguments: args.text() },
-    )
-    .with_completion(complete_skill),
-    spec(
-        "skill diff",
-        "/skill diff <name> <from-revision> [to-revision]",
-        ArgumentCount::AtMost(3),
-        |args| Command::DiffSkill { arguments: args.text() },
-    )
-    .with_completion(complete_skill),
-    spec(
-        "skill delete",
-        "/skill delete <name> confirm",
-        ArgumentCount::AtMost(2),
-        |args| Command::DeleteSkill { arguments: args.text() },
-    )
-    .with_completion(complete_skill),
-    spec(
-        "skill export",
-        "/skill export <name>",
-        ArgumentCount::Exactly(1),
-        |args| Command::ExportSkill { name: args.first() },
-    )
-    .with_completion(complete_skill),
-    spec(
-        "skill import",
-        "/skill import <https-url|absolute-path> [confirm <code>]",
-        ArgumentCount::Any,
-        |args| Command::ImportSkill { arguments: args.text() },
-    ),
-    spec(
-        "calendar add",
-        "/calendar add <name> | <absolute-path-or-https-url>",
-        ArgumentCount::Any,
-        |args| Command::AddCalendar { arguments: args.text() },
-    ),
-    spec(
-        "calendar",
-        "/calendar",
-        ArgumentCount::Exactly(0),
-        |_| Command::ListCalendars,
-    ),
-    spec(
-        "calendar list",
-        "/calendar list",
-        ArgumentCount::Exactly(0),
-        |_| Command::ListCalendars,
-    ),
-    spec(
-        "calendar refresh",
-        "/calendar refresh <calendar-id> <revision>",
-        ArgumentCount::AtMost(2),
-        |args| Command::RefreshCalendar { arguments: args.text() },
-    ),
-    spec(
-        "calendar sync",
-        "/calendar sync <calendar-id> <revision> <off|hourly|6h|daily>",
-        ArgumentCount::AtMost(3),
-        |args| Command::SetCalendarSync { arguments: args.text() },
-    ),
-    spec(
-        "calendar remove",
-        "/calendar remove <calendar-id> <revision> confirm",
-        ArgumentCount::AtMost(3),
-        |args| Command::RemoveCalendar { arguments: args.text() },
-    ),
-    spec(
-        "calendar agenda",
-        "/calendar agenda [days]",
-        ArgumentCount::AtMost(1),
-        |args| Command::ShowCalendarAgenda { days: args.first() },
     ),
     spec(
         "automation create",
@@ -836,6 +601,10 @@ pub(crate) fn commands() -> &'static [CommandSpec] {
             crate::reminder::commands::SPECS,
             crate::memory::commands::SPECS,
             crate::follow_up::commands::SPECS,
+            crate::todo::commands::SPECS,
+            crate::project::commands::SPECS,
+            crate::skill::commands::SPECS,
+            crate::calendar::commands::SPECS,
         ]
         .concat()
     });

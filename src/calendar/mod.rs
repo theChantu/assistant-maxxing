@@ -21,6 +21,7 @@ use uuid::Uuid;
 
 use crate::{identity::UserId, web::PublicFetchError};
 
+pub(crate) mod commands;
 pub(crate) mod tools;
 pub(crate) mod worker;
 

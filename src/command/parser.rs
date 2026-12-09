@@ -84,100 +84,6 @@ pub(crate) enum Command {
         approval_id: Option<String>,
         decision: ApprovalDecision,
     },
-    CreateTodo {
-        title: String,
-    },
-    ListTodos {
-        arguments: String,
-    },
-    ShowTodo {
-        id: Option<String>,
-    },
-    UpdateTodo {
-        arguments: String,
-    },
-    CompleteTodo {
-        id: Option<String>,
-    },
-    ReopenTodo {
-        id: Option<String>,
-    },
-    CancelTodo {
-        arguments: String,
-    },
-    CreateProject {
-        name: String,
-    },
-    ListProjects {
-        filter: Option<String>,
-    },
-    ShowProjectNotes {
-        id: Option<String>,
-    },
-    ResumeProject {
-        id: Option<String>,
-    },
-    ShowProjectCatchUp {
-        id: Option<String>,
-    },
-    ShowProject {
-        id: Option<String>,
-    },
-    RenameProject {
-        arguments: String,
-    },
-    ArchiveProject {
-        arguments: String,
-    },
-    AttachProjectResource {
-        arguments: String,
-    },
-    DetachProjectResource {
-        arguments: String,
-    },
-    ShowProjectDashboard,
-    ShowProjectReview,
-    ListSkills,
-    RunSkill {
-        arguments: String,
-    },
-    ShowSkill {
-        arguments: String,
-    },
-    SkillHistory {
-        name: Option<String>,
-    },
-    DiffSkill {
-        arguments: String,
-    },
-    RollbackSkill {
-        arguments: String,
-    },
-    DeleteSkill {
-        arguments: String,
-    },
-    ExportSkill {
-        name: Option<String>,
-    },
-    ImportSkill {
-        arguments: String,
-    },
-    AddCalendar {
-        arguments: String,
-    },
-    ListCalendars,
-    RefreshCalendar {
-        arguments: String,
-    },
-    SetCalendarSync {
-        arguments: String,
-    },
-    RemoveCalendar {
-        arguments: String,
-    },
-    ShowCalendarAgenda {
-        days: Option<String>,
-    },
     CreateAutomation {
         arguments: String,
     },
@@ -275,11 +181,19 @@ pub(crate) enum Command {
     Memory(crate::memory::commands::MemoryCommand),
     FollowUp(crate::follow_up::commands::FollowUpCommand),
     Reminder(crate::reminder::commands::ReminderCommand),
+    Todo(crate::todo::commands::TodoCommand),
+    Project(crate::project::commands::ProjectCommand),
+    Skill(crate::skill::commands::SkillCommand),
+    Calendar(crate::calendar::commands::CalendarCommand),
 }
 
 impl fmt::Debug for Command {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
+            Self::Calendar(command) => command.name(),
+            Self::Skill(command) => command.name(),
+            Self::Project(command) => command.name(),
+            Self::Todo(command) => command.name(),
             Self::Reminder(command) => command.name(),
             Self::FollowUp(command) => command.name(),
             Self::Memory(command) => command.name(),
@@ -312,40 +226,6 @@ impl fmt::Debug for Command {
             Self::ListApprovals => "ListApprovals",
             Self::ApprovalAudit { .. } => "ApprovalAudit",
             Self::DecideApproval { .. } => "DecideApproval",
-            Self::CreateTodo { .. } => "CreateTodo",
-            Self::ListTodos { .. } => "ListTodos",
-            Self::ShowTodo { .. } => "ShowTodo",
-            Self::UpdateTodo { .. } => "UpdateTodo",
-            Self::CompleteTodo { .. } => "CompleteTodo",
-            Self::ReopenTodo { .. } => "ReopenTodo",
-            Self::CancelTodo { .. } => "CancelTodo",
-            Self::CreateProject { .. } => "CreateProject",
-            Self::ListProjects { .. } => "ListProjects",
-            Self::ShowProject { .. } => "ShowProject",
-            Self::ShowProjectNotes { .. } => "ShowProjectNotes",
-            Self::ResumeProject { .. } => "ResumeProject",
-            Self::ShowProjectCatchUp { .. } => "ShowProjectCatchUp",
-            Self::RenameProject { .. } => "RenameProject",
-            Self::ArchiveProject { .. } => "ArchiveProject",
-            Self::AttachProjectResource { .. } => "AttachProjectResource",
-            Self::DetachProjectResource { .. } => "DetachProjectResource",
-            Self::ShowProjectDashboard => "ShowProjectDashboard",
-            Self::ShowProjectReview => "ShowProjectReview",
-            Self::ListSkills => "ListSkills",
-            Self::RunSkill { .. } => "RunSkill",
-            Self::ShowSkill { .. } => "ShowSkill",
-            Self::SkillHistory { .. } => "SkillHistory",
-            Self::RollbackSkill { .. } => "RollbackSkill",
-            Self::DeleteSkill { .. } => "DeleteSkill",
-            Self::DiffSkill { .. } => "DiffSkill",
-            Self::ExportSkill { .. } => "ExportSkill",
-            Self::ImportSkill { .. } => "ImportSkill",
-            Self::AddCalendar { .. } => "AddCalendar",
-            Self::ListCalendars => "ListCalendars",
-            Self::RefreshCalendar { .. } => "RefreshCalendar",
-            Self::SetCalendarSync { .. } => "SetCalendarSync",
-            Self::RemoveCalendar { .. } => "RemoveCalendar",
-            Self::ShowCalendarAgenda { .. } => "ShowCalendarAgenda",
             Self::CreateAutomation { .. } => "CreateAutomation",
             Self::ListAutomations { .. } => "ListAutomations",
             Self::ShowAutomation { .. } => "ShowAutomation",
@@ -402,10 +282,14 @@ impl CommandClass {
 impl Command {
     pub(crate) fn class(&self) -> CommandClass {
         match self {
+            Self::Calendar(command) => command.class(),
+            Self::Skill(command) => command.class(),
+            Self::Project(command) => command.class(),
+            Self::Todo(command) => command.class(),
             Self::Reminder(command) => command.class(),
             Self::FollowUp(command) => command.class(),
             Self::Memory(command) => command.class(),
-            Self::SubmitText { .. } | Self::RunSkill { .. } => CommandClass::Turn,
+            Self::SubmitText { .. } => CommandClass::Turn,
             Self::ListApiTokens
             | Self::ListHistory
             | Self::ExportHistory { .. }
@@ -417,22 +301,7 @@ impl Command {
             | Self::ListModelCatalog
             | Self::ListApprovals
             | Self::ApprovalAudit { .. }
-            | Self::ListTodos { .. }
-            | Self::ShowTodo { .. }
-            | Self::ListProjects { .. }
-            | Self::ShowProject { .. }
-            | Self::ShowProjectNotes { .. }
-            | Self::ShowProjectCatchUp { .. }
             | Self::OpenExchange { .. }
-            | Self::ShowProjectDashboard
-            | Self::ShowProjectReview
-            | Self::ListSkills
-            | Self::ShowSkill { .. }
-            | Self::SkillHistory { .. }
-            | Self::ExportSkill { .. }
-            | Self::DiffSkill { .. }
-            | Self::ListCalendars
-            | Self::ShowCalendarAgenda { .. }
             | Self::ListAutomations { .. }
             | Self::ShowAutomation { .. }
             | Self::ListRoutines { .. }
@@ -518,13 +387,16 @@ mod tests {
         );
         assert_eq!(Command::ListHistory.class(), CommandClass::Read);
         assert_eq!(
-            Command::ListTodos {
+            Command::Todo(crate::todo::commands::TodoCommand::List {
                 arguments: String::new()
-            }
+            })
             .class(),
             CommandClass::Read
         );
-        assert_eq!(Command::ShowTodo { id: None }.class(), CommandClass::Read);
+        assert_eq!(
+            Command::Todo(crate::todo::commands::TodoCommand::Show { id: None }).class(),
+            CommandClass::Read
+        );
         assert_eq!(
             Command::Memory(crate::memory::commands::MemoryCommand::Inference { value: None })
                 .class(),
@@ -771,133 +643,145 @@ mod tests {
             ),
             (
                 "/todo create Write a release summary",
-                Command::CreateTodo {
+                Command::Todo(crate::todo::commands::TodoCommand::Create {
                     title: "Write a release summary".into(),
-                },
+                }),
             ),
             (
                 "/todo completed high overdue",
-                Command::ListTodos {
+                Command::Todo(crate::todo::commands::TodoCommand::List {
                     arguments: "completed high overdue".into(),
-                },
+                }),
             ),
             (
                 "/todo show id",
-                Command::ShowTodo {
+                Command::Todo(crate::todo::commands::TodoCommand::Show {
                     id: Some("id".into()),
-                },
+                }),
             ),
             (
                 "/todo update id notes replacement with spaces",
-                Command::UpdateTodo {
+                Command::Todo(crate::todo::commands::TodoCommand::Update {
                     arguments: "id notes replacement with spaces".into(),
-                },
+                }),
             ),
             (
                 "/todo complete id",
-                Command::CompleteTodo {
+                Command::Todo(crate::todo::commands::TodoCommand::Complete {
                     id: Some("id".into()),
-                },
+                }),
             ),
             (
                 "/todo reopen id",
-                Command::ReopenTodo {
+                Command::Todo(crate::todo::commands::TodoCommand::Reopen {
                     id: Some("id".into()),
-                },
+                }),
             ),
             (
                 "/todo cancel id confirm",
-                Command::CancelTodo {
+                Command::Todo(crate::todo::commands::TodoCommand::Cancel {
                     arguments: "id confirm".into(),
-                },
+                }),
             ),
             (
                 "/project create Release launch",
-                Command::CreateProject {
+                Command::Project(crate::project::commands::ProjectCommand::Create {
                     name: "Release launch".into(),
-                },
+                }),
             ),
             (
                 "/project archived",
-                Command::ListProjects {
+                Command::Project(crate::project::commands::ProjectCommand::List {
                     filter: Some("archived".into()),
-                },
+                }),
             ),
             (
                 "/project show id",
-                Command::ShowProject {
+                Command::Project(crate::project::commands::ProjectCommand::Show {
                     id: Some("id".into()),
-                },
+                }),
             ),
             (
                 "/project rename id 2 New name",
-                Command::RenameProject {
+                Command::Project(crate::project::commands::ProjectCommand::Rename {
                     arguments: "id 2 New name".into(),
-                },
+                }),
             ),
             (
                 "/project archive id 3 confirm",
-                Command::ArchiveProject {
+                Command::Project(crate::project::commands::ProjectCommand::Archive {
                     arguments: "id 3 confirm".into(),
-                },
+                }),
             ),
             (
                 "/project attach id 1 todo resource",
-                Command::AttachProjectResource {
+                Command::Project(crate::project::commands::ProjectCommand::Attach {
                     arguments: "id 1 todo resource".into(),
-                },
+                }),
             ),
             (
                 "/project detach id 2 todo resource",
-                Command::DetachProjectResource {
+                Command::Project(crate::project::commands::ProjectCommand::Detach {
                     arguments: "id 2 todo resource".into(),
-                },
+                }),
             ),
-            ("/project dashboard", Command::ShowProjectDashboard),
-            ("/project review", Command::ShowProjectReview),
-            ("/skill", Command::ListSkills),
+            (
+                "/project dashboard",
+                Command::Project(crate::project::commands::ProjectCommand::Dashboard),
+            ),
+            (
+                "/project review",
+                Command::Project(crate::project::commands::ProjectCommand::Review),
+            ),
+            (
+                "/skill",
+                Command::Skill(crate::skill::commands::SkillCommand::List),
+            ),
             (
                 "/skill run compare-listing 12 Oak St",
-                Command::RunSkill {
+                Command::Skill(crate::skill::commands::SkillCommand::Run {
                     arguments: "compare-listing 12 Oak St".into(),
-                },
+                }),
             ),
             (
                 "/skill history compare-listing",
-                Command::SkillHistory {
+                Command::Skill(crate::skill::commands::SkillCommand::History {
                     name: Some("compare-listing".into()),
-                },
+                }),
             ),
             (
                 "/calendar add Work | C:\\calendar.ics",
-                Command::AddCalendar {
+                Command::Calendar(crate::calendar::commands::CalendarCommand::Add {
                     arguments: "Work | C:\\calendar.ics".to_owned(),
-                },
+                }),
             ),
-            ("/calendar", Command::ListCalendars),
+            (
+                "/calendar",
+                Command::Calendar(crate::calendar::commands::CalendarCommand::List),
+            ),
             (
                 "/calendar refresh source-id 1",
-                Command::RefreshCalendar {
+                Command::Calendar(crate::calendar::commands::CalendarCommand::Refresh {
                     arguments: "source-id 1".to_owned(),
-                },
+                }),
             ),
             (
                 "/calendar sync source-id 1 hourly",
-                Command::SetCalendarSync {
+                Command::Calendar(crate::calendar::commands::CalendarCommand::Sync {
                     arguments: "source-id 1 hourly".to_owned(),
-                },
+                }),
             ),
             (
                 "/calendar remove source-id 2 confirm",
-                Command::RemoveCalendar {
+                Command::Calendar(crate::calendar::commands::CalendarCommand::Remove {
                     arguments: "source-id 2 confirm".to_owned(),
-                },
+                }),
             ),
             (
                 "/calendar agenda 7",
-                Command::ShowCalendarAgenda {
+                Command::Calendar(crate::calendar::commands::CalendarCommand::Agenda {
                     days: Some("7".to_owned()),
-                },
+                }),
             ),
             (
                 "/routine policy id external_write",
@@ -1090,12 +974,12 @@ mod tests {
             Command::Memory(crate::memory::commands::MemoryCommand::Edit {
                 arguments: sentinel.to_owned(),
             }),
-            Command::CreateTodo {
+            Command::Todo(crate::todo::commands::TodoCommand::Create {
                 title: sentinel.to_owned(),
-            },
-            Command::UpdateTodo {
+            }),
+            Command::Todo(crate::todo::commands::TodoCommand::Update {
                 arguments: sentinel.to_owned(),
-            },
+            }),
             Command::SubmitText {
                 content: sentinel.to_owned(),
             },

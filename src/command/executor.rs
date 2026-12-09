@@ -6,14 +6,13 @@ use uuid::Uuid;
 
 use crate::{
     api_token::{ApiTokenError, ApiTokenId},
-    application::{ApplicationServices, ResumeProjectError},
+    application::ApplicationServices,
     automation::{
         AutomationError, AutomationId, AutomationListFilter, AutomationMutationOutcome,
         AutomationStatus, CreateAutomationRequest, RecurrenceRule, ResumeResolution,
         RoutineActionPolicy, RoutineActionScope,
     },
     behavior::{BehaviorError, CompanionProfile},
-    calendar::{CalendarError, CalendarSourceId, CalendarSyncCadence, MAX_AGENDA_DAYS},
     conversation::{ApprovalProvenance, ConversationError, InvocationOrigin, TurnOutcome},
     identity::{IdentityError, User},
     model::{
@@ -22,19 +21,13 @@ use crate::{
     },
     observability::ObservabilityError,
     proactive::ProactiveError,
-    project::{
-        ProjectError, ProjectId, ProjectListFilter, ProjectMutationOutcome, ProjectResourceKind,
-    },
-    skill::{
-        MAX_DESCRIPTION_BYTES, MAX_INSTRUCTIONS_BYTES, Skill, SkillError,
-        file::{MAX_SKILL_FILE_BYTES, SkillFileError},
-    },
     today::TodayError,
-    todo::{
-        CreateTodoRequest, NotificationUpdate, TodoDueFilter, TodoError, TodoId, TodoListFilter,
-        TodoMutationOutcome, TodoPatch, TodoPriority, TodoStatusFilter,
-    },
     transport::{ExternalId, Principal, SourceEvent, Transport},
+};
+
+use crate::{
+    calendar::commands::calendar_failure, project::commands::project_failure,
+    skill::commands::skill_failure, todo::commands::todo_failure,
 };
 
 use super::{
@@ -48,8 +41,6 @@ use super::{
 
 pub(crate) const HISTORY_LIMIT: u32 = 10;
 pub(crate) const MAX_LOW_ENERGY_HOURS: u32 = 168;
-pub(crate) const TODO_LIST_LIMIT: u32 = 20;
-pub(crate) const PROJECT_LIST_LIMIT: u32 = 20;
 pub(crate) const AUTOMATION_LIST_LIMIT: u32 = 20;
 pub(crate) const ROUTINE_RUN_LIST_LIMIT: u32 = 20;
 pub(crate) const MAX_EXPORT_BYTES: usize = 10 * 1024 * 1024;
@@ -72,6 +63,16 @@ pub(crate) async fn execute(
 ) -> Result<CommandOutcome, CommandError> {
     let user = context.user;
     match command {
+        Command::Calendar(command) => {
+            crate::calendar::commands::execute(services, command, context).await
+        }
+        Command::Skill(command) => {
+            crate::skill::commands::execute(services, command, context).await
+        }
+        Command::Project(command) => {
+            crate::project::commands::execute(services, command, context).await
+        }
+        Command::Todo(command) => crate::todo::commands::execute(services, command, context).await,
         Command::Reminder(command) => {
             crate::reminder::commands::execute(services, command, context).await
         }
@@ -887,559 +888,6 @@ pub(crate) async fn execute(
                 }
                 _ => Ok(today_delivery_usage()),
             }
-        }
-        Command::CreateTodo { title } => {
-            if title.is_empty() {
-                return Ok(validation("Usage: /todo create <title>"));
-            }
-            let request = CreateTodoRequest::new(title);
-            let key = todo_idempotency_key(&context.origin.source, "create");
-            let outcome = match services
-                .create_todo(user, &request, &key, context.now)
-                .await
-            {
-                Ok(outcome) => outcome,
-                Err(error) => return todo_failure(error),
-            };
-            Ok(todo_mutation_outcome(outcome, "Todo created"))
-        }
-        Command::ListTodos { arguments } => {
-            let Some(filter) = parse_todo_filter(&arguments) else {
-                return Ok(validation(
-                    "Usage: /todo [open|completed|cancelled|all] [any|none|low|medium|high] [any|upcoming|overdue|no_due]",
-                ));
-            };
-            let todos = match services
-                .list_todos(user, filter, TODO_LIST_LIMIT, context.now)
-                .await
-            {
-                Ok(todos) => todos,
-                Err(error) => return todo_failure(error),
-            };
-            Ok(display(presentation::todos(
-                &todos,
-                user.timezone,
-                context.now,
-            )))
-        }
-        Command::ShowTodo { id } => {
-            let Some(id) = id.and_then(|value| value.parse::<TodoId>().ok()) else {
-                return Ok(validation("Usage: /todo show <todo-id>"));
-            };
-            let details = match services.show_todo(user, id).await {
-                Ok(details) => details,
-                Err(error) => return todo_failure(error),
-            };
-            Ok(display(presentation::todo(
-                &details,
-                user.timezone,
-                context.now,
-            )))
-        }
-        Command::UpdateTodo { arguments } => {
-            let Some((id, remainder)) = split_argument(&arguments) else {
-                return Ok(todo_update_usage());
-            };
-            let Some((field, value)) = split_argument(remainder) else {
-                return Ok(todo_update_usage());
-            };
-            let Ok(id) = id.parse::<TodoId>() else {
-                return Ok(todo_update_usage());
-            };
-            let existing = match services.show_todo(user, id).await {
-                Ok(details) => details.todo,
-                Err(error) => return todo_failure(error),
-            };
-            let target = context.origin.delivery_target.clone();
-            let mut patch = TodoPatch::default();
-            match field {
-                "title" => {
-                    patch.title = Some(value.to_owned());
-                    if existing.notification.is_some() {
-                        patch.notification = NotificationUpdate::Replace(target);
-                    }
-                }
-                "notes" => {
-                    patch.notes = Some(if value == "clear" {
-                        None
-                    } else {
-                        Some(value.to_owned())
-                    });
-                }
-                "priority" => {
-                    patch.priority = match value {
-                        "none" => Some(TodoPriority::None),
-                        "low" => Some(TodoPriority::Low),
-                        "medium" => Some(TodoPriority::Medium),
-                        "high" => Some(TodoPriority::High),
-                        _ => return Ok(todo_update_usage()),
-                    };
-                }
-                "due_at" => {
-                    let due_at = if value == "clear" {
-                        None
-                    } else {
-                        let Ok(value) = DateTime::parse_from_rfc3339(value) else {
-                            return Ok(validation("due_at must be an RFC3339 timestamp or clear."));
-                        };
-                        Some(value.with_timezone(&Utc))
-                    };
-                    if due_at.is_none() {
-                        patch.notification = NotificationUpdate::Disable;
-                    } else if existing.notification.is_some() {
-                        patch.notification = NotificationUpdate::Replace(target);
-                    }
-                    patch.due_at = Some(due_at);
-                }
-                "notification" => {
-                    patch.notification = match value {
-                        "on" => NotificationUpdate::Replace(target),
-                        "off" => NotificationUpdate::Disable,
-                        _ => return Ok(todo_update_usage()),
-                    };
-                }
-                _ => return Ok(todo_update_usage()),
-            }
-            let key = todo_idempotency_key(&context.origin.source, "update");
-            let outcome = match services
-                .update_todo(user, id, &patch, &key, context.now)
-                .await
-            {
-                Ok(outcome) => outcome,
-                Err(error) => return todo_failure(error),
-            };
-            Ok(todo_mutation_outcome(outcome, "Todo updated"))
-        }
-        Command::CompleteTodo { id } => {
-            let Some(id) = id.and_then(|value| value.parse::<TodoId>().ok()) else {
-                return Ok(validation("Usage: /todo complete <todo-id>"));
-            };
-            let key = todo_idempotency_key(&context.origin.source, "complete");
-            let outcome = match services.complete_todo(user, id, &key, context.now).await {
-                Ok(outcome) => outcome,
-                Err(error) => return todo_failure(error),
-            };
-            Ok(todo_mutation_outcome(outcome, "Todo completed"))
-        }
-        Command::ReopenTodo { id } => {
-            let Some(id) = id.and_then(|value| value.parse::<TodoId>().ok()) else {
-                return Ok(validation("Usage: /todo reopen <todo-id>"));
-            };
-            let key = todo_idempotency_key(&context.origin.source, "reopen");
-            let outcome = match services.reopen_todo(user, id, &key, context.now).await {
-                Ok(outcome) => outcome,
-                Err(error) => return todo_failure(error),
-            };
-            Ok(todo_mutation_outcome(outcome, "Todo reopened"))
-        }
-        Command::CancelTodo { arguments } => {
-            let fields = arguments.split_whitespace().collect::<Vec<_>>();
-            let [id, "confirm"] = fields.as_slice() else {
-                return Ok(validation("Usage: /todo cancel <todo-id> confirm"));
-            };
-            let Ok(id) = id.parse::<TodoId>() else {
-                return Ok(validation("Usage: /todo cancel <todo-id> confirm"));
-            };
-            let key = todo_idempotency_key(&context.origin.source, "cancel");
-            let outcome = match services.cancel_todo(user, id, &key, context.now).await {
-                Ok(outcome) => outcome,
-                Err(error) => return todo_failure(error),
-            };
-            Ok(todo_mutation_outcome(outcome, "Todo cancelled"))
-        }
-        Command::CreateProject { name } => {
-            if name.is_empty() {
-                return Ok(validation("Usage: /project create <name>"));
-            }
-            let key = project_idempotency_key(&context.origin.source, "create");
-            let outcome = match services
-                .create_project(user, &name, &key, context.now)
-                .await
-            {
-                Ok(outcome) => outcome,
-                Err(error) => return project_failure(error),
-            };
-            Ok(project_mutation_outcome(outcome, "Project created"))
-        }
-        Command::ListProjects { filter } => {
-            let filter = match filter.as_deref().unwrap_or("active") {
-                "active" => ProjectListFilter::Active,
-                "archived" => ProjectListFilter::Archived,
-                "all" => ProjectListFilter::All,
-                _ => return Ok(validation("Usage: /project [active|archived|all]")),
-            };
-            let projects = match services
-                .list_projects(user, filter, PROJECT_LIST_LIMIT)
-                .await
-            {
-                Ok(projects) => projects,
-                Err(error) => return project_failure(error),
-            };
-            Ok(display(presentation::projects(&projects)))
-        }
-        Command::ShowProject { id } => {
-            let Some(id) = id.and_then(|value| value.parse::<ProjectId>().ok()) else {
-                return Ok(validation("Usage: /project show <project-id>"));
-            };
-            let details = match services.show_project(user, id).await {
-                Ok(details) => details,
-                Err(error) => return project_failure(error),
-            };
-            Ok(display(presentation::project(&details)))
-        }
-        Command::ResumeProject { id } => {
-            let Some(id) = id.and_then(|value| value.parse::<ProjectId>().ok()) else {
-                return Ok(validation("Usage: /project resume <project-id>"));
-            };
-            let key = project_idempotency_key(&context.origin.source, "resume");
-            match services.resume_project(user, id, &key, context.now).await {
-                Ok(resumed) => Ok(mutated(presentation::project_resumed(
-                    &resumed,
-                    user.timezone,
-                ))),
-                Err(ResumeProjectError::Project(error)) => project_failure(error),
-                Err(ResumeProjectError::Conversation(ConversationError::NotFound)) => {
-                    Ok(not_found("Conversation not found."))
-                }
-                Err(ResumeProjectError::Conversation(error)) => Err(conversation_error(error)),
-                Err(ResumeProjectError::Conflict) => Ok(conflict(
-                    "The project changed while it was being resumed. Try again.",
-                )),
-            }
-        }
-        Command::ShowProjectNotes { id } => {
-            let Some(id) = id.and_then(|value| value.parse::<ProjectId>().ok()) else {
-                return Ok(validation("Usage: /project notes <project-id>"));
-            };
-            match services.project_notes(user, id).await {
-                Ok(notes) => Ok(display(presentation::project_notes(&notes))),
-                Err(error) => project_failure(error),
-            }
-        }
-        Command::ShowProjectCatchUp { id } => {
-            let Some(id) = id.and_then(|value| value.parse::<ProjectId>().ok()) else {
-                return Ok(validation("Usage: /project catchup <project-id>"));
-            };
-            match services.project_catch_up(user, id, context.now).await {
-                Ok(catch_up) => Ok(display(presentation::project_catch_up(&catch_up))),
-                Err(error) => project_failure(error),
-            }
-        }
-        Command::RenameProject { arguments } => {
-            let Some((id, remainder)) = split_argument(&arguments) else {
-                return Ok(project_rename_usage());
-            };
-            let Some((revision, name)) = split_argument(remainder) else {
-                return Ok(project_rename_usage());
-            };
-            let (Ok(id), Ok(revision)) = (id.parse::<ProjectId>(), revision.parse::<u64>()) else {
-                return Ok(project_rename_usage());
-            };
-            let key = project_idempotency_key(&context.origin.source, "rename");
-            let outcome = match services
-                .rename_project(user, id, revision, name, &key, context.now)
-                .await
-            {
-                Ok(outcome) => outcome,
-                Err(error) => return project_failure(error),
-            };
-            Ok(project_mutation_outcome(outcome, "Project renamed"))
-        }
-        Command::ArchiveProject { arguments } => {
-            let fields = arguments.split_whitespace().collect::<Vec<_>>();
-            let [id, revision, "confirm"] = fields.as_slice() else {
-                return Ok(project_archive_usage());
-            };
-            let (Ok(id), Ok(revision)) = (id.parse::<ProjectId>(), revision.parse::<u64>()) else {
-                return Ok(project_archive_usage());
-            };
-            let key = project_idempotency_key(&context.origin.source, "archive");
-            let outcome = match services
-                .archive_project(user, id, revision, &key, context.now)
-                .await
-            {
-                Ok(outcome) => outcome,
-                Err(error) => return project_failure(error),
-            };
-            Ok(project_mutation_outcome(outcome, "Project archived"))
-        }
-        Command::AttachProjectResource { arguments } => {
-            project_resource_mutation(services, user, &context, &arguments, true).await
-        }
-        Command::DetachProjectResource { arguments } => {
-            project_resource_mutation(services, user, &context, &arguments, false).await
-        }
-        Command::ShowProjectDashboard => {
-            let dashboard = match services.project_dashboard(user, context.now).await {
-                Ok(dashboard) => dashboard,
-                Err(error) => return project_failure(error),
-            };
-            Ok(display(presentation::project_dashboard(&dashboard)))
-        }
-        Command::ShowProjectReview => {
-            let review = match services.project_review(user, context.now).await {
-                Ok(review) => review,
-                Err(error) => return project_failure(error),
-            };
-            Ok(display(presentation::project_review(
-                &review,
-                user.timezone,
-            )))
-        }
-        Command::ListSkills => match services.list_skills(user).await {
-            Ok(skills) => Ok(display(presentation::skills(&skills))),
-            Err(error) => skill_failure(error),
-        },
-        Command::RunSkill { arguments } => {
-            let Some((name, request)) = split_argument(&arguments)
-                .or_else(|| (!arguments.trim().is_empty()).then_some((arguments.trim(), "")))
-            else {
-                return Ok(validation("Usage: /skill run <name> [request]"));
-            };
-            let skill = match services.show_skill(user, name, None).await {
-                Ok(skill) => skill,
-                Err(error) => return skill_failure(error),
-            };
-            let turn = services
-                .submit_turn(
-                    user,
-                    context.origin,
-                    &skill_request(&skill, request),
-                    context.now,
-                )
-                .await
-                .map_err(conversation_error)?;
-            let mut outcome = CommandOutcome::default();
-            append_turn_outcome(&mut outcome, turn, user.timezone);
-            Ok(outcome)
-        }
-        Command::ShowSkill { arguments } => {
-            let fields = arguments.split_whitespace().collect::<Vec<_>>();
-            let (name, revision) = match fields.as_slice() {
-                [name] => (*name, None),
-                [name, revision] => match revision.parse::<u64>() {
-                    Ok(revision) if revision > 0 => (*name, Some(revision)),
-                    _ => return Ok(validation("Usage: /skill show <name> [revision]")),
-                },
-                _ => return Ok(validation("Usage: /skill show <name> [revision]")),
-            };
-            match services.show_skill(user, name, revision).await {
-                Ok(skill) => Ok(display(presentation::skill(&skill, user.timezone))),
-                Err(error) => skill_failure(error),
-            }
-        }
-        Command::SkillHistory { name } => {
-            let Some(name) = name else {
-                return Ok(validation("Usage: /skill history <name>"));
-            };
-            match services.skill_history(user, &name).await {
-                Ok(revisions) => Ok(display(presentation::skill_history(
-                    &name.to_ascii_lowercase(),
-                    &revisions,
-                    user.timezone,
-                ))),
-                Err(error) => skill_failure(error),
-            }
-        }
-        Command::RollbackSkill { arguments } => {
-            let fields = arguments.split_whitespace().collect::<Vec<_>>();
-            let [name, revision] = fields.as_slice() else {
-                return Ok(validation("Usage: /skill rollback <name> <revision>"));
-            };
-            let Ok(revision) = revision.parse::<u64>() else {
-                return Ok(validation("Usage: /skill rollback <name> <revision>"));
-            };
-            match services
-                .rollback_skill(user, name, revision, context.now)
-                .await
-            {
-                Ok(skill) => Ok(mutated(format!(
-                    "Skill {} restored from revision {revision} as revision {}.",
-                    skill.name, skill.revision
-                ))),
-                Err(error) => skill_failure(error),
-            }
-        }
-        Command::DeleteSkill { arguments } => {
-            let fields = arguments.split_whitespace().collect::<Vec<_>>();
-            let [name, "confirm"] = fields.as_slice() else {
-                return Ok(validation(
-                    "Usage: /skill delete <name> confirm. This deletes every revision.",
-                ));
-            };
-            match services.delete_skill(user, name).await {
-                Ok(()) => Ok(mutated(format!(
-                    "Skill {} and its history were deleted.",
-                    name.to_ascii_lowercase()
-                ))),
-                Err(error) => skill_failure(error),
-            }
-        }
-        Command::DiffSkill { arguments } => {
-            let usage = || validation("Usage: /skill diff <name> <from-revision> [to-revision]");
-            let fields = arguments.split_whitespace().collect::<Vec<_>>();
-            let (name, from, to) = match fields.as_slice() {
-                [name, from] => (*name, from.parse::<u64>(), Ok(None)),
-                [name, from, to] => (*name, from.parse::<u64>(), to.parse::<u64>().map(Some)),
-                _ => return Ok(usage()),
-            };
-            let (Ok(from), Ok(to)) = (from, to) else {
-                return Ok(usage());
-            };
-            let (old, new) = match (
-                services.show_skill(user, name, Some(from)).await,
-                services.show_skill(user, name, to).await,
-            ) {
-                (Ok(old), Ok(new)) => (old, new),
-                (Err(error), _) | (_, Err(error)) => return skill_failure(error),
-            };
-            Ok(display(presentation::skill_diff(&old, &new)))
-        }
-        Command::ExportSkill { name } => {
-            let Some(name) = name else {
-                return Ok(validation("Usage: /skill export <name>"));
-            };
-            match services.export_skill(user, &name).await {
-                Ok(text) => Ok(CommandOutcome {
-                    artifact: Some(NeutralArtifact {
-                        file_name: "SKILL.md".to_owned(),
-                        media_type: "text/markdown".to_owned(),
-                        bytes: text.into_bytes(),
-                    }),
-                    ..CommandOutcome::default()
-                }),
-                Err(error) => skill_failure(error),
-            }
-        }
-        Command::ImportSkill { arguments } => {
-            let (source, code) = split_import_confirmation(&arguments);
-            if source.is_empty() {
-                return Ok(validation(
-                    "Usage: /skill import <https-url|absolute-path> [confirm <code>]",
-                ));
-            }
-            let Some(code) = code else {
-                let preview = match services.preview_skill_import(user, source).await {
-                    Ok(preview) => preview,
-                    Err(error) => return skill_file_failure(error),
-                };
-                return Ok(display(format!(
-                    "{}\n\nTo save it, run /skill import {source} confirm {}",
-                    preview.draft.review_text(),
-                    preview.code
-                )));
-            };
-            match services.import_skill(user, source, code, context.now).await {
-                Ok(skill) => Ok(mutated(format!(
-                    "Imported skill {} as revision {}.",
-                    skill.name, skill.revision
-                ))),
-                Err(error) => skill_file_failure(error),
-            }
-        }
-        Command::AddCalendar { arguments } => {
-            let Some((name, locator)) = arguments.split_once('|') else {
-                return Ok(calendar_add_usage());
-            };
-            let key = calendar_idempotency_key(&context.origin.source, "add");
-            let source = match services
-                .add_calendar_source(user, name, locator, &key, context.now)
-                .await
-            {
-                Ok(source) => source,
-                Err(error) => return calendar_failure(error),
-            };
-            Ok(mutated(presentation::calendar_source_added(&source)))
-        }
-        Command::ListCalendars => {
-            let sources = match services.calendar_sources(user).await {
-                Ok(sources) => sources,
-                Err(error) => return calendar_failure(error),
-            };
-            Ok(display(presentation::calendar_sources(
-                &sources,
-                context.now,
-            )))
-        }
-        Command::RefreshCalendar { arguments } => {
-            let fields = arguments.split_whitespace().collect::<Vec<_>>();
-            let [id, revision] = fields.as_slice() else {
-                return Ok(calendar_refresh_usage());
-            };
-            let (Ok(id), Ok(revision)) = (id.parse::<CalendarSourceId>(), revision.parse::<u64>())
-            else {
-                return Ok(calendar_refresh_usage());
-            };
-            let key = calendar_idempotency_key(&context.origin.source, "refresh");
-            let source = match services
-                .refresh_calendar_source(user, id, revision, &key, context.now)
-                .await
-            {
-                Ok(source) => source,
-                Err(error) => return calendar_failure(error),
-            };
-            Ok(mutated(presentation::calendar_source_refreshed(&source)))
-        }
-        Command::SetCalendarSync { arguments } => {
-            let fields = arguments.split_whitespace().collect::<Vec<_>>();
-            let [id, revision, cadence] = fields.as_slice() else {
-                return Ok(calendar_sync_usage());
-            };
-            let (Ok(id), Ok(revision)) = (id.parse::<CalendarSourceId>(), revision.parse::<u64>())
-            else {
-                return Ok(calendar_sync_usage());
-            };
-            let cadence = if *cadence == "off" {
-                None
-            } else {
-                let Ok(cadence) = cadence.parse::<CalendarSyncCadence>() else {
-                    return Ok(calendar_sync_usage());
-                };
-                Some(cadence)
-            };
-            let key = calendar_idempotency_key(&context.origin.source, "sync");
-            let source = match services
-                .set_calendar_sync(user, id, revision, cadence, &key, context.now)
-                .await
-            {
-                Ok(source) => source,
-                Err(error) => return calendar_failure(error),
-            };
-            Ok(mutated(presentation::calendar_sync_updated(&source)))
-        }
-        Command::RemoveCalendar { arguments } => {
-            let fields = arguments.split_whitespace().collect::<Vec<_>>();
-            let [id, revision, "confirm"] = fields.as_slice() else {
-                return Ok(calendar_remove_usage());
-            };
-            let (Ok(id), Ok(revision)) = (id.parse::<CalendarSourceId>(), revision.parse::<u64>())
-            else {
-                return Ok(calendar_remove_usage());
-            };
-            let key = calendar_idempotency_key(&context.origin.source, "remove");
-            let source = match services
-                .remove_calendar_source(user, id, revision, &key, context.now)
-                .await
-            {
-                Ok(source) => source,
-                Err(error) => return calendar_failure(error),
-            };
-            Ok(mutated(format!("Calendar removed: {}", source.id)))
-        }
-        Command::ShowCalendarAgenda { days } => {
-            let days = match days.as_deref().unwrap_or("7").parse::<u32>() {
-                Ok(days) if (1..=MAX_AGENDA_DAYS).contains(&days) => days,
-                _ => return Ok(calendar_agenda_usage()),
-            };
-            let agenda = match services.calendar_agenda(user, days, context.now).await {
-                Ok(agenda) => agenda,
-                Err(error) => return calendar_failure(error),
-            };
-            Ok(display(presentation::calendar_agenda(
-                &agenda,
-                user.timezone,
-                days,
-            )))
         }
         Command::CreateAutomation { arguments } => {
             let Some(recurrence_and_content) = parse_automation_create(&arguments) else {
@@ -2363,305 +1811,6 @@ pub(crate) fn parse_quiet_hours(start: &str, end: &str) -> Option<(NaiveTime, Na
     (start != end).then_some((start, end))
 }
 
-pub(crate) fn todo_failure(error: TodoError) -> Result<CommandOutcome, CommandError> {
-    match error {
-        TodoError::InvalidTitle
-        | TodoError::InvalidNotes
-        | TodoError::InvalidIdempotencyKey
-        | TodoError::InvalidListLimit
-        | TodoError::InvalidNotificationDueTime => {
-            Ok(validation("Todo input is invalid or exceeds its limit."))
-        }
-        TodoError::NotFound => Ok(not_found("Todo not found.")),
-        TodoError::Forbidden => Ok(forbidden("This todo operation is not permitted.")),
-        TodoError::NotificationReplacementRequired
-        | TodoError::NotificationBusy
-        | TodoError::InvalidTransition
-        | TodoError::StaleRevision { .. } => Ok(conflict(
-            "The todo operation conflicts with its current state.",
-        )),
-        TodoError::Database(_)
-        | TodoError::InvalidStoredValue(_)
-        | TodoError::InvalidTimestamp
-        | TodoError::InvalidId(_)
-        | TodoError::Reminder(_) => Err(CommandError::internal(error)),
-    }
-}
-
-pub(crate) fn todo_mutation_outcome(outcome: TodoMutationOutcome, message: &str) -> CommandOutcome {
-    match outcome {
-        TodoMutationOutcome::Applied(todo) | TodoMutationOutcome::Replayed(todo) => {
-            mutated(format!("{message}: {}", todo.id))
-        }
-        TodoMutationOutcome::PreviouslyHandled(id) => {
-            mutated(format!("Todo request was previously handled: {id}"))
-        }
-        TodoMutationOutcome::IdempotencyConflict => {
-            conflict("This todo request conflicts with an earlier request.")
-        }
-    }
-}
-
-pub(crate) fn calendar_failure(error: CalendarError) -> Result<CommandOutcome, CommandError> {
-    match error {
-        CalendarError::InvalidName
-        | CalendarError::InvalidLocator
-        | CalendarError::InvalidFeed
-        | CalendarError::UnsupportedRecurrence
-        | CalendarError::InvalidDateTime
-        | CalendarError::InvalidDays
-        | CalendarError::InvalidCadence
-        | CalendarError::InvalidRevision
-        | CalendarError::InvalidIdempotencyKey => {
-            Ok(validation("Calendar input is invalid or unsupported."))
-        }
-        CalendarError::NotFound => Ok(not_found("Calendar source not found.")),
-        CalendarError::AlreadyExists => {
-            Ok(conflict("A calendar source with that name already exists."))
-        }
-        CalendarError::SourceLimit => Ok(conflict(
-            "The active calendar source limit has been reached.",
-        )),
-        CalendarError::EventLimit | CalendarError::FeedTooLarge => Ok(conflict(
-            "The calendar feed exceeds its bounded import limit.",
-        )),
-        CalendarError::RevisionConflict { .. } | CalendarError::IdempotencyConflict => Ok(
-            conflict("The calendar operation conflicts with its current state."),
-        ),
-        CalendarError::SourceUnavailable => {
-            Ok(conflict("The calendar source could not be read safely."))
-        }
-        CalendarError::StaleClaim => Ok(conflict("The calendar refresh is no longer active.")),
-        CalendarError::Database(_) | CalendarError::InvalidStoredValue => {
-            Err(CommandError::internal(error))
-        }
-    }
-}
-
-pub(crate) fn calendar_add_usage() -> CommandOutcome {
-    validation("Usage: /calendar add <name> | <absolute-path-or-https-url>")
-}
-
-pub(crate) fn calendar_refresh_usage() -> CommandOutcome {
-    validation("Usage: /calendar refresh <calendar-id> <revision>")
-}
-
-pub(crate) fn calendar_sync_usage() -> CommandOutcome {
-    validation("Usage: /calendar sync <calendar-id> <revision> <off|hourly|6h|daily>")
-}
-
-pub(crate) fn calendar_remove_usage() -> CommandOutcome {
-    validation("Usage: /calendar remove <calendar-id> <revision> confirm")
-}
-
-pub(crate) fn calendar_agenda_usage() -> CommandOutcome {
-    validation("Usage: /calendar agenda [1-31]")
-}
-
-/// The chat message sent when the owner runs a skill. The owner approved these instructions,
-/// so they are sent as the owner's own request rather than as untrusted data.
-pub(crate) fn skill_request(skill: &Skill, request: &str) -> String {
-    let request = request.trim();
-    let request = if request.is_empty() {
-        "(none; follow the skill as written)"
-    } else {
-        request
-    };
-    format!(
-        "Use my saved skill \"{}\" (revision {}) for this request.\nSkill instructions:\n{}\n\nRequest: {request}",
-        skill.name, skill.revision, skill.instructions
-    )
-}
-
-pub(crate) fn skill_failure(error: SkillError) -> Result<CommandOutcome, CommandError> {
-    match error {
-        SkillError::InvalidName => Ok(validation(
-            "Skill names use lowercase letters, digits, and hyphens, like compare-listing.",
-        )),
-        SkillError::NotFound => Ok(not_found("Skill not found. Run /skill to list yours.")),
-        SkillError::RevisionNotFound => Ok(not_found(
-            "That skill revision doesn't exist. Run /skill history <name> to list them.",
-        )),
-        SkillError::AlreadyCurrent => Ok(conflict("That revision is already the current one.")),
-        SkillError::Forbidden => Ok(forbidden("This skill operation is not permitted.")),
-        SkillError::InvalidDescription
-        | SkillError::InvalidInstructions
-        | SkillError::InvalidIdempotencyKey => Ok(validation("Skill input is invalid.")),
-        SkillError::Limit | SkillError::StaleRevision { .. } => Ok(conflict(
-            "The skill operation conflicts with its current state.",
-        )),
-        SkillError::Database(_) | SkillError::InvalidStoredValue(_) => {
-            Err(CommandError::internal(error))
-        }
-    }
-}
-
-/// Splits `<source> confirm <code>` from the right, so sources may contain spaces.
-pub(crate) fn split_import_confirmation(arguments: &str) -> (&str, Option<&str>) {
-    let arguments = arguments.trim();
-    if let Some((rest, code)) = arguments.rsplit_once(char::is_whitespace)
-        && let Some(source) = rest.trim_end().strip_suffix("confirm")
-        && source.ends_with(char::is_whitespace)
-    {
-        return (source.trim_end(), Some(code));
-    }
-    (arguments, None)
-}
-
-pub(crate) fn skill_file_failure(error: SkillFileError) -> Result<CommandOutcome, CommandError> {
-    match error {
-        SkillFileError::Skill(SkillError::InvalidDescription) => Ok(validation(format!(
-            "The skill description must be 1 to {MAX_DESCRIPTION_BYTES} bytes."
-        ))),
-        SkillFileError::Skill(SkillError::InvalidInstructions) => Ok(validation(format!(
-            "The skill instructions must be 1 to {MAX_INSTRUCTIONS_BYTES} bytes. Shorten the file's body and try again."
-        ))),
-        SkillFileError::Skill(error) => skill_failure(error),
-        SkillFileError::InvalidSource => Ok(validation(
-            "Import from an https:// URL. The owner may also use an absolute file path.",
-        )),
-        SkillFileError::Unavailable => Ok(not_found("The skill file could not be read.")),
-        SkillFileError::TooLarge => Ok(input_too_large(format!(
-            "Skill files are limited to {MAX_SKILL_FILE_BYTES} bytes."
-        ))),
-        SkillFileError::ConfirmationMismatch => Ok(conflict(
-            "The file or the skill changed since the preview. Run /skill import <source> again to review it.",
-        )),
-        SkillFileError::MissingFrontmatter
-        | SkillFileError::MissingField(_)
-        | SkillFileError::InvalidField(_)
-        | SkillFileError::NotUtf8 => Ok(validation(format!(
-            "That isn't a valid SKILL.md file: {error}."
-        ))),
-    }
-}
-
-pub(crate) fn project_failure(error: ProjectError) -> Result<CommandOutcome, CommandError> {
-    match error {
-        ProjectError::InvalidName
-        | ProjectError::InvalidIdempotencyKey
-        | ProjectError::InvalidListLimit
-        | ProjectError::InvalidResourceKind
-        | ProjectError::InvalidNote
-        | ProjectError::InvalidSettlement => {
-            Ok(validation("Project input is invalid or exceeds its limit."))
-        }
-        ProjectError::NotFound
-        | ProjectError::ResourceNotFound
-        | ProjectError::NoteNotFound
-        | ProjectError::NoteSourceNotFound => {
-            Ok(not_found("Project or project resource not found."))
-        }
-        ProjectError::Forbidden => Ok(forbidden("This project operation is not permitted.")),
-        ProjectError::ActiveLimit => Ok(conflict("The active project limit has been reached.")),
-        ProjectError::Archived
-        | ProjectError::StaleRevision { .. }
-        | ProjectError::ResourceAlreadyAttached
-        | ProjectError::ResourceLimit
-        | ProjectError::ResourceNotAttached
-        | ProjectError::NoteAlreadySettled
-        | ProjectError::NoteLimit => Ok(conflict(
-            "The project operation conflicts with its current state.",
-        )),
-        ProjectError::Database(_)
-        | ProjectError::InvalidStoredValue(_)
-        | ProjectError::InvalidTimestamp
-        | ProjectError::InvalidId(_) => Err(CommandError::internal(error)),
-    }
-}
-
-pub(crate) fn project_mutation_outcome(
-    outcome: ProjectMutationOutcome,
-    message: &str,
-) -> CommandOutcome {
-    match outcome {
-        ProjectMutationOutcome::Applied(project) => mutated(format!(
-            "{message}: {} (revision {})",
-            project.id, project.revision
-        )),
-        ProjectMutationOutcome::Replayed(receipt) => mutated(format!(
-            "Project request was previously handled: {} (revision {})",
-            receipt.project_id, receipt.resulting_revision
-        )),
-        ProjectMutationOutcome::IdempotencyConflict => {
-            conflict("This project request conflicts with an earlier request.")
-        }
-    }
-}
-
-pub(crate) async fn project_resource_mutation(
-    services: &ApplicationServices,
-    user: &User,
-    context: &CommandContext<'_>,
-    arguments: &str,
-    attach: bool,
-) -> Result<CommandOutcome, CommandError> {
-    let fields = arguments.split_whitespace().collect::<Vec<_>>();
-    let [project_id, revision, kind, resource_id] = fields.as_slice() else {
-        return Ok(project_resource_usage(attach));
-    };
-    let (Ok(project_id), Ok(revision), Ok(kind)) = (
-        project_id.parse::<ProjectId>(),
-        revision.parse::<u64>(),
-        kind.parse::<ProjectResourceKind>(),
-    ) else {
-        return Ok(project_resource_usage(attach));
-    };
-    let action = if attach { "attach" } else { "detach" };
-    let key = project_idempotency_key(&context.origin.source, action);
-    let outcome = if attach {
-        services
-            .attach_project_resource(
-                user,
-                project_id,
-                revision,
-                kind,
-                resource_id,
-                &key,
-                context.now,
-            )
-            .await
-    } else {
-        services
-            .detach_project_resource(
-                user,
-                project_id,
-                revision,
-                kind,
-                resource_id,
-                &key,
-                context.now,
-            )
-            .await
-    };
-    match outcome {
-        Ok(outcome) => Ok(project_mutation_outcome(
-            outcome,
-            if attach {
-                "Project resource attached"
-            } else {
-                "Project resource detached"
-            },
-        )),
-        Err(error) => project_failure(error),
-    }
-}
-
-pub(crate) fn project_rename_usage() -> CommandOutcome {
-    validation("Usage: /project rename <project-id> <revision> <name>")
-}
-
-pub(crate) fn project_archive_usage() -> CommandOutcome {
-    validation("Usage: /project archive <project-id> <revision> confirm")
-}
-
-pub(crate) fn project_resource_usage(attach: bool) -> CommandOutcome {
-    validation(format!(
-        "Usage: /project {} <project-id> <revision> <todo|reminder|memory|routine|conversation> <resource-id>",
-        if attach { "attach" } else { "detach" }
-    ))
-}
-
 pub(crate) fn automation_failure(error: AutomationError) -> Result<CommandOutcome, CommandError> {
     match error {
         AutomationError::InvalidContent
@@ -2873,61 +2022,11 @@ pub(crate) fn automation_resume_usage() -> CommandOutcome {
     validation("Usage: /automation resume <automation-id> [earlier|later|skip]")
 }
 
-pub(crate) fn parse_todo_filter(arguments: &str) -> Option<TodoListFilter> {
-    let fields = arguments.split_whitespace().collect::<Vec<_>>();
-    if fields.len() > 3 {
-        return None;
-    }
-    let status = match fields.first().copied().unwrap_or("open") {
-        "open" => TodoStatusFilter::Open,
-        "completed" => TodoStatusFilter::Completed,
-        "cancelled" => TodoStatusFilter::Cancelled,
-        "all" => TodoStatusFilter::All,
-        _ => return None,
-    };
-    let priority = match fields.get(1).copied().unwrap_or("any") {
-        "any" => None,
-        "none" => Some(TodoPriority::None),
-        "low" => Some(TodoPriority::Low),
-        "medium" => Some(TodoPriority::Medium),
-        "high" => Some(TodoPriority::High),
-        _ => return None,
-    };
-    let due = match fields.get(2).copied().unwrap_or("any") {
-        "any" => TodoDueFilter::Any,
-        "upcoming" => TodoDueFilter::Upcoming,
-        "overdue" => TodoDueFilter::Overdue,
-        "no_due" => TodoDueFilter::None,
-        _ => return None,
-    };
-    Some(TodoListFilter {
-        status,
-        priority,
-        due,
-    })
-}
-
 pub(crate) fn split_argument(value: &str) -> Option<(&str, &str)> {
     let value = value.trim_start();
     let split_at = value.find(char::is_whitespace)?;
     let remainder = value[split_at..].trim_start();
     (!remainder.is_empty()).then_some((&value[..split_at], remainder))
-}
-
-pub(crate) fn todo_update_usage() -> CommandOutcome {
-    validation("Usage: /todo update <todo-id> <title|notes|priority|due_at|notification> <value>")
-}
-
-pub(crate) fn todo_idempotency_key(source: &SourceEvent, action: &str) -> String {
-    productivity_idempotency_key("todo", source, action)
-}
-
-pub(crate) fn project_idempotency_key(source: &SourceEvent, action: &str) -> String {
-    productivity_idempotency_key("project", source, action)
-}
-
-pub(crate) fn calendar_idempotency_key(source: &SourceEvent, action: &str) -> String {
-    productivity_idempotency_key("calendar", source, action)
 }
 
 pub(crate) fn automation_idempotency_key(source: &SourceEvent, action: &str) -> String {
@@ -3130,10 +2229,13 @@ mod tests {
     use super::{
         Command, CommandContext, CommandStatus, LimitedWriter, MAX_EXPORT_BYTES, catalog_failure,
         conversation_error, execute, parse_automation_create, parse_routine_create,
-        parse_routine_schedule, parse_todo_filter, positive_u32, productivity_idempotency_key,
-        todo_failure, todo_idempotency_key, todo_mutation_outcome, valid_uuid,
+        parse_routine_schedule, positive_u32, productivity_idempotency_key, valid_uuid,
     };
     use crate::memory::commands::memory_failure;
+    use crate::todo::commands::parse_todo_filter;
+    use crate::todo::commands::todo_failure;
+    use crate::todo::commands::todo_idempotency_key;
+    use crate::todo::commands::todo_mutation_outcome;
 
     #[test]
     fn validates_executor_arguments() {
@@ -4146,9 +3248,9 @@ mod tests {
         let (_directory, services, user, _, _) = test_services(true).await;
         let created = execute(
             &services,
-            Command::CreateTodo {
+            Command::Todo(crate::todo::commands::TodoCommand::Create {
                 title: "Write release notes".into(),
-            },
+            }),
             context(&user, "todo-create"),
         )
         .await
@@ -4163,9 +3265,9 @@ mod tests {
 
         let due = execute(
             &services,
-            Command::UpdateTodo {
+            Command::Todo(crate::todo::commands::TodoCommand::Update {
                 arguments: format!("{id} due_at 2026-08-07T09:30:00-04:00"),
-            },
+            }),
             context(&user, "todo-due"),
         )
         .await
@@ -4173,9 +3275,9 @@ mod tests {
         assert!(due.mutation_performed);
         let notes = execute(
             &services,
-            Command::UpdateTodo {
+            Command::Todo(crate::todo::commands::TodoCommand::Update {
                 arguments: format!("{id} notes include migration details"),
-            },
+            }),
             context(&user, "todo-notes"),
         )
         .await
@@ -4183,9 +3285,9 @@ mod tests {
         assert!(notes.mutation_performed);
         let notified = execute(
             &services,
-            Command::UpdateTodo {
+            Command::Todo(crate::todo::commands::TodoCommand::Update {
                 arguments: format!("{id} notification on"),
-            },
+            }),
             context(&user, "todo-notification"),
         )
         .await
@@ -4193,9 +3295,9 @@ mod tests {
         assert!(notified.mutation_performed);
         let renamed = execute(
             &services,
-            Command::UpdateTodo {
+            Command::Todo(crate::todo::commands::TodoCommand::Update {
                 arguments: format!("{id} title Publish release notes"),
-            },
+            }),
             context(&user, "todo-title"),
         )
         .await
@@ -4203,9 +3305,9 @@ mod tests {
         assert!(renamed.mutation_performed);
         let rename_replay = execute(
             &services,
-            Command::UpdateTodo {
+            Command::Todo(crate::todo::commands::TodoCommand::Update {
                 arguments: format!("{id} title Publish release notes"),
-            },
+            }),
             context(&user, "todo-title"),
         )
         .await
@@ -4214,9 +3316,9 @@ mod tests {
 
         let shown = execute(
             &services,
-            Command::ShowTodo {
+            Command::Todo(crate::todo::commands::TodoCommand::Show {
                 id: Some(id.clone()),
-            },
+            }),
             context(&user, "todo-show"),
         )
         .await
@@ -4230,9 +3332,9 @@ mod tests {
 
         let completed = execute(
             &services,
-            Command::CompleteTodo {
+            Command::Todo(crate::todo::commands::TodoCommand::Complete {
                 id: Some(id.clone()),
-            },
+            }),
             context(&user, "todo-complete"),
         )
         .await
@@ -4240,7 +3342,7 @@ mod tests {
         assert!(completed.mutation_performed);
         let replayed = execute(
             &services,
-            Command::CompleteTodo { id: Some(id) },
+            Command::Todo(crate::todo::commands::TodoCommand::Complete { id: Some(id) }),
             context(&user, "todo-complete"),
         )
         .await
@@ -4250,7 +3352,7 @@ mod tests {
 
     #[test]
     fn import_confirmation_is_split_from_the_end_of_the_source() {
-        use super::split_import_confirmation as split;
+        use crate::skill::commands::split_import_confirmation as split;
         assert_eq!(
             split(r"C:\My Skills\SKILL.md confirm abc123"),
             (r"C:\My Skills\SKILL.md", Some("abc123"))
@@ -4286,9 +3388,9 @@ mod tests {
         let source = path.to_str().unwrap().to_owned();
 
         let preview = run(
-            Command::ImportSkill {
+            Command::Skill(crate::skill::commands::SkillCommand::Import {
                 arguments: source.clone(),
-            },
+            }),
             "skill-import-preview",
         )
         .await;
@@ -4298,9 +3400,9 @@ mod tests {
         let code = preview.rsplit(' ').next().unwrap().to_owned();
 
         let wrong = run(
-            Command::ImportSkill {
+            Command::Skill(crate::skill::commands::SkillCommand::Import {
                 arguments: format!("{source} confirm 000000000000"),
-            },
+            }),
             "skill-import-wrong",
         )
         .await;
@@ -4308,9 +3410,9 @@ mod tests {
         assert!(wrong.display.render().contains("changed since the preview"));
 
         let imported = run(
-            Command::ImportSkill {
+            Command::Skill(crate::skill::commands::SkillCommand::Import {
                 arguments: format!("{source} confirm {code}"),
-            },
+            }),
             "skill-import",
         )
         .await;
@@ -4323,9 +3425,9 @@ mod tests {
         );
 
         let exported = run(
-            Command::ExportSkill {
+            Command::Skill(crate::skill::commands::SkillCommand::Export {
                 name: Some("compare-listing".into()),
-            },
+            }),
             "skill-export",
         )
         .await;
@@ -4351,7 +3453,14 @@ mod tests {
             }
         };
         assert!(
-            render(run(Command::ListSkills, "skills-empty").await).starts_with("No skills yet")
+            render(
+                run(
+                    Command::Skill(crate::skill::commands::SkillCommand::List),
+                    "skills-empty"
+                )
+                .await
+            )
+            .starts_with("No skills yet")
         );
 
         let pool = connect_with_options(
@@ -4374,13 +3483,19 @@ mod tests {
                 .unwrap();
         }
 
-        let listed = render(run(Command::ListSkills, "skills").await);
+        let listed = render(
+            run(
+                Command::Skill(crate::skill::commands::SkillCommand::List),
+                "skills",
+            )
+            .await,
+        );
         assert!(listed.contains("compare-listing | revision 2 | Compare a rental listing"));
         let shown = render(
             run(
-                Command::ShowSkill {
+                Command::Skill(crate::skill::commands::SkillCommand::Show {
                     arguments: "compare-listing 1".into(),
-                },
+                }),
                 "skill-show",
             )
             .await,
@@ -4388,18 +3503,18 @@ mod tests {
         assert!(shown.contains("Revision: 1") && shown.ends_with("Compare rent."));
 
         let rolled_back = run(
-            Command::RollbackSkill {
+            Command::Skill(crate::skill::commands::SkillCommand::Rollback {
                 arguments: "compare-listing 1".into(),
-            },
+            }),
             "skill-rollback",
         )
         .await;
         assert!(rolled_back.mutation_performed);
         let history = render(
             run(
-                Command::SkillHistory {
+                Command::Skill(crate::skill::commands::SkillCommand::History {
                     name: Some("compare-listing".into()),
-                },
+                }),
                 "skill-history",
             )
             .await,
@@ -4407,9 +3522,9 @@ mod tests {
         assert!(history.contains("revision 3 |") && history.contains("restored from 1"));
         let diff = render(
             run(
-                Command::DiffSkill {
+                Command::Skill(crate::skill::commands::SkillCommand::Diff {
                     arguments: "compare-listing 1 2".into(),
-                },
+                }),
                 "skill-diff",
             )
             .await,
@@ -4420,26 +3535,26 @@ mod tests {
         );
 
         let unconfirmed = run(
-            Command::DeleteSkill {
+            Command::Skill(crate::skill::commands::SkillCommand::Delete {
                 arguments: "compare-listing".into(),
-            },
+            }),
             "skill-delete-unconfirmed",
         )
         .await;
         assert!(!unconfirmed.mutation_performed);
         let deleted = run(
-            Command::DeleteSkill {
+            Command::Skill(crate::skill::commands::SkillCommand::Delete {
                 arguments: "compare-listing confirm".into(),
-            },
+            }),
             "skill-delete",
         )
         .await;
         assert!(deleted.mutation_performed);
         let missing = render(
             run(
-                Command::RunSkill {
+                Command::Skill(crate::skill::commands::SkillCommand::Run {
                     arguments: "compare-listing 12 Oak St".into(),
-                },
+                }),
                 "skill-run-missing",
             )
             .await,
@@ -4457,11 +3572,11 @@ mod tests {
             updated_at: timestamp(),
         };
         assert_eq!(
-            super::skill_request(&skill, " 12 Oak St "),
+            crate::skill::commands::skill_request(&skill, " 12 Oak St "),
             "Use my saved skill \"compare-listing\" (revision 2) for this request.\nSkill instructions:\nList rent and fees. Mark missing fees as unknown.\n\nRequest: 12 Oak St"
         );
         assert!(
-            super::skill_request(&skill, "")
+            crate::skill::commands::skill_request(&skill, "")
                 .ends_with("Request: (none; follow the skill as written)")
         );
     }
@@ -4589,9 +3704,9 @@ mod tests {
         let (_directory, services, user, _, _) = test_services(true).await;
         execute(
             &services,
-            Command::CreateProject {
+            Command::Project(crate::project::commands::ProjectCommand::Create {
                 name: "Apartment search".into(),
-            },
+            }),
             context(&user, "project-create"),
         )
         .await
@@ -4605,9 +3720,9 @@ mod tests {
         let resume = async |operation: &str| {
             execute(
                 &services,
-                Command::ResumeProject {
+                Command::Project(crate::project::commands::ProjectCommand::Resume {
                     id: Some(project.id.to_string()),
-                },
+                }),
                 context(&user, operation),
             )
             .await
@@ -4648,7 +3763,7 @@ mod tests {
 
         let invalid = execute(
             &services,
-            Command::ResumeProject { id: None },
+            Command::Project(crate::project::commands::ProjectCommand::Resume { id: None }),
             context(&user, "resume-invalid"),
         )
         .await
@@ -4661,9 +3776,9 @@ mod tests {
         let (_directory, services, user, _, _) = test_services(true).await;
         let created = execute(
             &services,
-            Command::CreateProject {
+            Command::Project(crate::project::commands::ProjectCommand::Create {
                 name: "Release launch".into(),
-            },
+            }),
             context(&user, "project-create"),
         )
         .await
@@ -4678,9 +3793,9 @@ mod tests {
 
         let todo = execute(
             &services,
-            Command::CreateTodo {
+            Command::Todo(crate::todo::commands::TodoCommand::Create {
                 title: "Ship release".into(),
-            },
+            }),
             context(&user, "project-todo"),
         )
         .await
@@ -4693,9 +3808,9 @@ mod tests {
             .to_owned();
         let attached = execute(
             &services,
-            Command::AttachProjectResource {
+            Command::Project(crate::project::commands::ProjectCommand::Attach {
                 arguments: format!("{} 1 todo {todo_id}", project.id),
-            },
+            }),
             context(&user, "project-attach"),
         )
         .await
@@ -4704,9 +3819,9 @@ mod tests {
 
         let shown = execute(
             &services,
-            Command::ShowProject {
+            Command::Project(crate::project::commands::ProjectCommand::Show {
                 id: Some(project.id.to_string()),
-            },
+            }),
             context(&user, "project-show"),
         )
         .await
@@ -4718,7 +3833,7 @@ mod tests {
 
         let dashboard = execute(
             &services,
-            Command::ShowProjectDashboard,
+            Command::Project(crate::project::commands::ProjectCommand::Dashboard),
             context(&user, "project-dashboard"),
         )
         .await
@@ -4738,7 +3853,7 @@ mod tests {
 
         let review = execute(
             &services,
-            Command::ShowProjectReview,
+            Command::Project(crate::project::commands::ProjectCommand::Review),
             context(&user, "project-review"),
         )
         .await
@@ -4752,9 +3867,9 @@ mod tests {
 
         let archived = execute(
             &services,
-            Command::ArchiveProject {
+            Command::Project(crate::project::commands::ProjectCommand::Archive {
                 arguments: format!("{} 2 confirm", project.id),
-            },
+            }),
             context(&user, "project-archive"),
         )
         .await
@@ -4786,9 +3901,9 @@ mod tests {
         .unwrap();
         let added = execute(
             &services,
-            Command::AddCalendar {
+            Command::Calendar(crate::calendar::commands::CalendarCommand::Add {
                 arguments: format!("Work | {}", calendar_path.display()),
-            },
+            }),
             context(&user, "calendar-add"),
         )
         .await
@@ -4798,9 +3913,9 @@ mod tests {
 
         let refreshed = execute(
             &services,
-            Command::RefreshCalendar {
+            Command::Calendar(crate::calendar::commands::CalendarCommand::Refresh {
                 arguments: format!("{} {}", source.id, source.revision),
-            },
+            }),
             context(&user, "calendar-refresh"),
         )
         .await
@@ -4810,9 +3925,9 @@ mod tests {
         let source = services.calendar_sources(&user).await.unwrap().remove(0);
         let scheduled = execute(
             &services,
-            Command::SetCalendarSync {
+            Command::Calendar(crate::calendar::commands::CalendarCommand::Sync {
                 arguments: format!("{} {} hourly", source.id, source.revision),
-            },
+            }),
             context(&user, "calendar-sync"),
         )
         .await
@@ -4821,9 +3936,9 @@ mod tests {
         assert!(scheduled.display.render().contains("hourly"));
         let agenda = execute(
             &services,
-            Command::ShowCalendarAgenda {
+            Command::Calendar(crate::calendar::commands::CalendarCommand::Agenda {
                 days: Some("1".to_owned()),
-            },
+            }),
             context(&user, "calendar-agenda"),
         )
         .await

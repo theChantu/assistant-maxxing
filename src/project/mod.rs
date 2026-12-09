@@ -9,6 +9,7 @@ use crate::{
     todo::{TodoId, TodoPriority},
 };
 
+pub(crate) mod commands;
 pub(crate) mod notes;
 pub(crate) mod section;
 pub(crate) mod store;
