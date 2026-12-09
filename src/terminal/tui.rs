@@ -1187,13 +1187,33 @@ struct ChatView {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ChatTarget {
     Message(usize),
-    Actions(usize),
+    Actions { index: usize, retry: bool },
 }
 
-const MESSAGE_ACTIONS: [(&str, MessageAction); 2] = [
-    ("[Retry]", MessageAction::Retry),
-    ("[Revert]", MessageAction::Revert),
-];
+/// The buttons a message offers. Retry is only offered when the message went unanswered.
+fn message_actions(retry: bool) -> Vec<(&'static str, MessageAction)> {
+    let mut actions = Vec::new();
+    if retry {
+        actions.push(("[Retry]", MessageAction::Retry));
+    }
+    actions.push(("[Revert]", MessageAction::Revert));
+    actions
+}
+
+/// Whether a message's turn failed. A message loaded from history that has no reply after it
+/// also failed, since failures aren't stored as replies.
+fn went_unanswered(entries: &[ChatEntry], index: usize) -> bool {
+    let Some(entry) = entries.get(index) else {
+        return false;
+    };
+    match entry.format {
+        ChatFormat::Error => true,
+        ChatFormat::Plain if entry.response.is_empty() => !entries
+            .get(index + 1)
+            .is_some_and(|next| next.input.is_none()),
+        _ => false,
+    }
+}
 
 fn render_chat(entries: &[ChatEntry], actions: Option<usize>) -> ChatView {
     if entries.is_empty() {
@@ -1218,13 +1238,14 @@ fn render_chat(entries: &[ChatEntry], actions: Option<usize>) -> ChatView {
                 targets.push(target);
             }
             if target.is_some() && actions == Some(index) {
+                let retry = went_unanswered(entries, index);
                 let mut spans = vec![Span::raw("  ")];
-                for (label, _) in MESSAGE_ACTIONS {
+                for (label, _) in message_actions(retry) {
                     spans.push(Span::styled(label, palette::control()));
                     spans.push(Span::raw("  "));
                 }
                 lines.push(Line::from(spans));
-                targets.push(Some(ChatTarget::Actions(index)));
+                targets.push(Some(ChatTarget::Actions { index, retry }));
             }
             if !entry.response.is_empty() {
                 lines.push(Line::default());
@@ -2243,6 +2264,9 @@ impl WorkspaceState {
             return None;
         }
         let message_id = self.chat.get(index)?.message_id.clone()?;
+        if action == MessageAction::Retry && !went_unanswered(&self.chat, index) {
+            return None;
+        }
         let operation_id = uuid::Uuid::new_v4().to_string();
         match action {
             MessageAction::Retry => {
@@ -3232,6 +3256,13 @@ mod tests {
     fn retrying_a_message_drops_what_followed_and_waits_in_its_place() {
         let mut state = WorkspaceState::default();
         state.chat = vec![sent("one", "first", "a"), sent("two", "second", "b")];
+        assert!(
+            state
+                .message_action_command(0, super::MessageAction::Retry)
+                .is_none(),
+            "an answered message can't be retried"
+        );
+        state.chat[0].format = super::ChatFormat::Error;
         state.message_actions = Some(0);
 
         let (command, operation_id) = state
@@ -3275,6 +3306,22 @@ mod tests {
         assert_eq!(state.chat[0].input.as_deref(), Some("first"));
         assert_eq!(state.chat[1].response, "Reverted.");
         assert_eq!(state.chat[1].format, super::ChatFormat::Success);
+    }
+
+    #[test]
+    fn a_history_message_without_a_reply_after_it_went_unanswered() {
+        let user = |id: &str| ChatEntry {
+            message_id: Some(id.into()),
+            ..ChatEntry::response(id.into(), String::new(), super::ChatFormat::Plain)
+        };
+        let reply = ChatEntry {
+            input: None,
+            ..ChatEntry::notice("reply")
+        };
+        let chat = vec![user("answered"), reply, user("failed"), user("last")];
+        assert!(!super::went_unanswered(&chat, 0));
+        assert!(super::went_unanswered(&chat, 2));
+        assert!(super::went_unanswered(&chat, 3));
     }
 
     #[test]

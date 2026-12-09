@@ -235,16 +235,15 @@ async fn receive_message(
         matches!(command, Command::SubmitText { .. }).then(|| context.origin.source.clone());
     let outcome = execute(&services, command, context).await;
     // Offer actions on the message the assistant answered, whether or not the turn succeeded.
-    let actions = match chat_source {
+    let answered = match chat_source {
         Some(source) => services
             .inbound_message_id(&user, &source)
             .await
             .ok()
-            .flatten()
-            .map(|id| message_menu(&id)),
+            .flatten(),
         None => None,
     };
-    send_result(&bot, message.chat.id, outcome, &bot_username, actions).await
+    send_result(&bot, message.chat.id, outcome, &bot_username, answered).await
 }
 
 async fn receive_callback(
@@ -271,11 +270,11 @@ async fn receive_callback(
     if !user.is_active() {
         return Ok(());
     }
-    let (command, actions) = match callback {
+    let (command, answered) = match callback {
         Callback::Run(command) => (command, None),
-        Callback::ShowMessageActions(id) => {
+        Callback::ShowMessageActions { message_id, failed } => {
             bot.edit_message_reply_markup(chat.id, message.id())
-                .reply_markup(message_actions(&id))
+                .reply_markup(message_actions(&message_id, failed))
                 .await?;
             return Ok(());
         }
@@ -286,7 +285,7 @@ async fn receive_callback(
                 command,
                 Command::Conversation(ConversationCommand::Retry { .. })
             );
-            (command, retrying.then(|| message_menu(&id)))
+            (command, retrying.then_some(id))
         }
     };
     let payload = query.data.as_deref().unwrap_or_default();
@@ -300,7 +299,7 @@ async fn receive_callback(
         -1,
     );
     let outcome = execute(&services, command, context).await;
-    send_result(&bot, chat.id, outcome, &bot_username, actions).await
+    send_result(&bot, chat.id, outcome, &bot_username, answered).await
 }
 
 fn telegram_context<'a>(
@@ -336,15 +335,16 @@ fn telegram_context<'a>(
     }
 }
 
-/// Sends a command's result. `actions` goes on the last message sent, so a reply or a failure
-/// carries the buttons for the message it answered.
+/// Sends a command's result. When it answered one of the owner's messages, the last message
+/// sent carries the "⋯" button for it.
 async fn send_result(
     bot: &Bot,
     chat_id: ChatId,
     result: Result<CommandOutcome, CommandError>,
     bot_username: &str,
-    actions: Option<InlineKeyboardMarkup>,
+    answered: Option<String>,
 ) -> Result<(), TelegramError> {
+    let actions = answered.map(|id| message_menu(&id, result.is_err()));
     let outcome = match result {
         Ok(outcome) => outcome,
         Err(failure) => {
@@ -409,18 +409,28 @@ async fn send_display(
 }
 
 /// The single "⋯" button on a message the assistant answered; tapping it shows the actions.
-fn message_menu(message_id: &str) -> InlineKeyboardMarkup {
+fn message_menu(message_id: &str, failed: bool) -> InlineKeyboardMarkup {
+    let action = if failed { "failed" } else { "msg" };
     InlineKeyboardMarkup::new([[InlineKeyboardButton::callback(
         "⋯",
-        format!("msg:{message_id}"),
+        format!("{action}:{message_id}"),
     )]])
 }
 
-fn message_actions(message_id: &str) -> InlineKeyboardMarkup {
-    InlineKeyboardMarkup::new([[
-        InlineKeyboardButton::callback("Retry", format!("retry:{message_id}")),
-        InlineKeyboardButton::callback("Revert", format!("revert:{message_id}")),
-    ]])
+/// Revert, and Retry when the turn failed.
+fn message_actions(message_id: &str, failed: bool) -> InlineKeyboardMarkup {
+    let mut row = Vec::new();
+    if failed {
+        row.push(InlineKeyboardButton::callback(
+            "Retry",
+            format!("retry:{message_id}"),
+        ));
+    }
+    row.push(InlineKeyboardButton::callback(
+        "Revert",
+        format!("revert:{message_id}"),
+    ));
+    InlineKeyboardMarkup::new([row])
 }
 
 fn render_telegram_display(display: PlainDisplay, bot_username: &str) -> Vec<String> {
@@ -469,8 +479,11 @@ async fn send_approval(
 #[derive(Debug, PartialEq, Eq)]
 enum Callback {
     Run(Command),
-    /// Swap a message's "⋯" button for its actions.
-    ShowMessageActions(String),
+    /// Swap a message's "⋯" button for its actions; Retry only after a failed turn.
+    ShowMessageActions {
+        message_id: String,
+        failed: bool,
+    },
     /// Retry or revert a message, then take its buttons off.
     Rewind(Command, String),
 }
@@ -482,7 +495,10 @@ fn parse_callback(value: &str) -> Option<Callback> {
     }
     let message_id = id.to_owned();
     match action {
-        "msg" => Some(Callback::ShowMessageActions(message_id)),
+        "msg" | "failed" => Some(Callback::ShowMessageActions {
+            message_id,
+            failed: action == "failed",
+        }),
         "retry" => Some(Callback::Rewind(
             Command::Conversation(ConversationCommand::Retry {
                 message_id: Some(message_id.clone()),
@@ -787,7 +803,17 @@ mod tests {
         let id = "550e8400-e29b-41d4-a716-446655440000";
         assert_eq!(
             parse_callback(&format!("msg:{id}")),
-            Some(Callback::ShowMessageActions(id.into()))
+            Some(Callback::ShowMessageActions {
+                message_id: id.into(),
+                failed: false,
+            })
+        );
+        assert_eq!(
+            parse_callback(&format!("failed:{id}")),
+            Some(Callback::ShowMessageActions {
+                message_id: id.into(),
+                failed: true,
+            })
         );
         assert_eq!(
             parse_callback(&format!("retry:{id}")),
@@ -808,12 +834,32 @@ mod tests {
             ))
         );
         assert_eq!(parse_callback("retry:not-a-uuid"), None);
-        for keyboard in [message_menu(id), message_actions(id)] {
-            let value = serde_json::to_value(keyboard).unwrap();
-            for button in value["inline_keyboard"][0].as_array().unwrap() {
-                assert!(button["callback_data"].as_str().unwrap().len() <= 64);
-            }
-        }
+        let labels = |failed| {
+            let value = serde_json::to_value(message_actions(id, failed)).unwrap();
+            value["inline_keyboard"][0]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|button| {
+                    assert!(button["callback_data"].as_str().unwrap().len() <= 64);
+                    button["text"].as_str().unwrap().to_owned()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(labels(true), ["Retry", "Revert"]);
+        assert_eq!(
+            labels(false),
+            ["Revert"],
+            "an answered message can't be retried"
+        );
+        let menu = serde_json::to_value(message_menu(id, true)).unwrap();
+        assert!(
+            menu["inline_keyboard"][0][0]["callback_data"]
+                .as_str()
+                .unwrap()
+                .len()
+                <= 64
+        );
     }
 
     #[test]

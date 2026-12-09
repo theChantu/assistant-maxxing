@@ -300,9 +300,9 @@ pub(super) fn chat_rows(view: &ChatView, area: Rect, scroll: u16, hits: &mut Vec
                         Click::Message(index),
                     ));
                 }
-                ChatTarget::Actions(index) => {
+                ChatTarget::Actions { index, retry } => {
                     let mut x = area.x + 2;
-                    for (label, action) in MESSAGE_ACTIONS {
+                    for (label, action) in message_actions(retry) {
                         let width = Line::from(label).width() as u16;
                         if x + width > area.right() {
                             break;
@@ -518,14 +518,20 @@ mod tests {
         click(&mut state, Click::Message(1), 60, 20).await;
         assert_eq!(state.message_actions, Some(1));
         terminal.draw(|frame| draw(frame, &mut state)).unwrap();
-        for action in [MessageAction::Retry, MessageAction::Revert] {
-            assert!(
-                state
-                    .hits
-                    .iter()
-                    .any(|(_, hit)| *hit == Click::MessageAction(1, action))
-            );
-        }
+        let shows = |state: &WorkspaceState, action| {
+            state
+                .hits
+                .iter()
+                .any(|(_, hit)| *hit == Click::MessageAction(1, action))
+        };
+        assert!(shows(&state, MessageAction::Revert));
+        assert!(
+            !shows(&state, MessageAction::Retry),
+            "an answered message can't be retried"
+        );
+        state.chat[1].format = ChatFormat::Error;
+        terminal.draw(|frame| draw(frame, &mut state)).unwrap();
+        assert!(shows(&state, MessageAction::Retry) && shows(&state, MessageAction::Revert));
 
         click(&mut state, Click::Message(1), 60, 20).await;
         assert_eq!(state.message_actions, None);
