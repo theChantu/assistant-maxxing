@@ -26,10 +26,20 @@ use super::{
         validate_model_request,
     },
     sections::{self, ContextSection, TurnInfo},
-    store::ConversationStore,
+    store::{Attempt, ConversationStore},
 };
 
 type UserLocks = Arc<Mutex<HashMap<i64, Arc<Mutex<()>>>>>;
+
+/// The user message a turn answers.
+struct TurnInput<'a> {
+    user_id: UserId,
+    origin: InvocationOrigin,
+    conversation_id: &'a str,
+    message_id: &'a str,
+    content: &'a str,
+    now: DateTime<Utc>,
+}
 
 struct InvocationExecution {
     user_id: UserId,
@@ -160,7 +170,68 @@ impl ConversationService {
             Some(_) => return Err(ConversationError::InvalidStoredValue("invocation status")),
             None => {}
         }
+        self.run_turn(
+            TurnInput {
+                user_id,
+                origin,
+                conversation_id: &inbound.conversation_id,
+                message_id: &inbound.message_id,
+                content,
+                now,
+            },
+            Attempt::First,
+        )
+        .await
+    }
 
+    /// Answers a user message again: everything after it is removed first. Without an id, the
+    /// latest user message in the active conversation is retried.
+    pub(crate) async fn retry(
+        &self,
+        user_id: UserId,
+        origin: InvocationOrigin,
+        message_id: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<TurnOutcome, ConversationError> {
+        let _guard = self.user_guard(user_id).await;
+        let message = self.store.rewind_for_retry(user_id, message_id).await?;
+        self.run_turn(
+            TurnInput {
+                user_id,
+                origin,
+                conversation_id: &message.conversation_id,
+                message_id: &message.id,
+                content: &message.content,
+                now,
+            },
+            Attempt::Retry,
+        )
+        .await
+    }
+
+    /// Removes a user message and everything after it, returning its text so it can be edited.
+    pub(crate) async fn revert(
+        &self,
+        user_id: UserId,
+        message_id: &str,
+    ) -> Result<String, ConversationError> {
+        let _guard = self.user_guard(user_id).await;
+        Ok(self.store.revert(user_id, message_id).await?.content)
+    }
+
+    async fn run_turn(
+        &self,
+        input: TurnInput<'_>,
+        attempt: Attempt,
+    ) -> Result<TurnOutcome, ConversationError> {
+        let TurnInput {
+            user_id,
+            origin,
+            conversation_id,
+            message_id,
+            content,
+            now,
+        } = input;
         let prepared = self.assistant.prepare(user_id).await?;
         let behavior = self.behaviors.settings(user_id).await?;
         let tool_definitions = if prepared.supports_tools() {
@@ -170,7 +241,7 @@ impl ConversationService {
         };
         let project = self
             .store
-            .conversation_project(user_id, &inbound.conversation_id)
+            .conversation_project(user_id, conversation_id)
             .await?;
         let system_prompt = self
             .system_prompt(
@@ -183,7 +254,7 @@ impl ConversationService {
             .await?;
         let history = self
             .store
-            .context_messages(user_id, &inbound.conversation_id, &inbound.message_id)
+            .context_messages(user_id, conversation_id, message_id)
             .await?;
         let requested_output_tokens = output_limit(prepared.max_output_tokens());
         let memory_candidates = self
@@ -220,13 +291,14 @@ impl ConversationService {
                 };
                 let invocation_id = self
                     .store
-                    .begin_invocation(
+                    .begin_attempt(
                         user_id,
-                        &inbound.conversation_id,
-                        &inbound.message_id,
+                        conversation_id,
+                        message_id,
                         &plan,
                         &origin,
                         now,
+                        attempt,
                     )
                     .await?;
                 self.pin_invocation_memories(user_id, &invocation_id, &[], now)
@@ -249,13 +321,14 @@ impl ConversationService {
         };
         let invocation_id = self
             .store
-            .begin_invocation(
+            .begin_attempt(
                 user_id,
-                &inbound.conversation_id,
-                &inbound.message_id,
+                conversation_id,
+                message_id,
                 &plan,
                 &origin,
                 now,
+                attempt,
             )
             .await?;
         self.pin_invocation_memories(user_id, &invocation_id, &context.selected_memories, now)
@@ -269,7 +342,7 @@ impl ConversationService {
             messages: context.messages,
             requested_output_tokens: context.requested_output_tokens,
             invocation_id,
-            source: MemorySource::new(inbound.conversation_id, inbound.message_id),
+            source: MemorySource::new(conversation_id.to_owned(), message_id.to_owned()),
             user_web_urls: Arc::new(public_urls_in_user_input(content)),
         })
         .await
@@ -1581,6 +1654,54 @@ mod tests {
         assert_eq!(export.conversations[0].messages.len(), 1);
         assert_eq!(export.conversations[0].invocations.len(), 1);
         assert_eq!(export.conversations[0].invocations[0].status, "failed");
+    }
+
+    #[tokio::test]
+    async fn a_retry_answers_a_failed_message_and_a_revert_hands_back_its_text() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{"finish_reason": "stop", "message": {"content": "Hi Ada"}}]
+            })))
+            .mount(&server)
+            .await;
+        let (service, user_id) = service(&server).await;
+        let hello = origin("10", "Hello", chrono_tz::UTC, "original");
+        service
+            .respond(user_id, hello.clone(), "Hello", timestamp())
+            .await
+            .expect_err("the provider fails the first attempt");
+
+        let retried = service
+            .retry(user_id, hello, None, timestamp())
+            .await
+            .expect("the retry should be answered");
+
+        assert!(matches!(
+            retried,
+            TurnOutcome::Completed(ref result) if result.text == "Hi Ada"
+        ));
+        let export = service.export_conversations(user_id, None).await.unwrap();
+        let conversation = &export.conversations[0];
+        assert_eq!(conversation.messages.len(), 2);
+        assert_eq!(
+            conversation
+                .invocations
+                .iter()
+                .map(|invocation| invocation.status.as_str())
+                .collect::<Vec<_>>(),
+            ["failed", "succeeded"]
+        );
+
+        let message_id = conversation.messages[0].id.clone();
+        assert_eq!(service.revert(user_id, &message_id).await.unwrap(), "Hello");
+        let export = service.export_conversations(user_id, None).await.unwrap();
+        assert!(export.conversations[0].messages.is_empty());
     }
 
     #[tokio::test]

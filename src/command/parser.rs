@@ -276,6 +276,24 @@ mod tests {
                 Command::Conversation(crate::conversation::commands::ConversationCommand::New),
             ),
             (
+                "/retry",
+                Command::Conversation(crate::conversation::commands::ConversationCommand::Retry {
+                    message_id: None,
+                }),
+            ),
+            (
+                "/retry id",
+                Command::Conversation(crate::conversation::commands::ConversationCommand::Retry {
+                    message_id: Some("id".into()),
+                }),
+            ),
+            (
+                "/revert id",
+                Command::Conversation(crate::conversation::commands::ConversationCommand::Revert {
+                    message_id: "id".into(),
+                }),
+            ),
+            (
                 "/history",
                 Command::Conversation(crate::conversation::commands::ConversationCommand::List),
             ),

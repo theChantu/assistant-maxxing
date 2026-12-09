@@ -112,6 +112,11 @@ an HTTP client and never opens SQLite directly.
 Conversation commands are:
 
 - `/new` archives the current conversation and starts a new one.
+- `/retry [message-id]` answers one of your messages again, for example after a rate-limit error.
+  Without an id it retries your latest message. Everything after that message is removed first.
+- `/revert <message-id>` removes one of your messages and everything after it from the
+  conversation, including memories inferred from them. Actions already taken (saved todos,
+  reminders, and so on) are kept.
 - `/history` lists the ten most recent conversations.
 - `/history search [project=<id>] [from=YYYY-MM-DD] [to=YYYY-MM-DD] [phrase]` searches your
   active and archived conversations without a model call. Give at least one filter: a phrase, a

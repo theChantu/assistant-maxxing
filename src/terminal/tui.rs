@@ -2685,7 +2685,10 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(usages("/mem"), vec!["memory"]);
-        assert_eq!(usages("/re"), vec!["remember", "reminder", "reject"]);
+        assert_eq!(
+            usages("/re"),
+            vec!["retry", "revert", "remember", "reminder", "reject"]
+        );
         assert_eq!(
             usages("/routine action "),
             vec![
@@ -3010,6 +3013,7 @@ mod tests {
             conversation_id: Some(id.into()),
             older: None,
             messages: vec![TranscriptMessage {
+                id: format!("{id}-{sequence}"),
                 sequence,
                 role: role.into(),
                 content: text.into(),
@@ -3171,6 +3175,7 @@ mod tests {
             text: "The selected item changed.".to_owned(),
             approvals: Vec::new(),
             artifact: None,
+            message_id: None,
         });
 
         assert_eq!(text, "Error (conflict): The selected item changed.");

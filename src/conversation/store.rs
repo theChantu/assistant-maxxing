@@ -464,6 +464,7 @@ impl ConversationStore {
         Ok(messages)
     }
 
+    #[cfg(test)]
     pub(crate) async fn begin_invocation(
         &self,
         user_id: UserId,
@@ -472,6 +473,31 @@ impl ConversationStore {
         plan: &InvocationPlan<'_>,
         origin: &InvocationOrigin,
         now: DateTime<Utc>,
+    ) -> Result<String, ConversationError> {
+        self.begin_attempt(
+            user_id,
+            conversation_id,
+            input_message_id,
+            plan,
+            origin,
+            now,
+            Attempt::First,
+        )
+        .await
+    }
+
+    /// Starts answering a user message. Only an owner's retry may follow a failed attempt; a
+    /// redelivered message must not be answered twice.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn begin_attempt(
+        &self,
+        user_id: UserId,
+        conversation_id: &str,
+        input_message_id: &str,
+        plan: &InvocationPlan<'_>,
+        origin: &InvocationOrigin,
+        now: DateTime<Utc>,
+        attempt: Attempt,
     ) -> Result<String, ConversationError> {
         let transaction = self.begin_immediate().await?;
         if crate::entity::user::Entity::find_by_id(user_id.as_i64())
@@ -503,6 +529,7 @@ impl ConversationStore {
             Some("running" | "awaiting_approval") => {
                 return Err(ConversationError::TurnInProgress);
             }
+            Some("failed") if attempt == Attempt::Retry => {}
             Some("failed" | "succeeded") => return Err(ConversationError::PreviousTurnFailed),
             Some(_) => return Err(ConversationError::InvalidStoredValue("invocation status")),
             None => {}
@@ -558,6 +585,70 @@ impl ConversationStore {
         }
         transaction.commit().await?;
         Ok(invocation_id)
+    }
+
+    /// Clears the way to answer a user message again: removes everything after it, and any
+    /// attempt still waiting on it, leaving failed attempts as history. Without an id, the
+    /// latest user message is used. The message must be in the active conversation.
+    pub(crate) async fn rewind_for_retry(
+        &self,
+        user_id: UserId,
+        message_id: Option<&str>,
+    ) -> Result<UserMessage, ConversationError> {
+        let transaction = self.begin_immediate().await?;
+        let message = active_user_message(&transaction, user_id, message_id).await?;
+        remove_from(
+            &transaction,
+            user_id,
+            &message.conversation_id,
+            message.sequence + 1,
+        )
+        .await?;
+        model_invocation::Entity::delete_many()
+            .filter(model_invocation::Column::UserId.eq(user_id.as_i64()))
+            .filter(model_invocation::Column::InputMessageId.eq(&message.id))
+            .filter(model_invocation::Column::Status.ne("failed"))
+            .exec(&transaction)
+            .await?;
+        transaction.commit().await?;
+        Ok(message)
+    }
+
+    /// Removes a user message and everything after it from the active conversation.
+    pub(crate) async fn revert(
+        &self,
+        user_id: UserId,
+        message_id: &str,
+    ) -> Result<UserMessage, ConversationError> {
+        let transaction = self.begin_immediate().await?;
+        let message = active_user_message(&transaction, user_id, Some(message_id)).await?;
+        remove_from(
+            &transaction,
+            user_id,
+            &message.conversation_id,
+            message.sequence,
+        )
+        .await?;
+        transaction.commit().await?;
+        Ok(message)
+    }
+
+    /// The stored user message for an inbound event, if it was recorded.
+    pub(crate) async fn inbound_message_id(
+        &self,
+        user_id: UserId,
+        source: &SourceEvent,
+    ) -> Result<Option<String>, ConversationError> {
+        Ok(message_entity::Entity::find()
+            .filter(message_entity::Column::UserId.eq(user_id.as_i64()))
+            .filter(message_entity::Column::Role.eq("user"))
+            .filter(message_entity::Column::SourceTransport.eq(source.transport.as_str()))
+            .filter(message_entity::Column::SourceScope.eq(source.scope.as_str()))
+            .filter(message_entity::Column::SourceOperationId.eq(source.operation_id.as_str()))
+            .filter(message_entity::Column::SourcePayloadSha256.eq(source.payload_sha256()))
+            .one(&self.db)
+            .await?
+            .map(|message| message.id))
     }
 
     pub(crate) async fn begin_round(
@@ -2043,7 +2134,7 @@ impl ConversationStore {
         let mut messages =
             super::TranscriptMessage::find_by_statement(Statement::from_sql_and_values(
                 DbBackend::Sqlite,
-                "SELECT sequence, role, content FROM messages m
+                "SELECT id, sequence, role, content FROM messages m
              WHERE user_id = ? AND conversation_id = ? AND sequence < ?
              AND role IN ('user','assistant') AND content IS NOT NULL AND content != ''
              AND NOT EXISTS (SELECT 1 FROM message_tool_calls t WHERE t.assistant_message_id = m.id)
@@ -2981,6 +3072,79 @@ fn invocation_summary(
     )
 }
 
+/// Whether an attempt to answer a user message is its first or an owner's retry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Attempt {
+    First,
+    Retry,
+}
+
+/// A user message the owner asked to retry or revert.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UserMessage {
+    pub(crate) id: String,
+    pub(crate) conversation_id: String,
+    pub(crate) sequence: i64,
+    pub(crate) content: String,
+}
+
+/// A user message in the owner's active conversation, or its latest one.
+async fn active_user_message<C: ConnectionTrait>(
+    connection: &C,
+    user_id: UserId,
+    message_id: Option<&str>,
+) -> Result<UserMessage, ConversationError> {
+    require_active_user_orm(connection, user_id).await?;
+    let active = conversation_entity::Entity::find()
+        .filter(conversation_entity::Column::UserId.eq(user_id.as_i64()))
+        .filter(conversation_entity::Column::Status.eq("active"))
+        .one(connection)
+        .await?
+        .ok_or(ConversationError::NotFound)?;
+    let mut query = message_entity::Entity::find()
+        .filter(message_entity::Column::UserId.eq(user_id.as_i64()))
+        .filter(message_entity::Column::ConversationId.eq(&active.id))
+        .filter(message_entity::Column::Role.eq("user"));
+    query = match message_id {
+        Some(id) => query.filter(message_entity::Column::Id.eq(id)),
+        None => query.order_by_desc(message_entity::Column::Sequence),
+    };
+    let message = query
+        .one(connection)
+        .await?
+        .ok_or(ConversationError::NotFound)?;
+    Ok(UserMessage {
+        id: message.id,
+        conversation_id: message.conversation_id,
+        sequence: message.sequence,
+        content: message.content.unwrap_or_default(),
+    })
+}
+
+/// Deletes a conversation's messages from `sequence` on. Their attempts, tool runs, approvals,
+/// and inferred memories go with them; a summary that covered any of them is dropped so the
+/// summary job rebuilds it.
+async fn remove_from<C: ConnectionTrait>(
+    connection: &C,
+    user_id: UserId,
+    conversation_id: &str,
+    sequence: i64,
+) -> Result<(), ConversationError> {
+    conversation_summary::Entity::delete_many()
+        .filter(conversation_summary::Column::UserId.eq(user_id.as_i64()))
+        .filter(conversation_summary::Column::ConversationId.eq(conversation_id))
+        .filter(conversation_summary::Column::ThroughSequence.gte(sequence))
+        .exec(connection)
+        .await?;
+    message_entity::Entity::delete_many()
+        .filter(message_entity::Column::UserId.eq(user_id.as_i64()))
+        .filter(message_entity::Column::ConversationId.eq(conversation_id))
+        .filter(message_entity::Column::Sequence.gte(sequence))
+        .exec(connection)
+        .await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{
@@ -3702,6 +3866,145 @@ mod tests {
             .expect_err("oversized export should fail during preflight");
 
         assert!(matches!(error, ConversationError::ExportTooLarge));
+    }
+
+    #[tokio::test]
+    async fn revert_removes_the_message_what_followed_and_a_summary_covering_them() {
+        let (_directory, store, _, admin, member) = test_store().await;
+        completed_round(&store, admin.id, "1", "first").await;
+        completed_round(&store, admin.id, "2", "second").await;
+        let second = store
+            .inbound_message_id(admin.id, &source("2", "second"))
+            .await
+            .unwrap()
+            .expect("the second message is stored");
+        let conversation_id: String =
+            sqlx::query_scalar("SELECT conversation_id FROM messages WHERE id = ?")
+                .bind(&second)
+                .fetch_one(&store.pool)
+                .await
+                .unwrap();
+        sqlx::query(
+            "INSERT INTO conversation_summaries (conversation_id, user_id, version, \
+             through_sequence, content, model_alias, requested_model_id, created_at_unix, \
+             updated_at_unix) VALUES (?, ?, 1, 3, 'covers the second message', 'default', \
+             'model', 0, 0)",
+        )
+        .bind(&conversation_id)
+        .bind(admin.id.as_i64())
+        .execute(&store.pool)
+        .await
+        .unwrap();
+
+        assert!(matches!(
+            store.revert(member.id, &second).await,
+            Err(ConversationError::NotFound)
+        ));
+        let reverted = store.revert(admin.id, &second).await.unwrap();
+
+        assert_eq!(reverted.content, "second");
+        let remaining: Vec<String> =
+            sqlx::query_scalar("SELECT content FROM messages ORDER BY sequence")
+                .fetch_all(&store.pool)
+                .await
+                .unwrap();
+        assert_eq!(remaining, ["first", "output"]);
+        let summaries: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM conversation_summaries")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(summaries, 0);
+        assert!(matches!(
+            store.revert(admin.id, &second).await,
+            Err(ConversationError::NotFound)
+        ));
+    }
+
+    #[tokio::test]
+    async fn only_a_retry_may_follow_a_failed_attempt_and_it_drops_later_exchanges() {
+        let (_directory, store, _, admin, _) = test_store().await;
+        completed_round(&store, admin.id, "1", "first").await;
+        let inbound = store
+            .append_inbound(admin.id, &source("2", "second"), "second", timestamp())
+            .await
+            .unwrap();
+        let failed = store
+            .begin_invocation(
+                admin.id,
+                &inbound.conversation_id,
+                &inbound.message_id,
+                &plan(),
+                &origin("2", "second"),
+                timestamp(),
+            )
+            .await
+            .unwrap();
+        store
+            .fail_invocation(admin.id, &failed, "rate_limited", Some(429), timestamp())
+            .await
+            .unwrap();
+
+        let latest = store.rewind_for_retry(admin.id, None).await.unwrap();
+        assert_eq!(latest.id, inbound.message_id);
+        assert!(matches!(
+            store
+                .begin_invocation(
+                    admin.id,
+                    &inbound.conversation_id,
+                    &inbound.message_id,
+                    &plan(),
+                    &origin("2", "second"),
+                    timestamp(),
+                )
+                .await,
+            Err(ConversationError::PreviousTurnFailed)
+        ));
+        store
+            .begin_attempt(
+                admin.id,
+                &inbound.conversation_id,
+                &inbound.message_id,
+                &plan(),
+                &origin("2", "second"),
+                timestamp(),
+                super::Attempt::Retry,
+            )
+            .await
+            .expect("a retry may follow the failed attempt");
+        let attempts: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT attempt_number, status FROM model_invocations WHERE input_message_id = ? \
+             ORDER BY attempt_number",
+        )
+        .bind(&inbound.message_id)
+        .fetch_all(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            attempts,
+            [(1, "failed".to_owned()), (2, "running".to_owned())]
+        );
+
+        // Retrying the first message removes the second exchange, including its attempts.
+        let first = store
+            .inbound_message_id(admin.id, &source("1", "first"))
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .rewind_for_retry(admin.id, Some(&first))
+            .await
+            .unwrap();
+        let remaining: Vec<String> =
+            sqlx::query_scalar("SELECT content FROM messages ORDER BY sequence")
+                .fetch_all(&store.pool)
+                .await
+                .unwrap();
+        assert_eq!(remaining, ["first"]);
+        let invocations: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM model_invocations")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(invocations, 0);
     }
 
     async fn test_store() -> (

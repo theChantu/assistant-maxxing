@@ -25,6 +25,7 @@ pub(crate) struct TranscriptCursor {
 
 #[derive(serde::Deserialize, Serialize, sea_orm::FromQueryResult)]
 pub(crate) struct TranscriptMessage {
+    pub(crate) id: String,
     pub(crate) sequence: i64,
     pub(crate) role: String,
     pub(crate) content: String,

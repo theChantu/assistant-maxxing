@@ -1,4 +1,5 @@
-//! Conversation commands: start a new conversation, and search, open, delete, or export history.
+//! Conversation commands: start a new conversation, retry or revert a message, and search, open,
+//! delete, or export history.
 
 use crate::{
     command::{export::serialize_export, outcome::NeutralArtifact, prelude::*, presentation},
@@ -10,6 +11,26 @@ pub(crate) const SPECS: &[CommandSpec] = &[
     spec("new", "/new", ArgumentCount::Exactly(0), |_| {
         Command::Conversation(ConversationCommand::New)
     }),
+    spec(
+        "retry",
+        "/retry [message-id]",
+        ArgumentCount::AtMost(1),
+        |args| {
+            Command::Conversation(ConversationCommand::Retry {
+                message_id: args.first(),
+            })
+        },
+    ),
+    spec(
+        "revert",
+        "/revert <message-id>",
+        ArgumentCount::Exactly(1),
+        |args| {
+            Command::Conversation(ConversationCommand::Revert {
+                message_id: args.first().unwrap_or_default(),
+            })
+        },
+    ),
     spec("history", "/history", ArgumentCount::Exactly(0), |_| {
         Command::Conversation(ConversationCommand::List)
     }),
@@ -70,6 +91,8 @@ pub(crate) const SPECS: &[CommandSpec] = &[
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum ConversationCommand {
     New,
+    Retry { message_id: Option<String> },
+    Revert { message_id: String },
     List,
     Open { conversation_id: Option<String> },
     Search { query: String },
@@ -83,6 +106,8 @@ impl ConversationCommand {
     pub(crate) fn name(&self) -> &'static str {
         match self {
             Self::New => "NewConversation",
+            Self::Retry { .. } => "RetryTurn",
+            Self::Revert { .. } => "RevertTurn",
             Self::List => "ListHistory",
             Self::Open { .. } => "OpenHistory",
             Self::Search { .. } => "SearchHistory",
@@ -95,6 +120,7 @@ impl ConversationCommand {
     pub(crate) fn class(&self) -> CommandClass {
         match self {
             Self::List | Self::Export { .. } | Self::Exchange { .. } => CommandClass::Read,
+            Self::Retry { .. } => CommandClass::Turn,
             _ => CommandClass::Mutation,
         }
     }
@@ -113,6 +139,24 @@ pub(crate) async fn execute(
                 .await
                 .map_err(conversation_error)?;
             Ok(mutated(format!("Started a new conversation: {id}")))
+        }
+        ConversationCommand::Retry { message_id } => {
+            let turn = services
+                .retry_turn(user, context.origin, message_id.as_deref(), context.now)
+                .await
+                .map_err(conversation_error)?;
+            let mut outcome = CommandOutcome::default();
+            append_turn_outcome(&mut outcome, turn, user.timezone);
+            Ok(outcome)
+        }
+        ConversationCommand::Revert { message_id } => {
+            services
+                .revert_turn(user, &message_id)
+                .await
+                .map_err(conversation_error)?;
+            Ok(mutated(
+                "Reverted that message and everything after it. Actions already taken were kept.",
+            ))
         }
         ConversationCommand::List => {
             let history = services
@@ -243,7 +287,7 @@ pub(crate) fn conversation_error(error: ConversationError) -> CommandError {
     let message = match &error {
         ConversationError::TurnInProgress => "That message is already being processed.",
         ConversationError::PreviousTurnFailed => {
-            "That message already failed. Send it again as a new message to retry."
+            "That message already failed. Use /retry to try it again."
         }
         ConversationError::ToolLimitExceeded => {
             "The model requested too many tool calls. Please try again."

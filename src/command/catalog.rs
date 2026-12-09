@@ -351,7 +351,7 @@ mod tests {
     #[test]
     fn docs_list_groups_and_explain_one_command_or_group() {
         let index = index();
-        assert!(index.starts_with("/docs  /new  /remember"));
+        assert!(index.starts_with("/docs  /new  /retry  /revert  /remember"));
         assert!(index.lines().any(|line| line
             == "/memory: show, edit, supersede, expire, forget, undo, why, export, inference"));
         assert!(!index.contains("memory list"));

@@ -617,6 +617,48 @@ impl ApplicationServices {
             .await
     }
 
+    /// Answers one of the owner's messages again, after removing everything that followed it.
+    pub(crate) async fn retry_turn(
+        &self,
+        user: &User,
+        origin: InvocationOrigin,
+        message_id: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<TurnOutcome, ConversationError> {
+        if !source_belongs_to_principal(user, &origin)
+            || !self
+                .identities
+                .owns_delivery_target(user.id, &origin.delivery_target)
+                .await?
+        {
+            return Err(ConversationError::InvalidOrigin);
+        }
+        self.conversations
+            .retry(user.id, origin, message_id, now)
+            .await
+    }
+
+    /// Removes one of the owner's messages and everything after it, returning its text.
+    pub(crate) async fn revert_turn(
+        &self,
+        user: &User,
+        message_id: &str,
+    ) -> Result<String, ConversationError> {
+        self.conversations.revert(user.id, message_id).await
+    }
+
+    /// The stored message for an inbound event, so clients can offer actions on it.
+    pub(crate) async fn inbound_message_id(
+        &self,
+        user: &User,
+        source: &crate::transport::SourceEvent,
+    ) -> Result<Option<String>, ConversationError> {
+        self.conversations
+            .store()
+            .inbound_message_id(user.id, source)
+            .await
+    }
+
     pub(crate) async fn pending_approvals(
         &self,
         user: &User,

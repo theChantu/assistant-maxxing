@@ -26,7 +26,7 @@ use uuid::Uuid;
 use crate::{
     application::ApplicationServices,
     command::{
-        CommandClass, CommandContext, ParsedInput, execute,
+        Command, CommandClass, CommandContext, ParsedInput, execute,
         outcome::{CommandOutcome, CommandStatus},
         parse, presentation,
     },
@@ -307,6 +307,7 @@ async fn execute_input(
     );
     let payload_sha256 = source.payload_sha256().to_owned();
     let class = command.class();
+    let chat_source = matches!(command, Command::SubmitText { .. }).then(|| source.clone());
     match state
         .services
         .claim_execution(
@@ -394,10 +395,19 @@ async fn execute_input(
             "Unable to finalize the terminal operation.",
         ));
     }
-    match result {
-        Ok(outcome) => Json(ExecuteControlResponse::from_outcome(outcome)),
-        Err(error) => Json(ExecuteControlResponse::error(error.safe_message())),
+    let mut response = match result {
+        Ok(outcome) => ExecuteControlResponse::from_outcome(outcome),
+        Err(error) => ExecuteControlResponse::error(error.safe_message()),
+    };
+    if let Some(source) = chat_source {
+        response.message_id = state
+            .services
+            .inbound_message_id(&user, &source)
+            .await
+            .ok()
+            .flatten();
     }
+    Json(response)
 }
 
 async fn inbox(State(state): State<ControlState>) -> Json<InboxControlResponse> {
@@ -1357,6 +1367,10 @@ pub(crate) struct ExecuteControlResponse {
     pub(crate) text: String,
     pub(crate) approvals: Vec<ControlApproval>,
     pub(crate) artifact: Option<ControlArtifact>,
+    /// The stored message a chat turn answered, whether or not the turn succeeded, so the
+    /// terminal can offer to retry or revert it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) message_id: Option<String>,
 }
 
 impl fmt::Debug for ExecuteControlResponse {
@@ -1383,6 +1397,7 @@ impl ExecuteControlResponse {
             text: message.into(),
             approvals: Vec::new(),
             artifact: None,
+            message_id: None,
         }
     }
 
@@ -1412,6 +1427,7 @@ impl ExecuteControlResponse {
                 size_bytes: artifact.bytes.len(),
                 data_base64: STANDARD.encode(artifact.bytes),
             }),
+            message_id: None,
         }
     }
 }
@@ -1801,6 +1817,7 @@ mod tests {
                 size_bytes: sentinel.len(),
                 data_base64: sentinel.to_owned(),
             }),
+            message_id: None,
         };
 
         let debug = format!(
