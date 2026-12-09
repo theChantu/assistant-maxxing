@@ -1,3 +1,4 @@
+pub(crate) mod archive;
 pub(crate) mod commands;
 pub(crate) mod context;
 pub(crate) mod presentation;

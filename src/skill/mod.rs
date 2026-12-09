@@ -8,6 +8,7 @@ use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+pub(crate) mod archive;
 pub(crate) mod commands;
 pub(crate) mod diff;
 pub(crate) mod file;

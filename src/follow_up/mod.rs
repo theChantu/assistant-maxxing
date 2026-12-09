@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use crate::identity::UserId;
 
+pub(crate) mod archive;
 pub(crate) mod commands;
 pub(crate) mod presentation;
 pub(crate) mod store;
