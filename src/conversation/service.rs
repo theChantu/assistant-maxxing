@@ -423,6 +423,7 @@ impl ConversationService {
                         completion_tokens: usage.map(|usage| usage.completion_tokens),
                         total_tokens: usage.map(|usage| usage.total_tokens),
                         provider_cost: usage.and_then(|usage| usage.cost),
+                        cached_prompt_tokens: usage.and_then(|usage| usage.cached_prompt_tokens),
                     },
                     Utc::now(),
                 )

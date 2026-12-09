@@ -18,6 +18,7 @@ pub struct Model {
     pub completion_tokens: Option<i64>,
     pub total_tokens: Option<i64>,
     pub provider_cost: Option<f64>,
+    pub cached_prompt_tokens: Option<i64>,
     pub failure_kind: Option<String>,
     pub http_status: Option<i64>,
     pub started_at_unix: i64,

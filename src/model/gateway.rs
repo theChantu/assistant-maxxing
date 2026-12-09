@@ -702,7 +702,12 @@ mod tests {
                 "id": "request-1",
                 "model": "local-model",
                 "choices": [{"finish_reason": "stop", "message": {"content": "Hello back"}}],
-                "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}
+                "usage": {
+                    "prompt_tokens": 5,
+                    "completion_tokens": 2,
+                    "total_tokens": 7,
+                    "prompt_tokens_details": {"cached_tokens": 3}
+                }
             })))
             .expect(1)
             .mount(&server)
@@ -716,7 +721,9 @@ mod tests {
             .expect("completion should succeed");
 
         assert_eq!(response.text.as_deref(), Some("Hello back"));
-        assert_eq!(response.usage.expect("usage should exist").total_tokens, 7);
+        let usage = response.usage.expect("usage should exist");
+        assert_eq!(usage.total_tokens, 7);
+        assert_eq!(usage.cached_prompt_tokens, Some(3));
     }
 
     #[tokio::test]

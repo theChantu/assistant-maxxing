@@ -1373,6 +1373,7 @@ mod tests {
                     completion_tokens: None,
                     total_tokens: None,
                     provider_cost: None,
+                    cached_prompt_tokens: None,
                 },
                 timestamp(),
             )

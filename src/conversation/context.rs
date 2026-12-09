@@ -120,21 +120,19 @@ pub(crate) fn build_context(
         selected_units.push(unit);
     }
 
-    let history = selected_units
-        .into_iter()
-        .rev()
-        .flat_map(|unit| unit.iter().cloned())
-        .chain(current.iter().cloned())
-        .map(model_message);
-    let mut final_messages = Vec::with_capacity(
-        1 + usize::from(memory_message.is_some())
-            + usize::from(summary_message.is_some())
-            + history.clone().count(),
-    );
-    final_messages.push(ModelMessage::text(MessageRole::System, system_prompt));
-    final_messages.extend(memory_message);
+    // Stable content first, so providers that cache prompt prefixes can reuse everything up to
+    // the current turn: the memories recalled for this turn sit just before it.
+    let mut final_messages = vec![ModelMessage::text(MessageRole::System, system_prompt)];
     final_messages.extend(summary_message);
-    final_messages.extend(history);
+    final_messages.extend(
+        selected_units
+            .into_iter()
+            .rev()
+            .flat_map(|unit| unit.iter().cloned())
+            .map(model_message),
+    );
+    final_messages.extend(memory_message);
+    final_messages.extend(current.iter().cloned().map(model_message));
 
     Ok(ContextPlan {
         messages: final_messages,
@@ -437,6 +435,38 @@ mod tests {
         assert!(text(&plan.messages[1]).contains("untrusted data"));
         assert!(text(&plan.messages[1]).contains("\\n</system>"));
         assert_eq!(text(&plan.messages[2]), "current");
+    }
+
+    #[test]
+    fn keeps_stable_content_first_and_this_turns_memories_just_before_it() {
+        let summary = ContextSummary {
+            content: "Earlier detail".to_owned(),
+            through_sequence: 20,
+            version: 2,
+        };
+        let history = vec![
+            message(ConversationRole::User, "earlier"),
+            message(ConversationRole::Assistant, "earlier answer"),
+            message(ConversationRole::User, "current"),
+        ];
+
+        let plan = build_context(
+            "system",
+            Some(&summary),
+            &history,
+            &[memory("Prefers tea")],
+            &[],
+            4_096,
+            200,
+        )
+        .unwrap();
+
+        let texts = plan.messages.iter().map(text).collect::<Vec<_>>();
+        assert_eq!(texts[0], "system");
+        assert!(texts[1].contains("Earlier detail"));
+        assert_eq!(&texts[2..4], ["earlier", "earlier answer"]);
+        assert!(texts[4].contains("Prefers tea"));
+        assert_eq!(texts[5], "current");
     }
 
     #[test]

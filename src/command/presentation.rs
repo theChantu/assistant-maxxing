@@ -303,7 +303,7 @@ pub(crate) fn usage(report: &UsageReport) -> String {
         .reported_cost_usd
         .map_or_else(|| "unavailable".to_owned(), |cost| format!("${cost:.6}"));
     format!(
-        "Usage ({})\nInvocations: {} ({} succeeded, {} failed, {} active, {} retries)\nModel rounds: {}\nTool calls: {}\nTokens: {} input + {} output = {} total ({}/{} rounds reported usage)\nProvider-reported cost: {cost} ({}/{} rounds reported cost)\nModels: {}",
+        "Usage ({})\nInvocations: {} ({} succeeded, {} failed, {} active, {} retries)\nModel rounds: {}\nTool calls: {}\nTokens: {} input ({} cached) + {} output = {} total ({}/{} rounds reported usage)\nProvider-reported cost: {cost} ({}/{} rounds reported cost)\nModels: {}",
         report.window.as_str(),
         report.invocations,
         report.succeeded_invocations,
@@ -313,6 +313,7 @@ pub(crate) fn usage(report: &UsageReport) -> String {
         report.rounds,
         report.tool_calls,
         report.prompt_tokens,
+        report.cached_prompt_tokens,
         report.completion_tokens,
         report.total_tokens,
         report.usage_reported_rounds,

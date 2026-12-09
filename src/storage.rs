@@ -147,6 +147,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0032_project_conversations_and_notes",
         include_str!("../migrations/0032_project_conversations_and_notes.sql"),
     ),
+    (
+        "0033_cached_prompt_tokens",
+        include_str!("../migrations/0033_cached_prompt_tokens.sql"),
+    ),
 ];
 
 pub(crate) async fn connect(

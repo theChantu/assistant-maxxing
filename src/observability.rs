@@ -81,6 +81,8 @@ pub(crate) struct UsageReport {
     pub(crate) failed_rounds: u64,
     pub(crate) tool_calls: u64,
     pub(crate) prompt_tokens: u64,
+    /// The part of `prompt_tokens` the provider served from its prompt cache.
+    pub(crate) cached_prompt_tokens: u64,
     pub(crate) completion_tokens: u64,
     pub(crate) total_tokens: u64,
     pub(crate) usage_reported_rounds: u64,
@@ -177,7 +179,8 @@ impl ObservabilityStore {
                     AND started_at_unix BETWEEN ? AND ?
                     AND origin_transport != 'restore'
             ), scoped_rounds AS (
-                SELECT rounds.status, rounds.prompt_tokens, rounds.completion_tokens,
+                SELECT rounds.status, rounds.prompt_tokens, rounds.cached_prompt_tokens,
+                    rounds.completion_tokens,
                     rounds.total_tokens, rounds.provider_cost,
                     rounds.started_at_unix_ms, rounds.completed_at_unix_ms
                 FROM model_invocation_rounds AS rounds
@@ -195,6 +198,8 @@ impl ObservabilityStore {
                 (SELECT COUNT(*) FROM scoped_rounds WHERE status = 'failed') AS failed_rounds,
                 (SELECT COALESCE(SUM(total_tool_calls), 0) FROM scoped) AS tool_calls,
                 (SELECT COALESCE(SUM(prompt_tokens), 0) FROM scoped_rounds) AS prompt_tokens,
+                (SELECT COALESCE(SUM(cached_prompt_tokens), 0) FROM scoped_rounds)
+                    AS cached_prompt_tokens,
                 (SELECT COALESCE(SUM(completion_tokens), 0) FROM scoped_rounds)
                     AS completion_tokens,
                 (SELECT COALESCE(SUM(total_tokens), 0) FROM scoped_rounds) AS total_tokens,
@@ -287,6 +292,7 @@ struct SummaryRow {
     failed_rounds: i64,
     tool_calls: i64,
     prompt_tokens: i64,
+    cached_prompt_tokens: i64,
     completion_tokens: i64,
     total_tokens: i64,
     usage_reported_rounds: i64,
@@ -326,6 +332,7 @@ impl SummaryRow {
             failed_rounds: nonnegative_u64(self.failed_rounds)?,
             tool_calls: nonnegative_u64(self.tool_calls)?,
             prompt_tokens: nonnegative_u64(self.prompt_tokens)?,
+            cached_prompt_tokens: nonnegative_u64(self.cached_prompt_tokens)?,
             completion_tokens: nonnegative_u64(self.completion_tokens)?,
             total_tokens: nonnegative_u64(self.total_tokens)?,
             usage_reported_rounds: nonnegative_u64(self.usage_reported_rounds)?,
@@ -479,6 +486,7 @@ mod tests {
                     completion_tokens: Some(2),
                     total_tokens: Some(12),
                     provider_cost: Some(0.01),
+                    cached_prompt_tokens: Some(4),
                 },
                 success_start + TimeDelta::milliseconds(600),
             )
@@ -536,6 +544,7 @@ mod tests {
         assert_eq!(system.rounds, 2);
         assert_eq!(system.failed_rounds, 1);
         assert_eq!(system.prompt_tokens, 10);
+        assert_eq!(system.cached_prompt_tokens, 4);
         assert_eq!(system.completion_tokens, 2);
         assert_eq!(system.total_tokens, 12);
         assert_eq!(system.usage_reported_rounds, 1);

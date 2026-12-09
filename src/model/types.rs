@@ -250,6 +250,24 @@ pub(crate) struct ModelUsage {
     pub(crate) total_tokens: u64,
     #[serde(default)]
     pub(crate) cost: Option<f64>,
+    /// Prompt tokens served from the provider's prompt cache, when it says.
+    #[serde(
+        default,
+        rename = "prompt_tokens_details",
+        deserialize_with = "cached_tokens"
+    )]
+    pub(crate) cached_prompt_tokens: Option<u64>,
+}
+
+/// Reads `cached_tokens` out of OpenAI-compatible `prompt_tokens_details`.
+fn cached_tokens<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u64>, D::Error> {
+    #[derive(Deserialize)]
+    struct Details {
+        cached_tokens: Option<u64>,
+    }
+    Ok(Option::<Details>::deserialize(deserializer)?.and_then(|details| details.cached_tokens))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

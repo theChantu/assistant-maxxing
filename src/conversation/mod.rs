@@ -221,6 +221,7 @@ pub(crate) struct RoundSuccess<'a> {
     pub(crate) completion_tokens: Option<u64>,
     pub(crate) total_tokens: Option<u64>,
     pub(crate) provider_cost: Option<f64>,
+    pub(crate) cached_prompt_tokens: Option<u64>,
 }
 
 impl fmt::Debug for RoundSuccess<'_> {
@@ -236,6 +237,7 @@ impl fmt::Debug for RoundSuccess<'_> {
             .field("completion_tokens", &self.completion_tokens)
             .field("total_tokens", &self.total_tokens)
             .field("provider_cost", &self.provider_cost)
+            .field("cached_prompt_tokens", &self.cached_prompt_tokens)
             .finish()
     }
 }

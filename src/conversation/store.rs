@@ -595,6 +595,7 @@ impl ConversationStore {
             completion_tokens: Set(None),
             total_tokens: Set(None),
             provider_cost: Set(None),
+            cached_prompt_tokens: Set(None),
             failure_kind: Set(None),
             http_status: Set(None),
             started_at_unix: Set(now_unix),
@@ -778,6 +779,8 @@ impl ConversationStore {
         let prompt_tokens = optional_i64(success.prompt_tokens, "prompt tokens")?;
         let completion_tokens = optional_i64(success.completion_tokens, "completion tokens")?;
         let total_tokens = optional_i64(success.total_tokens, "total tokens")?;
+        let cached_prompt_tokens =
+            optional_i64(success.cached_prompt_tokens, "cached prompt tokens")?;
         model_invocation_round::Entity::update_many()
             .col_expr(
                 model_invocation_round::Column::Status,
@@ -814,6 +817,10 @@ impl ConversationStore {
             .col_expr(
                 model_invocation_round::Column::ProviderCost,
                 Expr::value(success.provider_cost),
+            )
+            .col_expr(
+                model_invocation_round::Column::CachedPromptTokens,
+                Expr::value(cached_prompt_tokens),
             )
             .col_expr(
                 model_invocation_round::Column::CompletedAtUnix,
@@ -3330,6 +3337,7 @@ mod tests {
                     completion_tokens: Some(2),
                     total_tokens: Some(12),
                     provider_cost: Some(0.01),
+                    cached_prompt_tokens: None,
                 },
                 timestamp(),
             )
@@ -3776,6 +3784,7 @@ mod tests {
                     completion_tokens: None,
                     total_tokens: None,
                     provider_cost: None,
+                    cached_prompt_tokens: None,
                 },
                 timestamp(),
             )

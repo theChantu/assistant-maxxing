@@ -259,6 +259,7 @@ fn decode_response(value: &Value) -> Result<ModelResponse, ModelError> {
             completion_tokens: usage["output_tokens"].as_u64().unwrap_or(0),
             total_tokens: total,
             cost: None,
+            cached_prompt_tokens: usage["input_tokens_details"]["cached_tokens"].as_u64(),
         }),
         provider_request_id: value["id"].as_str().map(str::to_owned),
         provider_model_id: value["model"].as_str().map(str::to_owned),
