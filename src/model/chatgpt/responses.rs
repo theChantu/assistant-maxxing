@@ -117,7 +117,10 @@ pub(crate) async fn complete(
         return Err(match code.as_deref().and_then(plan_error) {
             Some(message) => ModelError::ChatGpt(message),
             None if status == reqwest::StatusCode::UNAUTHORIZED => ModelError::ChatGpt(REAUTHORIZE),
-            None => ModelError::Api { status },
+            None => ModelError::Api {
+                status,
+                retry_after: None,
+            },
         });
     }
     let mut bytes = Vec::new();

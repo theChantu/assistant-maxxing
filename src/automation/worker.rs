@@ -472,12 +472,7 @@ impl AgentRoutineWorker {
                     return Err(AgentRoutineWorkerError::ModelCatalog(error));
                 }
                 let kind = error.kind();
-                let transient = matches!(
-                    kind,
-                    ModelFailureKind::Network
-                        | ModelFailureKind::Timeout
-                        | ModelFailureKind::Unavailable
-                );
+                let transient = kind.is_transient();
                 let retry_at = (transient && claim.attempt < MAX_AGENT_RUN_ATTEMPTS).then(|| {
                     finished_at
                         + TimeDelta::from_std(retry_delay(claim.attempt))

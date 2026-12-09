@@ -23,7 +23,7 @@ use crate::{
     identity::UserId,
     model::{
         catalog::CatalogError,
-        gateway::{ModelError, ModelFailureKind, ModelGateway},
+        gateway::{ModelError, ModelGateway},
         types::{FinishReason, MessageRole, ModelMessage, ModelRequest, StructuredOutput},
     },
 };
@@ -612,12 +612,7 @@ impl SummaryWorker {
                     return Err(SummaryWorkerError::ModelCatalog(error));
                 }
                 let kind = error.kind();
-                let transient = matches!(
-                    kind,
-                    ModelFailureKind::Network
-                        | ModelFailureKind::Timeout
-                        | ModelFailureKind::Unavailable
-                );
+                let transient = kind.is_transient();
                 let retry_at = (transient && claim.attempt < MAX_ATTEMPTS).then(|| {
                     now + TimeDelta::from_std(retry_delay(claim.attempt))
                         .expect("bounded summary retry delay fits chrono")

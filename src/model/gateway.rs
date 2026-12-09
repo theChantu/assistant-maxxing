@@ -144,24 +144,41 @@ impl PreparedModel {
             profile.provider.kind,
             self.user_id,
         )?;
-        let mut request_builder = self
-            .http_client
-            .post(endpoint)
-            .timeout(Duration::from_secs(120))
-            .json(&payload);
+        let mut retries = 0;
+        let mut response = loop {
+            let mut request_builder = self
+                .http_client
+                .post(endpoint.clone())
+                .timeout(Duration::from_secs(120))
+                .json(&payload);
+            if let Some(api_key) = api_key.as_deref() {
+                request_builder = request_builder.bearer_auth(api_key);
+            }
+            if profile.provider.kind == ProviderKind::OpenRouter {
+                request_builder = request_builder.header("X-OpenRouter-Title", "Assistant Maxxing");
+            }
 
-        if let Some(api_key) = api_key {
-            request_builder = request_builder.bearer_auth(api_key);
-        }
-        if profile.provider.kind == ProviderKind::OpenRouter {
-            request_builder = request_builder.header("X-OpenRouter-Title", "Assistant Maxxing");
-        }
-
-        let mut response = request_builder.send().await?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(ModelError::Api { status });
-        }
+            let response = request_builder.send().await?;
+            let status = response.status();
+            if status.is_success() {
+                break response;
+            }
+            let retry_after = (status == StatusCode::TOO_MANY_REQUESTS)
+                .then(|| retry_after(response.headers()))
+                .flatten();
+            match retry_after {
+                Some(delay) if retries < MAX_RATE_LIMIT_RETRIES && delay <= MAX_RATE_LIMIT_WAIT => {
+                    retries += 1;
+                    tokio::time::sleep(delay).await;
+                }
+                _ => {
+                    return Err(ModelError::Api {
+                        status,
+                        retry_after,
+                    });
+                }
+            }
+        };
         if response
             .content_length()
             .is_some_and(|length| length > MAX_MODEL_RESPONSE_BYTES as u64)
@@ -178,6 +195,24 @@ impl PreparedModel {
 
         parse_response(&body)
     }
+}
+
+/// How many times a rate-limited request is resent, and the longest wait worth sitting through.
+/// Longer waits fail the turn so the owner can retry it themselves.
+const MAX_RATE_LIMIT_RETRIES: u32 = 2;
+const MAX_RATE_LIMIT_WAIT: Duration = Duration::from_secs(10);
+
+/// The provider's requested wait from a `retry-after` header given in (possibly fractional)
+/// seconds. HTTP dates are ignored: providers that rate limit chat send seconds.
+fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let seconds = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse::<f64>()
+        .ok()?;
+    (seconds.is_finite() && seconds >= 0.0).then(|| Duration::from_secs_f64(seconds))
 }
 
 fn completion_url(base_url: &Url) -> Result<Url, ModelError> {
@@ -493,7 +528,11 @@ pub(crate) enum ModelError {
     Request(#[from] reqwest::Error),
 
     #[error("model API returned HTTP {status}")]
-    Api { status: StatusCode },
+    Api {
+        status: StatusCode,
+        /// How long the provider asked us to wait, when it rate limited the request.
+        retry_after: Option<Duration>,
+    },
 
     #[error("model API returned invalid JSON")]
     InvalidResponse(#[source] serde_json::Error),
@@ -537,18 +576,19 @@ impl ModelError {
             Self::Request(error) if error.is_timeout() => ModelFailureKind::Timeout,
             Self::Request(_) => ModelFailureKind::Network,
             Self::ChatGpt(_) => ModelFailureKind::Unavailable,
-            Self::Api { status }
-                if matches!(
-                    *status,
-                    StatusCode::REQUEST_TIMEOUT
-                        | StatusCode::TOO_EARLY
-                        | StatusCode::TOO_MANY_REQUESTS
-                ) || status.is_server_error() =>
+            Self::Api {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                ..
+            } => ModelFailureKind::RateLimited,
+            Self::Api { status, .. }
+                if matches!(*status, StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_EARLY)
+                    || status.is_server_error() =>
             {
                 ModelFailureKind::Unavailable
             }
             Self::Api {
                 status: StatusCode::NOT_FOUND,
+                ..
             } => ModelFailureKind::ModelUnavailable,
             Self::Api { .. } => ModelFailureKind::Rejected,
             Self::InvalidResponse(_) | Self::InvalidToolArguments(_) | Self::ResponseTooLarge => {
@@ -566,7 +606,7 @@ impl ModelError {
 
     pub(crate) fn status(&self) -> Option<StatusCode> {
         match self {
-            Self::Api { status } => Some(*status),
+            Self::Api { status, .. } => Some(*status),
             _ => None,
         }
     }
@@ -577,6 +617,7 @@ pub(crate) enum ModelFailureKind {
     Network,
     Timeout,
     Unavailable,
+    RateLimited,
     Rejected,
     InvalidResponse,
     EmptyResponse,
@@ -586,11 +627,20 @@ pub(crate) enum ModelFailureKind {
 }
 
 impl ModelFailureKind {
+    /// Failures worth retrying later without changing anything.
+    pub(crate) const fn is_transient(self) -> bool {
+        matches!(
+            self,
+            Self::Network | Self::Timeout | Self::Unavailable | Self::RateLimited
+        )
+    }
+
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Network => "network",
             Self::Timeout => "timeout",
             Self::Unavailable => "unavailable",
+            Self::RateLimited => "rate_limited",
             Self::Rejected => "rejected",
             Self::InvalidResponse => "invalid_response",
             Self::EmptyResponse => "empty_response",
@@ -625,9 +675,11 @@ mod tests {
         transport::test_principal,
     };
 
+    use std::time::Duration;
+
     use super::{
-        ContentPart, MAX_MODEL_RESPONSE_BYTES, MessageRole, ModelError, ModelGateway, ModelMessage,
-        ModelRequest,
+        ContentPart, MAX_MODEL_RESPONSE_BYTES, MessageRole, ModelError, ModelFailureKind,
+        ModelGateway, ModelMessage, ModelRequest,
     };
     use crate::model::{
         catalog::{CatalogError, ModelCatalogStore},
@@ -963,6 +1015,77 @@ mod tests {
         assert!(!display.contains("sensitive provider body"));
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
         assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn waits_out_a_short_rate_limit_and_resends() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "0.01"))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{"finish_reason": "stop", "message": {"content": "Hi"}}]
+            })))
+            .mount(&server)
+            .await;
+        let (gateway, user_id, _pool) =
+            gateway(&server, ProviderKind::OpenAiCompatible, false).await;
+
+        gateway
+            .complete(user_id, text_request())
+            .await
+            .expect("the resent request should succeed");
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_long_or_repeated_rate_limit_fails_as_rate_limited() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "60"))
+            .mount(&server)
+            .await;
+        let (limited, user_id, _pool) =
+            gateway(&server, ProviderKind::OpenAiCompatible, false).await;
+        let started = std::time::Instant::now();
+        let error = limited
+            .complete(user_id, text_request())
+            .await
+            .expect_err("a long wait should not be sat through");
+        assert_eq!(error.kind(), ModelFailureKind::RateLimited);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "0"))
+            .mount(&server)
+            .await;
+        let (repeated, user_id, _pool) =
+            gateway(&server, ProviderKind::OpenAiCompatible, false).await;
+        let error = repeated
+            .complete(user_id, text_request())
+            .await
+            .expect_err("repeated rate limits should give up");
+        assert_eq!(error.kind(), ModelFailureKind::RateLimited);
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    }
+
+    #[test]
+    fn reads_retry_after_seconds_only() {
+        let header = |value: &str| {
+            let mut headers = reqwest::header::HeaderMap::new();
+            headers.insert(reqwest::header::RETRY_AFTER, value.parse().unwrap());
+            super::retry_after(&headers)
+        };
+        assert_eq!(header("2"), Some(Duration::from_secs(2)));
+        assert_eq!(header(" 0.5 "), Some(Duration::from_millis(500)));
+        assert_eq!(header("Wed, 21 Oct 2015 07:28:00 GMT"), None);
+        assert_eq!(header("-1"), None);
+        assert_eq!(super::retry_after(&reqwest::header::HeaderMap::new()), None);
     }
 
     async fn gateway(

@@ -251,6 +251,9 @@ pub(crate) fn conversation_error(error: ConversationError) -> CommandError {
         ConversationError::IdempotencyConflict => {
             "That message identifier conflicts with an earlier request."
         }
+        _ if error.model_failure_kind() == Some(ModelFailureKind::RateLimited) => {
+            "The model provider is rate limiting requests. Wait a moment, then retry."
+        }
         _ if error.model_failure_kind() == Some(ModelFailureKind::ModelUnavailable) => {
             "Your selected model is unavailable. Use /model to choose another, or /model reset. Administrators can refresh the source with /model browse <source> --refresh."
         }

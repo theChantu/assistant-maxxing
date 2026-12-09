@@ -201,12 +201,7 @@ impl MemoryWorker {
                     );
                     return Ok(());
                 }
-                let transient = matches!(
-                    kind,
-                    ModelFailureKind::Network
-                        | ModelFailureKind::Timeout
-                        | ModelFailureKind::Unavailable
-                );
+                let transient = kind.is_transient();
                 let retry_at = (transient && claim.attempt < MAX_ATTEMPTS).then(|| {
                     finished_at
                         + TimeDelta::from_std(retry_delay(claim.attempt))

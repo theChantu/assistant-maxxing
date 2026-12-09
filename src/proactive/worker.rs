@@ -173,12 +173,7 @@ impl ProactiveWorker {
                     return Err(ProactiveWorkerError::ModelCatalog(error));
                 }
                 let kind = error.kind();
-                let transient = matches!(
-                    kind,
-                    ModelFailureKind::Network
-                        | ModelFailureKind::Timeout
-                        | ModelFailureKind::Unavailable
-                );
+                let transient = kind.is_transient();
                 let retry_at = (transient && claim.attempt < MAX_GENERATION_ATTEMPTS).then(|| {
                     finished_at
                         + TimeDelta::from_std(retry_delay(claim.attempt))
