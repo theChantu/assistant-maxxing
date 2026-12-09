@@ -1,0 +1,945 @@
+use super::{
+    ChatEntry, RoutineActionControlItem, RoutineDashboardControlItem, RoutineOperation,
+    RoutineRunControlItem, Tab, TodayControlItem, TodayOperation, WorkspaceState,
+    action_decision_command, command_hints, configured_game_command, format_actions,
+    format_response, format_routine_dashboard_item, format_routine_run, format_routines,
+    format_today, game_executable_path, render_chat, render_markdown, routine_operation_command,
+    today_delivery_toggle_command, today_operation_command,
+};
+use crate::terminal::control::GameSessionLaunch;
+use ratatui::style::{Color, Modifier};
+
+#[test]
+fn tabs_cycle_in_both_directions() {
+    assert_eq!(Tab::Chat.previous(), Tab::Status);
+    assert_eq!(Tab::Status.next(), Tab::Chat);
+    assert_eq!(Tab::Chat.next(), Tab::Today);
+    assert_eq!(Tab::Todos.previous(), Tab::Today);
+    assert_eq!(Tab::Approvals.next(), Tab::Actions);
+    assert_eq!(Tab::Actions.next(), Tab::Routines);
+    assert_eq!(Tab::Inbox.previous(), Tab::Routines);
+}
+
+#[test]
+fn game_executable_defaults_to_a_sibling_and_requires_absolute_override() {
+    let assistant = if cfg!(windows) {
+        std::path::Path::new(r"C:\apps\assistant-maxxing.exe")
+    } else {
+        std::path::Path::new("/apps/assistant-maxxing")
+    };
+    let expected = assistant
+        .parent()
+        .unwrap()
+        .join(format!("assistant-game{}", std::env::consts::EXE_SUFFIX));
+    assert_eq!(game_executable_path(assistant, None).unwrap(), expected);
+    assert!(game_executable_path(assistant, Some("relative-game".into())).is_err());
+}
+
+#[test]
+fn game_command_receives_only_the_ephemeral_api_handoff() {
+    let session = GameSessionLaunch {
+        session_id: "session-id".to_owned(),
+        api_url: "http://127.0.0.1:3000".to_owned(),
+        credential: "temporary-game-credential".to_owned(),
+    };
+    let command = configured_game_command(std::path::Path::new("assistant-game"), &session);
+    let environment = command
+        .as_std()
+        .get_envs()
+        .map(|(key, value)| {
+            (
+                key.to_string_lossy().into_owned(),
+                value.map(|value| value.to_string_lossy().into_owned()),
+            )
+        })
+        .collect::<std::collections::HashMap<_, _>>();
+    assert_eq!(
+        environment.get("ASSISTANT_API_URL"),
+        Some(&Some("http://127.0.0.1:3000".to_owned()))
+    );
+    assert_eq!(
+        environment.get("ASSISTANT_API_TOKEN"),
+        Some(&Some("temporary-game-credential".to_owned()))
+    );
+    assert!(!environment.contains_key("OPENAI_API_KEY"));
+    assert!(!environment.contains_key("OPENROUTER_API_KEY"));
+}
+
+#[test]
+fn empty_chat_has_a_prompt() {
+    assert!(
+        WorkspaceState::default()
+            .content()
+            .contains("Type a message")
+    );
+}
+
+#[test]
+fn command_hints_use_catalog_usage_and_are_bounded() {
+    let all = command_hints("/").expect("slash should show commands");
+    assert_eq!(all.specs.len(), super::MAX_COMMAND_HINTS);
+    assert!(!all.argument_mode);
+
+    let matching = command_hints("/model d").expect("prefix should match commands");
+    assert_eq!(
+        matching
+            .specs
+            .iter()
+            .map(|spec| spec.usage)
+            .collect::<Vec<_>>(),
+        vec!["/model default <alias>", "/model disable <alias>"]
+    );
+    let arguments = command_hints("/model default ").expect("arguments should show usage");
+    assert!(arguments.argument_mode);
+    assert_eq!(arguments.specs[0].usage, "/model default <alias>");
+    assert!(command_hints("ordinary text").is_none());
+    assert!(command_hints("/not_a_command").is_none());
+}
+
+#[test]
+fn hints_show_groups_first_then_the_actions_inside_one() {
+    let usages = |input: &str| {
+        command_hints(input)
+            .unwrap()
+            .specs
+            .iter()
+            .map(|spec| spec.name)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(usages("/mem"), vec!["memory"]);
+    assert_eq!(
+        usages("/re"),
+        vec!["retry", "revert", "remember", "reminder", "reject"]
+    );
+    assert_eq!(
+        usages("/routine action "),
+        vec![
+            "routine action show",
+            "routine action approve",
+            "routine action reject"
+        ]
+    );
+    let model = command_hints("/model ").unwrap().labels();
+    assert!(model.contains(&"/model browse".to_owned()));
+    assert!(model.contains(&"/model use".to_owned()));
+    assert_eq!(
+        model.len(),
+        model.iter().collect::<std::collections::HashSet<_>>().len(),
+        "each action gets its own row: {model:?}"
+    );
+    assert_eq!(command_hints("/mem").unwrap().labels(), vec!["/memory"]);
+    assert_eq!(
+        command_hints("/memory show abc").unwrap().labels(),
+        vec!["/memory show <id>"]
+    );
+    let routine = command_hints("/routine ").unwrap();
+    assert!(!routine.argument_mode);
+    assert!(routine.specs.iter().all(|spec| spec.group() == "routine"));
+    let arguments = command_hints("/memory show abc").unwrap();
+    assert!(arguments.argument_mode);
+    assert_eq!(arguments.specs[0].usage, "/memory show <id>");
+}
+
+#[test]
+fn argument_completion_scrolls_all_configured_values_and_fills_only_the_current_token() {
+    let mut state = WorkspaceState::default();
+    state.completions.source = Some(super::CompletionSource::Providers);
+    state.completions.values = (0..10).map(|n| format!("Lab-{n}").into()).collect();
+    state.input = "/model add   new-alias  la".into();
+    for _ in 0..8 {
+        assert!(state.move_argument(true));
+    }
+    assert!(state.complete_argument());
+    assert_eq!(state.input, "/model add   new-alias  Lab-8 ");
+    assert!(state.matching_arguments().is_empty());
+    state.input = "/model browse ".into();
+    assert!(state.move_argument(false));
+    assert!(state.complete_argument());
+    assert_eq!(state.input, "/model browse Lab-9 ");
+}
+
+#[test]
+fn enter_fills_the_highlighted_suggestion_unless_the_input_already_matches_it() {
+    let mut state = WorkspaceState::default();
+    state.completions.source = Some(super::CompletionSource::Providers);
+    state.completions.values = ["chatgpt", "groq"].map(|s| s.to_owned().into()).into();
+
+    state.input = "/model browse ".into();
+    assert!(
+        state.accept_selected_suggestion(),
+        "the first suggestion is the default"
+    );
+    assert_eq!(state.input, "/model browse chatgpt ");
+    assert!(
+        !state.accept_selected_suggestion(),
+        "a second Enter submits the completed command"
+    );
+
+    state.input = "/model browse ".into();
+    assert!(state.move_argument(true));
+    assert!(state.accept_selected_suggestion());
+    assert_eq!(state.input, "/model browse groq ");
+
+    state.input = "/model browse gr".into();
+    assert!(state.accept_selected_suggestion());
+    assert_eq!(state.input, "/model browse groq ");
+    state.input = "/model browse groq".into();
+    assert!(
+        !state.accept_selected_suggestion(),
+        "an exact value submits"
+    );
+    state.input = "/model browse local-lab".into();
+    assert!(!state.accept_selected_suggestion(), "no match submits");
+
+    state.input = "/model d".into();
+    assert!(state.accept_selected_suggestion());
+    assert_eq!(state.input, "/model default ");
+    state.input = "/model disable".into();
+    assert!(
+        !state.accept_selected_suggestion(),
+        "a typed command name runs"
+    );
+    state.input = "/model default ".into();
+    assert!(
+        !state.accept_selected_suggestion(),
+        "usage hints for arguments are not completions"
+    );
+    state.input = "hello there".into();
+    assert!(!state.accept_selected_suggestion(), "chat messages submit");
+}
+
+#[test]
+fn model_use_filters_cached_labels_and_inserts_the_source_specific_choice() {
+    let mut state = WorkspaceState::default();
+    state.input.push_str("/model use openrouter llama");
+    state.completions.source = Some(super::CompletionSource::CachedModels("openrouter".into()));
+    state.completions.values = vec![super::CompletionValue {
+        value: "123456789abc".into(),
+        label: Some("vendor/model (Llama Chat)".into()),
+    }];
+    assert!(state.complete_argument());
+    assert_eq!(state.input, "/model use openrouter 123456789abc ");
+    assert!(state.matching_arguments().is_empty());
+    state.input = "/model use groq ".into();
+    assert!(!state.complete_argument());
+}
+
+#[test]
+fn alias_completion_does_not_offer_provider_names_or_complete_new_aliases() {
+    let mut state = WorkspaceState::default();
+    state.completions.source = Some(super::CompletionSource::ModelAliases);
+    state.completions.values = ["Work", "Personal"].map(|s| s.to_owned().into()).into();
+    for input in [
+        "/model browse ",
+        "/model use lab key ",
+        "/model add ",
+        "/model nope",
+    ] {
+        state.input = input.into();
+        assert!(!state.complete_argument());
+    }
+    state.input = "/routine model routine-id p".into();
+    assert!(state.complete_argument());
+    assert_eq!(state.input, "/routine model routine-id Personal ");
+}
+
+#[test]
+fn completed_setup_name_immediately_offers_configured_sources() {
+    let mut state = WorkspaceState::default();
+    state.input.push_str("/setup");
+    state.completions.source = Some(super::CompletionSource::SetupTargets);
+    state.completions.values = ["groq", "openrouter"].map(|s| s.to_owned().into()).into();
+    assert_eq!(state.matching_arguments().len(), 2);
+    assert!(state.move_argument(true));
+    assert!(state.complete_argument());
+    assert_eq!(state.input, "/setup openrouter ");
+    assert!(super::argument_slot("/set").is_none());
+    assert!(super::argument_slot("/model").is_none());
+}
+
+#[test]
+fn setup_and_browse_return_through_the_read_only_command_path() {
+    use crate::command::{CommandClass, ParsedInput, parse};
+    for input in ["/setup", "/setup openrouter", "/model browse openrouter"] {
+        let ParsedInput::Command(command) = parse(input) else {
+            panic!("expected a command")
+        };
+        assert_eq!(command.class(), CommandClass::Read);
+    }
+}
+
+#[tokio::test]
+async fn private_key_input_bypasses_command_editor_and_history_and_can_be_cancelled() {
+    let client =
+        super::LocalControlClient::new("127.0.0.1:1".parse().unwrap(), "test".into()).unwrap();
+    let mut state = WorkspaceState::default();
+    state.provider_prompt = Some(super::ProviderPrompt {
+        source: "fixture".into(),
+        key: String::new(),
+    });
+    for c in "fixture-key".chars() {
+        super::handle_key(
+            &client,
+            &mut state,
+            super::KeyEvent::new(super::KeyCode::Char(c), super::KeyModifiers::NONE),
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(state.provider_prompt.as_ref().unwrap().key, "fixture-key");
+    assert!(state.input.is_empty() && state.input_history.is_empty() && state.chat.is_empty());
+    super::handle_key(
+        &client,
+        &mut state,
+        super::KeyEvent::new(super::KeyCode::Esc, super::KeyModifiers::NONE),
+    )
+    .await
+    .unwrap();
+    assert!(state.provider_prompt.is_none() && state.input_history.is_empty());
+}
+
+#[test]
+fn command_hint_selection_wraps_and_tab_completes_names() {
+    let mut state = WorkspaceState::default();
+    state.input = "/model d".to_owned();
+    state.select_previous_command_hint();
+    assert_eq!(state.command_hint_index, 1);
+    state.select_next_command_hint();
+    assert_eq!(state.command_hint_index, 0);
+    state.select_next_command_hint();
+    assert!(state.complete_command_hint());
+    assert_eq!(state.input, "/model disable ");
+
+    state.input = "/model".to_owned();
+    state.command_hint_index = 0;
+    assert!(state.complete_command_hint());
+    assert_eq!(state.input, "/model ", "a group opens its actions");
+}
+
+#[test]
+fn input_history_walks_commands_and_restores_the_unfinished_draft() {
+    let mut state = WorkspaceState::default();
+    state.record_input("first message");
+    state.record_input("/model");
+    state.record_input("third message");
+    state.input = "unfinished draft".to_owned();
+
+    state.recall_previous_input();
+    assert_eq!(state.input, "third message");
+    state.recall_previous_input();
+    assert_eq!(state.input, "/model");
+    assert!(state.history_navigation_active());
+    state.recall_previous_input();
+    state.recall_previous_input();
+    assert_eq!(state.input, "first message");
+
+    state.recall_next_input();
+    assert_eq!(state.input, "/model");
+    state.recall_next_input();
+    assert_eq!(state.input, "third message");
+    state.recall_next_input();
+    assert_eq!(state.input, "unfinished draft");
+    assert!(!state.history_navigation_active());
+}
+
+#[test]
+fn input_history_is_bounded_and_deduplicates_adjacent_submissions() {
+    let mut state = WorkspaceState::default();
+    for index in 0..super::MAX_INPUT_HISTORY + 2 {
+        state.record_input(&format!("input {index}"));
+    }
+    state.record_input("input 101");
+
+    assert_eq!(state.input_history.len(), super::MAX_INPUT_HISTORY);
+    assert_eq!(state.input_history.first().unwrap(), "input 2");
+    assert_eq!(state.input_history.last().unwrap(), "input 101");
+}
+
+#[test]
+fn markdown_renderer_styles_common_chat_blocks() {
+    let lines = render_markdown(
+        "# Heading\n\nUse **bold**, *care*, and `code`.\n\n- first\n- second\n\n[site](https://example.com)",
+    );
+    let spans = lines
+        .iter()
+        .flat_map(|line| line.spans.iter())
+        .collect::<Vec<_>>();
+
+    assert!(spans.iter().any(|span| {
+        span.content == "Heading"
+            && span.style.fg == Some(Color::Cyan)
+            && span.style.add_modifier.contains(Modifier::BOLD)
+    }));
+    assert!(spans.iter().any(|span| {
+        span.content == "bold" && span.style.add_modifier.contains(Modifier::BOLD)
+    }));
+    assert!(spans.iter().any(|span| {
+        span.content == "care" && span.style.add_modifier.contains(Modifier::ITALIC)
+    }));
+    assert!(
+        spans
+            .iter()
+            .any(|span| { span.content == "code" && span.style.fg == Some(Color::Yellow) })
+    );
+    assert_eq!(
+        spans
+            .iter()
+            .filter(|span| span.content.as_ref() == "• ")
+            .count(),
+        2
+    );
+    assert!(spans.iter().any(|span| {
+        span.content == "site" && span.style.add_modifier.contains(Modifier::UNDERLINED)
+    }));
+    assert!(
+        spans
+            .iter()
+            .any(|span| span.content.contains("https://example.com"))
+    );
+}
+
+#[test]
+fn approval_prompt_decides_only_the_displayed_request_and_resets_to_later() {
+    use super::super::control::ControlApproval;
+    let approvals = ["first", "second", "third", "fourth"].map(|id| ControlApproval {
+        id: id.into(),
+        text: format!("Review {id}"),
+    });
+    let mut state = WorkspaceState::default();
+    state.input.push_str("unfinished draft");
+    state.queue_approvals(&approvals);
+    state.queue_approvals(&approvals);
+    assert_eq!(state.approval_queue.len(), 4);
+    assert_eq!(state.active_approval().unwrap().text, "Review first");
+    assert_eq!(state.take_approval_decision(), None);
+    state.approval_selection = 1;
+    assert_eq!(
+        state.take_approval_decision().as_deref(),
+        Some("/approve second")
+    );
+    assert_eq!(state.approval_selection, 0);
+    state.approval_selection = 2;
+    assert_eq!(
+        state.take_approval_decision().as_deref(),
+        Some("/reject third")
+    );
+    state.clear_approval_prompts();
+    assert!(state.active_approval().is_none());
+    assert_eq!(state.input, "unfinished draft");
+}
+
+#[test]
+fn loading_older_transcript_messages_preserves_scroll_and_a_switch_replaces_the_chat() {
+    use crate::conversation::{TranscriptCursor, TranscriptMessage, TranscriptPage};
+    let page = |id: &str, sequence, role: &str, text: &str| TranscriptPage {
+        conversation_id: Some(id.into()),
+        older: None,
+        messages: vec![TranscriptMessage {
+            id: format!("{id}-{sequence}"),
+            sequence,
+            role: role.into(),
+            content: text.into(),
+        }],
+    };
+    let cursor = TranscriptCursor {
+        conversation_id: "first".into(),
+        before_sequence: 2,
+    };
+    let mut state = WorkspaceState::default();
+    state.apply_transcript(page("first", 2, "assistant", "Final **reply**"), None);
+    state.scroll = 10;
+    state.apply_transcript(page("first", 1, "user", "Original question"), Some(&cursor));
+    assert_eq!(state.scroll, 10);
+    assert_eq!(state.chat[0].input.as_deref(), Some("Original question"));
+    assert!(state.chat[1].format == super::ChatFormat::Markdown && state.approval_queue.is_empty());
+    state.apply_transcript(
+        page("second", 1, "user", "Another conversation"),
+        Some(&cursor),
+    );
+    assert_eq!(state.chat.len(), 1);
+    assert_eq!(state.scroll, 0);
+}
+
+#[tokio::test]
+async fn wheel_scrolls_chat_from_the_bottom_and_review_from_the_top() {
+    let client =
+        super::LocalControlClient::new("127.0.0.1:1".parse().unwrap(), "test".into()).unwrap();
+    let mut state = WorkspaceState::default();
+    super::scroll_view(&client, &mut state, -3).await;
+    assert_eq!(state.scroll, 3);
+    super::scroll_view(&client, &mut state, 3).await;
+    assert_eq!(state.scroll, 0);
+    state.queue_approvals(&[super::super::control::ControlApproval {
+        id: "test".into(),
+        text: "Review".into(),
+    }]);
+    super::scroll_view(&client, &mut state, 3).await;
+    assert_eq!(state.approval_scroll, 3);
+    assert_eq!(state.scroll, 0);
+    assert_eq!(state.approval_selection, 0);
+}
+
+fn sent(id: &str, input: &str, reply: &str) -> ChatEntry {
+    ChatEntry {
+        message_id: Some(id.into()),
+        ..ChatEntry::response(input.into(), reply.into(), super::ChatFormat::Markdown)
+    }
+}
+
+#[test]
+fn retrying_a_message_drops_what_followed_and_waits_in_its_place() {
+    let mut state = WorkspaceState::default();
+    state.chat = vec![sent("one", "first", "a"), sent("two", "second", "b")];
+    assert!(
+        state
+            .message_action_command(0, super::MessageAction::Retry)
+            .is_none(),
+        "an answered message can't be retried"
+    );
+    state.chat[0].format = super::ChatFormat::Error;
+    state.message_actions = Some(0);
+
+    let (command, operation_id) = state
+        .message_action_command(0, super::MessageAction::Retry)
+        .unwrap();
+
+    assert_eq!(command, "/retry one");
+    assert_eq!(state.message_actions, None);
+    assert_eq!(state.chat.len(), 1);
+    assert_eq!(state.chat[0].format, super::ChatFormat::Pending);
+    state.show_chat_turn(
+        command,
+        &operation_id,
+        "new reply".into(),
+        super::ChatFormat::Markdown,
+    );
+    assert_eq!(state.chat.len(), 1);
+    assert_eq!(state.chat[0].input.as_deref(), Some("first"));
+    assert_eq!(state.chat[0].message_id.as_deref(), Some("one"));
+    assert_eq!(state.chat[0].response, "new reply");
+}
+
+#[test]
+fn reverting_a_message_removes_it_and_what_followed_and_restores_its_text() {
+    let mut state = WorkspaceState::default();
+    state.chat = vec![sent("one", "first", "a"), sent("two", "second", "b")];
+
+    let (command, _) = state
+        .message_action_command(1, super::MessageAction::Revert)
+        .unwrap();
+    assert_eq!(command, "/revert two");
+    assert_eq!(
+        state.chat.len(),
+        2,
+        "nothing changes until the server agrees"
+    );
+    state.finish_revert("two", "Reverted.".into());
+
+    assert_eq!(state.input, "second");
+    assert_eq!(state.chat.len(), 2);
+    assert_eq!(state.chat[0].input.as_deref(), Some("first"));
+    assert_eq!(state.chat[1].response, "Reverted.");
+    assert_eq!(state.chat[1].format, super::ChatFormat::Success);
+}
+
+#[test]
+fn a_history_message_without_a_reply_after_it_went_unanswered() {
+    let user = |id: &str| ChatEntry {
+        message_id: Some(id.into()),
+        ..ChatEntry::response(id.into(), String::new(), super::ChatFormat::Plain)
+    };
+    let reply = ChatEntry {
+        input: None,
+        ..ChatEntry::notice("reply")
+    };
+    let chat = vec![user("answered"), reply, user("failed"), user("last")];
+    assert!(!super::went_unanswered(&chat, 0));
+    assert!(super::went_unanswered(&chat, 2));
+    assert!(super::went_unanswered(&chat, 3));
+}
+
+#[test]
+fn messages_without_an_id_have_no_actions() {
+    let mut state = WorkspaceState::default();
+    state.chat = vec![ChatEntry::response(
+        "/usage".into(),
+        "Usage".into(),
+        super::ChatFormat::Plain,
+    )];
+    assert!(
+        state
+            .message_action_command(0, super::MessageAction::Retry)
+            .is_none()
+    );
+    let view = render_chat(&state.chat, Some(0));
+    assert!(view.targets.iter().all(Option::is_none));
+}
+
+#[test]
+fn replies_update_their_own_turn_even_with_identical_inputs() {
+    let mut state = WorkspaceState::default();
+    for id in ["one", "two"] {
+        state.show_chat_turn(
+            "same message".into(),
+            id,
+            "Waiting for reply…".into(),
+            super::ChatFormat::Pending,
+        );
+    }
+    state.show_chat_turn(
+        "same message".into(),
+        "one",
+        "first reply".into(),
+        super::ChatFormat::Markdown,
+    );
+    assert_eq!(state.chat.len(), 2);
+    assert_eq!(state.chat[0].response, "first reply");
+    assert_eq!(state.chat[0].format, super::ChatFormat::Markdown);
+    assert_eq!(state.chat[1].response, "Waiting for reply…");
+}
+
+#[tokio::test]
+async fn submission_shows_message_before_request_finishes_and_retry_reuses_turn() {
+    let client =
+        super::LocalControlClient::new("127.0.0.1:1".parse().unwrap(), "test".into()).unwrap();
+    let mut state = WorkspaceState::default();
+    state.start_command(&client, "hello".into(), "op-id".into(), Tab::Chat);
+    assert_eq!(state.chat[0].input.as_deref(), Some("hello"));
+    assert_eq!(state.chat[0].response, "Waiting for reply…");
+    while !state.pending.as_ref().unwrap().is_finished() {
+        tokio::task::yield_now().await;
+    }
+    super::finish_pending(&client, &mut state).await.unwrap();
+    assert!(state.chat[0].response.contains("retry"));
+    let retry = state.retry_operation_id.take().unwrap();
+    let input = std::mem::take(&mut state.input);
+    state.start_command(&client, input, retry, Tab::Chat);
+    assert_eq!(state.chat.len(), 1);
+    assert_eq!(state.chat[0].response, "Waiting for reply…");
+}
+
+#[test]
+fn chat_appends_turns_and_follows_the_bottom_after_wrapping() {
+    use ratatui::{Terminal, backend::TestBackend};
+    let mut state = WorkspaceState::default();
+    state.tab = super::Tab::Chat;
+    state.append_chat(ChatEntry::notice("oldest message"));
+    state.append_chat(ChatEntry::response(
+        "question".into(),
+        format!("{}\n\nlatest reply", "wrapped words ".repeat(50)),
+        super::ChatFormat::Markdown,
+    ));
+    let history = state.content();
+    assert!(history.find("oldest message").unwrap() < history.find("question").unwrap());
+    let mut terminal = Terminal::new(TestBackend::new(36, 16)).unwrap();
+    let mut screen = |state: &mut WorkspaceState| {
+        terminal.draw(|frame| super::draw(frame, state)).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>()
+    };
+    assert!(screen(&mut state).contains("latest reply"));
+    state.scroll = u16::MAX;
+    let top = screen(&mut state);
+    assert!(top.contains("oldest message") && !top.contains("latest reply"));
+    state.append_chat(ChatEntry::notice("newest notice"));
+    assert!(screen(&mut state).contains("newest notice"));
+}
+
+#[test]
+fn chat_renders_markdown_only_for_assistant_responses() {
+    let text = render_chat(
+        &[
+            ChatEntry::response(
+                "show **literally**".to_owned(),
+                "This is **styled**.".to_owned(),
+                super::ChatFormat::Markdown,
+            ),
+            ChatEntry::response(
+                "/command".to_owned(),
+                "Keep **plain** markers.".to_owned(),
+                super::ChatFormat::Plain,
+            ),
+        ],
+        None,
+    )
+    .text;
+
+    assert!(
+        text.lines[0]
+            .spans
+            .iter()
+            .any(|span| span.content.contains("**literally**")
+                && !span.style.add_modifier.contains(Modifier::BOLD))
+    );
+    assert!(text.lines.iter().flat_map(|line| &line.spans).any(|span| {
+        span.content == "styled" && span.style.add_modifier.contains(Modifier::BOLD)
+    }));
+    assert!(text.lines.iter().flat_map(|line| &line.spans).any(|span| {
+        span.content.contains("**plain**") && !span.style.add_modifier.contains(Modifier::BOLD)
+    }));
+}
+
+#[test]
+fn semantic_command_failures_are_visibly_errors() {
+    let text = format_response(super::super::control::ExecuteControlResponse {
+        mutation_performed: false,
+        credential_prompt: None,
+        model_choices: Vec::new(),
+        ok: false,
+        status: "conflict".to_owned(),
+        text: "The selected item changed.".to_owned(),
+        approvals: Vec::new(),
+        artifact: None,
+        message_id: None,
+    });
+
+    assert_eq!(text, "Error (conflict): The selected item changed.");
+}
+
+#[test]
+fn today_selection_survives_refresh_and_bounds_single_line_content() {
+    let mut state = WorkspaceState::default();
+    state.tab = Tab::Today;
+    state.today_date = "2026-09-26".to_owned();
+    state.today_timezone = "UTC".to_owned();
+    state.today_delivery_status = "active".to_owned();
+    state.today_delivery_summary =
+        "Scheduled Today delivery: active\nSchedule: daily at 08:00 UTC".to_owned();
+    state.replace_today_items(vec![
+        today_item("todo", "first"),
+        today_item("approval", "second"),
+    ]);
+    state.select_next_today();
+    state.replace_today_items(vec![
+        today_item("approval", "second"),
+        today_item("todo", "third"),
+    ]);
+
+    assert_eq!(state.selected_today().unwrap().id, "second");
+    let text = format_today(&state).text();
+    assert!(text.contains("> [approval] second"));
+    assert!(text.contains("Scheduled Today delivery: active"));
+    assert!(!text.contains("unsafe\nline"));
+    assert!(!text.contains('\u{1b}'));
+}
+
+#[test]
+fn today_shortcuts_emit_only_existing_shared_commands() {
+    let todo = today_item("todo", "todo-id");
+    let approval = today_item("approval", "approval-id");
+    let action = today_item("routine_action", "action-id");
+    let routine = today_item("routine", "routine-id");
+    let project = today_item("project", "project-id");
+    let reminder = today_item("reminder", "reminder-id");
+
+    assert_eq!(
+        today_operation_command(&todo, TodayOperation::Open).unwrap(),
+        "/todo show todo-id"
+    );
+    assert_eq!(
+        today_operation_command(&todo, TodayOperation::Primary).unwrap(),
+        "/todo complete todo-id"
+    );
+    assert_eq!(
+        today_operation_command(&approval, TodayOperation::Primary).unwrap(),
+        "/approve approval-id"
+    );
+    assert_eq!(
+        today_operation_command(&approval, TodayOperation::Secondary).unwrap(),
+        "/reject approval-id"
+    );
+    assert_eq!(
+        today_operation_command(&action, TodayOperation::Primary).unwrap(),
+        "/routine action approve action-id"
+    );
+    assert_eq!(
+        today_operation_command(&routine, TodayOperation::Open).unwrap(),
+        "/routine show routine-id"
+    );
+    assert_eq!(
+        today_operation_command(&project, TodayOperation::Open).unwrap(),
+        "/project show project-id"
+    );
+    assert_eq!(
+        today_operation_command(&reminder, TodayOperation::Primary).unwrap(),
+        "/reminder cancel reminder-id confirm"
+    );
+    assert_eq!(
+        today_operation_command(&reminder, TodayOperation::Secondary).unwrap(),
+        "/reminder snooze reminder-id 1h"
+    );
+    assert!(today_operation_command(&routine, TodayOperation::Primary).is_err());
+    assert_eq!(
+        today_delivery_toggle_command("active").unwrap(),
+        "/today delivery pause"
+    );
+    assert_eq!(
+        today_delivery_toggle_command("paused").unwrap(),
+        "/today delivery resume"
+    );
+    assert!(today_delivery_toggle_command("needs_attention").is_err());
+    assert!(today_delivery_toggle_command("off").is_err());
+}
+
+#[test]
+fn action_review_preserves_selection_and_formats_safe_metadata() {
+    let mut state = WorkspaceState::default();
+    state.tab = Tab::Actions;
+    state.replace_actions(vec![
+        action("first", "pending_decision"),
+        action("second", "running"),
+    ]);
+    state.select_next_action();
+    state.replace_actions(vec![
+        action("second", "running"),
+        action("third", "retry_wait"),
+    ]);
+
+    assert_eq!(state.selected_action().unwrap().id, "second");
+    let text = format_actions(&state).text();
+    assert!(text.contains("> second | running | internal_write"));
+    assert!(text.contains("Review the quarterly plan"));
+    assert!(!text.contains("arguments"));
+}
+
+#[test]
+fn action_shortcuts_emit_only_shared_pending_decision_commands() {
+    let pending = action("action-id", "pending_decision");
+    assert_eq!(
+        action_decision_command(&pending, true).as_deref(),
+        Some("/routine action approve action-id")
+    );
+    assert_eq!(
+        action_decision_command(&pending, false).as_deref(),
+        Some("/routine action reject action-id")
+    );
+    assert!(action_decision_command(&action("action-id", "running"), true).is_none());
+}
+
+#[test]
+fn routine_runs_format_only_status_metadata() {
+    let text = format_routine_run(&RoutineRunControlItem {
+        id: "run-id".to_owned(),
+        routine_id: "routine-id".to_owned(),
+        trigger: "manual".to_owned(),
+        status: "queued".to_owned(),
+        scheduled_for: "2026-09-25T12:00:00Z".to_owned(),
+        created_at: "2026-09-25T12:00:00Z".to_owned(),
+        terminal_at: None,
+        attempt_count: 1,
+        next_retry_at: None,
+        failure_kind: None,
+        model_request_count: 2,
+        tool_call_count: 1,
+        proposal_count: 1,
+        delivery_status: Some("pending".to_owned()),
+    });
+
+    assert!(text.contains("run-id | manual | queued"));
+    assert!(text.contains("Model requests: 2 | Tool calls: 1 | Proposals: 1"));
+    assert!(!text.contains("goal"));
+    assert!(!text.contains("arguments"));
+    assert!(!text.contains("result"));
+}
+
+#[test]
+fn routine_dashboard_formats_health_without_content() {
+    let text = format_routine_dashboard_item(&routine("routine-id", "active"), true);
+
+    assert!(text.contains("> routine-id | healthy | active"));
+    assert!(text.contains("3 delivered, 1 failed, 4 total"));
+    assert!(!text.contains("goal"));
+    assert!(!text.contains("output"));
+}
+
+#[test]
+fn routine_selection_survives_refresh_and_formats_the_selected_item() {
+    let mut state = WorkspaceState::default();
+    state.tab = Tab::Routines;
+    state.replace_routines(vec![
+        routine("first", "active"),
+        routine("second", "paused"),
+    ]);
+    state.select_next_routine();
+    state.replace_routines(vec![
+        routine("second", "paused"),
+        routine("third", "active"),
+    ]);
+
+    assert_eq!(state.selected_routine().unwrap().routine_id, "second");
+    assert!(
+        format_routines(&state)
+            .text()
+            .contains("> second | healthy | paused")
+    );
+}
+
+#[test]
+fn routine_shortcuts_use_shared_commands_and_require_explicit_dst_resolution() {
+    let active = routine("routine-id", "active");
+    let paused = routine("routine-id", "paused");
+    let attention = routine("routine-id", "needs_attention");
+
+    assert_eq!(
+        routine_operation_command(&active, RoutineOperation::Run).unwrap(),
+        "/routine run routine-id"
+    );
+    assert_eq!(
+        routine_operation_command(&active, RoutineOperation::Pause).unwrap(),
+        "/routine pause routine-id"
+    );
+    assert_eq!(
+        routine_operation_command(&paused, RoutineOperation::Resume).unwrap(),
+        "/routine resume routine-id"
+    );
+    assert_eq!(
+        routine_operation_command(&active, RoutineOperation::History).unwrap(),
+        "/routine runs routine-id"
+    );
+    assert!(routine_operation_command(&attention, RoutineOperation::Resume).is_err());
+    assert!(routine_operation_command(&active, RoutineOperation::Resume).is_err());
+    assert!(routine_operation_command(&paused, RoutineOperation::Pause).is_err());
+}
+
+fn routine(id: &str, status: &str) -> RoutineDashboardControlItem {
+    RoutineDashboardControlItem {
+        routine_id: id.to_owned(),
+        routine_status: status.to_owned(),
+        health: "healthy".to_owned(),
+        next_run_at: Some("2026-09-26T12:00:00Z".to_owned()),
+        latest_run_status: Some("delivered".to_owned()),
+        recent_run_count: 4,
+        recent_delivered_count: 3,
+        recent_failed_count: 1,
+        pending_action_count: 2,
+    }
+}
+
+fn today_item(kind: &str, id: &str) -> TodayControlItem {
+    TodayControlItem {
+        kind: kind.to_owned(),
+        section: "NEEDS ATTENTION".to_owned(),
+        id: id.to_owned(),
+        status: "pending".to_owned(),
+        summary: format!("\u{1b}{} unsafe\nline", "x".repeat(140)),
+        when: None,
+    }
+}
+
+fn action(id: &str, status: &str) -> RoutineActionControlItem {
+    RoutineActionControlItem {
+        id: id.to_owned(),
+        tool_name: "update_todo".to_owned(),
+        risk: "internal_write".to_owned(),
+        summary: "Review the quarterly plan".to_owned(),
+        status: status.to_owned(),
+        attempt_count: 0,
+        expires_at: "2026-09-25T12:00:00Z".to_owned(),
+        created_at: "2026-09-24T12:00:00Z".to_owned(),
+    }
+}
