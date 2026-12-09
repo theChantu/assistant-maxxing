@@ -16,6 +16,15 @@ pub(super) enum Click {
     Approval(usize),
     Confirm,
     Action(KeyCode),
+    /// A user message in the chat, by entry index.
+    Message(usize),
+    MessageAction(usize, MessageAction),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MessageAction {
+    Retry,
+    Revert,
 }
 
 fn button(
@@ -265,6 +274,52 @@ pub(super) fn dashboard_rows(dashboard: &Dashboard, area: Rect, scroll: u16, hit
     }
 }
 
+/// Makes the visible lines of the user's messages, and their action buttons, clickable.
+pub(super) fn chat_rows(view: &ChatView, area: Rect, scroll: u16, hits: &mut Vec<Hit>) {
+    let top = usize::from(scroll);
+    let bottom = top + usize::from(area.height);
+    let mut start = 0usize;
+    for (line, target) in view.text.lines.iter().zip(&view.targets) {
+        if start >= bottom {
+            break;
+        }
+        let end = start
+            + Paragraph::new(line.clone())
+                .wrap(Wrap { trim: false })
+                .line_count(area.width);
+        let visible = start.max(top)..end.min(bottom);
+        if let Some(target) = target
+            && !visible.is_empty()
+        {
+            let y = area.y + (visible.start - top) as u16;
+            let height = visible.len() as u16;
+            match *target {
+                ChatTarget::Message(index) => {
+                    hits.push((
+                        Rect::new(area.x, y, area.width, height),
+                        Click::Message(index),
+                    ));
+                }
+                ChatTarget::Actions(index) => {
+                    let mut x = area.x + 2;
+                    for (label, action) in MESSAGE_ACTIONS {
+                        let width = Line::from(label).width() as u16;
+                        if x + width > area.right() {
+                            break;
+                        }
+                        hits.push((
+                            Rect::new(x, y, width, 1),
+                            Click::MessageAction(index, action),
+                        ));
+                        x += width + 2;
+                    }
+                }
+            }
+        }
+        start = end;
+    }
+}
+
 pub(super) async fn open_tab(client: &LocalControlClient, state: &mut WorkspaceState, tab: Tab) {
     state.workspace_menu = None;
     state.tab = tab;
@@ -384,6 +439,14 @@ pub(super) async fn handle_mouse(
             None
         }
         Some(Click::Action(key)) => Some(key),
+        Some(Click::Message(index)) => {
+            state.toggle_message_actions(index);
+            None
+        }
+        Some(Click::MessageAction(index, action)) => {
+            state.start_message_action(client, index, action);
+            None
+        }
         _ => {
             state.workspace_menu = None;
             None
@@ -423,6 +486,49 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn clicking_a_sent_message_reveals_its_actions_and_clicking_again_hides_them() {
+        let mut state = WorkspaceState::default();
+        state.chat = vec![
+            ChatEntry::notice("Welcome"),
+            ChatEntry {
+                message_id: Some("message-1".into()),
+                ..ChatEntry::response("Hello".into(), "Hi".into(), ChatFormat::Markdown)
+            },
+            ChatEntry::response("/usage".into(), "Usage".into(), ChatFormat::Plain),
+        ];
+        let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut state)).unwrap();
+        assert!(
+            !state
+                .hits
+                .iter()
+                .any(|(_, hit)| matches!(hit, Click::Message(index) if *index != 1)),
+            "only messages that reached the assistant are clickable"
+        );
+        assert!(
+            !state
+                .hits
+                .iter()
+                .any(|(_, hit)| matches!(hit, Click::MessageAction(..)))
+        );
+
+        click(&mut state, Click::Message(1), 60, 20).await;
+        assert_eq!(state.message_actions, Some(1));
+        terminal.draw(|frame| draw(frame, &mut state)).unwrap();
+        for action in [MessageAction::Retry, MessageAction::Revert] {
+            assert!(
+                state
+                    .hits
+                    .iter()
+                    .any(|(_, hit)| *hit == Click::MessageAction(1, action))
+            );
+        }
+
+        click(&mut state, Click::Message(1), 60, 20).await;
+        assert_eq!(state.message_actions, None);
     }
 
     #[tokio::test]

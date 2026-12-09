@@ -26,7 +26,7 @@ use ratatui::{
 use thiserror::Error;
 mod palette;
 mod workspace_ui;
-use workspace_ui::{Click, Hit, handle_mouse};
+use workspace_ui::{Click, Hit, MessageAction, handle_mouse};
 
 use super::control::CompletionValue;
 use crate::command::catalog::{CommandSpec, CompletionSource, commands};
@@ -308,6 +308,7 @@ async fn handle_key(
             state.reset_history_navigation();
         }
         KeyCode::Esc if state.picking_model() => state.model_choices.clear(),
+        KeyCode::Esc if state.message_actions.is_some() => state.message_actions = None,
         KeyCode::Esc => {
             state.cancel_pending();
             return Ok(Some(Exit::Detach));
@@ -428,9 +429,29 @@ async fn finish_pending(
     let (input, operation_id, destination, response) =
         state.pending.take().expect("pending task exists").await?;
     state.busy = false;
+    let rewind = match crate::command::parse(&input) {
+        crate::command::ParsedInput::Command(crate::command::Command::Conversation(command)) => {
+            Some(command)
+        }
+        _ => None,
+    };
+    let retrying = matches!(
+        rewind,
+        Some(crate::conversation::commands::ConversationCommand::Retry { .. })
+    );
+    let mut message_id = None;
+    let mut reverted = None;
     state.approval_count = client.approval_count().await.ok();
     let (text, format) = match response {
         Ok(mut response) => {
+            message_id = response.message_id.take();
+            if response.ok
+                && let Some(crate::conversation::commands::ConversationCommand::Revert {
+                    message_id,
+                }) = &rewind
+            {
+                reverted = Some(message_id.clone());
+            }
             if response.ok {
                 use crate::command::{Command, ParsedInput, parse};
                 if matches!(
@@ -462,7 +483,8 @@ async fn finish_pending(
             state.model_index = 0;
             let format = if !response.ok {
                 ChatFormat::Error
-            } else if destination == Tab::Chat && !input.trim_start().starts_with('/') {
+            } else if destination == Tab::Chat && (retrying || !input.trim_start().starts_with('/'))
+            {
                 ChatFormat::Markdown
             } else if response.mutation_performed
                 && response.text.lines().count() == 1
@@ -473,7 +495,11 @@ async fn finish_pending(
             } else {
                 ChatFormat::Plain
             };
-            (format_response(response), format)
+            let mut text = format_response(response);
+            if format == ChatFormat::Error && (retrying || message_id.is_some()) {
+                text.push_str("\nClick your message to retry.");
+            }
+            (text, format)
         }
         Err(error) => {
             if destination == Tab::Chat {
@@ -500,8 +526,20 @@ async fn finish_pending(
     } else if destination == Tab::Today {
         state.today_notice = Some(text);
         refresh_today(client, state).await;
+    } else if let Some(reverted) = reverted {
+        state.finish_revert(&reverted, text);
+        state.tab = Tab::Chat;
     } else {
         state.show_chat_turn(input, &operation_id, text, format);
+        if let Some(message_id) = message_id
+            && let Some(entry) = state
+                .chat
+                .iter_mut()
+                .rev()
+                .find(|entry| entry.operation_id.as_deref() == Some(&operation_id))
+        {
+            entry.message_id = Some(message_id);
+        }
         state.tab = Tab::Chat;
     }
     state.scroll = 0;
@@ -1104,6 +1142,8 @@ enum ChatFormat {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ChatEntry {
     operation_id: Option<String>,
+    /// The stored user message, for chat turns that reached the assistant.
+    message_id: Option<String>,
     input: Option<String>,
     response: String,
     format: ChatFormat,
@@ -1113,6 +1153,7 @@ impl ChatEntry {
     fn response(input: String, response: String, format: ChatFormat) -> Self {
         Self {
             operation_id: None,
+            message_id: None,
             input: Some(input),
             response,
             format,
@@ -1122,6 +1163,7 @@ impl ChatEntry {
     fn notice(message: impl Into<String>) -> Self {
         Self {
             operation_id: None,
+            message_id: None,
             input: None,
             response: message.into(),
             format: ChatFormat::Plain,
@@ -1136,18 +1178,53 @@ impl ChatEntry {
     }
 }
 
-fn render_chat(entries: &[ChatEntry]) -> Text<'static> {
+/// The chat as text, with what clicking each line does: a user message toggles its actions.
+struct ChatView {
+    text: Text<'static>,
+    targets: Vec<Option<ChatTarget>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChatTarget {
+    Message(usize),
+    Actions(usize),
+}
+
+const MESSAGE_ACTIONS: [(&str, MessageAction); 2] = [
+    ("[Retry]", MessageAction::Retry),
+    ("[Revert]", MessageAction::Revert),
+];
+
+fn render_chat(entries: &[ChatEntry], actions: Option<usize>) -> ChatView {
     if entries.is_empty() {
-        return Text::raw("Type a message or slash command below.");
+        return ChatView {
+            text: Text::raw("Type a message or slash command below."),
+            targets: vec![None],
+        };
     }
     let mut lines = Vec::new();
+    let mut targets = Vec::new();
     for (index, entry) in entries.iter().enumerate() {
         if let Some(input) = entry.input.as_deref() {
+            let target = entry
+                .message_id
+                .as_ref()
+                .map(|_| ChatTarget::Message(index));
             for (n, line) in input.split('\n').enumerate() {
                 lines.push(Line::from(vec![
                     Span::styled(if n == 0 { "> " } else { "  " }, palette::user()),
                     Span::raw(line.to_owned()),
                 ]));
+                targets.push(target);
+            }
+            if target.is_some() && actions == Some(index) {
+                let mut spans = vec![Span::raw("  ")];
+                for (label, _) in MESSAGE_ACTIONS {
+                    spans.push(Span::styled(label, palette::control()));
+                    spans.push(Span::raw("  "));
+                }
+                lines.push(Line::from(spans));
+                targets.push(Some(ChatTarget::Actions(index)));
             }
             if !entry.response.is_empty() {
                 lines.push(Line::default());
@@ -1171,8 +1248,12 @@ fn render_chat(entries: &[ChatEntry]) -> Text<'static> {
         if index + 1 < entries.len() {
             lines.push(Line::default());
         }
+        targets.resize(lines.len(), None);
     }
-    Text::from(lines)
+    ChatView {
+        text: Text::from(lines),
+        targets,
+    }
 }
 
 fn plain_lines(text: &str) -> Vec<Line<'static>> {
@@ -1604,10 +1685,14 @@ fn draw(frame: &mut ratatui::Frame<'_>, state: &mut WorkspaceState) {
         Tab::Routines => Some(format_routines(state)),
         _ => None,
     };
-    let text = dashboard
-        .as_ref()
-        .map_or_else(|| state.rendered_content(), |d| Text::raw(d.text()));
-    let paragraph = Paragraph::new(text).wrap(Wrap { trim: false });
+    let view = dashboard.as_ref().map_or_else(
+        || state.rendered_content(),
+        |d| ChatView {
+            text: Text::raw(d.text()),
+            targets: Vec::new(),
+        },
+    );
+    let paragraph = Paragraph::new(view.text.clone()).wrap(Wrap { trim: false });
     let mut scroll = state.scroll;
     let mut chat_max_scroll = state.chat_max_scroll;
     let offset = if state.tab == Tab::Chat || scroll > 0 {
@@ -1627,6 +1712,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, state: &mut WorkspaceState) {
     };
     frame.render_widget(paragraph.block(block).scroll((offset, 0)), chunks[1]);
     hits.push((inner, Click::Content));
+    workspace_ui::chat_rows(&view, inner, offset, &mut hits);
     if let Some(dashboard) = dashboard {
         workspace_ui::dashboard_rows(&dashboard, inner, offset, &mut hits);
     }
@@ -1949,6 +2035,9 @@ struct WorkspaceState {
     tab: Tab,
     input: String,
     chat: Vec<ChatEntry>,
+    /// The chat entry whose Retry and Revert buttons are showing. Hidden until its message is
+    /// clicked, so they don't clutter the chat.
+    message_actions: Option<usize>,
     today_items: Vec<TodayControlItem>,
     selected_today: usize,
     today_date: String,
@@ -2003,6 +2092,7 @@ impl Default for WorkspaceState {
             model_index: 0,
             input: String::new(),
             chat: Vec::new(),
+            message_actions: None,
             today_items: Vec::new(),
             selected_today: 0,
             today_date: String::new(),
@@ -2052,16 +2142,21 @@ impl WorkspaceState {
             requested.is_some_and(|c| Some(&c.conversation_id) == page.conversation_id.as_ref());
         let entries = page.messages.into_iter().map(|message| {
             if message.role == "user" {
-                ChatEntry::response(message.content, String::new(), ChatFormat::Plain)
+                ChatEntry {
+                    message_id: Some(message.id),
+                    ..ChatEntry::response(message.content, String::new(), ChatFormat::Plain)
+                }
             } else {
                 ChatEntry {
                     operation_id: None,
+                    message_id: None,
                     input: None,
                     response: message.content,
                     format: ChatFormat::Markdown,
                 }
             }
         });
+        self.message_actions = None;
         if prepend {
             self.chat.splice(0..0, entries);
         } else {
@@ -2117,18 +2212,82 @@ impl WorkspaceState {
         response: String,
         format: ChatFormat,
     ) {
-        let mut turn = ChatEntry::response(input, response, format);
-        turn.operation_id = Some(operation_id.to_owned());
         if let Some(existing) = self
             .chat
             .iter_mut()
             .rev()
             .find(|entry| entry.operation_id.as_deref() == Some(operation_id))
         {
-            *existing = turn;
+            existing.response = response;
+            existing.format = format;
         } else {
+            let mut turn = ChatEntry::response(input, response, format);
+            turn.operation_id = Some(operation_id.to_owned());
             self.append_chat(turn);
         }
+    }
+
+    fn toggle_message_actions(&mut self, index: usize) {
+        self.message_actions = (self.message_actions != Some(index)).then_some(index);
+    }
+
+    /// The command for a message's action. A retry clears what followed the message and waits
+    /// for the new reply in its place.
+    fn message_action_command(
+        &mut self,
+        index: usize,
+        action: MessageAction,
+    ) -> Option<(String, String)> {
+        self.message_actions = None;
+        if self.pending.is_some() {
+            return None;
+        }
+        let message_id = self.chat.get(index)?.message_id.clone()?;
+        let operation_id = uuid::Uuid::new_v4().to_string();
+        match action {
+            MessageAction::Retry => {
+                self.chat.truncate(index + 1);
+                let entry = &mut self.chat[index];
+                entry.operation_id = Some(operation_id.clone());
+                entry.response = "Waiting for reply…".into();
+                entry.format = ChatFormat::Pending;
+                self.scroll = 0;
+                Some((format!("/retry {message_id}"), operation_id))
+            }
+            MessageAction::Revert => Some((format!("/revert {message_id}"), operation_id)),
+        }
+    }
+
+    fn start_message_action(
+        &mut self,
+        client: &LocalControlClient,
+        index: usize,
+        action: MessageAction,
+    ) {
+        if let Some((command, operation_id)) = self.message_action_command(index, action) {
+            self.retry_operation_id = None;
+            self.start_command(client, command, operation_id, Tab::Chat);
+        }
+    }
+
+    /// Removes a reverted message and what followed it, and puts its text back to edit.
+    fn finish_revert(&mut self, message_id: &str, notice: String) {
+        if let Some(index) = self
+            .chat
+            .iter()
+            .position(|entry| entry.message_id.as_deref() == Some(message_id))
+        {
+            if let Some(input) = self.chat[index].input.take() {
+                self.input = input;
+                self.reset_history_navigation();
+            }
+            self.chat.truncate(index);
+        }
+        self.message_actions = None;
+        self.append_chat(ChatEntry {
+            format: ChatFormat::Success,
+            ..ChatEntry::notice(notice)
+        });
     }
     async fn refresh_completions(&mut self, client: &LocalControlClient) {
         let source = argument_slot(&self.input).map(|(source, _)| source);
@@ -2362,11 +2521,14 @@ impl WorkspaceState {
         }
     }
 
-    fn rendered_content(&self) -> Text<'static> {
+    fn rendered_content(&self) -> ChatView {
         if self.tab == Tab::Chat {
-            render_chat(&self.chat)
+            render_chat(&self.chat, self.message_actions)
         } else {
-            Text::raw(self.content())
+            ChatView {
+                text: Text::raw(self.content()),
+                targets: Vec::new(),
+            }
         }
     }
 
@@ -3059,6 +3221,79 @@ mod tests {
         assert_eq!(state.approval_selection, 0);
     }
 
+    fn sent(id: &str, input: &str, reply: &str) -> ChatEntry {
+        ChatEntry {
+            message_id: Some(id.into()),
+            ..ChatEntry::response(input.into(), reply.into(), super::ChatFormat::Markdown)
+        }
+    }
+
+    #[test]
+    fn retrying_a_message_drops_what_followed_and_waits_in_its_place() {
+        let mut state = WorkspaceState::default();
+        state.chat = vec![sent("one", "first", "a"), sent("two", "second", "b")];
+        state.message_actions = Some(0);
+
+        let (command, operation_id) = state
+            .message_action_command(0, super::MessageAction::Retry)
+            .unwrap();
+
+        assert_eq!(command, "/retry one");
+        assert_eq!(state.message_actions, None);
+        assert_eq!(state.chat.len(), 1);
+        assert_eq!(state.chat[0].format, super::ChatFormat::Pending);
+        state.show_chat_turn(
+            command,
+            &operation_id,
+            "new reply".into(),
+            super::ChatFormat::Markdown,
+        );
+        assert_eq!(state.chat.len(), 1);
+        assert_eq!(state.chat[0].input.as_deref(), Some("first"));
+        assert_eq!(state.chat[0].message_id.as_deref(), Some("one"));
+        assert_eq!(state.chat[0].response, "new reply");
+    }
+
+    #[test]
+    fn reverting_a_message_removes_it_and_what_followed_and_restores_its_text() {
+        let mut state = WorkspaceState::default();
+        state.chat = vec![sent("one", "first", "a"), sent("two", "second", "b")];
+
+        let (command, _) = state
+            .message_action_command(1, super::MessageAction::Revert)
+            .unwrap();
+        assert_eq!(command, "/revert two");
+        assert_eq!(
+            state.chat.len(),
+            2,
+            "nothing changes until the server agrees"
+        );
+        state.finish_revert("two", "Reverted.".into());
+
+        assert_eq!(state.input, "second");
+        assert_eq!(state.chat.len(), 2);
+        assert_eq!(state.chat[0].input.as_deref(), Some("first"));
+        assert_eq!(state.chat[1].response, "Reverted.");
+        assert_eq!(state.chat[1].format, super::ChatFormat::Success);
+    }
+
+    #[test]
+    fn messages_without_an_id_have_no_actions() {
+        let mut state = WorkspaceState::default();
+        state.chat = vec![ChatEntry::response(
+            "/usage".into(),
+            "Usage".into(),
+            super::ChatFormat::Plain,
+        )];
+        assert!(
+            state
+                .message_action_command(0, super::MessageAction::Retry)
+                .is_none()
+        );
+        let view = render_chat(&state.chat, Some(0));
+        assert!(view.targets.iter().all(Option::is_none));
+    }
+
     #[test]
     fn replies_update_their_own_turn_even_with_identical_inputs() {
         let mut state = WorkspaceState::default();
@@ -3136,18 +3371,22 @@ mod tests {
 
     #[test]
     fn chat_renders_markdown_only_for_assistant_responses() {
-        let text = render_chat(&[
-            ChatEntry::response(
-                "show **literally**".to_owned(),
-                "This is **styled**.".to_owned(),
-                super::ChatFormat::Markdown,
-            ),
-            ChatEntry::response(
-                "/command".to_owned(),
-                "Keep **plain** markers.".to_owned(),
-                super::ChatFormat::Plain,
-            ),
-        ]);
+        let text = render_chat(
+            &[
+                ChatEntry::response(
+                    "show **literally**".to_owned(),
+                    "This is **styled**.".to_owned(),
+                    super::ChatFormat::Markdown,
+                ),
+                ChatEntry::response(
+                    "/command".to_owned(),
+                    "Keep **plain** markers.".to_owned(),
+                    super::ChatFormat::Plain,
+                ),
+            ],
+            None,
+        )
+        .text;
 
         assert!(
             text.lines[0]
