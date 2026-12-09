@@ -71,8 +71,10 @@ pub(crate) fn selectable_model(model: &crate::model::catalog::SelectableModel) -
     )
 }
 
+/// One page of a source's models. `source` goes into the commands, `label` is what people read.
 pub(crate) fn discovered_models(
     source: &str,
+    label: &str,
     list: &crate::model::discovery::BrowseResult,
     query: &str,
     tools: bool,
@@ -99,7 +101,7 @@ pub(crate) fn discovered_models(
         .map(|d| d.to_rfc3339())
         .unwrap_or_default();
     let mut lines = vec![format!(
-        "{source} · {} matches · page {page}/{} · fetched {date}",
+        "{label} · {} matches · page {page}/{} · fetched {date}",
         matches.len(),
         matches.len().div_ceil(PAGE_SIZE).max(1)
     )];
@@ -205,10 +207,10 @@ pub(crate) fn model_catalog(default: &ModelProfile, models: &[ModelProfile]) -> 
                 "disabled"
             };
             format!(
-                "{}: {}/{} [{}] ({marker})",
+                "{}: {} via {} [{}] ({marker})",
                 model.alias,
-                model.provider.name,
                 model.model_id,
+                model.provider.label(),
                 model.capabilities.names().join(",")
             )
         })
@@ -288,7 +290,7 @@ mod tests {
             follows_default: true,
             selection_unavailable: false,
         };
-        let result = discovered_models("here", &list, "FRIENDLY", true, 1, &enabled);
+        let result = discovered_models("here", "here", &list, "FRIENDLY", true, 1, &enabled);
         assert!(result.display.render().contains("1 matches"));
         assert!(result.display.render().contains("Showing cached results"));
         assert_eq!(
@@ -307,7 +309,7 @@ mod tests {
             !menu.contains("vendor/chat"),
             "the menu lists models itself"
         );
-        let result = discovered_models("elsewhere", &list, "chat", true, 1, &enabled);
+        let result = discovered_models("elsewhere", "elsewhere", &list, "chat", true, 1, &enabled);
         assert_eq!(result.model_choices[0].1, "/model set already");
         assert!(result.model_choices[0].0.ends_with(" | enabled"));
     }

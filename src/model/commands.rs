@@ -214,24 +214,19 @@ pub(crate) async fn execute(
             let mut fields = arguments.split_whitespace();
             let Some(source) = fields.next() else {
                 let sources = services.list_providers(user).await.map_err(catalog_error)?;
-                let lines = sources
+                let choices = sources
                     .iter()
                     .filter(|p| p.enabled)
-                    .map(|p| format!("/model browse {} ({})", p.name, p.kind.as_str()))
+                    .map(|p| (p.label(), format!("/model browse {}", p.name)))
+                    .collect::<Vec<_>>();
+                let lines = choices
+                    .iter()
+                    .map(|(label, command)| format!("{label}: {command}"))
                     .collect::<Vec<_>>();
                 let mut outcome =
                     display(format!("Choose a configured source:\n{}", lines.join("\n")));
                 outcome.menu_text = Some("Choose a configured source:".into());
-                outcome.model_choices = sources
-                    .into_iter()
-                    .filter(|p| p.enabled)
-                    .map(|p| {
-                        (
-                            format!("{} ({})", p.name, p.kind.as_str()),
-                            format!("/model browse {}", p.name),
-                        )
-                    })
-                    .collect();
+                outcome.model_choices = choices;
                 return Ok(outcome);
             };
             let mut refresh = false;
@@ -260,8 +255,16 @@ pub(crate) async fn execute(
                         .selectable_models(user)
                         .await
                         .map_err(catalog_error)?;
+                    let label = services
+                        .list_providers(user)
+                        .await
+                        .map_err(catalog_error)?
+                        .into_iter()
+                        .find(|provider| provider.name == source)
+                        .map_or_else(|| source.to_owned(), |provider| provider.label());
                     Ok(crate::model::presentation::discovered_models(
                         source,
+                        &label,
                         &list,
                         &terms.join(" "),
                         tools,
@@ -378,6 +381,7 @@ pub(crate) async fn execute(
                     .map_err(catalog_error)?;
                 let mut outcome = crate::model::presentation::discovered_models(
                     &provider.name,
+                    &provider.label(),
                     &list,
                     "",
                     false,

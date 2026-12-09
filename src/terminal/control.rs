@@ -674,7 +674,10 @@ async fn completion_values(
                 providers
                     .into_iter()
                     .filter(|p| p.enabled)
-                    .map(|p| p.name.into())
+                    .map(|p| CompletionValue {
+                        label: Some(p.label()),
+                        value: p.name,
+                    })
                     .collect()
             }
         }

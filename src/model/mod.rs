@@ -117,13 +117,25 @@ pub(crate) struct ModelProvider {
 }
 
 impl ModelProvider {
-    /// How setup shows a target: the provider it reaches, plus the source's own name when that
+    /// How the source is shown to people: the provider it reaches, plus its own name when that
     /// name doesn't already say it, so a source called `default` reads "Groq (default)".
+    pub(crate) fn label(&self) -> String {
+        self.label_as(&self.name)
+    }
+
+    /// How `/setup` offers the source: ChatGPT is a sign-in rather than a key.
     pub(crate) fn setup_label(&self, name: &str) -> String {
         if self.kind == ProviderKind::ChatGpt {
-            return "Continue with ChatGPT".to_owned();
+            "Continue with ChatGPT".to_owned()
+        } else {
+            self.label_as(name)
         }
+    }
+
+    /// Like [`Self::label`], for a source reached under another name (setup's `openrouter`).
+    pub(crate) fn label_as(&self, name: &str) -> String {
         let provider = match self.base_url.host_str() {
+            _ if self.kind == ProviderKind::ChatGpt => "ChatGPT".to_owned(),
             Some("api.groq.com") => "Groq".to_owned(),
             Some("generativelanguage.googleapis.com") => "Gemini".to_owned(),
             Some("openrouter.ai") => "OpenRouter".to_owned(),
@@ -344,7 +356,7 @@ mod tests {
     };
 
     #[test]
-    fn setup_labels_name_the_provider_and_keep_the_source_name() {
+    fn labels_name_the_provider_and_keep_the_source_name() {
         let provider = |kind, url: &str| ModelProvider {
             credential_id: None,
             name: "unused".to_owned(),
@@ -354,20 +366,35 @@ mod tests {
             enabled: true,
         };
         let groq = provider(ProviderKind::OpenAiCompatible, GROQ_BASE_URL);
-        assert_eq!(groq.setup_label("groq"), "Groq");
-        assert_eq!(groq.setup_label("default"), "Groq (default)");
+        assert_eq!(groq.label_as("groq"), "Groq");
+        assert_eq!(groq.label_as("default"), "Groq (default)");
         assert_eq!(
-            provider(ProviderKind::OpenAiCompatible, GEMINI_BASE_URL).setup_label("gemini"),
+            ModelProvider {
+                name: "default".to_owned(),
+                ..groq.clone()
+            }
+            .label(),
+            "Groq (default)"
+        );
+        assert_eq!(
+            provider(ProviderKind::OpenAiCompatible, GEMINI_BASE_URL).label_as("gemini"),
             "Gemini"
         );
         assert_eq!(
-            provider(ProviderKind::OpenRouter, OPENROUTER_BASE_URL).setup_label("openrouter"),
+            provider(ProviderKind::OpenRouter, OPENROUTER_BASE_URL).label_as("openrouter"),
             "OpenRouter"
         );
         assert_eq!(
-            provider(ProviderKind::OpenAiCompatible, "http://localhost:11434/v1")
-                .setup_label("local"),
+            provider(ProviderKind::OpenAiCompatible, "http://localhost:11434/v1").label_as("local"),
             "localhost (local)"
+        );
+        assert_eq!(
+            provider(
+                ProviderKind::ChatGpt,
+                "https://chatgpt.com/backend-api/codex"
+            )
+            .label_as("chatgpt"),
+            "ChatGPT"
         );
         assert_eq!(
             provider(
@@ -377,6 +404,7 @@ mod tests {
             .setup_label("chatgpt"),
             "Continue with ChatGPT"
         );
+        assert_eq!(groq.setup_label("default"), "Groq (default)");
     }
 
     #[test]
