@@ -337,21 +337,11 @@ pub(crate) async fn execute(
             let mut targets = crate::model::ModelProvider::setup_targets(&providers).into_iter();
             let Some(target) = target else {
                 let choices: Vec<_> = targets
-                    .map(|(name, provider)| {
-                        (
-                            if provider.kind == ProviderKind::ChatGpt {
-                                "Continue with ChatGPT".into()
-                            } else {
-                                name.to_owned()
-                            },
-                            format!("/setup {name}"),
-                        )
-                    })
+                    .map(|(name, provider)| (provider.setup_label(name), format!("/setup {name}")))
                     .collect();
                 let mut text = String::from("Choose a setup target:");
-                for (_, command) in &choices {
-                    text.push('\n');
-                    text.push_str(command);
+                for (label, command) in &choices {
+                    text.push_str(&format!("\n{label}: {command}"));
                 }
                 if choices.is_empty() {
                     text.push_str("\nNo enabled providers. Add one with /provider add.");

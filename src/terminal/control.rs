@@ -665,7 +665,10 @@ async fn completion_values(
             if source == CompletionSource::SetupTargets {
                 crate::model::ModelProvider::setup_targets(&providers)
                     .into_iter()
-                    .map(|(name, _)| name.to_owned().into())
+                    .map(|(name, provider)| CompletionValue {
+                        label: Some(provider.setup_label(name)),
+                        value: name.to_owned(),
+                    })
                     .collect()
             } else {
                 providers

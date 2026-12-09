@@ -630,9 +630,13 @@ mod tests {
         .await
         .unwrap();
         assert!(menu.credential_prompt.is_none());
-        let (name, command) = &menu.model_choices[0];
-        assert_eq!(command, &format!("/setup {name}"));
-        assert!(menu.display.render().contains(command));
+        let (label, command) = &menu.model_choices[0];
+        let name = &command.strip_prefix("/setup ").unwrap().to_owned();
+        assert!(
+            menu.display
+                .render()
+                .contains(&format!("{label}: {command}"))
+        );
         assert_eq!(menu.menu_text.as_deref(), Some("Choose a setup target:"));
         let selected = execute(
             &services,
