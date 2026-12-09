@@ -1,3 +1,4 @@
+pub(crate) mod commands;
 pub(crate) mod store;
 pub(crate) mod tools;
 pub(crate) mod worker;

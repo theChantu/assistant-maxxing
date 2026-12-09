@@ -4,6 +4,7 @@ use uuid::Uuid;
 
 use crate::{identity::UserId, transport::DeliveryTarget};
 
+pub(crate) mod commands;
 pub(crate) mod store;
 pub(crate) mod tools;
 pub(crate) mod worker;

@@ -15,12 +15,7 @@ use crate::{
     behavior::{BehaviorError, CompanionProfile},
     calendar::{CalendarError, CalendarSourceId, CalendarSyncCadence, MAX_AGENDA_DAYS},
     conversation::{ApprovalProvenance, ConversationError, InvocationOrigin, TurnOutcome},
-    follow_up::{CancelFollowUpOutcome, FollowUpError, FollowUpId},
     identity::{IdentityError, User},
-    memory::{
-        CreateMemoryOutcome, EditMemoryOutcome, MemoryError, MemoryFilter, MemoryId,
-        SupersedeMemoryOutcome,
-    },
     model::{
         ModelCapabilities, NewModelProfile, NewProvider, ProviderKind, catalog::CatalogError,
         gateway::ModelFailureKind,
@@ -30,7 +25,6 @@ use crate::{
     project::{
         ProjectError, ProjectId, ProjectListFilter, ProjectMutationOutcome, ProjectResourceKind,
     },
-    reminder::{CancelReminderOutcome, ReminderListFilter, SnoozeReminderOutcome},
     skill::{
         MAX_DESCRIPTION_BYTES, MAX_INSTRUCTIONS_BYTES, Skill, SkillError,
         file::{MAX_SKILL_FILE_BYTES, SkillFileError},
@@ -52,17 +46,15 @@ use super::{
     presentation,
 };
 
-const HISTORY_LIMIT: u32 = 10;
-const REMINDER_LIST_LIMIT: u32 = 20;
-const MEMORY_LIST_LIMIT: u32 = 20;
-const MAX_MEMORY_EXPIRATION_DAYS: u32 = 3_650;
-const MAX_LOW_ENERGY_HOURS: u32 = 168;
-const TODO_LIST_LIMIT: u32 = 20;
-const PROJECT_LIST_LIMIT: u32 = 20;
-const AUTOMATION_LIST_LIMIT: u32 = 20;
-const ROUTINE_RUN_LIST_LIMIT: u32 = 20;
-const MAX_EXPORT_BYTES: usize = 10 * 1024 * 1024;
-const ASSISTANT_FAILURE_MESSAGE: &str = "I couldn't reach the model just now. Please try again.";
+pub(crate) const HISTORY_LIMIT: u32 = 10;
+pub(crate) const MAX_LOW_ENERGY_HOURS: u32 = 168;
+pub(crate) const TODO_LIST_LIMIT: u32 = 20;
+pub(crate) const PROJECT_LIST_LIMIT: u32 = 20;
+pub(crate) const AUTOMATION_LIST_LIMIT: u32 = 20;
+pub(crate) const ROUTINE_RUN_LIST_LIMIT: u32 = 20;
+pub(crate) const MAX_EXPORT_BYTES: usize = 10 * 1024 * 1024;
+pub(crate) const ASSISTANT_FAILURE_MESSAGE: &str =
+    "I couldn't reach the model just now. Please try again.";
 
 pub(crate) struct CommandContext<'a> {
     pub(crate) user: &'a User,
@@ -80,6 +72,15 @@ pub(crate) async fn execute(
 ) -> Result<CommandOutcome, CommandError> {
     let user = context.user;
     match command {
+        Command::Reminder(command) => {
+            crate::reminder::commands::execute(services, command, context).await
+        }
+        Command::FollowUp(command) => {
+            crate::follow_up::commands::execute(services, command, context).await
+        }
+        Command::Memory(command) => {
+            crate::memory::commands::execute(services, command, context).await
+        }
         Command::CreateInvite => {
             if !user.is_admin() {
                 return Ok(forbidden("Only administrators can create invitations."));
@@ -730,18 +731,6 @@ pub(crate) async fn execute(
             }
             Ok(outcome)
         }
-        Command::ListReminders { filter } => {
-            let filter = match filter.as_deref() {
-                None | Some("active") => ReminderListFilter::Active,
-                Some("all") => ReminderListFilter::All,
-                Some(_) => return Ok(validation("Usage: /reminder [active|all]")),
-            };
-            let reminders = services
-                .list_reminders(user, filter, REMINDER_LIST_LIMIT)
-                .await
-                .map_err(CommandError::internal)?;
-            Ok(display(presentation::reminders(&reminders, user.timezone)))
-        }
         Command::Today => {
             let snapshot = match services.today(user, context.now).await {
                 Ok(snapshot) => snapshot,
@@ -898,360 +887,6 @@ pub(crate) async fn execute(
                 }
                 _ => Ok(today_delivery_usage()),
             }
-        }
-        Command::CancelReminder { arguments } => {
-            let fields = arguments.split_whitespace().collect::<Vec<_>>();
-            let [id, "confirm"] = fields.as_slice() else {
-                return Ok(validation("Usage: /reminder cancel <reminder-id> confirm"));
-            };
-            let Ok(id) = Uuid::parse_str(id) else {
-                return Ok(validation("Usage: /reminder cancel <reminder-id> confirm"));
-            };
-            let idempotency_key = productivity_idempotency_key(
-                "reminder",
-                &context.origin.source,
-                &format!("cancel:{id}"),
-            );
-            let outcome = match services
-                .cancel_reminder(user, id, &idempotency_key, context.now)
-                .await
-                .map_err(CommandError::internal)?
-            {
-                CancelReminderOutcome::Cancelled => mutated("Reminder cancelled."),
-                CancelReminderOutcome::Processing => {
-                    conflict("That reminder is already being delivered and cannot be cancelled.")
-                }
-                CancelReminderOutcome::Delivered => {
-                    conflict("That reminder was already delivered.")
-                }
-                CancelReminderOutcome::Failed => conflict("That reminder delivery already failed."),
-                CancelReminderOutcome::NotFound => not_found("Reminder not found."),
-                CancelReminderOutcome::IdempotencyConflict => {
-                    conflict("That cancellation conflicts with an earlier action.")
-                }
-            };
-            Ok(outcome)
-        }
-        Command::SnoozeReminder { arguments } => {
-            let fields = arguments.split_whitespace().collect::<Vec<_>>();
-            let [id, duration] = fields.as_slice() else {
-                return Ok(reminder_snooze_usage());
-            };
-            let Ok(id) = Uuid::parse_str(id) else {
-                return Ok(reminder_snooze_usage());
-            };
-            let Some(duration) = parse_snooze_duration(duration) else {
-                return Ok(reminder_snooze_usage());
-            };
-            let snoozed_until = context.now + duration;
-            let idempotency_key = productivity_idempotency_key(
-                "reminder",
-                &context.origin.source,
-                &format!("snooze:{id}:{}", snoozed_until.timestamp()),
-            );
-            let outcome = services
-                .snooze_reminder(user, id, snoozed_until, &idempotency_key, context.now)
-                .await
-                .map_err(CommandError::internal)?;
-            Ok(match outcome {
-                SnoozeReminderOutcome::Snoozed(reminder)
-                | SnoozeReminderOutcome::Replayed(reminder) => mutated(format!(
-                    "Reminder snoozed until {}. New reminder: {}",
-                    reminder.due_at.with_timezone(&user.timezone).to_rfc3339(),
-                    reminder.id
-                )),
-                SnoozeReminderOutcome::Processing => {
-                    conflict("That reminder is already being delivered and cannot be snoozed.")
-                }
-                SnoozeReminderOutcome::Delivered => {
-                    conflict("That reminder was already delivered.")
-                }
-                SnoozeReminderOutcome::Failed => conflict("That reminder delivery already failed."),
-                SnoozeReminderOutcome::Cancelled => {
-                    conflict("That reminder was already cancelled.")
-                }
-                SnoozeReminderOutcome::LinkedTodo => validation(
-                    "Todo notifications cannot be snoozed independently. Update the todo due time instead.",
-                ),
-                SnoozeReminderOutcome::NotFound => not_found("Reminder not found."),
-                SnoozeReminderOutcome::IdempotencyConflict => {
-                    conflict("That reminder snooze conflicts with an earlier request.")
-                }
-            })
-        }
-        Command::Remember { content } => {
-            let Some((scope, content)) = remember_arguments(&content) else {
-                return Ok(validation("Usage: /remember [project=<project-id>] <text>"));
-            };
-            let outcome = match services
-                .remember(user, content, scope, &context.origin.source, context.now)
-                .await
-            {
-                Ok(outcome) => outcome,
-                Err(error) => return memory_failure(error),
-            };
-            Ok(match outcome {
-                CreateMemoryOutcome::Created(memory) => {
-                    mutated(format!("Memory created: {}", memory.id))
-                }
-                CreateMemoryOutcome::Promoted(memory) => {
-                    mutated(format!("Memory promoted to explicit: {}", memory.id))
-                }
-                CreateMemoryOutcome::Existing(memory) => {
-                    mutated(format!("Memory already exists: {}", memory.id))
-                }
-                CreateMemoryOutcome::Reactivated(memory) => {
-                    mutated(format!("Memory reactivated: {}", memory.id))
-                }
-                CreateMemoryOutcome::PreviouslyHandled => mutated(
-                    "This remember request was previously handled; its memory is no longer present.",
-                ),
-                CreateMemoryOutcome::IdempotencyConflict => {
-                    conflict("This remember request conflicts with an earlier request.")
-                }
-            })
-        }
-        Command::ListMemories { filter } => {
-            let filter = match filter.as_deref() {
-                None | Some("all") => MemoryFilter::All,
-                Some("explicit") => MemoryFilter::Explicit,
-                Some("inferred") => MemoryFilter::Inferred,
-                Some(_) => return Ok(validation("Usage: /memory [all|explicit|inferred]")),
-            };
-            let memories = match services
-                .list_memories(user, filter, MEMORY_LIST_LIMIT)
-                .await
-            {
-                Ok(memories) => memories,
-                Err(error) => return memory_failure(error),
-            };
-            Ok(display(presentation::memories(&memories, context.now)))
-        }
-        Command::ShowMemory { id } => {
-            let Some(id) = id.and_then(|value| value.parse::<MemoryId>().ok()) else {
-                return Ok(validation("Usage: /memory show <id>"));
-            };
-            let memory = match services.show_memory(user, id).await {
-                Ok(memory) => memory,
-                Err(error) => return memory_failure(error),
-            };
-            Ok(display(presentation::memory(&memory, context.now)))
-        }
-        Command::EditMemory { arguments } => {
-            let Some(split_at) = arguments.find(char::is_whitespace) else {
-                return Ok(validation("Usage: /memory edit <id> <replacement>"));
-            };
-            let id = &arguments[..split_at];
-            let replacement = arguments[split_at..].trim();
-            let Ok(id) = id.parse::<MemoryId>() else {
-                return Ok(validation("Usage: /memory edit <id> <replacement>"));
-            };
-            if replacement.is_empty() {
-                return Ok(validation("Usage: /memory edit <id> <replacement>"));
-            }
-            let outcome = match services
-                .edit_memory(user, id, replacement, context.now)
-                .await
-            {
-                Ok(outcome) => outcome,
-                Err(error) => return memory_failure(error),
-            };
-            Ok(match outcome {
-                EditMemoryOutcome::Updated(memory) => {
-                    mutated(format!("Memory updated: {}", memory.id))
-                }
-                EditMemoryOutcome::Promoted(memory) => mutated(format!(
-                    "Memory updated and promoted to explicit: {}",
-                    memory.id
-                )),
-                EditMemoryOutcome::NotFound => not_found("Memory not found."),
-                EditMemoryOutcome::ContentConflict => {
-                    conflict("An explicit memory with that content already exists.")
-                }
-            })
-        }
-        Command::SupersedeMemory { arguments } => {
-            let Some(split_at) = arguments.find(char::is_whitespace) else {
-                return Ok(validation("Usage: /memory supersede <id> <replacement>"));
-            };
-            let id = &arguments[..split_at];
-            let replacement = arguments[split_at..].trim();
-            let Ok(id) = id.parse::<MemoryId>() else {
-                return Ok(validation("Usage: /memory supersede <id> <replacement>"));
-            };
-            if replacement.is_empty() {
-                return Ok(validation("Usage: /memory supersede <id> <replacement>"));
-            }
-            let outcome = match services
-                .supersede_memory(user, id, replacement, &context.origin.source, context.now)
-                .await
-            {
-                Ok(outcome) => outcome,
-                Err(error) => return memory_failure(error),
-            };
-            Ok(match outcome {
-                SupersedeMemoryOutcome::Superseded {
-                    replaced_id,
-                    replacement,
-                } => mutated(format!(
-                    "Memory {replaced_id} superseded by {}.",
-                    replacement.id
-                )),
-                SupersedeMemoryOutcome::AlreadySuperseded(replacement) => conflict(format!(
-                    "That memory is already superseded by {replacement}."
-                )),
-                SupersedeMemoryOutcome::NotFound => not_found("Memory not found."),
-                SupersedeMemoryOutcome::ContentConflict => {
-                    conflict("The replacement must differ from the superseded memory.")
-                }
-                SupersedeMemoryOutcome::PreviouslyHandled => mutated(
-                    "This supersession was previously handled; its replacement is no longer present.",
-                ),
-                SupersedeMemoryOutcome::IdempotencyConflict => {
-                    conflict("This supersession conflicts with an earlier request.")
-                }
-            })
-        }
-        Command::ExpireMemory { arguments } => {
-            let fields = arguments.split_whitespace().collect::<Vec<_>>();
-            let [id, expiration] = fields.as_slice() else {
-                return Ok(validation("Usage: /memory expire <id> <days|never>"));
-            };
-            let Ok(id) = id.parse::<MemoryId>() else {
-                return Ok(validation("Usage: /memory expire <id> <days|never>"));
-            };
-            let expires_at = if *expiration == "never" {
-                None
-            } else {
-                let Ok(days) = expiration.parse::<u32>() else {
-                    return Ok(validation("Usage: /memory expire <id> <days|never>"));
-                };
-                if days == 0 || days > MAX_MEMORY_EXPIRATION_DAYS {
-                    return Ok(validation(format!(
-                        "Memory expiration must be between 1 and {MAX_MEMORY_EXPIRATION_DAYS} days, or never."
-                    )));
-                }
-                Some(context.occurred_at + TimeDelta::days(i64::from(days)))
-            };
-            match services
-                .set_memory_expiration(user, id, expires_at, context.now)
-                .await
-            {
-                Ok(true) => Ok(mutated(expires_at.map_or_else(
-                    || "Memory expiration cleared.".to_owned(),
-                    |expires_at| format!("Memory will expire at {}.", expires_at.to_rfc3339()),
-                ))),
-                Ok(false) => Ok(not_found("Memory not found.")),
-                Err(error) => memory_failure(error),
-            }
-        }
-        Command::ExplainMemories => match services.answer_memories(user, context.now).await {
-            Ok(answer) => Ok(display(presentation::answer_memories(
-                answer.as_ref(),
-                user.timezone,
-            ))),
-            Err(error) => memory_failure(error),
-        },
-        Command::ListFollowUps => match services.follow_ups(user, context.now).await {
-            Ok(follow_ups) => Ok(display(presentation::follow_ups(
-                &follow_ups,
-                user.timezone,
-            ))),
-            Err(error) => Err(CommandError::internal(error)),
-        },
-        Command::CancelFollowUp { id } => {
-            let Some(Ok(id)) = id.as_deref().map(str::parse::<FollowUpId>) else {
-                return Ok(validation("Usage: /followup cancel <id>"));
-            };
-            match services.cancel_follow_up(user, id, context.now).await {
-                Ok(CancelFollowUpOutcome::Cancelled(follow_up)) => Ok(mutated(format!(
-                    "I won't check in about \"{}\".",
-                    follow_up.topic
-                ))),
-                Ok(CancelFollowUpOutcome::AlreadySettled(follow_up)) => Ok(validation(format!(
-                    "That follow-up is already {}.",
-                    follow_up.status.as_str()
-                ))),
-                Err(FollowUpError::NotFound) => Ok(not_found("Follow-up not found.")),
-                Err(error) => Err(CommandError::internal(error)),
-            }
-        }
-        Command::UndoCorrection { arguments } => {
-            let fields = arguments.split_whitespace().collect::<Vec<_>>();
-            let [id, "confirm"] = fields.as_slice() else {
-                return Ok(validation("Usage: /memory undo <id> confirm"));
-            };
-            let Ok(id) = id.parse::<MemoryId>() else {
-                return Ok(validation("Usage: /memory undo <id> confirm"));
-            };
-            match services.undo_correction(user, id, context.now).await {
-                Ok(undone) => Ok(mutated(presentation::undone_correction(id, &undone))),
-                Err(error) => memory_failure(error),
-            }
-        }
-        Command::ForgetMemory { arguments } => {
-            let fields = arguments.split_whitespace().collect::<Vec<_>>();
-            let [id, "confirm"] = fields.as_slice() else {
-                return Ok(validation("Usage: /memory forget <id> confirm"));
-            };
-            let Ok(id) = id.parse::<MemoryId>() else {
-                return Ok(validation("Usage: /memory forget <id> confirm"));
-            };
-            match services.forget_memory(user, id).await {
-                Ok(true) => Ok(mutated("Memory permanently forgotten.")),
-                Ok(false) => Ok(not_found("Memory not found.")),
-                Err(error) => memory_failure(error),
-            }
-        }
-        Command::ExportMemory { target } => {
-            let target = match target.as_deref() {
-                None | Some("all") => None,
-                Some(id) => match id.parse::<MemoryId>() {
-                    Ok(id) => Some(id),
-                    Err(_) => return Ok(validation("Usage: /memory export [id|all]")),
-                },
-            };
-            let export = match services.export_memories(user, target).await {
-                Ok(export) => export,
-                Err(error) => return memory_failure(error),
-            };
-            let Some(bytes) = serialize_export(&export).map_err(CommandError::internal)? else {
-                return Ok(input_too_large(
-                    "Memory export exceeds the 10 MiB export limit.",
-                ));
-            };
-            let file_name = target
-                .map(|id| format!("memory-{id}.json"))
-                .unwrap_or_else(|| "memories.json".to_owned());
-            Ok(CommandOutcome {
-                artifact: Some(NeutralArtifact {
-                    file_name,
-                    media_type: "application/json".to_owned(),
-                    bytes,
-                }),
-                ..CommandOutcome::default()
-            })
-        }
-        Command::MemoryInference { value } => {
-            let Some(value) = value else {
-                let enabled = match services.memory_inference_enabled(user).await {
-                    Ok(enabled) => enabled,
-                    Err(error) => return memory_failure(error),
-                };
-                return Ok(display(inference_status(enabled)));
-            };
-            let enabled = match value.as_str() {
-                "on" => true,
-                "off" => false,
-                _ => return Ok(validation("Usage: /memory inference [on|off]")),
-            };
-            if let Err(error) = services
-                .set_memory_inference_enabled(user, enabled, context.now)
-                .await
-            {
-                return memory_failure(error);
-            }
-            Ok(mutated(inference_status(enabled)))
         }
         Command::CreateTodo { title } => {
             if title.is_empty() {
@@ -2445,7 +2080,8 @@ pub(crate) async fn execute(
                     ))
                 }
                 ["snooze", duration] => {
-                    let Some(duration) = parse_snooze_duration(duration) else {
+                    let Some(duration) = crate::reminder::commands::parse_snooze_duration(duration)
+                    else {
                         return Ok(proactive_usage());
                     };
                     let until = context.occurred_at + duration;
@@ -2579,19 +2215,19 @@ pub(crate) async fn execute(
     }
 }
 
-fn companion_usage() -> CommandOutcome {
+pub(crate) fn companion_usage() -> CommandOutcome {
     validation(
         "Usage: /companion [show|profile <balanced|warm|direct>|low_energy <1-168|off>|reset]",
     )
 }
 
-fn today_delivery_usage() -> CommandOutcome {
+pub(crate) fn today_delivery_usage() -> CommandOutcome {
     validation(
         "Usage: /today delivery [show|set daily <HH:MM>|set weekly <mon,tue,...> <HH:MM>|pause|resume [earlier|later|skip]|off confirm]",
     )
 }
 
-fn observability_usage(all_users: bool) -> CommandOutcome {
+pub(crate) fn observability_usage(all_users: bool) -> CommandOutcome {
     validation(if all_users {
         "Usage: /status [24h|7d|30d]"
     } else {
@@ -2599,7 +2235,7 @@ fn observability_usage(all_users: bool) -> CommandOutcome {
     })
 }
 
-fn approval_audit_usage(all_users: bool) -> CommandOutcome {
+pub(crate) fn approval_audit_usage(all_users: bool) -> CommandOutcome {
     validation(if all_users {
         "Usage: /approval status [24h|7d|30d]"
     } else {
@@ -2607,11 +2243,11 @@ fn approval_audit_usage(all_users: bool) -> CommandOutcome {
     })
 }
 
-fn observability_error(error: ObservabilityError) -> CommandError {
+pub(crate) fn observability_error(error: ObservabilityError) -> CommandError {
     CommandError::internal(error)
 }
 
-fn behavior_failure(error: BehaviorError) -> Result<CommandOutcome, CommandError> {
+pub(crate) fn behavior_failure(error: BehaviorError) -> Result<CommandOutcome, CommandError> {
     match error {
         BehaviorError::InvalidDuration => Ok(companion_usage()),
         BehaviorError::Forbidden => Ok(forbidden("Companion settings are unavailable.")),
@@ -2621,7 +2257,11 @@ fn behavior_failure(error: BehaviorError) -> Result<CommandOutcome, CommandError
     }
 }
 
-fn append_turn_outcome(outcome: &mut CommandOutcome, turn: TurnOutcome, timezone: chrono_tz::Tz) {
+pub(crate) fn append_turn_outcome(
+    outcome: &mut CommandOutcome,
+    turn: TurnOutcome,
+    timezone: chrono_tz::Tz,
+) {
     match turn {
         TurnOutcome::Completed(response) => {
             outcome.display.messages.push(response.text);
@@ -2635,35 +2275,35 @@ fn append_turn_outcome(outcome: &mut CommandOutcome, turn: TurnOutcome, timezone
     }
 }
 
-fn display(message: impl Into<String>) -> CommandOutcome {
+pub(crate) fn display(message: impl Into<String>) -> CommandOutcome {
     CommandOutcome::display(message)
 }
 
-fn validation(message: impl Into<String>) -> CommandOutcome {
+pub(crate) fn validation(message: impl Into<String>) -> CommandOutcome {
     CommandOutcome::with_status(message, CommandStatus::Validation)
 }
 
-fn forbidden(message: impl Into<String>) -> CommandOutcome {
+pub(crate) fn forbidden(message: impl Into<String>) -> CommandOutcome {
     CommandOutcome::with_status(message, CommandStatus::Forbidden)
 }
 
-fn not_found(message: impl Into<String>) -> CommandOutcome {
+pub(crate) fn not_found(message: impl Into<String>) -> CommandOutcome {
     CommandOutcome::with_status(message, CommandStatus::NotFound)
 }
 
-fn conflict(message: impl Into<String>) -> CommandOutcome {
+pub(crate) fn conflict(message: impl Into<String>) -> CommandOutcome {
     CommandOutcome::with_status(message, CommandStatus::Conflict)
 }
 
-fn input_too_large(message: impl Into<String>) -> CommandOutcome {
+pub(crate) fn input_too_large(message: impl Into<String>) -> CommandOutcome {
     CommandOutcome::with_status(message, CommandStatus::InputTooLarge)
 }
 
-fn mutated(message: impl Into<String>) -> CommandOutcome {
+pub(crate) fn mutated(message: impl Into<String>) -> CommandOutcome {
     CommandOutcome::mutation(message)
 }
 
-fn catalog_failure(error: CatalogError) -> Result<CommandOutcome, CommandError> {
+pub(crate) fn catalog_failure(error: CatalogError) -> Result<CommandOutcome, CommandError> {
     match error {
         CatalogError::DiscoveryUnavailable(reason) => Err(CommandError::unavailable(reason, error)),
         CatalogError::Discovery(message) => Ok(validation(message)),
@@ -2679,65 +2319,7 @@ fn catalog_failure(error: CatalogError) -> Result<CommandOutcome, CommandError> 
     }
 }
 
-/// Splits `/remember [project=<project-id>] <text>` into its scope and text.
-fn remember_arguments(arguments: &str) -> Option<(crate::memory::MemoryScope, &str)> {
-    use crate::memory::MemoryScope;
-
-    let arguments = arguments.trim();
-    let (scope, content) = match arguments.strip_prefix("project=") {
-        Some(rest) => {
-            let (id, content) = rest.split_once(char::is_whitespace)?;
-            (MemoryScope::Project(id.parse().ok()?), content.trim())
-        }
-        None => (MemoryScope::General, arguments),
-    };
-    (!content.is_empty()).then_some((scope, content))
-}
-
-fn memory_failure(error: MemoryError) -> Result<CommandOutcome, CommandError> {
-    match error {
-        MemoryError::InvalidContent
-        | MemoryError::ObviousSecret
-        | MemoryError::InvalidQuery
-        | MemoryError::InvalidListLimit
-        | MemoryError::InvalidContextLimit
-        | MemoryError::InvalidConfidence
-        | MemoryError::InvalidExtractorMetadata
-        | MemoryError::InvalidExpiration
-        | MemoryError::InvalidIdempotencyKey
-        | MemoryError::InvalidSelection
-        | MemoryError::TooManyCandidates => {
-            Ok(validation("Memory input is invalid or exceeds its limit."))
-        }
-        MemoryError::NotFound => Ok(not_found("Memory not found.")),
-        MemoryError::ProjectNotFound => Ok(not_found("Project not found or archived.")),
-        MemoryError::ProjectMemoryLimit => Ok(conflict(
-            "This project already has its maximum number of attached memories.",
-        )),
-        MemoryError::ScopeConflict(id) => Ok(conflict(format!(
-            "Memory {id} already says this in another scope. Move it with /project attach or /project detach."
-        ))),
-        MemoryError::Forbidden => Ok(forbidden("This memory operation is not permitted.")),
-        MemoryError::ExportTooLarge => {
-            Ok(input_too_large("Memory export exceeds the export limit."))
-        }
-        MemoryError::InferenceUnavailable => Ok(conflict(
-            "Automatic memory inference is unavailable because its extraction model is missing, disabled, or unsupported.",
-        )),
-        MemoryError::InferenceDisabled
-        | MemoryError::JobTransitionConflict
-        | MemoryError::InvocationMemoryConflict => Ok(conflict(
-            "The memory operation conflicts with its current state.",
-        )),
-        MemoryError::Orm(_)
-        | MemoryError::Catalog(_)
-        | MemoryError::InvalidStoredValue(_)
-        | MemoryError::InvalidTimestamp
-        | MemoryError::InvalidId(_) => Err(CommandError::internal(error)),
-    }
-}
-
-fn proactive_failure(error: ProactiveError) -> Result<CommandOutcome, CommandError> {
+pub(crate) fn proactive_failure(error: ProactiveError) -> Result<CommandOutcome, CommandError> {
     match error {
         ProactiveError::Unavailable => Ok(conflict(
             "Proactive check-ins are unavailable because their configured model is missing, disabled, or unsupported.",
@@ -2757,7 +2339,10 @@ fn proactive_failure(error: ProactiveError) -> Result<CommandOutcome, CommandErr
     }
 }
 
-fn proactive_mutation_outcome(applied: bool, message: impl Into<String>) -> CommandOutcome {
+pub(crate) fn proactive_mutation_outcome(
+    applied: bool,
+    message: impl Into<String>,
+) -> CommandOutcome {
     if applied {
         mutated(message)
     } else {
@@ -2765,37 +2350,20 @@ fn proactive_mutation_outcome(applied: bool, message: impl Into<String>) -> Comm
     }
 }
 
-fn proactive_usage() -> CommandOutcome {
+pub(crate) fn proactive_usage() -> CommandOutcome {
     validation(
         "Usage: /proactive [show|on|off|quiet <HH:MM> <HH:MM>|limit <1-3>|snooze <Nh|Nd|off>]",
     )
 }
 
-fn reminder_snooze_usage() -> CommandOutcome {
-    validation("Usage: /reminder snooze <reminder-id> <Nh|Nd> (maximum 30 days)")
-}
-
-fn parse_quiet_hours(start: &str, end: &str) -> Option<(NaiveTime, NaiveTime)> {
+pub(crate) fn parse_quiet_hours(start: &str, end: &str) -> Option<(NaiveTime, NaiveTime)> {
     let parse = |value| NaiveTime::parse_from_str(value, "%H:%M").ok();
     let start = parse(start)?;
     let end = parse(end)?;
     (start != end).then_some((start, end))
 }
 
-fn parse_snooze_duration(value: &str) -> Option<chrono::TimeDelta> {
-    if let Some(number) = value.strip_suffix('h') {
-        let number = number.parse::<i64>().ok()?;
-        return (1..=720)
-            .contains(&number)
-            .then(|| chrono::TimeDelta::hours(number));
-    }
-    let number = value.strip_suffix('d')?.parse::<i64>().ok()?;
-    (1..=30)
-        .contains(&number)
-        .then(|| chrono::TimeDelta::days(number))
-}
-
-fn todo_failure(error: TodoError) -> Result<CommandOutcome, CommandError> {
+pub(crate) fn todo_failure(error: TodoError) -> Result<CommandOutcome, CommandError> {
     match error {
         TodoError::InvalidTitle
         | TodoError::InvalidNotes
@@ -2820,7 +2388,7 @@ fn todo_failure(error: TodoError) -> Result<CommandOutcome, CommandError> {
     }
 }
 
-fn todo_mutation_outcome(outcome: TodoMutationOutcome, message: &str) -> CommandOutcome {
+pub(crate) fn todo_mutation_outcome(outcome: TodoMutationOutcome, message: &str) -> CommandOutcome {
     match outcome {
         TodoMutationOutcome::Applied(todo) | TodoMutationOutcome::Replayed(todo) => {
             mutated(format!("{message}: {}", todo.id))
@@ -2834,7 +2402,7 @@ fn todo_mutation_outcome(outcome: TodoMutationOutcome, message: &str) -> Command
     }
 }
 
-fn calendar_failure(error: CalendarError) -> Result<CommandOutcome, CommandError> {
+pub(crate) fn calendar_failure(error: CalendarError) -> Result<CommandOutcome, CommandError> {
     match error {
         CalendarError::InvalidName
         | CalendarError::InvalidLocator
@@ -2870,29 +2438,29 @@ fn calendar_failure(error: CalendarError) -> Result<CommandOutcome, CommandError
     }
 }
 
-fn calendar_add_usage() -> CommandOutcome {
+pub(crate) fn calendar_add_usage() -> CommandOutcome {
     validation("Usage: /calendar add <name> | <absolute-path-or-https-url>")
 }
 
-fn calendar_refresh_usage() -> CommandOutcome {
+pub(crate) fn calendar_refresh_usage() -> CommandOutcome {
     validation("Usage: /calendar refresh <calendar-id> <revision>")
 }
 
-fn calendar_sync_usage() -> CommandOutcome {
+pub(crate) fn calendar_sync_usage() -> CommandOutcome {
     validation("Usage: /calendar sync <calendar-id> <revision> <off|hourly|6h|daily>")
 }
 
-fn calendar_remove_usage() -> CommandOutcome {
+pub(crate) fn calendar_remove_usage() -> CommandOutcome {
     validation("Usage: /calendar remove <calendar-id> <revision> confirm")
 }
 
-fn calendar_agenda_usage() -> CommandOutcome {
+pub(crate) fn calendar_agenda_usage() -> CommandOutcome {
     validation("Usage: /calendar agenda [1-31]")
 }
 
 /// The chat message sent when the owner runs a skill. The owner approved these instructions,
 /// so they are sent as the owner's own request rather than as untrusted data.
-fn skill_request(skill: &Skill, request: &str) -> String {
+pub(crate) fn skill_request(skill: &Skill, request: &str) -> String {
     let request = request.trim();
     let request = if request.is_empty() {
         "(none; follow the skill as written)"
@@ -2905,7 +2473,7 @@ fn skill_request(skill: &Skill, request: &str) -> String {
     )
 }
 
-fn skill_failure(error: SkillError) -> Result<CommandOutcome, CommandError> {
+pub(crate) fn skill_failure(error: SkillError) -> Result<CommandOutcome, CommandError> {
     match error {
         SkillError::InvalidName => Ok(validation(
             "Skill names use lowercase letters, digits, and hyphens, like compare-listing.",
@@ -2929,7 +2497,7 @@ fn skill_failure(error: SkillError) -> Result<CommandOutcome, CommandError> {
 }
 
 /// Splits `<source> confirm <code>` from the right, so sources may contain spaces.
-fn split_import_confirmation(arguments: &str) -> (&str, Option<&str>) {
+pub(crate) fn split_import_confirmation(arguments: &str) -> (&str, Option<&str>) {
     let arguments = arguments.trim();
     if let Some((rest, code)) = arguments.rsplit_once(char::is_whitespace)
         && let Some(source) = rest.trim_end().strip_suffix("confirm")
@@ -2940,7 +2508,7 @@ fn split_import_confirmation(arguments: &str) -> (&str, Option<&str>) {
     (arguments, None)
 }
 
-fn skill_file_failure(error: SkillFileError) -> Result<CommandOutcome, CommandError> {
+pub(crate) fn skill_file_failure(error: SkillFileError) -> Result<CommandOutcome, CommandError> {
     match error {
         SkillFileError::Skill(SkillError::InvalidDescription) => Ok(validation(format!(
             "The skill description must be 1 to {MAX_DESCRIPTION_BYTES} bytes."
@@ -2968,7 +2536,7 @@ fn skill_file_failure(error: SkillFileError) -> Result<CommandOutcome, CommandEr
     }
 }
 
-fn project_failure(error: ProjectError) -> Result<CommandOutcome, CommandError> {
+pub(crate) fn project_failure(error: ProjectError) -> Result<CommandOutcome, CommandError> {
     match error {
         ProjectError::InvalidName
         | ProjectError::InvalidIdempotencyKey
@@ -3002,7 +2570,10 @@ fn project_failure(error: ProjectError) -> Result<CommandOutcome, CommandError> 
     }
 }
 
-fn project_mutation_outcome(outcome: ProjectMutationOutcome, message: &str) -> CommandOutcome {
+pub(crate) fn project_mutation_outcome(
+    outcome: ProjectMutationOutcome,
+    message: &str,
+) -> CommandOutcome {
     match outcome {
         ProjectMutationOutcome::Applied(project) => mutated(format!(
             "{message}: {} (revision {})",
@@ -3018,7 +2589,7 @@ fn project_mutation_outcome(outcome: ProjectMutationOutcome, message: &str) -> C
     }
 }
 
-async fn project_resource_mutation(
+pub(crate) async fn project_resource_mutation(
     services: &ApplicationServices,
     user: &User,
     context: &CommandContext<'_>,
@@ -3076,22 +2647,22 @@ async fn project_resource_mutation(
     }
 }
 
-fn project_rename_usage() -> CommandOutcome {
+pub(crate) fn project_rename_usage() -> CommandOutcome {
     validation("Usage: /project rename <project-id> <revision> <name>")
 }
 
-fn project_archive_usage() -> CommandOutcome {
+pub(crate) fn project_archive_usage() -> CommandOutcome {
     validation("Usage: /project archive <project-id> <revision> confirm")
 }
 
-fn project_resource_usage(attach: bool) -> CommandOutcome {
+pub(crate) fn project_resource_usage(attach: bool) -> CommandOutcome {
     validation(format!(
         "Usage: /project {} <project-id> <revision> <todo|reminder|memory|routine|conversation> <resource-id>",
         if attach { "attach" } else { "detach" }
     ))
 }
 
-fn automation_failure(error: AutomationError) -> Result<CommandOutcome, CommandError> {
+pub(crate) fn automation_failure(error: AutomationError) -> Result<CommandOutcome, CommandError> {
     match error {
         AutomationError::InvalidContent
         | AutomationError::InvalidRecurrence
@@ -3135,7 +2706,7 @@ fn automation_failure(error: AutomationError) -> Result<CommandOutcome, CommandE
     }
 }
 
-fn today_failure(error: TodayError) -> Result<CommandOutcome, CommandError> {
+pub(crate) fn today_failure(error: TodayError) -> Result<CommandOutcome, CommandError> {
     match error {
         TodayError::Todo(error) => todo_failure(error),
         TodayError::Reminder(error) => Err(CommandError::internal(error)),
@@ -3146,7 +2717,7 @@ fn today_failure(error: TodayError) -> Result<CommandOutcome, CommandError> {
     }
 }
 
-fn agent_action_failure(error: AutomationError) -> Result<CommandOutcome, CommandError> {
+pub(crate) fn agent_action_failure(error: AutomationError) -> Result<CommandOutcome, CommandError> {
     match error {
         AutomationError::NotFound => Ok(not_found("Routine action not found.")),
         AutomationError::AgentActionUnavailable => Ok(conflict(
@@ -3156,7 +2727,7 @@ fn agent_action_failure(error: AutomationError) -> Result<CommandOutcome, Comman
     }
 }
 
-fn automation_mutation_outcome(
+pub(crate) fn automation_mutation_outcome(
     outcome: AutomationMutationOutcome,
     message: &str,
 ) -> CommandOutcome {
@@ -3174,7 +2745,7 @@ fn automation_mutation_outcome(
     }
 }
 
-fn parse_recurrence_prefix(arguments: &str) -> Option<(RecurrenceRule, &str)> {
+pub(crate) fn parse_recurrence_prefix(arguments: &str) -> Option<(RecurrenceRule, &str)> {
     let (cadence, remainder) = split_argument(arguments)?;
     let (time, remainder, weekdays) = match cadence {
         "daily" => {
@@ -3192,7 +2763,7 @@ fn parse_recurrence_prefix(arguments: &str) -> Option<(RecurrenceRule, &str)> {
     Some((recurrence, remainder))
 }
 
-fn parse_recurrence_rule(time: &str, weekdays: Option<&str>) -> Option<RecurrenceRule> {
+pub(crate) fn parse_recurrence_rule(time: &str, weekdays: Option<&str>) -> Option<RecurrenceRule> {
     let time = NaiveTime::parse_from_str(time, "%H:%M")
         .or_else(|_| NaiveTime::parse_from_str(time, "%H:%M:%S"))
         .ok()?;
@@ -3215,7 +2786,7 @@ fn parse_recurrence_rule(time: &str, weekdays: Option<&str>) -> Option<Recurrenc
     RecurrenceRule::weekly(time, mask).ok()
 }
 
-fn parse_automation_create(arguments: &str) -> Option<(RecurrenceRule, String)> {
+pub(crate) fn parse_automation_create(arguments: &str) -> Option<(RecurrenceRule, String)> {
     let (recurrence, content) = parse_recurrence_prefix(arguments)?;
     let content = content.trim().to_owned();
     if content.is_empty() {
@@ -3224,7 +2795,7 @@ fn parse_automation_create(arguments: &str) -> Option<(RecurrenceRule, String)> 
     Some((recurrence, content))
 }
 
-fn parse_routine_schedule(arguments: &str) -> Option<(AutomationId, RecurrenceRule)> {
+pub(crate) fn parse_routine_schedule(arguments: &str) -> Option<(AutomationId, RecurrenceRule)> {
     let fields = arguments.split_whitespace().collect::<Vec<_>>();
     match fields.as_slice() {
         [id, "daily", time] => Some((id.parse().ok()?, parse_recurrence_rule(time, None)?)),
@@ -3236,7 +2807,7 @@ fn parse_routine_schedule(arguments: &str) -> Option<(AutomationId, RecurrenceRu
     }
 }
 
-fn parse_routine_create(
+pub(crate) fn parse_routine_create(
     arguments: &str,
 ) -> Option<(
     RecurrenceRule,
@@ -3272,37 +2843,37 @@ fn parse_routine_create(
     }
 }
 
-fn routine_create_usage() -> CommandOutcome {
+pub(crate) fn routine_create_usage() -> CommandOutcome {
     validation(format!("Usage: {}", super::catalog::ROUTINE_CREATE_USAGE))
 }
 
-fn routine_goal_usage() -> CommandOutcome {
+pub(crate) fn routine_goal_usage() -> CommandOutcome {
     validation("Usage: /routine goal <routine-id> <goal>")
 }
 
-fn routine_schedule_usage() -> CommandOutcome {
+pub(crate) fn routine_schedule_usage() -> CommandOutcome {
     validation("Usage: /routine schedule <routine-id> <daily HH:MM|weekly mon,wed HH:MM>")
 }
 
-fn routine_model_usage() -> CommandOutcome {
+pub(crate) fn routine_model_usage() -> CommandOutcome {
     validation("Usage: /routine model <routine-id> <model-alias>")
 }
 
-fn routine_scope_usage() -> CommandOutcome {
+pub(crate) fn routine_scope_usage() -> CommandOutcome {
     validation("Usage: /routine scope <routine-id> <all|todos[,reminders,automations]>")
 }
 
-fn automation_create_usage() -> CommandOutcome {
+pub(crate) fn automation_create_usage() -> CommandOutcome {
     validation(
         "Usage: /automation create daily <HH:MM> <text> or /automation create weekly <mon,wed> <HH:MM> <text>",
     )
 }
 
-fn automation_resume_usage() -> CommandOutcome {
+pub(crate) fn automation_resume_usage() -> CommandOutcome {
     validation("Usage: /automation resume <automation-id> [earlier|later|skip]")
 }
 
-fn parse_todo_filter(arguments: &str) -> Option<TodoListFilter> {
+pub(crate) fn parse_todo_filter(arguments: &str) -> Option<TodoListFilter> {
     let fields = arguments.split_whitespace().collect::<Vec<_>>();
     if fields.len() > 3 {
         return None;
@@ -3336,34 +2907,38 @@ fn parse_todo_filter(arguments: &str) -> Option<TodoListFilter> {
     })
 }
 
-fn split_argument(value: &str) -> Option<(&str, &str)> {
+pub(crate) fn split_argument(value: &str) -> Option<(&str, &str)> {
     let value = value.trim_start();
     let split_at = value.find(char::is_whitespace)?;
     let remainder = value[split_at..].trim_start();
     (!remainder.is_empty()).then_some((&value[..split_at], remainder))
 }
 
-fn todo_update_usage() -> CommandOutcome {
+pub(crate) fn todo_update_usage() -> CommandOutcome {
     validation("Usage: /todo update <todo-id> <title|notes|priority|due_at|notification> <value>")
 }
 
-fn todo_idempotency_key(source: &SourceEvent, action: &str) -> String {
+pub(crate) fn todo_idempotency_key(source: &SourceEvent, action: &str) -> String {
     productivity_idempotency_key("todo", source, action)
 }
 
-fn project_idempotency_key(source: &SourceEvent, action: &str) -> String {
+pub(crate) fn project_idempotency_key(source: &SourceEvent, action: &str) -> String {
     productivity_idempotency_key("project", source, action)
 }
 
-fn calendar_idempotency_key(source: &SourceEvent, action: &str) -> String {
+pub(crate) fn calendar_idempotency_key(source: &SourceEvent, action: &str) -> String {
     productivity_idempotency_key("calendar", source, action)
 }
 
-fn automation_idempotency_key(source: &SourceEvent, action: &str) -> String {
+pub(crate) fn automation_idempotency_key(source: &SourceEvent, action: &str) -> String {
     productivity_idempotency_key("automation", source, action)
 }
 
-fn productivity_idempotency_key(domain: &str, source: &SourceEvent, action: &str) -> String {
+pub(crate) fn productivity_idempotency_key(
+    domain: &str,
+    source: &SourceEvent,
+    action: &str,
+) -> String {
     let mut hash = Sha256::new();
     for field in [
         action.as_bytes(),
@@ -3378,15 +2953,7 @@ fn productivity_idempotency_key(domain: &str, source: &SourceEvent, action: &str
     format!("{domain}:v1:{}", &digest[..32])
 }
 
-fn inference_status(enabled: bool) -> &'static str {
-    if enabled {
-        "Automatic inferred memory retrieval and extraction is on."
-    } else {
-        "Automatic inferred memory retrieval and extraction is off. Existing inferred memories are retained."
-    }
-}
-
-fn catalog_error(error: CatalogError) -> CommandError {
+pub(crate) fn catalog_error(error: CatalogError) -> CommandError {
     match error {
         CatalogError::NotFound | CatalogError::ModelUnavailable => {
             CommandError::not_found("Catalog entry was not found.", error)
@@ -3398,7 +2965,7 @@ fn catalog_error(error: CatalogError) -> CommandError {
     }
 }
 
-fn identity_error(error: IdentityError) -> CommandError {
+pub(crate) fn identity_error(error: IdentityError) -> CommandError {
     match error {
         IdentityError::Forbidden => {
             CommandError::forbidden("This operation is not permitted.", error)
@@ -3407,7 +2974,7 @@ fn identity_error(error: IdentityError) -> CommandError {
     }
 }
 
-fn api_token_error(error: ApiTokenError) -> CommandError {
+pub(crate) fn api_token_error(error: ApiTokenError) -> CommandError {
     match error {
         ApiTokenError::NotFound => CommandError::not_found("API token not found.", error),
         ApiTokenError::Forbidden => {
@@ -3417,7 +2984,7 @@ fn api_token_error(error: ApiTokenError) -> CommandError {
     }
 }
 
-fn conversation_error(error: ConversationError) -> CommandError {
+pub(crate) fn conversation_error(error: ConversationError) -> CommandError {
     if matches!(error, ConversationError::InputTooLarge) {
         return CommandError::input_too_large(
             "That message is too large for the selected model's context window.",
@@ -3469,15 +3036,17 @@ fn conversation_error(error: ConversationError) -> CommandError {
     }
 }
 
-fn valid_uuid(value: &str) -> bool {
+pub(crate) fn valid_uuid(value: &str) -> bool {
     Uuid::parse_str(value).is_ok()
 }
 
-fn positive_u32(value: &str) -> Option<u32> {
+pub(crate) fn positive_u32(value: &str) -> Option<u32> {
     value.parse().ok().filter(|value| *value > 0)
 }
 
-fn serialize_export<T: serde::Serialize>(export: &T) -> Result<Option<Vec<u8>>, serde_json::Error> {
+pub(crate) fn serialize_export<T: serde::Serialize>(
+    export: &T,
+) -> Result<Option<Vec<u8>>, serde_json::Error> {
     let mut writer = LimitedWriter::new(MAX_EXPORT_BYTES);
     match serde_json::to_writer_pretty(&mut writer, export) {
         Ok(()) => Ok(Some(writer.bytes)),
@@ -3560,10 +3129,11 @@ mod tests {
 
     use super::{
         Command, CommandContext, CommandStatus, LimitedWriter, MAX_EXPORT_BYTES, catalog_failure,
-        conversation_error, execute, memory_failure, parse_automation_create, parse_routine_create,
+        conversation_error, execute, parse_automation_create, parse_routine_create,
         parse_routine_schedule, parse_todo_filter, positive_u32, productivity_idempotency_key,
         todo_failure, todo_idempotency_key, todo_mutation_outcome, valid_uuid,
     };
+    use crate::memory::commands::memory_failure;
 
     #[test]
     fn validates_executor_arguments() {
@@ -3795,9 +3365,9 @@ mod tests {
         let (_directory, services, user, memories, conversation_store) = test_services(true).await;
         let sensitive = execute(
             &services,
-            Command::Remember {
+            Command::Memory(crate::memory::commands::MemoryCommand::Remember {
                 content: "I am Sikh, take insulin, and support Labour".into(),
-            },
+            }),
             context(&user, "remember-sensitive"),
         )
         .await
@@ -3807,9 +3377,9 @@ mod tests {
 
         let created = execute(
             &services,
-            Command::Remember {
+            Command::Memory(crate::memory::commands::MemoryCommand::Remember {
                 content: "Prefers jasmine tea".into(),
-            },
+            }),
             context(&user, "remember"),
         )
         .await
@@ -3824,7 +3394,7 @@ mod tests {
 
         let listed = execute(
             &services,
-            Command::ListMemories { filter: None },
+            Command::Memory(crate::memory::commands::MemoryCommand::List { filter: None }),
             context(&user, "list"),
         )
         .await
@@ -3834,9 +3404,9 @@ mod tests {
 
         let edited = execute(
             &services,
-            Command::EditMemory {
+            Command::Memory(crate::memory::commands::MemoryCommand::Edit {
                 arguments: format!("{id} Prefers oolong tea"),
-            },
+            }),
             context(&user, "edit"),
         )
         .await
@@ -3844,9 +3414,9 @@ mod tests {
         assert!(edited.mutation_performed);
         let shown = execute(
             &services,
-            Command::ShowMemory {
+            Command::Memory(crate::memory::commands::MemoryCommand::Show {
                 id: Some(id.clone()),
-            },
+            }),
             context(&user, "show"),
         )
         .await
@@ -3864,9 +3434,9 @@ mod tests {
         let expected_expiration = expiration_context.occurred_at + TimeDelta::days(30);
         let expiration = execute(
             &services,
-            Command::ExpireMemory {
+            Command::Memory(crate::memory::commands::MemoryCommand::Expire {
                 arguments: format!("{id} 30"),
-            },
+            }),
             expiration_context,
         )
         .await
@@ -3879,9 +3449,9 @@ mod tests {
         );
         let expiring = execute(
             &services,
-            Command::ShowMemory {
+            Command::Memory(crate::memory::commands::MemoryCommand::Show {
                 id: Some(id.clone()),
-            },
+            }),
             context(&user, "show-expiration"),
         )
         .await
@@ -3890,9 +3460,9 @@ mod tests {
 
         let superseded = execute(
             &services,
-            Command::SupersedeMemory {
+            Command::Memory(crate::memory::commands::MemoryCommand::Supersede {
                 arguments: format!("{id} Prefers coffee"),
-            },
+            }),
             context(&user, "supersede"),
         )
         .await
@@ -3901,9 +3471,9 @@ mod tests {
         assert!(superseded.display.render().contains("superseded by"));
         let archived = execute(
             &services,
-            Command::ShowMemory {
+            Command::Memory(crate::memory::commands::MemoryCommand::Show {
                 id: Some(id.clone()),
-            },
+            }),
             context(&user, "show-archived"),
         )
         .await
@@ -3913,9 +3483,9 @@ mod tests {
 
         let inference = execute(
             &services,
-            Command::MemoryInference {
+            Command::Memory(crate::memory::commands::MemoryCommand::Inference {
                 value: Some("on".into()),
-            },
+            }),
             context(&user, "inference"),
         )
         .await
@@ -3953,9 +3523,9 @@ mod tests {
             .unwrap();
         let promoted = execute(
             &services,
-            Command::Remember {
+            Command::Memory(crate::memory::commands::MemoryCommand::Remember {
                 content: "Prefers green tea".into(),
-            },
+            }),
             context(&user, "promote"),
         )
         .await
@@ -3969,9 +3539,9 @@ mod tests {
 
         let exported = execute(
             &services,
-            Command::ExportMemory {
+            Command::Memory(crate::memory::commands::MemoryCommand::Export {
                 target: Some(id.clone()),
-            },
+            }),
             context(&user, "memory-export"),
         )
         .await
@@ -4173,9 +3743,9 @@ mod tests {
 
         let outcome = execute(
             &services,
-            Command::MemoryInference {
+            Command::Memory(crate::memory::commands::MemoryCommand::Inference {
                 value: Some("on".into()),
-            },
+            }),
             context(&user, "inference-unavailable"),
         )
         .await
@@ -4190,9 +3760,9 @@ mod tests {
 
         let off = execute(
             &services,
-            Command::MemoryInference {
+            Command::Memory(crate::memory::commands::MemoryCommand::Inference {
                 value: Some("off".into()),
-            },
+            }),
             context(&user, "inference-off-unavailable"),
         )
         .await
@@ -4902,15 +4472,19 @@ mod tests {
 
         let id: crate::project::ProjectId = "550e8400-e29b-41d4-a716-446655440000".parse().unwrap();
         assert_eq!(
-            super::remember_arguments("  Prefers tea "),
+            crate::memory::commands::remember_arguments("  Prefers tea "),
             Some((MemoryScope::General, "Prefers tea"))
         );
         assert_eq!(
-            super::remember_arguments(&format!("project={id} Parking matters")),
+            crate::memory::commands::remember_arguments(&format!("project={id} Parking matters")),
             Some((MemoryScope::Project(id), "Parking matters"))
         );
         for invalid in ["", "project=not-an-id text", &format!("project={id}"), "  "] {
-            assert_eq!(super::remember_arguments(invalid), None, "{invalid:?}");
+            assert_eq!(
+                crate::memory::commands::remember_arguments(invalid),
+                None,
+                "{invalid:?}"
+            );
         }
     }
 
@@ -4919,7 +4493,7 @@ mod tests {
         let (directory, services, user, _, _) = test_services(true).await;
         let empty = execute(
             &services,
-            Command::ListFollowUps,
+            Command::FollowUp(crate::follow_up::commands::FollowUpCommand::List),
             context(&user, "follow-ups-empty"),
         )
         .await
@@ -4952,7 +4526,7 @@ mod tests {
 
         let listed = execute(
             &services,
-            Command::ListFollowUps,
+            Command::FollowUp(crate::follow_up::commands::FollowUpCommand::List),
             context(&user, "follow-ups"),
         )
         .await
@@ -4980,9 +4554,9 @@ mod tests {
         let cancel = async |operation: &str| {
             execute(
                 &services,
-                Command::CancelFollowUp {
+                Command::FollowUp(crate::follow_up::commands::FollowUpCommand::Cancel {
                     id: Some(follow_up.id.to_string()),
-                },
+                }),
                 context(&user, operation),
             )
             .await
@@ -5002,7 +4576,7 @@ mod tests {
         );
         let invalid = execute(
             &services,
-            Command::CancelFollowUp { id: None },
+            Command::FollowUp(crate::follow_up::commands::FollowUpCommand::Cancel { id: None }),
             context(&user, "cancel-invalid"),
         )
         .await

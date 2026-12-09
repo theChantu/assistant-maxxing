@@ -29,7 +29,7 @@ mod workspace_ui;
 use workspace_ui::{Click, Hit, handle_mouse};
 
 use super::control::CompletionValue;
-use crate::command::catalog::{COMMANDS, CommandSpec, CompletionSource};
+use crate::command::catalog::{CommandSpec, CompletionSource, commands};
 
 use super::control::{
     GameSessionLaunch, InboxControlItem, LocalControlClient, LocalControlError,
@@ -1432,7 +1432,7 @@ fn command_hints(input: &str) -> Option<CommandHints> {
     } else {
         typed
     };
-    let actions = COMMANDS
+    let actions = commands()
         .iter()
         .filter(|spec| spec.name.starts_with(&prefix))
         .take(MAX_COMMAND_HINTS)
@@ -1472,7 +1472,7 @@ fn argument_slot(input: &str) -> Option<(CompletionSource, usize)> {
         let spec = crate::command::catalog::find(name)?;
         let source = spec.completion_source(&[])?;
         // Keep command-name navigation for prefixes such as /model and /model browse.
-        if COMMANDS
+        if commands()
             .iter()
             .any(|other| other.name != name && other.name.starts_with(name))
         {

@@ -25,7 +25,7 @@ use uuid::Uuid;
 use crate::{
     application::ApplicationServices,
     command::{
-        CommandClass, CommandContext, CommandOutcome, ParsedInput, catalog::COMMANDS, execute,
+        CommandClass, CommandContext, CommandOutcome, ParsedInput, catalog, execute,
         outcome::CommandStatus, parse,
     },
     game_advisor::{GameAdvisorError, ReflectionAdviceChoice, ReflectionAdviceInput},
@@ -159,7 +159,7 @@ async fn commands() -> axum::Json<CommandsResponse> {
     axum::Json(CommandsResponse {
         api_version: API_VERSION.to_owned(),
         request_id: request_id(),
-        commands: COMMANDS
+        commands: catalog::commands()
             .iter()
             .map(|spec| Command {
                 name: spec.name.to_owned(),

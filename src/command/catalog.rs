@@ -138,7 +138,8 @@ fn complete_skill_second(preceding: &[&str]) -> Option<CompletionSource> {
 pub(super) const ROUTINE_CREATE_USAGE: &str =
     "/routine create <daily HH:MM|weekly mon,wed HH:MM> [actions=<policy>] [tools=<scope>] <goal>";
 
-pub(crate) const COMMANDS: &[CommandSpec] = &[
+/// Commands that belong to no single feature.
+const CORE_COMMANDS: &[CommandSpec] = &[
     spec(
         "docs",
         "/docs [command]",
@@ -362,114 +363,6 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         "/reject [approval-id]",
         ArgumentCount::AtMost(1),
         |args| Command::DecideApproval { approval_id: args.first(), decision: ApprovalDecision::Reject },
-    ),
-    spec(
-        "reminder",
-        "/reminder [active|all]",
-        ArgumentCount::AtMost(1),
-        |args| Command::ListReminders { filter: args.first() },
-    ),
-    spec(
-        "reminder list",
-        "/reminder list [active|all]",
-        ArgumentCount::AtMost(1),
-        |args| Command::ListReminders { filter: args.first() },
-    ),
-    spec(
-        "reminder cancel",
-        "/reminder cancel <reminder-id> confirm",
-        ArgumentCount::AtMost(2),
-        |args| Command::CancelReminder { arguments: args.text() },
-    ),
-    spec(
-        "remember",
-        "/remember [project=<project-id>] <text>",
-        ArgumentCount::Any,
-        |args| Command::Remember { content: args.text() },
-    ),
-    spec(
-        "memory",
-        "/memory [all|explicit|inferred]",
-        ArgumentCount::AtMost(1),
-        |args| Command::ListMemories { filter: args.first() },
-    ),
-    spec(
-        "memory list",
-        "/memory list [all|explicit|inferred]",
-        ArgumentCount::AtMost(1),
-        |args| Command::ListMemories { filter: args.first() },
-    ),
-    spec(
-        "memory show",
-        "/memory show <id>",
-        ArgumentCount::AtMost(1),
-        |args| Command::ShowMemory { id: args.first() },
-    ),
-    spec(
-        "memory edit",
-        "/memory edit <id> <replacement>",
-        ArgumentCount::Any,
-        |args| Command::EditMemory { arguments: args.text() },
-    ),
-    spec(
-        "memory supersede",
-        "/memory supersede <id> <replacement>",
-        ArgumentCount::Any,
-        |args| Command::SupersedeMemory { arguments: args.text() },
-    ),
-    spec(
-        "memory expire",
-        "/memory expire <id> <days|never>",
-        ArgumentCount::AtMost(2),
-        |args| Command::ExpireMemory { arguments: args.text() },
-    ),
-    spec(
-        "memory forget",
-        "/memory forget <id> confirm",
-        ArgumentCount::AtMost(2),
-        |args| Command::ForgetMemory { arguments: args.text() },
-    ),
-    spec(
-        "memory undo",
-        "/memory undo <id> confirm",
-        ArgumentCount::AtMost(2),
-        |args| Command::UndoCorrection { arguments: args.text() },
-    ),
-    spec(
-        "followup",
-        "/followup",
-        ArgumentCount::Exactly(0),
-        |_| Command::ListFollowUps,
-    ),
-    spec(
-        "followup list",
-        "/followup list",
-        ArgumentCount::Exactly(0),
-        |_| Command::ListFollowUps,
-    ),
-    spec(
-        "followup cancel",
-        "/followup cancel <id>",
-        ArgumentCount::AtMost(1),
-        |args| Command::CancelFollowUp { id: args.first() },
-    ),
-    spec(
-        "memory why",
-        "/memory why",
-        ArgumentCount::Exactly(0),
-        |_| Command::ExplainMemories,
-    ),
-    spec(
-        "memory export",
-        "/memory export [id|all]",
-        ArgumentCount::AtMost(1),
-        |args| Command::ExportMemory { target: args.first() },
-    ),
-    spec(
-        "memory inference",
-        "/memory inference [on|off]",
-        ArgumentCount::AtMost(1),
-        |args| Command::MemoryInference { value: args.first() },
     ),
     spec(
         "todo create",
@@ -803,12 +696,6 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         |args| Command::SetRoutinePolicy { arguments: args.text() },
     ),
     spec(
-        "reminder snooze",
-        "/reminder snooze <reminder-id> <Nh|Nd>",
-        ArgumentCount::Exactly(2),
-        |args| Command::SnoozeReminder { arguments: args.text() },
-    ),
-    spec(
         "routine goal",
         "/routine goal <routine-id> <goal>",
         ArgumentCount::Any,
@@ -926,7 +813,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
     ),
 ];
 
-const fn spec(
+pub(crate) const fn spec(
     name: &'static str,
     usage: &'static str,
     arguments: ArgumentCount,
@@ -941,12 +828,26 @@ const fn spec(
     }
 }
 
+/// Every command: the core ones, then each feature's, in the order help and suggestions use.
+pub(crate) fn commands() -> &'static [CommandSpec] {
+    static ALL: std::sync::LazyLock<Vec<CommandSpec>> = std::sync::LazyLock::new(|| {
+        [
+            CORE_COMMANDS,
+            crate::reminder::commands::SPECS,
+            crate::memory::commands::SPECS,
+            crate::follow_up::commands::SPECS,
+        ]
+        .concat()
+    });
+    &ALL
+}
+
 /// Commands are a single word (`/new`) or a group and an action path (`/memory show`,
 /// `/routine action approve`). A bare group such as `/memory` lists its items.
 pub(crate) const MAX_PATH_WORDS: usize = 3;
 
 pub(crate) fn find(name: &str) -> Option<&'static CommandSpec> {
-    COMMANDS.iter().find(|spec| spec.name == name)
+    commands().iter().find(|spec| spec.name == name)
 }
 
 /// The longest command path at the start of `words`, and how many words it used.
@@ -965,7 +866,7 @@ impl CommandSpec {
 
 /// Every command in a group, in catalog order.
 pub(crate) fn in_group(group: &str) -> impl Iterator<Item = &'static CommandSpec> + '_ {
-    COMMANDS.iter().filter(move |spec| spec.group() == group)
+    commands().iter().filter(move |spec| spec.group() == group)
 }
 
 /// Usage for `/docs <topic>`: one command's usage, or every usage in a group.
@@ -1015,7 +916,7 @@ pub(crate) fn index() -> String {
 /// The distinct first words, in catalog order.
 pub(crate) fn top_level() -> Vec<&'static str> {
     let mut names = Vec::new();
-    for spec in COMMANDS {
+    for spec in commands() {
         if !names.contains(&spec.group()) {
             names.push(spec.group());
         }
@@ -1028,7 +929,7 @@ mod tests {
     use std::collections::HashSet;
 
     use super::{
-        Args, ArgumentCount, COMMANDS, MAX_PATH_WORDS, find, in_group, index, resolve, top_level,
+        Args, ArgumentCount, MAX_PATH_WORDS, commands, find, in_group, index, resolve, top_level,
         usage,
     };
     use crate::command::Command;
@@ -1041,7 +942,7 @@ mod tests {
     fn catalog_names_are_unique_and_transport_neutral() {
         let mut names = HashSet::new();
 
-        for command in COMMANDS {
+        for command in commands() {
             assert!(names.insert(command.name), "duplicate command name");
             assert!(!command.name.starts_with('/'));
             assert!(!command.name.contains('@'));
@@ -1092,9 +993,9 @@ mod tests {
         assert_eq!((spec.name, used), ("memory", 1));
         assert_eq!(
             parsed(spec, "all"),
-            Command::ListMemories {
+            Command::Memory(crate::memory::commands::MemoryCommand::List {
                 filter: Some("all".into())
-            }
+            })
         );
         assert!(resolve(&["memory_show", "id"]).is_none());
     }
@@ -1103,9 +1004,8 @@ mod tests {
     fn docs_list_groups_and_explain_one_command_or_group() {
         let index = index();
         assert!(index.starts_with("/docs  /invite"));
-        assert!(index.contains(
-            "\n/memory: show, edit, supersede, expire, forget, undo, why, export, inference\n"
-        ));
+        assert!(index.lines().any(|line| line
+            == "/memory: show, edit, supersede, expire, forget, undo, why, export, inference"));
         assert!(!index.contains("memory list"));
         assert_eq!(usage("memory show").unwrap(), "Usage: /memory show <id>");
         assert_eq!(usage("/new").unwrap(), "Usage: /new");

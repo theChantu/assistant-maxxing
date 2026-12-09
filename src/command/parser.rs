@@ -84,50 +84,6 @@ pub(crate) enum Command {
         approval_id: Option<String>,
         decision: ApprovalDecision,
     },
-    ListReminders {
-        filter: Option<String>,
-    },
-    CancelReminder {
-        arguments: String,
-    },
-    SnoozeReminder {
-        arguments: String,
-    },
-    Remember {
-        content: String,
-    },
-    ListMemories {
-        filter: Option<String>,
-    },
-    ShowMemory {
-        id: Option<String>,
-    },
-    EditMemory {
-        arguments: String,
-    },
-    SupersedeMemory {
-        arguments: String,
-    },
-    ExpireMemory {
-        arguments: String,
-    },
-    UndoCorrection {
-        arguments: String,
-    },
-    ExplainMemories,
-    ListFollowUps,
-    CancelFollowUp {
-        id: Option<String>,
-    },
-    ForgetMemory {
-        arguments: String,
-    },
-    ExportMemory {
-        target: Option<String>,
-    },
-    MemoryInference {
-        value: Option<String>,
-    },
     CreateTodo {
         title: String,
     },
@@ -316,11 +272,17 @@ pub(crate) enum Command {
     SubmitText {
         content: String,
     },
+    Memory(crate::memory::commands::MemoryCommand),
+    FollowUp(crate::follow_up::commands::FollowUpCommand),
+    Reminder(crate::reminder::commands::ReminderCommand),
 }
 
 impl fmt::Debug for Command {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
+            Self::Reminder(command) => command.name(),
+            Self::FollowUp(command) => command.name(),
+            Self::Memory(command) => command.name(),
             Self::CreateInvite => "CreateInvite",
             Self::CreateApiToken { .. } => "CreateApiToken",
             Self::ListApiTokens => "ListApiTokens",
@@ -350,22 +312,6 @@ impl fmt::Debug for Command {
             Self::ListApprovals => "ListApprovals",
             Self::ApprovalAudit { .. } => "ApprovalAudit",
             Self::DecideApproval { .. } => "DecideApproval",
-            Self::ListReminders { .. } => "ListReminders",
-            Self::CancelReminder { .. } => "CancelReminder",
-            Self::SnoozeReminder { .. } => "SnoozeReminder",
-            Self::Remember { .. } => "Remember",
-            Self::ListMemories { .. } => "ListMemories",
-            Self::ShowMemory { .. } => "ShowMemory",
-            Self::EditMemory { .. } => "EditMemory",
-            Self::SupersedeMemory { .. } => "SupersedeMemory",
-            Self::ExpireMemory { .. } => "ExpireMemory",
-            Self::ForgetMemory { .. } => "ForgetMemory",
-            Self::UndoCorrection { .. } => "UndoCorrection",
-            Self::ExplainMemories => "ExplainMemories",
-            Self::ListFollowUps => "ListFollowUps",
-            Self::CancelFollowUp { .. } => "CancelFollowUp",
-            Self::ExportMemory { .. } => "ExportMemory",
-            Self::MemoryInference { .. } => "MemoryInference",
             Self::CreateTodo { .. } => "CreateTodo",
             Self::ListTodos { .. } => "ListTodos",
             Self::ShowTodo { .. } => "ShowTodo",
@@ -456,6 +402,9 @@ impl CommandClass {
 impl Command {
     pub(crate) fn class(&self) -> CommandClass {
         match self {
+            Self::Reminder(command) => command.class(),
+            Self::FollowUp(command) => command.class(),
+            Self::Memory(command) => command.class(),
             Self::SubmitText { .. } | Self::RunSkill { .. } => CommandClass::Turn,
             Self::ListApiTokens
             | Self::ListHistory
@@ -468,13 +417,6 @@ impl Command {
             | Self::ListModelCatalog
             | Self::ListApprovals
             | Self::ApprovalAudit { .. }
-            | Self::ListReminders { .. }
-            | Self::ListMemories { .. }
-            | Self::ShowMemory { .. }
-            | Self::ExplainMemories
-            | Self::ListFollowUps
-            | Self::ExportMemory { .. }
-            | Self::MemoryInference { value: None }
             | Self::ListTodos { .. }
             | Self::ShowTodo { .. }
             | Self::ListProjects { .. }
@@ -584,7 +526,8 @@ mod tests {
         );
         assert_eq!(Command::ShowTodo { id: None }.class(), CommandClass::Read);
         assert_eq!(
-            Command::MemoryInference { value: None }.class(),
+            Command::Memory(crate::memory::commands::MemoryCommand::Inference { value: None })
+                .class(),
             CommandClass::Read
         );
         assert_eq!(
@@ -593,9 +536,9 @@ mod tests {
         );
         assert_eq!(Command::NewConversation.class(), CommandClass::Mutation);
         assert_eq!(
-            Command::MemoryInference {
+            Command::Memory(crate::memory::commands::MemoryCommand::Inference {
                 value: Some("on".into())
-            }
+            })
             .class(),
             CommandClass::Mutation
         );
@@ -756,75 +699,75 @@ mod tests {
             ),
             (
                 "/reminder all",
-                Command::ListReminders {
+                Command::Reminder(crate::reminder::commands::ReminderCommand::List {
                     filter: Some("all".into()),
-                },
+                }),
             ),
             (
                 "/reminder cancel id confirm",
-                Command::CancelReminder {
+                Command::Reminder(crate::reminder::commands::ReminderCommand::Cancel {
                     arguments: "id confirm".into(),
-                },
+                }),
             ),
             (
                 "/reminder snooze id 1h",
-                Command::SnoozeReminder {
+                Command::Reminder(crate::reminder::commands::ReminderCommand::Snooze {
                     arguments: "id 1h".into(),
-                },
+                }),
             ),
             (
                 "/remember prefers green tea",
-                Command::Remember {
+                Command::Memory(crate::memory::commands::MemoryCommand::Remember {
                     content: "prefers green tea".into(),
-                },
+                }),
             ),
             (
                 "/memory inferred",
-                Command::ListMemories {
+                Command::Memory(crate::memory::commands::MemoryCommand::List {
                     filter: Some("inferred".into()),
-                },
+                }),
             ),
             (
                 "/memory show id",
-                Command::ShowMemory {
+                Command::Memory(crate::memory::commands::MemoryCommand::Show {
                     id: Some("id".into()),
-                },
+                }),
             ),
             (
                 "/memory edit id replacement with spaces",
-                Command::EditMemory {
+                Command::Memory(crate::memory::commands::MemoryCommand::Edit {
                     arguments: "id replacement with spaces".into(),
-                },
+                }),
             ),
             (
                 "/memory supersede id replacement with spaces",
-                Command::SupersedeMemory {
+                Command::Memory(crate::memory::commands::MemoryCommand::Supersede {
                     arguments: "id replacement with spaces".into(),
-                },
+                }),
             ),
             (
                 "/memory expire id 30",
-                Command::ExpireMemory {
+                Command::Memory(crate::memory::commands::MemoryCommand::Expire {
                     arguments: "id 30".into(),
-                },
+                }),
             ),
             (
                 "/memory forget id confirm",
-                Command::ForgetMemory {
+                Command::Memory(crate::memory::commands::MemoryCommand::Forget {
                     arguments: "id confirm".into(),
-                },
+                }),
             ),
             (
                 "/memory export all",
-                Command::ExportMemory {
+                Command::Memory(crate::memory::commands::MemoryCommand::Export {
                     target: Some("all".into()),
-                },
+                }),
             ),
             (
                 "/memory inference on",
-                Command::MemoryInference {
+                Command::Memory(crate::memory::commands::MemoryCommand::Inference {
                     value: Some("on".into()),
-                },
+                }),
             ),
             (
                 "/todo create Write a release summary",
@@ -1141,12 +1084,12 @@ mod tests {
     fn command_debug_exposes_only_variant_names() {
         let sentinel = "sentinel-private-memory";
         for command in [
-            Command::Remember {
+            Command::Memory(crate::memory::commands::MemoryCommand::Remember {
                 content: sentinel.to_owned(),
-            },
-            Command::EditMemory {
+            }),
+            Command::Memory(crate::memory::commands::MemoryCommand::Edit {
                 arguments: sentinel.to_owned(),
-            },
+            }),
             Command::CreateTodo {
                 title: sentinel.to_owned(),
             },
@@ -1207,13 +1150,19 @@ mod tests {
     #[test]
     fn grouped_commands_resolve_by_their_longest_path() {
         let cases = [
-            ("/memory", Command::ListMemories { filter: None }),
-            ("/memory list", Command::ListMemories { filter: None }),
+            (
+                "/memory",
+                Command::Memory(crate::memory::commands::MemoryCommand::List { filter: None }),
+            ),
+            (
+                "/memory list",
+                Command::Memory(crate::memory::commands::MemoryCommand::List { filter: None }),
+            ),
             (
                 "/memory all",
-                Command::ListMemories {
+                Command::Memory(crate::memory::commands::MemoryCommand::List {
                     filter: Some("all".into()),
-                },
+                }),
             ),
             (
                 "/routine runs show run-id",
