@@ -6,6 +6,7 @@ use crate::{
     identity::UserId,
     model::{
         gateway::{ModelError, ModelFailureKind, ModelGateway, PreparedModel},
+        stream::TextListener,
         types::{
             FinishReason, ModelMessage, ModelRequest, ModelUsage, StructuredOutput, ToolCall,
             ToolDefinition,
@@ -82,11 +83,15 @@ impl PreparedAssistantTurn {
         messages: Vec<ModelMessage>,
         tools: Vec<ToolDefinition>,
         max_output_tokens: u32,
+        on_text: Option<TextListener<'_>>,
     ) -> Result<AssistantStep, AssistantError> {
         let mut request = ModelRequest::text(messages);
         request.tools = tools;
         request.max_output_tokens = Some(max_output_tokens);
-        let response = self.model.complete(request).await?;
+        let response = match on_text {
+            Some(on_text) => self.model.complete_streaming(request, on_text).await?,
+            None => self.model.complete(request).await?,
+        };
 
         Ok(AssistantStep {
             text: response.text,

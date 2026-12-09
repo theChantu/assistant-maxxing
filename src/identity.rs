@@ -25,7 +25,7 @@ use crate::{
 
 const INVITE_LIFETIME: TimeDelta = TimeDelta::hours(24);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct UserId(i64);
 
 impl UserId {

@@ -427,7 +427,9 @@ impl WorkspaceState {
             started: std::time::Instant::now(),
             verb: motion::verb(&operation_id),
         });
-        if destination == Tab::Chat && !input.trim_start().starts_with('/') {
+        let chat_turn = destination == Tab::Chat && !input.trim_start().starts_with('/');
+        let mut watcher = None;
+        if chat_turn {
             self.tab = Tab::Chat;
             self.scroll = 0;
             self.show_chat_turn(
@@ -436,12 +438,24 @@ impl WorkspaceState {
                 "Waiting for reply…".into(),
                 ChatFormat::Pending,
             );
+            let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+            self.live = Some(LiveReply::new(receiver));
+            watcher = Some(sender);
         }
         let command_client = client.clone();
         self.pending = Some(tokio::spawn(async move {
+            // Without the progress stream the reply still arrives whole, so a failure to watch
+            // only loses the live view.
+            let watching = match watcher {
+                Some(sender) => command_client.watch_turn(&operation_id, sender).await.ok(),
+                None => None,
+            };
             let response = command_client
                 .execute_with_operation_id(input.clone(), operation_id.clone())
                 .await;
+            if let Some(watching) = watching {
+                watching.abort();
+            }
             (input, operation_id, destination, response)
         }));
     }
@@ -576,11 +590,40 @@ impl WorkspaceState {
         }
         self.busy = false;
         self.activity = None;
+        self.live = None;
+    }
+
+    /// Moves animations on by one frame: the live reply takes in what has streamed so far.
+    pub(super) fn advance_frame(&mut self) {
+        let Some(live) = &mut self.live else { return };
+        live.advance();
+        if live.is_empty() {
+            return;
+        }
+        let markdown = live.markdown();
+        if let Some(entry) = self
+            .chat
+            .iter_mut()
+            .rev()
+            .find(|entry| {
+                entry.format == ChatFormat::Pending || entry.format == ChatFormat::Markdown
+            })
+            .filter(|entry| entry.operation_id.is_some())
+            && entry.response != markdown
+        {
+            entry.response = markdown;
+            entry.format = ChatFormat::Markdown;
+        }
     }
 
     /// Whether anything on screen moves, so the loop redraws at the frame rate.
     pub(super) fn animating(&self) -> bool {
-        self.activity.is_some() || self.completions.pending.is_some()
+        self.activity.is_some()
+            || self.completions.pending.is_some()
+            || self
+                .live
+                .as_ref()
+                .is_some_and(|live| !live.reveal.caught_up())
     }
 
     /// A paste arrives as one piece of text. The composer is a single line, so line breaks

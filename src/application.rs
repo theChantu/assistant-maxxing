@@ -354,6 +354,11 @@ impl ApplicationServices {
         self.behaviors.reset(user.id, now).await
     }
 
+    /// Live progress of running chat turns.
+    pub(crate) fn turn_events(&self) -> &crate::conversation::progress::TurnEvents {
+        self.conversations.turn_events()
+    }
+
     pub(crate) async fn companion_self(
         &self,
         user: &User,

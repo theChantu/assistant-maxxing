@@ -80,6 +80,7 @@ pub(super) async fn run_attached(client: &LocalControlClient) -> Result<Exit, Tu
                 let _ = sender.send(Background::Tab(tab, Box::new(data)));
             });
         }
+        state.advance_frame();
         terminal.draw(|frame| draw(frame, &mut state))?;
         let wake = if state.animating() {
             motion::FRAME

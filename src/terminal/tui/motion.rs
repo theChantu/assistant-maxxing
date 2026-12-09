@@ -87,6 +87,48 @@ pub(super) fn shimmer(text: &str, elapsed: Duration) -> Vec<Span<'static>> {
         .collect()
 }
 
+/// Shows streamed text at a steady pace, so bursts of tokens don't jump onto the screen.
+#[derive(Debug, Default, Clone)]
+pub(super) struct Reveal {
+    received: String,
+    /// How many characters of `received` are on screen.
+    shown: usize,
+}
+
+impl Reveal {
+    pub(super) fn push(&mut self, delta: &str) {
+        self.received.push_str(delta);
+    }
+
+    /// Starts again, for when the model's text before a tool call is replaced.
+    pub(super) fn reset(&mut self) {
+        self.received.clear();
+        self.shown = 0;
+    }
+
+    /// Advances one frame. The pace grows with the backlog, so it never falls far behind.
+    pub(super) fn tick(&mut self) {
+        let total = self.received.chars().count();
+        let backlog = total - self.shown;
+        self.shown += backlog.min((backlog / 8).max(3));
+    }
+
+    pub(super) fn visible(&self) -> &str {
+        match self.received.char_indices().nth(self.shown) {
+            Some((end, _)) => &self.received[..end],
+            None => &self.received,
+        }
+    }
+
+    pub(super) fn caught_up(&self) -> bool {
+        self.shown == self.received.chars().count()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.received.is_empty()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -128,5 +170,31 @@ mod tests {
         assert_eq!(spans.len(), 10);
         assert_eq!(brightest, Some(5));
         assert_eq!(spans[0].style.fg, Some(Role::Accent.color()));
+    }
+
+    #[test]
+    fn reveal_never_overtakes_the_text_and_always_finishes() {
+        let mut reveal = Reveal::default();
+        reveal.push("héllo wörld, ");
+        reveal.tick();
+        assert_eq!(reveal.visible(), "hél");
+        reveal.push("and a much longer burst of streamed text that arrives at once");
+        let mut frames = 0;
+        while !reveal.caught_up() {
+            let before = reveal.visible().len();
+            reveal.tick();
+            assert!(reveal.visible().len() > before);
+            frames += 1;
+        }
+        assert!(frames < 30, "{frames}");
+        assert!(reveal.visible().ends_with("at once"));
+        reveal.tick();
+        assert!(reveal.caught_up());
+
+        reveal.reset();
+        assert!(reveal.is_empty() && reveal.visible().is_empty());
+        reveal.push("tail");
+        reveal.tick();
+        assert_eq!(reveal.visible(), "tai");
     }
 }

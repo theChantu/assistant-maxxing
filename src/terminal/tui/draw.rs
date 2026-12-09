@@ -155,7 +155,11 @@ pub(super) fn draw(frame: &mut ratatui::Frame<'_>, state: &mut WorkspaceState) {
     let input_title = if state.provider_prompt.is_some() {
         Line::from("Private API key · Enter to save · Esc to cancel")
     } else if let Some(activity) = state.activity {
-        activity_line(activity, activity.started.elapsed())
+        activity_line(
+            activity,
+            activity.started.elapsed(),
+            state.live.as_ref().and_then(LiveReply::current_tool),
+        )
     } else if state.busy {
         Line::from("Working…")
     } else {
@@ -194,7 +198,12 @@ pub(super) fn draw(frame: &mut ratatui::Frame<'_>, state: &mut WorkspaceState) {
 }
 
 /// "✻ Pondering… (4s)": the spinner, a shimmering verb and the time so far.
-pub(super) fn activity_line(activity: Activity, elapsed: std::time::Duration) -> Line<'static> {
+/// The newest running tool follows, when there is one.
+pub(super) fn activity_line(
+    activity: Activity,
+    elapsed: std::time::Duration,
+    tool: Option<&str>,
+) -> Line<'static> {
     let mut spans = vec![
         Span::styled(motion::spinner(elapsed), theme::fg(Role::Accent)),
         Span::raw(" "),
@@ -204,5 +213,8 @@ pub(super) fn activity_line(activity: Activity, elapsed: std::time::Duration) ->
         format!(" ({})", motion::elapsed_label(elapsed)),
         theme::muted(),
     ));
+    if let Some(tool) = tool {
+        spans.push(Span::styled(format!(" · {tool}"), theme::muted()));
+    }
     Line::from(spans)
 }

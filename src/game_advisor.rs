@@ -161,7 +161,9 @@ pub(crate) async fn advise(
             )
             .await
     } else {
-        prepared.respond(messages, Vec::new(), output_limit).await
+        prepared
+            .respond(messages, Vec::new(), output_limit, None)
+            .await
     };
     let response = match response_result {
         Ok(response) => response,

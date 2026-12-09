@@ -11,6 +11,7 @@ use crate::identity::UserId;
 use super::{
     ProviderKind,
     catalog::{CatalogError, ModelCatalogStore},
+    stream::{ChatStream, EventLines, TextListener},
     types::{
         ContentPart, FinishReason, MessageRole, ModelCapability, ModelMessage, ModelRequest,
         ModelResponse, ModelUsage, StructuredOutput, ToolCall, ToolDefinition,
@@ -119,6 +120,25 @@ impl PreparedModel {
         &self,
         request: ModelRequest,
     ) -> Result<ModelResponse, ModelError> {
+        self.complete_with(request, None).await
+    }
+
+    /// Like [`Self::complete`], but hands each piece of reply text to `on_text` as it streams in.
+    /// The returned response is the same as a non-streamed one. Providers that answer with a
+    /// plain JSON body instead of a stream still work; they just send no pieces.
+    pub(crate) async fn complete_streaming(
+        &self,
+        request: ModelRequest,
+        on_text: TextListener<'_>,
+    ) -> Result<ModelResponse, ModelError> {
+        self.complete_with(request, Some(on_text)).await
+    }
+
+    async fn complete_with(
+        &self,
+        request: ModelRequest,
+        on_text: Option<TextListener<'_>>,
+    ) -> Result<ModelResponse, ModelError> {
         let profile = &self.profile;
         if let Some(capability) = request.required_capability(profile) {
             return Err(ModelError::UnsupportedCapability(capability));
@@ -129,6 +149,7 @@ impl PreparedModel {
                 self.user_id,
                 &profile.model_id,
                 &request,
+                on_text,
             )
             .await;
         }
@@ -138,12 +159,18 @@ impl PreparedModel {
             .await
             .map_err(|reason| ModelError::MissingCredential(reason.to_owned()))?;
         let endpoint = completion_url(&profile.provider.base_url)?;
-        let payload = WireRequest::new(
+        let mut payload = WireRequest::new(
             &profile.model_id,
             &request,
             profile.provider.kind,
             self.user_id,
         )?;
+        if on_text.is_some() {
+            payload.stream = true;
+            payload.stream_options = Some(StreamOptions {
+                include_usage: true,
+            });
+        }
         let mut retries = 0;
         let mut response = loop {
             let mut request_builder = self
@@ -185,6 +212,11 @@ impl PreparedModel {
         {
             return Err(ModelError::ResponseTooLarge);
         }
+        if let Some(on_text) = on_text
+            && is_event_stream(response.headers())
+        {
+            return read_stream(response, on_text).await;
+        }
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await? {
             if body.len().saturating_add(chunk.len()) > MAX_MODEL_RESPONSE_BYTES {
@@ -195,6 +227,37 @@ impl PreparedModel {
 
         parse_response(&body)
     }
+}
+
+fn is_event_stream(headers: &reqwest::header::HeaderMap) -> bool {
+    headers
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("text/event-stream"))
+}
+
+async fn read_stream(
+    mut response: reqwest::Response,
+    on_text: TextListener<'_>,
+) -> Result<ModelResponse, ModelError> {
+    let mut lines = EventLines::default();
+    let mut stream = ChatStream::default();
+    while let Some(chunk) = response.chunk().await? {
+        for data in lines.push(&chunk) {
+            if let Some(text) = stream.apply(&data)? {
+                on_text(&text);
+            }
+        }
+        if stream.size() > MAX_MODEL_RESPONSE_BYTES {
+            return Err(ModelError::ResponseTooLarge);
+        }
+    }
+    if let Some(data) = lines.finish()
+        && let Some(text) = stream.apply(&data)?
+    {
+        on_text(&text);
+    }
+    stream.finish()
 }
 
 /// How many times a rate-limited request is resent, and the longest wait worth sitting through.
@@ -241,6 +304,15 @@ struct WireRequest<'a> {
     provider: Option<OpenRouterPolicy>,
     #[serde(skip_serializing_if = "Option::is_none")]
     user: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_options: Option<StreamOptions>,
+}
+
+#[derive(Debug, Serialize)]
+struct StreamOptions {
+    include_usage: bool,
 }
 
 impl<'a> WireRequest<'a> {
@@ -273,6 +345,8 @@ impl<'a> WireRequest<'a> {
             }),
             user: (kind == ProviderKind::OpenRouter)
                 .then(|| format!("assistant-user-{}", user_id.as_i64())),
+            stream: false,
+            stream_options: None,
         })
     }
 }
@@ -537,6 +611,9 @@ pub(crate) enum ModelError {
     #[error("model API returned invalid JSON")]
     InvalidResponse(#[source] serde_json::Error),
 
+    #[error("model API stream ended early or reported an error")]
+    StreamFailed,
+
     #[error("model API response exceeded the size limit")]
     ResponseTooLarge,
 
@@ -575,7 +652,7 @@ impl ModelError {
         match self {
             Self::Request(error) if error.is_timeout() => ModelFailureKind::Timeout,
             Self::Request(_) => ModelFailureKind::Network,
-            Self::ChatGpt(_) => ModelFailureKind::Unavailable,
+            Self::ChatGpt(_) | Self::StreamFailed => ModelFailureKind::Unavailable,
             Self::Api {
                 status: StatusCode::TOO_MANY_REQUESTS,
                 ..
@@ -664,7 +741,7 @@ mod tests {
     use sqlx::sqlite::SqliteConnectOptions;
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
-        matchers::{body_json, header, method, path},
+        matchers::{body_json, body_partial_json, header, method, path},
     };
 
     use crate::{
@@ -724,6 +801,72 @@ mod tests {
         let usage = response.usage.expect("usage should exist");
         assert_eq!(usage.total_tokens, 7);
         assert_eq!(usage.cached_prompt_tokens, Some(3));
+    }
+
+    #[tokio::test]
+    async fn streams_text_pieces_and_returns_the_same_response() {
+        let server = MockServer::start().await;
+        let events = [
+            json!({"id":"request-1","model":"local-model","choices":[{"delta":{"content":"Hello"}}]}),
+            json!({"choices":[{"delta":{"content":" back"},"finish_reason":"stop"}]}),
+            json!({"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}),
+        ]
+        .iter()
+        .map(|event| format!("data: {event}\n\n"))
+        .collect::<String>()
+            + "data: [DONE]\n\n";
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_partial_json(
+                json!({"stream": true, "stream_options": {"include_usage": true}}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(events, "text/event-stream"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (gateway, user_id, _pool) =
+            gateway(&server, ProviderKind::OpenAiCompatible, false).await;
+        let pieces = std::sync::Mutex::new(Vec::new());
+        let listener = |text: &str| pieces.lock().unwrap().push(text.to_owned());
+
+        let response = gateway
+            .prepare(user_id)
+            .await
+            .unwrap()
+            .complete_streaming(text_request(), &listener)
+            .await
+            .expect("streamed completion should succeed");
+
+        assert_eq!(*pieces.lock().unwrap(), ["Hello", " back"]);
+        assert_eq!(response.text.as_deref(), Some("Hello back"));
+        assert_eq!(response.usage.unwrap().total_tokens, 7);
+        assert_eq!(response.provider_request_id.as_deref(), Some("request-1"));
+    }
+
+    #[tokio::test]
+    async fn a_provider_that_ignores_streaming_still_answers() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{"finish_reason": "stop", "message": {"content": "Whole reply"}}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (gateway, user_id, _pool) =
+            gateway(&server, ProviderKind::OpenAiCompatible, false).await;
+        let listener = |_: &str| panic!("no pieces expected");
+
+        let response = gateway
+            .prepare(user_id)
+            .await
+            .unwrap()
+            .complete_streaming(text_request(), &listener)
+            .await
+            .unwrap();
+
+        assert_eq!(response.text.as_deref(), Some("Whole reply"));
     }
 
     #[tokio::test]

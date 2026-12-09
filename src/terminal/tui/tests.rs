@@ -953,7 +953,7 @@ fn a_running_command_shows_a_spinner_a_verb_and_the_time_so_far() {
         verb: "Pondering",
     };
     let elapsed = std::time::Duration::from_millis(4_200);
-    let line = super::activity_line(activity, elapsed);
+    let line = super::activity_line(activity, elapsed, Some("list_todos"));
     let text = line
         .spans
         .iter()
@@ -961,7 +961,10 @@ fn a_running_command_shows_a_spinner_a_verb_and_the_time_so_far() {
         .collect::<String>();
     assert_eq!(
         text,
-        format!("{} Pondering… (4s)", super::motion::spinner(elapsed))
+        format!(
+            "{} Pondering… (4s) · list_todos",
+            super::motion::spinner(elapsed)
+        )
     );
 
     let mut state = WorkspaceState::default();
@@ -976,4 +979,34 @@ fn a_paste_lands_in_the_composer_as_one_line() {
     state.input = "note: ".into();
     state.paste("first\r\nsecond\nthird");
     assert_eq!(state.input, "note: first second third");
+}
+
+#[test]
+fn streamed_text_fills_the_waiting_turn_until_the_reply_arrives() {
+    use super::ChatFormat;
+    use crate::conversation::progress::TurnEvent;
+
+    let mut state = WorkspaceState::default();
+    state.show_chat_turn(
+        "hi".into(),
+        "op",
+        "Waiting for reply…".into(),
+        ChatFormat::Pending,
+    );
+    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    state.live = Some(super::LiveReply::new(receiver));
+    state.advance_frame();
+    assert_eq!(state.chat[0].format, ChatFormat::Pending);
+
+    sender
+        .send(TurnEvent::Text {
+            text: "Hello there".into(),
+        })
+        .unwrap();
+    for _ in 0..10 {
+        state.advance_frame();
+    }
+    assert_eq!(state.chat[0].response, "Hello there");
+    assert_eq!(state.chat[0].format, ChatFormat::Markdown);
+    assert!(!state.animating());
 }

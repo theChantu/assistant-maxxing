@@ -11,7 +11,10 @@ use crate::{
     behavior::{BehaviorSettings, BehaviorStore},
     identity::UserId,
     memory::{ContextMemory, MAX_QUERY_BYTES, MemorySource, store::MemoryStore},
-    model::types::{ModelMessage, ToolDefinition},
+    model::{
+        stream::TextListener,
+        types::{ModelMessage, ToolDefinition},
+    },
     project::section::ProjectSection,
     tools::{PreparedToolCall, ToolContext, ToolGroup, ToolRegistry, ToolRequestContext},
     web::public_urls_in_user_input,
@@ -26,6 +29,7 @@ use super::{
         SAFETY_MARGIN_TOKENS, build_context, current_messages, output_limit, unavoidable_context,
         validate_model_request,
     },
+    progress::{TurnEvent, TurnEvents},
     sections::{self, ContextSection, TurnInfo},
     store::{Attempt, ConversationStore},
 };
@@ -95,6 +99,7 @@ pub(crate) struct ConversationService {
     extractor_version: Option<&'static str>,
     summaries_available: bool,
     sections: Vec<Arc<dyn ContextSection>>,
+    events: TurnEvents,
 }
 
 impl ConversationService {
@@ -117,7 +122,13 @@ impl ConversationService {
             extractor_version,
             summaries_available,
             sections: vec![Arc::new(ProjectSection)],
+            events: TurnEvents::default(),
         }
+    }
+
+    /// Live progress of running turns, for channels that show replies as they stream.
+    pub(crate) fn turn_events(&self) -> &TurnEvents {
+        &self.events
     }
 
     /// Puts the companion's self ahead of every other section, so it reads as part of the
@@ -430,11 +441,25 @@ impl ConversationService {
                 .store
                 .begin_round(user_id, &invocation_id, Utc::now())
                 .await?;
+            let operation_id = origin.source.operation_id.as_str();
+            self.events
+                .publish(user_id, operation_id, TurnEvent::Thinking);
+            let stream_text = |text: &str| {
+                self.events.publish(
+                    user_id,
+                    operation_id,
+                    TurnEvent::Text {
+                        text: text.to_owned(),
+                    },
+                );
+            };
+            let watched = self.events.is_watched(user_id, operation_id);
             let step = match prepared
                 .respond(
                     messages.clone(),
                     available_tools.to_vec(),
                     requested_output_tokens,
+                    watched.then_some(&stream_text as TextListener<'_>),
                 )
                 .await
             {
@@ -571,6 +596,8 @@ impl ConversationService {
                     reused: false,
                 }));
             }
+            self.events
+                .publish(user_id, operation_id, TurnEvent::TextReset);
             let requires_approval = calls.iter().any(|call| call.risk.requires_approval());
             let (automatic_calls, automatic_runs): (Vec<_>, Vec<_>) = calls
                 .iter()
@@ -578,6 +605,19 @@ impl ConversationService {
                 .zip(stored_round.tool_runs.iter().cloned())
                 .filter(|(call, _)| !call.risk.requires_approval())
                 .unzip();
+            for call in &automatic_calls {
+                self.events.publish(
+                    user_id,
+                    operation_id,
+                    TurnEvent::ToolStarted {
+                        name: call.name.clone(),
+                    },
+                );
+            }
+            let tool_names = automatic_calls
+                .iter()
+                .map(|call| call.name.clone())
+                .collect::<Vec<_>>();
             let outcomes = self
                 .execute_tools(
                     InvocationToolContext {
@@ -591,6 +631,16 @@ impl ConversationService {
                     automatic_runs,
                 )
                 .await;
+            for (name, outcome) in tool_names.into_iter().zip(&outcomes) {
+                self.events.publish(
+                    user_id,
+                    operation_id,
+                    TurnEvent::ToolFinished {
+                        name,
+                        ok: outcome.failure_kind.is_none(),
+                    },
+                );
+            }
             if !outcomes.is_empty() {
                 self.store
                     .complete_tool_runs(user_id, &invocation_id, &outcomes, Utc::now())
@@ -1095,6 +1145,7 @@ fn bounded_retrieval_query(content: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
+    use super::super::progress::TurnEvent;
     use std::{
         sync::{
             Arc,
@@ -1109,7 +1160,7 @@ mod tests {
     use sqlx::sqlite::SqliteConnectOptions;
     use wiremock::{
         Mock, MockServer, Request, Respond, ResponseTemplate,
-        matchers::{body_json, method, path},
+        matchers::{body_json, body_partial_json, method, path},
     };
 
     use crate::{
@@ -1899,6 +1950,89 @@ mod tests {
             ConversationRole::Tool
         );
         assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_watched_turn_streams_its_tools_and_text_in_order() {
+        let server = MockServer::start().await;
+        let sse = |events: &[serde_json::Value]| {
+            events
+                .iter()
+                .map(|event| format!("data: {event}\n\n"))
+                .collect::<String>()
+                + "data: [DONE]\n\n"
+        };
+        let tool_round = sse(&[
+            json!({"choices":[{"delta":{"content":"Checking."}}]}),
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-1","function":{"name":"current_time","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}),
+        ]);
+        let reply_round = sse(&[
+            json!({"choices":[{"delta":{"content":"It is "}}]}),
+            json!({"choices":[{"delta":{"content":"8:00 AM."},"finish_reason":"stop"}]}),
+        ]);
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_partial_json(json!({"stream": true})))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(tool_round, "text/event-stream"))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_partial_json(json!({"stream": true})))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(reply_round, "text/event-stream"))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        let capabilities = crate::model::ModelCapabilities {
+            tools: true,
+            ..Default::default()
+        };
+        let (service, user_id) = service_with_capabilities(&server, capabilities).await;
+        let mut subscription = service.turn_events().subscribe(user_id, "watched");
+
+        let response = service
+            .respond(
+                user_id,
+                origin(
+                    "watched",
+                    "What time is it?",
+                    chrono_tz::America::New_York,
+                    "original",
+                ),
+                "What time is it?",
+                timestamp(),
+            )
+            .await
+            .unwrap();
+        service.turn_events().finish(user_id, "watched");
+        let mut events = Vec::new();
+        while let Some(event) = subscription.next().await {
+            events.push(event);
+        }
+
+        assert_eq!(completed(response).text, "It is 8:00 AM.");
+        let text = |text: &str| TurnEvent::Text {
+            text: text.to_owned(),
+        };
+        assert_eq!(
+            events,
+            [
+                TurnEvent::Thinking,
+                text("Checking."),
+                TurnEvent::TextReset,
+                TurnEvent::ToolStarted {
+                    name: "current_time".into()
+                },
+                TurnEvent::ToolFinished {
+                    name: "current_time".into(),
+                    ok: true
+                },
+                TurnEvent::Thinking,
+                text("It is "),
+                text("8:00 AM."),
+            ]
+        );
     }
 
     #[tokio::test]

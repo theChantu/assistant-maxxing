@@ -1,4 +1,5 @@
 use std::{
+    convert::Infallible,
     fmt,
     future::Future,
     net::SocketAddr,
@@ -12,9 +13,15 @@ use axum::{
     extract::{DefaultBodyLimit, Path, State},
     http::{HeaderMap, Request, StatusCode},
     middleware::{self, Next},
-    response::Response,
+    response::{
+        Response,
+        sse::{Event as SseEvent, KeepAlive, Sse},
+    },
     routing::{get, post},
 };
+use futures_util::Stream;
+
+use crate::conversation::progress::TurnEvent;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Utc};
 use reqwest::Url;
@@ -39,6 +46,8 @@ use crate::{
 
 const MAX_CONTROL_BODY_BYTES: usize = 64 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(130);
+/// A turn with several tool rounds can outlast one request; its progress stream may too.
+const TURN_EVENTS_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const ATTACHMENT_LEASE: Duration = Duration::from_secs(5);
 const HEALTH_MARKER: &str = "assistant-maxxing-local-v1";
 const SESSION_HEADER: &str = "x-assistant-session";
@@ -147,6 +156,7 @@ impl LocalControlServer {
             .route("/execute", post(execute_input))
             .route("/approval-count", get(approval_count))
             .route("/companion-name", get(companion_name))
+            .route("/turn-events/{operation_id}", get(turn_events))
             .route("/transcript", post(active_transcript))
             .route("/completion-values", post(completion_values))
             .route("/provider-key", post(save_provider_key))
@@ -352,6 +362,10 @@ async fn execute_input(
         now,
     };
     let result = execute(&state.services, command, context).await;
+    state
+        .services
+        .turn_events()
+        .finish(user.id, &idempotency_key);
     if matches!(
         &result,
         Ok(outcome)
@@ -645,6 +659,36 @@ async fn companion_name(
         .await
         .map(|current| Json(current.fields.name))
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+/// Streams the progress of the chat turn the terminal is about to send with `operation_id`.
+/// The terminal opens this before it posts the message, so no event is missed; the stream ends
+/// when the turn's command finishes.
+async fn turn_events(
+    State(state): State<ControlState>,
+    Path(operation_id): Path<String>,
+) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>, StatusCode> {
+    if OperationId::new(operation_id.clone()).is_err() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let user = state
+        .services
+        .resolve_principal(&state.principal)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::FORBIDDEN)?;
+    let subscription = state
+        .services
+        .turn_events()
+        .subscribe(user.id, &operation_id);
+    let stream = futures_util::stream::unfold(subscription, |mut subscription| async move {
+        let event = subscription.next().await?;
+        let event = SseEvent::default()
+            .json_data(&event)
+            .unwrap_or_else(|_| SseEvent::default().comment("unencodable event"));
+        Some((Ok(event), subscription))
+    });
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
 async fn completion_values(
@@ -1235,6 +1279,38 @@ impl LocalControlClient {
         .await
     }
 
+    /// Opens the progress stream of the chat turn about to be sent with `operation_id`, and
+    /// forwards its events until the turn ends. Returns once the server is listening, so the
+    /// message can be sent without missing an event.
+    pub(crate) async fn watch_turn(
+        &self,
+        operation_id: &str,
+        sender: tokio::sync::mpsc::UnboundedSender<TurnEvent>,
+    ) -> Result<tokio::task::JoinHandle<()>, LocalControlError> {
+        let mut url = self.url("turn-events")?;
+        url.path_segments_mut()
+            .map_err(|_| LocalControlError::InvalidUrl)?
+            .push(operation_id);
+        let mut response = self
+            .authenticated(self.client.get(url))?
+            .timeout(TURN_EVENTS_TIMEOUT)
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(tokio::spawn(async move {
+            let mut lines = crate::model::stream::EventLines::default();
+            while let Ok(Some(chunk)) = response.chunk().await {
+                for data in lines.push(&chunk) {
+                    if let Ok(event) = serde_json::from_str(&data)
+                        && sender.send(event).is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+        }))
+    }
+
     pub(crate) async fn completion_values(
         &self,
         source: crate::command::catalog::CompletionSource,
@@ -1611,6 +1687,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use axum::http::{HeaderMap, HeaderValue, header};
+
+    use crate::conversation::progress::TurnEvent;
     use chrono::{TimeDelta, Utc};
     use sqlx::sqlite::SqliteConnectOptions;
 
@@ -1856,6 +1934,56 @@ mod tests {
         assert!(!debug.contains(sentinel));
         assert!(debug.contains("approval-id"));
         assert!(debug.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn a_watched_turn_streams_its_events_and_ends_with_the_command() {
+        let (_directory, services, user, _reminders) = test_services().await;
+        let (shutdown_request_tx, _shutdown_request_rx) = tokio::sync::mpsc::channel(1);
+        let (server, client) = LocalControlServer::bind(
+            services.clone(),
+            user.clone(),
+            "127.0.0.1:0".parse().unwrap(),
+            "http://127.0.0.1:3000".into(),
+            shutdown_request_tx,
+        )
+        .await
+        .unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        let server_task = tokio::spawn(server.run(async move {
+            let _ = stop_rx.await;
+        }));
+        client.attach().await.unwrap();
+        let (sender, mut received) = tokio::sync::mpsc::unbounded_channel();
+
+        let watcher = client.watch_turn("turn-1", sender).await.unwrap();
+        assert!(services.turn_events().is_watched(user.id, "turn-1"));
+        services
+            .turn_events()
+            .publish(user.id, "turn-1", TurnEvent::Thinking);
+        services
+            .turn_events()
+            .publish(user.id, "turn-1", TurnEvent::Text { text: "Hi".into() });
+        assert_eq!(received.recv().await, Some(TurnEvent::Thinking));
+        assert_eq!(
+            received.recv().await,
+            Some(TurnEvent::Text { text: "Hi".into() })
+        );
+
+        // Any command sent with the watched operation id closes the stream when it finishes.
+        client
+            .execute_with_operation_id("/approval".to_owned(), "turn-1".to_owned())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), watcher)
+            .await
+            .expect("the stream should end with the command")
+            .unwrap();
+        assert_eq!(received.recv().await, None);
+        assert!(!services.turn_events().is_watched(user.id, "turn-1"));
+
+        let _ = stop_tx.send(());
+        server_task.await.unwrap().unwrap();
     }
 
     #[tokio::test]

@@ -1,7 +1,13 @@
 use super::{RESOURCE, http, token};
 use crate::{
     identity::UserId,
-    model::{ModelProvider, discovery::Candidate, gateway::ModelError, types::*},
+    model::{
+        ModelProvider,
+        discovery::Candidate,
+        gateway::ModelError,
+        stream::{EventLines, TextListener},
+        types::*,
+    },
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
@@ -88,6 +94,7 @@ pub(crate) async fn complete(
     user: UserId,
     model: &str,
     request: &ModelRequest,
+    on_text: Option<TextListener<'_>>,
 ) -> Result<ModelResponse, ModelError> {
     let access = token(provider, user).await.map_err(ModelError::ChatGpt)?;
     let mut response = http()
@@ -123,45 +130,68 @@ pub(crate) async fn complete(
             },
         });
     }
-    let mut bytes = Vec::new();
+    let mut lines = EventLines::default();
+    let mut received = 0usize;
     while let Some(chunk) = response.chunk().await? {
-        if bytes.len() + chunk.len() > 8 * 1024 * 1024 {
+        received += chunk.len();
+        if received > 8 * 1024 * 1024 {
             return Err(ModelError::ResponseTooLarge);
         }
-        bytes.extend_from_slice(&chunk);
+        for data in lines.push(&chunk) {
+            if let Some(response) = read_event(&data, on_text)? {
+                return Ok(response);
+            }
+        }
     }
-    let stream = std::str::from_utf8(&bytes)
-        .map_err(|_| ModelError::ChatGpt("Invalid ChatGPT response stream."))?;
-    read_events(stream)
+    if let Some(data) = lines.finish()
+        && let Some(response) = read_event(&data, on_text)?
+    {
+        return Ok(response);
+    }
+    Err(DISCONNECTED)
 }
 
-fn read_events(stream: &str) -> Result<ModelResponse, ModelError> {
-    let normalized = stream.replace("\r\n", "\n");
-    for event in normalized.split("\n\n") {
-        let data = event
-            .lines()
-            .filter_map(|s| s.strip_prefix("data:"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        if data.trim().is_empty() || data.trim() == "[DONE]" {
-            continue;
-        }
-        let value: Value = serde_json::from_str(&data).map_err(ModelError::InvalidResponse)?;
-        match value["type"].as_str() {
-            Some("response.completed") => return decode_response(&value["response"]),
-            Some("response.failed" | "response.incomplete" | "error") => {
-                return Err(ModelError::ChatGpt(
-                    error_code(&value).and_then(plan_error).unwrap_or(
-                        "ChatGPT could not complete the response. Check your plan usage and retry.",
-                    ),
-                ));
+const DISCONNECTED: ModelError =
+    ModelError::ChatGpt("ChatGPT disconnected before completing the response.");
+
+/// Reads one event's data. Text deltas go to the listener; the completed event ends the reply.
+fn read_event(
+    data: &str,
+    on_text: Option<TextListener<'_>>,
+) -> Result<Option<ModelResponse>, ModelError> {
+    let data = data.trim();
+    if data.is_empty() || data == "[DONE]" {
+        return Ok(None);
+    }
+    let value: Value = serde_json::from_str(data).map_err(ModelError::InvalidResponse)?;
+    match value["type"].as_str() {
+        Some("response.output_text.delta") => {
+            if let (Some(on_text), Some(delta)) = (on_text, value["delta"].as_str())
+                && !delta.is_empty()
+            {
+                on_text(delta);
             }
-            _ => {}
+            Ok(None)
+        }
+        Some("response.completed") => decode_response(&value["response"]).map(Some),
+        Some("response.failed" | "response.incomplete" | "error") => Err(ModelError::ChatGpt(
+            error_code(&value).and_then(plan_error).unwrap_or(
+                "ChatGPT could not complete the response. Check your plan usage and retry.",
+            ),
+        )),
+        _ => Ok(None),
+    }
+}
+
+#[cfg(test)]
+fn read_events(stream: &str) -> Result<ModelResponse, ModelError> {
+    let mut lines = EventLines::default();
+    for data in lines.push(stream.as_bytes()) {
+        if let Some(response) = read_event(&data, None)? {
+            return Ok(response);
         }
     }
-    Err(ModelError::ChatGpt(
-        "ChatGPT disconnected before completing the response.",
-    ))
+    Err(DISCONNECTED)
 }
 const REAUTHORIZE: &str =
     "ChatGPT no longer authorizes this app. Run /setup chatgpt in the terminal to sign in again.";
@@ -279,6 +309,22 @@ mod tests {
         assert_eq!(reply.tool_calls[0].arguments["project"], "Moving");
         assert_eq!(reply.finish_reason, FinishReason::ToolCalls);
     }
+    #[test]
+    fn text_deltas_reach_the_listener_before_the_completed_reply() {
+        let received = std::sync::Mutex::new(String::new());
+        let listener = |text: &str| received.lock().unwrap().push_str(text);
+        for delta in ["Hel", "lo"] {
+            let data = json!({"type":"response.output_text.delta","delta":delta}).to_string();
+            assert!(read_event(&data, Some(&listener)).unwrap().is_none());
+        }
+        assert_eq!(received.lock().unwrap().as_str(), "Hello");
+        let done = json!({"type":"response.completed","response":{"output":[{"type":"message","content":[{"type":"output_text","text":"Hello"}]}]}});
+        let reply = read_event(&done.to_string(), Some(&listener))
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.text.as_deref(), Some("Hello"));
+    }
+
     #[test]
     fn plan_errors_explain_limits_and_reauthorization() {
         let limit = json!({"error":{"code":"subscription_sharing_usage_limit_exceeded"}});

@@ -2,6 +2,7 @@ pub(crate) mod archive;
 pub(crate) mod commands;
 pub(crate) mod context;
 pub(crate) mod presentation;
+pub(crate) mod progress;
 pub(crate) mod search;
 pub(crate) mod sections;
 pub(crate) mod service;

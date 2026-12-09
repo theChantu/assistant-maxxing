@@ -38,6 +38,7 @@ mod dashboards;
 mod draw;
 mod game;
 mod keys;
+mod live;
 mod markdown;
 mod motion;
 mod operations;
@@ -53,6 +54,7 @@ use dashboards::*;
 use draw::*;
 use game::*;
 use keys::*;
+use live::LiveReply;
 use markdown::*;
 use operations::*;
 use refresh::*;
@@ -248,6 +250,8 @@ struct WorkspaceState {
     pending: Option<tokio::task::JoinHandle<PendingCommandResult>>,
     /// When the in-flight command started and the verb its spinner shows.
     activity: Option<Activity>,
+    /// The chat reply as it streams in, until the final reply replaces it.
+    live: Option<LiveReply>,
     retry_operation_id: Option<String>,
     command_hint_index: usize,
     input_history: Vec<String>,
@@ -305,6 +309,7 @@ impl Default for WorkspaceState {
             busy: false,
             pending: None,
             activity: None,
+            live: None,
             retry_operation_id: None,
             command_hint_index: 0,
             input_history: Vec::new(),
