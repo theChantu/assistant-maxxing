@@ -177,7 +177,7 @@ pub(crate) async fn execute(
             let providers = services.list_providers(user).await.map_err(catalog_error)?;
             Ok(display(format!(
                 "{}\nSet up or replace a key in the terminal: /setup <source>",
-                crate::command::presentation::providers(&providers)
+                crate::model::presentation::providers(&providers)
             )))
         }
         ModelCommand::List => {
@@ -185,13 +185,13 @@ pub(crate) async fn execute(
                 .selectable_models(user)
                 .await
                 .map_err(catalog_error)?;
-            let mut text = crate::command::presentation::selectable_models(&models);
+            let mut text = crate::model::presentation::selectable_models(&models);
             if user.is_admin() {
                 text.push_str("\nBrowse models by source: /model browse");
             }
             let mut outcome = display(text);
             outcome.menu_text =
-                Some(crate::command::presentation::selectable_models_heading(&models).to_owned());
+                Some(crate::model::presentation::selectable_models_heading(&models).to_owned());
             if user.is_admin() {
                 outcome
                     .model_choices
@@ -199,7 +199,7 @@ pub(crate) async fn execute(
             }
             outcome.model_choices.extend(models.models.iter().map(|m| {
                 (
-                    crate::command::presentation::selectable_model(m),
+                    crate::model::presentation::selectable_model(m),
                     format!("/model set {}", m.alias),
                 )
             }));
@@ -260,7 +260,7 @@ pub(crate) async fn execute(
                         .selectable_models(user)
                         .await
                         .map_err(catalog_error)?;
-                    Ok(crate::command::presentation::discovered_models(
+                    Ok(crate::model::presentation::discovered_models(
                         source,
                         &list,
                         &terms.join(" "),
@@ -324,7 +324,7 @@ pub(crate) async fn execute(
                 return Ok(forbidden("Only administrators can manage models."));
             }
             let (default, models) = services.model_catalog(user).await.map_err(catalog_error)?;
-            Ok(display(crate::command::presentation::model_catalog(
+            Ok(display(crate::model::presentation::model_catalog(
                 &default, &models,
             )))
         }
@@ -386,7 +386,7 @@ pub(crate) async fn execute(
                     .selectable_models(user)
                     .await
                     .map_err(catalog_error)?;
-                let mut outcome = crate::command::presentation::discovered_models(
+                let mut outcome = crate::model::presentation::discovered_models(
                     &provider.name,
                     &list,
                     "",

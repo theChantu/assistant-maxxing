@@ -11,6 +11,7 @@ use crate::{
 
 pub(crate) mod commands;
 pub(crate) mod notes;
+pub(crate) mod presentation;
 pub(crate) mod section;
 pub(crate) mod store;
 pub(crate) mod tools;

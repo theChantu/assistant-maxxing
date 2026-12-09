@@ -327,7 +327,7 @@ pub(crate) async fn execute(
                 Ok(routines) => routines,
                 Err(error) => return automation_failure(error),
             };
-            Ok(display(crate::command::presentation::agent_routines(
+            Ok(display(crate::automation::presentation::agent_routines(
                 &routines,
             )))
         }
@@ -339,7 +339,7 @@ pub(crate) async fn execute(
                 Ok(routine) => routine,
                 Err(error) => return automation_failure(error),
             };
-            Ok(display(crate::command::presentation::agent_routine(
+            Ok(display(crate::automation::presentation::agent_routine(
                 &routine,
             )))
         }
@@ -363,7 +363,7 @@ pub(crate) async fn execute(
                 Ok(runs) => runs,
                 Err(error) => return automation_failure(error),
             };
-            Ok(display(crate::command::presentation::agent_runs(&runs)))
+            Ok(display(crate::automation::presentation::agent_runs(&runs)))
         }
         RoutineCommand::ShowRun { id } => {
             let Some(id) = id.filter(|value| Uuid::parse_str(value).is_ok()) else {
@@ -373,7 +373,7 @@ pub(crate) async fn execute(
                 Ok(run) => run,
                 Err(error) => return automation_failure(error),
             };
-            Ok(display(crate::command::presentation::agent_run(&run)))
+            Ok(display(crate::automation::presentation::agent_run(&run)))
         }
         RoutineCommand::Dashboard => {
             let dashboard = match services.agent_routine_dashboard(user, context.now).await {
@@ -381,7 +381,7 @@ pub(crate) async fn execute(
                 Err(error) => return automation_failure(error),
             };
             Ok(display(
-                crate::command::presentation::agent_routine_dashboard(&dashboard),
+                crate::automation::presentation::agent_routine_dashboard(&dashboard),
             ))
         }
         RoutineCommand::SetGoal { arguments } => {
@@ -624,7 +624,7 @@ pub(crate) async fn execute(
                 Ok(actions) => actions,
                 Err(error) => return agent_action_failure(error),
             };
-            Ok(display(crate::command::presentation::agent_actions(
+            Ok(display(crate::automation::presentation::agent_actions(
                 &actions,
                 user.timezone,
             )))
@@ -637,7 +637,7 @@ pub(crate) async fn execute(
                 Ok(action) => action,
                 Err(error) => return agent_action_failure(error),
             };
-            Ok(display(crate::command::presentation::agent_action(
+            Ok(display(crate::automation::presentation::agent_action(
                 &action,
                 user.timezone,
             )))

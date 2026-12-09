@@ -151,7 +151,7 @@ pub(crate) async fn execute(
     let user = context.user;
     match command {
         SkillCommand::List => match services.list_skills(user).await {
-            Ok(skills) => Ok(display(crate::command::presentation::skills(&skills))),
+            Ok(skills) => Ok(display(crate::skill::presentation::skills(&skills))),
             Err(error) => skill_failure(error),
         },
         SkillCommand::Run { arguments } => {
@@ -188,7 +188,7 @@ pub(crate) async fn execute(
                 _ => return Ok(validation("Usage: /skill show <name> [revision]")),
             };
             match services.show_skill(user, name, revision).await {
-                Ok(skill) => Ok(display(crate::command::presentation::skill(
+                Ok(skill) => Ok(display(crate::skill::presentation::skill(
                     &skill,
                     user.timezone,
                 ))),
@@ -200,7 +200,7 @@ pub(crate) async fn execute(
                 return Ok(validation("Usage: /skill history <name>"));
             };
             match services.skill_history(user, &name).await {
-                Ok(revisions) => Ok(display(crate::command::presentation::skill_history(
+                Ok(revisions) => Ok(display(crate::skill::presentation::skill_history(
                     &name.to_ascii_lowercase(),
                     &revisions,
                     user.timezone,
@@ -260,9 +260,7 @@ pub(crate) async fn execute(
                 (Ok(old), Ok(new)) => (old, new),
                 (Err(error), _) | (_, Err(error)) => return skill_failure(error),
             };
-            Ok(display(crate::command::presentation::skill_diff(
-                &old, &new,
-            )))
+            Ok(display(crate::skill::presentation::skill_diff(&old, &new)))
         }
         SkillCommand::Export { name } => {
             let Some(name) = name else {

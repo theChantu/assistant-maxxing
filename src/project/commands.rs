@@ -199,7 +199,7 @@ pub(crate) async fn execute(
                 Ok(projects) => projects,
                 Err(error) => return project_failure(error),
             };
-            Ok(display(crate::command::presentation::projects(&projects)))
+            Ok(display(crate::project::presentation::projects(&projects)))
         }
         ProjectCommand::Show { id } => {
             let Some(id) = id.and_then(|value| value.parse::<ProjectId>().ok()) else {
@@ -209,7 +209,7 @@ pub(crate) async fn execute(
                 Ok(details) => details,
                 Err(error) => return project_failure(error),
             };
-            Ok(display(crate::command::presentation::project(&details)))
+            Ok(display(crate::project::presentation::project(&details)))
         }
         ProjectCommand::Resume { id } => {
             let Some(id) = id.and_then(|value| value.parse::<ProjectId>().ok()) else {
@@ -217,7 +217,7 @@ pub(crate) async fn execute(
             };
             let key = project_idempotency_key(&context.origin.source, "resume");
             match services.resume_project(user, id, &key, context.now).await {
-                Ok(resumed) => Ok(mutated(crate::command::presentation::project_resumed(
+                Ok(resumed) => Ok(mutated(crate::project::presentation::project_resumed(
                     &resumed,
                     user.timezone,
                 ))),
@@ -236,7 +236,7 @@ pub(crate) async fn execute(
                 return Ok(validation("Usage: /project notes <project-id>"));
             };
             match services.project_notes(user, id).await {
-                Ok(notes) => Ok(display(crate::command::presentation::project_notes(&notes))),
+                Ok(notes) => Ok(display(crate::project::presentation::project_notes(&notes))),
                 Err(error) => project_failure(error),
             }
         }
@@ -245,7 +245,7 @@ pub(crate) async fn execute(
                 return Ok(validation("Usage: /project catchup <project-id>"));
             };
             match services.project_catch_up(user, id, context.now).await {
-                Ok(catch_up) => Ok(display(crate::command::presentation::project_catch_up(
+                Ok(catch_up) => Ok(display(crate::project::presentation::project_catch_up(
                     &catch_up,
                 ))),
                 Err(error) => project_failure(error),
@@ -300,7 +300,7 @@ pub(crate) async fn execute(
                 Ok(dashboard) => dashboard,
                 Err(error) => return project_failure(error),
             };
-            Ok(display(crate::command::presentation::project_dashboard(
+            Ok(display(crate::project::presentation::project_dashboard(
                 &dashboard,
             )))
         }
@@ -309,7 +309,7 @@ pub(crate) async fn execute(
                 Ok(review) => review,
                 Err(error) => return project_failure(error),
             };
-            Ok(display(crate::command::presentation::project_review(
+            Ok(display(crate::project::presentation::project_review(
                 &review,
                 user.timezone,
             )))

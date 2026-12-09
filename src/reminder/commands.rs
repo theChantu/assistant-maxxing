@@ -92,7 +92,7 @@ pub(crate) async fn execute(
                 .list_reminders(user, filter, REMINDER_LIST_LIMIT)
                 .await
                 .map_err(CommandError::internal)?;
-            Ok(display(crate::command::presentation::reminders(
+            Ok(display(crate::reminder::presentation::reminders(
                 &reminders,
                 user.timezone,
             )))

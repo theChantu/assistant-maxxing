@@ -146,7 +146,7 @@ pub(crate) async fn execute(
                 Ok(todos) => todos,
                 Err(error) => return todo_failure(error),
             };
-            Ok(display(crate::command::presentation::todos(
+            Ok(display(crate::todo::presentation::todos(
                 &todos,
                 user.timezone,
                 context.now,
@@ -160,7 +160,7 @@ pub(crate) async fn execute(
                 Ok(details) => details,
                 Err(error) => return todo_failure(error),
             };
-            Ok(display(crate::command::presentation::todo(
+            Ok(display(crate::todo::presentation::todo(
                 &details,
                 user.timezone,
                 context.now,

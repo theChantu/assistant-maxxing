@@ -115,7 +115,7 @@ pub(crate) async fn execute(
                 Err(error) => return calendar_failure(error),
             };
             Ok(mutated(
-                crate::command::presentation::calendar_source_added(&source),
+                crate::calendar::presentation::calendar_source_added(&source),
             ))
         }
         CalendarCommand::List => {
@@ -123,7 +123,7 @@ pub(crate) async fn execute(
                 Ok(sources) => sources,
                 Err(error) => return calendar_failure(error),
             };
-            Ok(display(crate::command::presentation::calendar_sources(
+            Ok(display(crate::calendar::presentation::calendar_sources(
                 &sources,
                 context.now,
             )))
@@ -146,7 +146,7 @@ pub(crate) async fn execute(
                 Err(error) => return calendar_failure(error),
             };
             Ok(mutated(
-                crate::command::presentation::calendar_source_refreshed(&source),
+                crate::calendar::presentation::calendar_source_refreshed(&source),
             ))
         }
         CalendarCommand::Sync { arguments } => {
@@ -175,7 +175,7 @@ pub(crate) async fn execute(
                 Err(error) => return calendar_failure(error),
             };
             Ok(mutated(
-                crate::command::presentation::calendar_sync_updated(&source),
+                crate::calendar::presentation::calendar_sync_updated(&source),
             ))
         }
         CalendarCommand::Remove { arguments } => {
@@ -206,7 +206,7 @@ pub(crate) async fn execute(
                 Ok(agenda) => agenda,
                 Err(error) => return calendar_failure(error),
             };
-            Ok(display(crate::command::presentation::calendar_agenda(
+            Ok(display(crate::calendar::presentation::calendar_agenda(
                 &agenda,
                 user.timezone,
                 days,

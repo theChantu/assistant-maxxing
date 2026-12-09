@@ -3,6 +3,7 @@ pub(crate) mod chatgpt;
 pub(crate) mod commands;
 pub(crate) mod discovery;
 pub(crate) mod gateway;
+pub(crate) mod presentation;
 pub(crate) mod types;
 
 use reqwest::Url;

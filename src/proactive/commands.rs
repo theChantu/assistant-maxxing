@@ -60,7 +60,7 @@ pub(crate) async fn execute(
                         .scheduled_follow_ups(user)
                         .await
                         .map_err(CommandError::internal)?;
-                    Ok(display(crate::command::presentation::proactive(
+                    Ok(display(crate::proactive::presentation::proactive(
                         &settings,
                         follow_ups,
                         user.timezone,

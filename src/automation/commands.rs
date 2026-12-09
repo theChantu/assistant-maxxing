@@ -150,7 +150,7 @@ pub(crate) async fn execute(
                 Ok(automations) => automations,
                 Err(error) => return automation_failure(error),
             };
-            Ok(display(crate::command::presentation::automations(
+            Ok(display(crate::automation::presentation::automations(
                 &automations,
             )))
         }
@@ -162,7 +162,7 @@ pub(crate) async fn execute(
                 Ok(automation) => automation,
                 Err(error) => return automation_failure(error),
             };
-            Ok(display(crate::command::presentation::automation(
+            Ok(display(crate::automation::presentation::automation(
                 &automation,
             )))
         }

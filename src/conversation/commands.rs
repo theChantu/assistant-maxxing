@@ -119,7 +119,9 @@ pub(crate) async fn execute(
                 .list_conversations(user, HISTORY_LIMIT)
                 .await
                 .map_err(conversation_error)?;
-            Ok(display(crate::command::presentation::history(&history)))
+            Ok(display(crate::conversation::presentation::history(
+                &history,
+            )))
         }
         ConversationCommand::Search { query } => {
             let Some(search) =
@@ -134,7 +136,7 @@ pub(crate) async fn execute(
                 .search_history(user, &search)
                 .await
                 .map_err(conversation_error)?;
-            Ok(display(crate::command::presentation::history_matches(
+            Ok(display(crate::conversation::presentation::history_matches(
                 &matches,
             )))
         }
@@ -146,7 +148,9 @@ pub(crate) async fn execute(
                 .conversation_exchange(user, &id)
                 .await
                 .map_err(conversation_error)?;
-            Ok(display(crate::command::presentation::exchange(&exchange)))
+            Ok(display(crate::conversation::presentation::exchange(
+                &exchange,
+            )))
         }
         ConversationCommand::Open { conversation_id } => {
             let Some(id) = conversation_id.filter(|id| valid_uuid(id)) else {

@@ -54,7 +54,7 @@ pub(crate) async fn execute(
     let user = context.user;
     match command {
         FollowUpCommand::List => match services.follow_ups(user, context.now).await {
-            Ok(follow_ups) => Ok(display(crate::command::presentation::follow_ups(
+            Ok(follow_ups) => Ok(display(crate::follow_up::presentation::follow_ups(
                 &follow_ups,
                 user.timezone,
             ))),

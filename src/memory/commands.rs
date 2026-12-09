@@ -223,7 +223,7 @@ pub(crate) async fn execute(
                 Ok(memories) => memories,
                 Err(error) => return memory_failure(error),
             };
-            Ok(display(crate::command::presentation::memories(
+            Ok(display(crate::memory::presentation::memories(
                 &memories,
                 context.now,
             )))
@@ -236,7 +236,7 @@ pub(crate) async fn execute(
                 Ok(memory) => memory,
                 Err(error) => return memory_failure(error),
             };
-            Ok(display(crate::command::presentation::memory(
+            Ok(display(crate::memory::presentation::memory(
                 &memory,
                 context.now,
             )))
@@ -350,7 +350,7 @@ pub(crate) async fn execute(
             }
         }
         MemoryCommand::Explain => match services.answer_memories(user, context.now).await {
-            Ok(answer) => Ok(display(crate::command::presentation::answer_memories(
+            Ok(answer) => Ok(display(crate::memory::presentation::answer_memories(
                 answer.as_ref(),
                 user.timezone,
             ))),
@@ -365,7 +365,7 @@ pub(crate) async fn execute(
                 return Ok(validation("Usage: /memory undo <id> confirm"));
             };
             match services.undo_correction(user, id, context.now).await {
-                Ok(undone) => Ok(mutated(crate::command::presentation::undone_correction(
+                Ok(undone) => Ok(mutated(crate::memory::presentation::undone_correction(
                     id, &undone,
                 ))),
                 Err(error) => memory_failure(error),

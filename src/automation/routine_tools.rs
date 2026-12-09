@@ -8,13 +8,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
+    automation::presentation,
     automation::{
         AgentRoutine, AgentRunActivity, AutomationError, AutomationId, AutomationListFilter,
         AutomationStatus, CreateAutomationRequest, MAX_AUTOMATION_CONTENT_BYTES, RecurrenceRule,
         ResumeResolution, RoutineActionPolicy, RoutineActionScope, recurrence::first_after,
         service::AutomationService,
     },
-    command::presentation,
     model::{catalog::ModelCatalogStore, types::ToolDefinition},
 };
 

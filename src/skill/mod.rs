@@ -11,6 +11,7 @@ use thiserror::Error;
 pub(crate) mod commands;
 pub(crate) mod diff;
 pub(crate) mod file;
+pub(crate) mod presentation;
 pub(crate) mod procedure;
 pub(crate) mod section;
 pub(crate) mod store;
