@@ -18,7 +18,7 @@ use crate::{
 
 use crate::reminder::tools::resolve_local_time;
 use crate::tools::{
-    Tool, ToolContext, ToolError, ToolFuture, ToolPreparation, ToolPrepareFuture,
+    Tool, ToolContext, ToolError, ToolFuture, ToolGroup, ToolPreparation, ToolPrepareFuture,
     ToolRequestContext, ToolRisk,
 };
 
@@ -108,12 +108,9 @@ impl Tool for ScheduleFollowUpTool {
         ToolDefinition {
             name: self.name().to_owned(),
             description: concat!(
-                "Offer to check in with the owner after something they mentioned that matters ",
-                "to them, such as an interview, an exam, a difficult conversation, or seeing ",
-                "family. Offer once per event, for a time shortly after it should be over, and ",
-                "only when asking would feel caring rather than intrusive; never for routine ",
-                "errands. The owner approves it on a card before it is saved. Call current_time ",
-                "first for relative dates; if the time is ambiguous or nonexistent, ask."
+                "Offer once to check in shortly after an event that matters to the owner (an ",
+                "interview, an exam, a hard talk), when asking would feel caring. Never for ",
+                "errands. Call current_time first for relative dates; ask if the time is ambiguous."
             )
             .to_owned(),
             parameters: json!({
@@ -123,17 +120,17 @@ impl Tool for ScheduleFollowUpTool {
                         "type": "string",
                         "minLength": 1,
                         "maxLength": MAX_TOPIC_BYTES,
-                        "description": "The event as the owner would say it, e.g. \"the job interview\"."
+                        "description": "The event in the owner's words."
                     },
                     "note": {
                         "type": "string",
                         "minLength": 1,
                         "maxLength": MAX_NOTE_BYTES,
-                        "description": "What the owner said about it, as context for the later message."
+                        "description": "What the owner said about it."
                     },
                     "check_in_at_local": {
                         "type": "string",
-                        "description": "When to check in, as local wall time YYYY-MM-DDTHH:MM:SS, between 10 minutes and 30 days from now."
+                        "description": "YYYY-MM-DDTHH:MM:SS, 10 minutes to 30 days away."
                     },
                     "timezone": {
                         "type": "string",
@@ -141,7 +138,7 @@ impl Tool for ScheduleFollowUpTool {
                     },
                     "utc_offset": {
                         "type": "string",
-                        "description": "UTC offset such as -04:00, required only to select an ambiguous occurrence."
+                        "description": "Only to pick an ambiguous time, e.g. -04:00."
                     }
                 },
                 "required": ["topic", "note", "check_in_at_local", "timezone"],
@@ -235,6 +232,10 @@ fn schedule_summary(
 pub(crate) struct ListFollowUpsTool(pub(crate) FollowUpStore);
 
 impl Tool for ListFollowUpsTool {
+    fn group(&self) -> ToolGroup {
+        ToolGroup::Manage
+    }
+
     fn name(&self) -> &'static str {
         "list_follow_ups"
     }
@@ -305,6 +306,10 @@ fn parse_cancel(arguments: &Value) -> Result<FollowUpId, ToolError> {
 }
 
 impl Tool for CancelFollowUpTool {
+    fn group(&self) -> ToolGroup {
+        ToolGroup::Manage
+    }
+
     fn name(&self) -> &'static str {
         "cancel_follow_up"
     }

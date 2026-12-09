@@ -4176,6 +4176,18 @@ mod tests {
             core.len() < all.len() / 2 + 2,
             "core is a minority of tools"
         );
+        let names = core
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>();
+        assert!(names.contains(&"create_todo") && names.contains(&"schedule_reminder"));
+        assert!(!names.contains(&"list_todos") && !names.contains(&"cancel_reminder"));
+        // Core tools are sent on every call; keep them small.
+        let core_bytes = wire_tool_definitions(&service.tools).to_string().len();
+        assert!(
+            core_bytes < 5_000,
+            "core tool definitions are {core_bytes} bytes"
+        );
         let history = [crate::conversation::ContextMessage {
             role: ConversationRole::User,
             content: Some("hi".into()),

@@ -13,8 +13,8 @@ use crate::{
 };
 
 use crate::tools::{
-    MAX_APPROVAL_SUMMARY_BYTES, Tool, ToolContext, ToolError, ToolFuture, ToolPreparation,
-    ToolPrepareFuture, ToolRequestContext, ToolRisk,
+    MAX_APPROVAL_SUMMARY_BYTES, Tool, ToolContext, ToolError, ToolFuture, ToolGroup,
+    ToolPreparation, ToolPrepareFuture, ToolRequestContext, ToolRisk,
 };
 
 const DEFAULT_LIST_LIMIT: u32 = 10;
@@ -35,6 +35,10 @@ impl ListTodosTool {
 }
 
 impl Tool for ListTodosTool {
+    fn group(&self) -> ToolGroup {
+        ToolGroup::Manage
+    }
+
     fn name(&self) -> &'static str {
         "list_todos"
     }
@@ -137,6 +141,10 @@ impl GetTodoTool {
 }
 
 impl Tool for GetTodoTool {
+    fn group(&self) -> ToolGroup {
+        ToolGroup::Manage
+    }
+
     fn name(&self) -> &'static str {
         "get_todo"
     }
@@ -214,9 +222,8 @@ impl Tool for CreateTodoTool {
         ToolDefinition {
             name: self.name().to_owned(),
             description: concat!(
-                "Create a todo. due_at is a fixed RFC3339 instant, not a local wall time. ",
-                "Call current_time before resolving relative dates. A due notification requires ",
-                "a future due_at."
+                "Create a todo. due_at is a fixed RFC3339 instant; call current_time first for ",
+                "relative dates. A due notification needs a future due_at."
             )
             .to_owned(),
             parameters: json!({
@@ -245,7 +252,7 @@ impl Tool for CreateTodoTool {
                     },
                     "notify_due": {
                         "type": "boolean",
-                        "description": "Whether to notify the user at due_at."
+                        "description": "Notify at due_at."
                     }
                 },
                 "required": ["title", "notify_due"],
@@ -319,6 +326,10 @@ impl UpdateTodoTool {
 }
 
 impl Tool for UpdateTodoTool {
+    fn group(&self) -> ToolGroup {
+        ToolGroup::Manage
+    }
+
     fn name(&self) -> &'static str {
         "update_todo"
     }
@@ -339,9 +350,8 @@ impl Tool for UpdateTodoTool {
         ToolDefinition {
             name: self.name().to_owned(),
             description: concat!(
-                "Update an existing todo owned by the current user. due_at is a fixed RFC3339 ",
-                "instant. Use clear_notes or clear_due to remove values. Existing due ",
-                "notifications are preserved when title or due_at changes unless notify_due is false."
+                "Update a todo. due_at is a fixed RFC3339 instant. clear_notes and clear_due ",
+                "remove values; due notifications are kept unless notify_due is false."
             )
             .to_owned(),
             parameters: json!({
@@ -514,6 +524,10 @@ impl TransitionTodoTool {
 }
 
 impl Tool for TransitionTodoTool {
+    fn group(&self) -> ToolGroup {
+        ToolGroup::Manage
+    }
+
     fn name(&self) -> &'static str {
         self.transition.name()
     }

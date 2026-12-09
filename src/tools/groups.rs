@@ -14,6 +14,7 @@ pub(crate) const USE_TOOLS: &str = "use_tools";
 pub(crate) enum ToolGroup {
     /// Always offered.
     Core,
+    Manage,
     Projects,
     Routines,
     Calendar,
@@ -23,7 +24,8 @@ pub(crate) enum ToolGroup {
 }
 
 impl ToolGroup {
-    const LOADABLE: [Self; 6] = [
+    const LOADABLE: [Self; 7] = [
+        Self::Manage,
         Self::Projects,
         Self::Routines,
         Self::Calendar,
@@ -35,6 +37,7 @@ impl ToolGroup {
     pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::Core => "core",
+            Self::Manage => "manage",
             Self::Projects => "projects",
             Self::Routines => "routines",
             Self::Calendar => "calendar",
@@ -48,6 +51,10 @@ impl ToolGroup {
     const fn summary(self) -> &'static str {
         match self {
             Self::Core => "always available",
+            Self::Manage => {
+                "list, view, update, snooze or cancel existing todos, reminders and follow-ups, \
+                 and explain which memories shaped an answer"
+            }
             Self::Projects => "create, review and update projects, their notes and resources",
             Self::Routines => "scheduled routines and automations",
             Self::Calendar => "the owner's calendar agenda and sources",
@@ -252,6 +259,8 @@ mod tests {
             json!(["web"])
         );
         assert!(tool.validate(&json!({"groups": ["web"]})).is_ok());
+        assert_eq!(ToolGroup::from_name("manage"), Some(ToolGroup::Manage));
+        assert_eq!(ToolGroup::from_name("core"), None);
         for invalid in [
             json!({"groups": []}),
             json!({"groups": ["calendar"]}),

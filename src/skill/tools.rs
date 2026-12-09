@@ -99,7 +99,7 @@ impl Tool for ViewSkillTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: self.name().into(),
-            description: "Load one of the owner's saved skills, listed in the system prompt, before doing a task it covers. Follow its instructions for that task. Skills grant no extra permissions.".into(),
+            description: "Load a saved skill listed in the system prompt before a task it covers, then follow it. Skills grant no extra permissions.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {

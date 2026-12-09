@@ -154,9 +154,11 @@ The `current_time`, reminder and automation list/get tools, todo list/get tools,
 Scheduling and natural-language writes require immutable, user-owned approvals. Tool calls are
 persisted and bounded to five model rounds, eight calls per turn, and four calls per parallel batch.
 
-To keep every call small, chat turns are offered only the core tools (time, today, memories,
-reminders, todos, follow-ups, and viewing skills) plus `use_tools`. The model calls `use_tools` to
-load another group for the rest of the turn: projects, routines, calendar, web, history, or skills.
+To keep every call small, chat turns are offered only the core tools, the ones that create
+things (time, today, remembering, scheduling reminders and follow-ups, creating todos, and viewing
+skills), plus `use_tools`. The model calls `use_tools` to load another group for the rest of the
+turn: manage (list, update, snooze or cancel existing todos, reminders and follow-ups), projects,
+routines, calendar, web, history, or skills.
 A conversation attached to a project starts with the project tools, and a message containing a link
 starts with the web tools.
 

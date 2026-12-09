@@ -13,7 +13,7 @@ use crate::{
 };
 
 use crate::tools::{
-    Tool, ToolContext, ToolError, ToolFuture, ToolPreparation, ToolPrepareFuture,
+    Tool, ToolContext, ToolError, ToolFuture, ToolGroup, ToolPreparation, ToolPrepareFuture,
     ToolRequestContext, ToolRisk,
 };
 
@@ -53,9 +53,8 @@ impl Tool for ScheduleReminderTool {
         ToolDefinition {
             name: self.name().to_owned(),
             description: concat!(
-                "Schedule a reminder in the user's configured timezone. Call current_time first ",
-                "for relative dates. If the result reports an ambiguous or nonexistent local ",
-                "time, ask the user to clarify instead of guessing."
+                "Schedule a reminder. Call current_time first for relative dates; if the time is ",
+                "ambiguous or nonexistent, ask instead of guessing."
             )
             .to_owned(),
             parameters: json!({
@@ -65,11 +64,11 @@ impl Tool for ScheduleReminderTool {
                         "type": "string",
                         "minLength": 1,
                         "maxLength": MAX_REMINDER_CONTENT_BYTES,
-                        "description": "Text to send when the reminder is due."
+                        "description": "Text to send when due."
                     },
                     "due_at_local": {
                         "type": "string",
-                        "description": "Local wall time formatted as YYYY-MM-DDTHH:MM:SS."
+                        "description": "Local time, YYYY-MM-DDTHH:MM:SS."
                     },
                     "timezone": {
                         "type": "string",
@@ -77,7 +76,7 @@ impl Tool for ScheduleReminderTool {
                     },
                     "utc_offset": {
                         "type": "string",
-                        "description": "UTC offset such as -04:00, required only to select an ambiguous occurrence."
+                        "description": "Only to pick an ambiguous time, e.g. -04:00."
                     }
                 },
                 "required": ["content", "due_at_local", "timezone"],
@@ -164,6 +163,10 @@ impl ListRemindersTool {
 }
 
 impl Tool for ListRemindersTool {
+    fn group(&self) -> ToolGroup {
+        ToolGroup::Manage
+    }
+
     fn name(&self) -> &'static str {
         "list_reminders"
     }
@@ -255,6 +258,10 @@ impl CancelReminderTool {
 }
 
 impl Tool for CancelReminderTool {
+    fn group(&self) -> ToolGroup {
+        ToolGroup::Manage
+    }
+
     fn name(&self) -> &'static str {
         "cancel_reminder"
     }
@@ -430,6 +437,10 @@ impl SnoozeArguments {
 }
 
 impl Tool for SnoozeReminderTool {
+    fn group(&self) -> ToolGroup {
+        ToolGroup::Manage
+    }
+
     fn name(&self) -> &'static str {
         "snooze_reminder"
     }
@@ -442,7 +453,7 @@ impl Tool for SnoozeReminderTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: self.name().into(),
-            description: "Propose snoozing one owned reminder. Use list_reminders to identify it; if multiple reminders fit, ask which one instead of guessing. For relative times use current_time and supply the fixed local timestamp. Ask for clarification for ambiguous or nonexistent times.".into(),
+            description: "Snooze one reminder. Find it with list_reminders and ask if several fit. Call current_time first for relative times.".into(),
             parameters: json!({"type":"object","properties":{
                 "reminder_id":{"type":"string","format":"uuid"},
                 "due_at_local":{"type":"string","description":"YYYY-MM-DDTHH:MM:SS; within the next 30 days"},
