@@ -3,7 +3,7 @@ use teloxide::{
     dispatching::{UpdateFilterExt, UpdateHandler},
     dptree,
     error_handlers::LoggingErrorHandler,
-    payloads::SendMessageSetters,
+    payloads::{EditMessageReplyMarkupSetters, SendMessageSetters},
     prelude::{Bot, Dispatcher, Message, Requester, Update},
     types::{CallbackQuery, ChatId, InlineKeyboardButton, InlineKeyboardMarkup, InputFile, UserId},
     update_listeners,
@@ -16,10 +16,10 @@ use crate::{
     application::ApplicationServices,
     command::{
         Command, CommandContext, CommandOutcome, ParsedInput, execute,
-        outcome::{PlainDisplay, PresentedApproval},
+        outcome::{CommandError, PlainDisplay, PresentedApproval},
         parse,
     },
-    conversation::{ApprovalDecision, InvocationOrigin},
+    conversation::{ApprovalDecision, InvocationOrigin, commands::ConversationCommand},
     delivery::{
         DeliveryAdapter, DeliveryEnvelope, DeliveryFailure, DeliveryFailureKind,
         DeliveryInteraction,
@@ -231,15 +231,20 @@ async fn receive_message(
         message.date,
         i64::from(message.id.0),
     );
-    execute_and_send(
-        &bot,
-        message.chat.id,
-        &services,
-        command,
-        context,
-        &bot_username,
-    )
-    .await
+    let chat_source =
+        matches!(command, Command::SubmitText { .. }).then(|| context.origin.source.clone());
+    let outcome = execute(&services, command, context).await;
+    // Offer actions on the message the assistant answered, whether or not the turn succeeded.
+    let actions = match chat_source {
+        Some(source) => services
+            .inbound_message_id(&user, &source)
+            .await
+            .ok()
+            .flatten()
+            .map(|id| message_menu(&id)),
+        None => None,
+    };
+    send_result(&bot, message.chat.id, outcome, &bot_username, actions).await
 }
 
 async fn receive_callback(
@@ -249,7 +254,7 @@ async fn receive_callback(
     bot_username: String,
 ) -> Result<(), TelegramError> {
     bot.answer_callback_query(query.id.clone()).await?;
-    let Some(command) = query.data.as_deref().and_then(parse_approval_callback) else {
+    let Some(callback) = query.data.as_deref().and_then(parse_callback) else {
         return Ok(());
     };
     let Some(message) = query.message.as_ref() else {
@@ -266,6 +271,24 @@ async fn receive_callback(
     if !user.is_active() {
         return Ok(());
     }
+    let (command, actions) = match callback {
+        Callback::Run(command) => (command, None),
+        Callback::ShowMessageActions(id) => {
+            bot.edit_message_reply_markup(chat.id, message.id())
+                .reply_markup(message_actions(&id))
+                .await?;
+            return Ok(());
+        }
+        Callback::Rewind(command, id) => {
+            // Take the buttons off so the same message can't be retried or reverted twice.
+            bot.edit_message_reply_markup(chat.id, message.id()).await?;
+            let retrying = matches!(
+                command,
+                Command::Conversation(ConversationCommand::Retry { .. })
+            );
+            (command, retrying.then(|| message_menu(&id)))
+        }
+    };
     let payload = query.data.as_deref().unwrap_or_default();
     let context = telegram_context(
         &user,
@@ -276,7 +299,8 @@ async fn receive_callback(
         chrono::Utc::now(),
         -1,
     );
-    execute_and_send(&bot, chat.id, &services, command, context, &bot_username).await
+    let outcome = execute(&services, command, context).await;
+    send_result(&bot, chat.id, outcome, &bot_username, actions).await
 }
 
 fn telegram_context<'a>(
@@ -312,15 +336,16 @@ fn telegram_context<'a>(
     }
 }
 
-async fn execute_and_send(
+/// Sends a command's result. `actions` goes on the last message sent, so a reply or a failure
+/// carries the buttons for the message it answered.
+async fn send_result(
     bot: &Bot,
     chat_id: ChatId,
-    services: &ApplicationServices,
-    command: Command,
-    context: CommandContext<'_>,
+    result: Result<CommandOutcome, CommandError>,
     bot_username: &str,
+    actions: Option<InlineKeyboardMarkup>,
 ) -> Result<(), TelegramError> {
-    let outcome = match execute(services, command, context).await {
+    let outcome = match result {
         Ok(outcome) => outcome,
         Err(failure) => {
             error!(
@@ -328,11 +353,15 @@ async fn execute_and_send(
                 error_class = ?failure.class(),
                 "command execution failed"
             );
-            bot.send_message(chat_id, failure.safe_message()).await?;
+            let request = bot.send_message(chat_id, failure.safe_message());
+            match actions {
+                Some(actions) => request.reply_markup(actions).await?,
+                None => request.await?,
+            };
             return Ok(());
         }
     };
-    send_outcome(bot, chat_id, outcome, bot_username).await
+    send_outcome(bot, chat_id, outcome, bot_username, actions).await
 }
 
 async fn send_outcome(
@@ -340,8 +369,9 @@ async fn send_outcome(
     chat_id: ChatId,
     outcome: CommandOutcome,
     bot_username: &str,
+    actions: Option<InlineKeyboardMarkup>,
 ) -> Result<(), TelegramError> {
-    send_display(bot, chat_id, outcome.display, bot_username).await?;
+    send_display(bot, chat_id, outcome.display, bot_username, actions).await?;
     for approval in outcome.approvals {
         send_approval(bot, chat_id, approval).await?;
     }
@@ -360,13 +390,37 @@ async fn send_display(
     chat_id: ChatId,
     display: PlainDisplay,
     bot_username: &str,
+    mut actions: Option<InlineKeyboardMarkup>,
 ) -> Result<(), TelegramError> {
-    for message in render_telegram_display(display, bot_username) {
-        for chunk in split_message(&message, TELEGRAM_MESSAGE_LIMIT) {
-            bot.send_message(chat_id, chunk).await?;
-        }
+    let messages = render_telegram_display(display, bot_username);
+    let chunks: Vec<&str> = messages
+        .iter()
+        .flat_map(|message| split_message(message, TELEGRAM_MESSAGE_LIMIT))
+        .collect();
+    let last = chunks.len().saturating_sub(1);
+    for (index, chunk) in chunks.into_iter().enumerate() {
+        let request = bot.send_message(chat_id, chunk);
+        match actions.take().filter(|_| index == last) {
+            Some(actions) => request.reply_markup(actions).await?,
+            None => request.await?,
+        };
     }
     Ok(())
+}
+
+/// The single "⋯" button on a message the assistant answered; tapping it shows the actions.
+fn message_menu(message_id: &str) -> InlineKeyboardMarkup {
+    InlineKeyboardMarkup::new([[InlineKeyboardButton::callback(
+        "⋯",
+        format!("msg:{message_id}"),
+    )]])
+}
+
+fn message_actions(message_id: &str) -> InlineKeyboardMarkup {
+    InlineKeyboardMarkup::new([[
+        InlineKeyboardButton::callback("Retry", format!("retry:{message_id}")),
+        InlineKeyboardButton::callback("Revert", format!("revert:{message_id}")),
+    ]])
 }
 
 fn render_telegram_display(display: PlainDisplay, bot_username: &str) -> Vec<String> {
@@ -411,11 +465,41 @@ async fn send_approval(
     Ok(())
 }
 
-fn parse_approval_callback(value: &str) -> Option<Command> {
-    let (action, approval_id) = value.split_once(':')?;
-    if uuid::Uuid::parse_str(approval_id).is_err() {
+/// What tapping an inline button asks for.
+#[derive(Debug, PartialEq, Eq)]
+enum Callback {
+    Run(Command),
+    /// Swap a message's "⋯" button for its actions.
+    ShowMessageActions(String),
+    /// Retry or revert a message, then take its buttons off.
+    Rewind(Command, String),
+}
+
+fn parse_callback(value: &str) -> Option<Callback> {
+    let (action, id) = value.split_once(':')?;
+    if uuid::Uuid::parse_str(id).is_err() {
         return None;
     }
+    let message_id = id.to_owned();
+    match action {
+        "msg" => Some(Callback::ShowMessageActions(message_id)),
+        "retry" => Some(Callback::Rewind(
+            Command::Conversation(ConversationCommand::Retry {
+                message_id: Some(message_id.clone()),
+            }),
+            message_id,
+        )),
+        "revert" => Some(Callback::Rewind(
+            Command::Conversation(ConversationCommand::Revert {
+                message_id: message_id.clone(),
+            }),
+            message_id,
+        )),
+        _ => parse_approval_callback(action, id).map(Callback::Run),
+    }
+}
+
+fn parse_approval_callback(action: &str, approval_id: &str) -> Option<Command> {
     match action {
         "approve" => Some(Command::Approval(
             crate::command::approval::ApprovalCommand::Decide {
@@ -653,9 +737,9 @@ mod tests {
     };
 
     use super::{
-        command_targets_other_bot, delivery_keyboard, parse_approval_callback, parse_start_token,
-        render_telegram_display, split_message, strip_matching_command_target,
-        telegram_delivery_failure,
+        Callback, ConversationCommand, command_targets_other_bot, delivery_keyboard,
+        message_actions, message_menu, parse_callback, parse_start_token, render_telegram_display,
+        split_message, strip_matching_command_target, telegram_delivery_failure,
     };
 
     #[test]
@@ -669,33 +753,67 @@ mod tests {
     fn callback_builds_the_neutral_approval_command() {
         let id = "550e8400-e29b-41d4-a716-446655440000";
         assert_eq!(
-            parse_approval_callback(&format!("approve:{id}")),
-            Some(Command::Approval(
+            parse_callback(&format!("approve:{id}")),
+            Some(Callback::Run(Command::Approval(
                 crate::command::approval::ApprovalCommand::Decide {
                     approval_id: Some(id.into()),
                     decision: ApprovalDecision::Approve,
                 }
-            ))
+            )))
         );
-        assert_eq!(parse_approval_callback("approve:not-a-uuid"), None);
+        assert_eq!(parse_callback("approve:not-a-uuid"), None);
         assert_eq!(
-            parse_approval_callback(&format!("routine_approve:{id}")),
-            Some(Command::Routine(
+            parse_callback(&format!("routine_approve:{id}")),
+            Some(Callback::Run(Command::Routine(
                 crate::automation::routine_commands::RoutineCommand::DecideAction {
                     id: Some(id.into()),
                     approve: true,
                 }
-            ))
+            )))
         );
         assert_eq!(
-            parse_approval_callback(&format!("routine_reject:{id}")),
-            Some(Command::Routine(
+            parse_callback(&format!("routine_reject:{id}")),
+            Some(Callback::Run(Command::Routine(
                 crate::automation::routine_commands::RoutineCommand::DecideAction {
                     id: Some(id.into()),
                     approve: false,
                 }
+            )))
+        );
+    }
+
+    #[test]
+    fn message_callbacks_reveal_then_retry_or_revert_the_message() {
+        let id = "550e8400-e29b-41d4-a716-446655440000";
+        assert_eq!(
+            parse_callback(&format!("msg:{id}")),
+            Some(Callback::ShowMessageActions(id.into()))
+        );
+        assert_eq!(
+            parse_callback(&format!("retry:{id}")),
+            Some(Callback::Rewind(
+                Command::Conversation(ConversationCommand::Retry {
+                    message_id: Some(id.into()),
+                }),
+                id.into(),
             ))
         );
+        assert_eq!(
+            parse_callback(&format!("revert:{id}")),
+            Some(Callback::Rewind(
+                Command::Conversation(ConversationCommand::Revert {
+                    message_id: id.into(),
+                }),
+                id.into(),
+            ))
+        );
+        assert_eq!(parse_callback("retry:not-a-uuid"), None);
+        for keyboard in [message_menu(id), message_actions(id)] {
+            let value = serde_json::to_value(keyboard).unwrap();
+            for button in value["inline_keyboard"][0].as_array().unwrap() {
+                assert!(button["callback_data"].as_str().unwrap().len() <= 64);
+            }
+        }
     }
 
     #[test]
