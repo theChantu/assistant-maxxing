@@ -5,7 +5,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::project::tools::{ProjectMatch, error_result, find_active_project};
-use crate::tools::{Tool, ToolContext, ToolError, ToolFuture, ToolRisk};
+use crate::tools::{Tool, ToolContext, ToolError, ToolFuture, ToolGroup, ToolRisk};
 use crate::{
     conversation::{
         ConversationError,
@@ -87,6 +87,10 @@ fn parse_search(arguments: &Value) -> Result<ParsedSearch, ToolError> {
 }
 
 impl Tool for SearchConversations {
+    fn group(&self) -> ToolGroup {
+        ToolGroup::History
+    }
+
     fn name(&self) -> &'static str {
         "search_conversations"
     }
@@ -173,6 +177,10 @@ fn message_id(arguments: &Value) -> Result<&str, ToolError> {
 }
 
 impl Tool for OpenExchange {
+    fn group(&self) -> ToolGroup {
+        ToolGroup::History
+    }
+
     fn name(&self) -> &'static str {
         "open_exchange"
     }

@@ -6,7 +6,7 @@ use crate::{
     web::{WebError, WebService, validate_public_url},
 };
 
-use crate::tools::{Tool, ToolContext, ToolError, ToolFuture, ToolRisk};
+use crate::tools::{Tool, ToolContext, ToolError, ToolFuture, ToolGroup, ToolRisk};
 
 const MAX_QUERY_BYTES: usize = 512;
 const MAX_URL_BYTES: usize = 2_048;
@@ -23,6 +23,10 @@ impl WebSearchTool {
 }
 
 impl Tool for WebSearchTool {
+    fn group(&self) -> ToolGroup {
+        ToolGroup::Web
+    }
+
     fn name(&self) -> &'static str {
         "web_search"
     }
@@ -96,6 +100,10 @@ impl WebFetchTool {
 }
 
 impl Tool for WebFetchTool {
+    fn group(&self) -> ToolGroup {
+        ToolGroup::Web
+    }
+
     fn name(&self) -> &'static str {
         "web_fetch"
     }

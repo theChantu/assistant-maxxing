@@ -17,6 +17,9 @@ use crate::{
 use serde::Serialize;
 use std::fmt;
 
+/// Model rounds one turn may take. One may go to loading a tool group.
+pub(crate) const MAX_TOOL_ROUNDS: u32 = 5;
+
 #[derive(Clone, serde::Deserialize, Serialize)]
 pub(crate) struct TranscriptCursor {
     pub(crate) conversation_id: String,

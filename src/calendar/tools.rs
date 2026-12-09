@@ -7,7 +7,7 @@ use crate::{
     model::types::ToolDefinition,
 };
 
-use crate::tools::{Tool, ToolContext, ToolError, ToolFuture, ToolRisk};
+use crate::tools::{Tool, ToolContext, ToolError, ToolFuture, ToolGroup, ToolRisk};
 
 #[derive(Clone)]
 pub(crate) struct ListCalendarSourcesTool {
@@ -21,6 +21,10 @@ impl ListCalendarSourcesTool {
 }
 
 impl Tool for ListCalendarSourcesTool {
+    fn group(&self) -> ToolGroup {
+        ToolGroup::Calendar
+    }
+
     fn name(&self) -> &'static str {
         "list_calendar_sources"
     }
@@ -92,6 +96,10 @@ impl CalendarAgendaTool {
 }
 
 impl Tool for CalendarAgendaTool {
+    fn group(&self) -> ToolGroup {
+        ToolGroup::Calendar
+    }
+
     fn name(&self) -> &'static str {
         "calendar_agenda"
     }

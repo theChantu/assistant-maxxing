@@ -15,7 +15,7 @@ use crate::{
 
 use crate::project::tools::{ProjectMatch, error_result, find_active_project, map_project_error};
 use crate::tools::{
-    Tool, ToolContext, ToolError, ToolFuture, ToolPreparation, ToolPrepareFuture,
+    Tool, ToolContext, ToolError, ToolFuture, ToolGroup, ToolPreparation, ToolPrepareFuture,
     ToolRequestContext, ToolRisk,
 };
 
@@ -118,6 +118,10 @@ fn membership_problem(
 }
 
 impl Tool for ChangeProjectResourceTool {
+    fn group(&self) -> ToolGroup {
+        ToolGroup::Projects
+    }
+
     fn name(&self) -> &'static str {
         "change_project_resource"
     }

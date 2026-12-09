@@ -14,7 +14,10 @@ use crate::{
     transport::DeliveryTarget,
 };
 
+mod groups;
 mod today;
+
+pub(crate) use groups::ToolGroup;
 
 const MAX_ARGUMENT_BYTES: usize = 16 * 1024;
 const MAX_RESULT_BYTES: usize = 32 * 1024;
@@ -138,6 +141,10 @@ pub(crate) trait Tool: Send + Sync {
     fn routine_access(&self) -> RoutineAccess {
         RoutineAccess::Never
     }
+    /// The group a chat turn must load before the tool is offered. Core tools are always offered.
+    fn group(&self) -> ToolGroup {
+        ToolGroup::Core
+    }
     fn definition(&self) -> ToolDefinition;
     fn validate(&self, arguments: &Value) -> Result<(), ToolError>;
     fn approval_summary(&self, arguments: &Value) -> Result<String, ToolError>;
@@ -204,6 +211,14 @@ impl ToolRegistry {
             store: ctx.skills.clone(),
             known_tools,
         }))?;
+        let grouped = registry
+            .tools
+            .values()
+            .map(|tool| (tool.group(), tool.name()))
+            .collect::<Vec<_>>();
+        if let Some(use_tools) = groups::UseToolsTool::new(grouped) {
+            registry.register(Arc::new(use_tools))?;
+        }
         Ok(registry)
     }
 
@@ -226,6 +241,28 @@ impl ToolRegistry {
         Ok(())
     }
 
+    /// The tools a chat round offers: core tools, `preload`ed groups, and any group the model
+    /// loaded with `use_tools` since the owner's latest message.
+    pub(crate) fn offered(
+        &self,
+        messages: &[crate::model::types::ModelMessage],
+        preload: &[ToolGroup],
+    ) -> Vec<ToolDefinition> {
+        let mut groups = groups::requested_groups(messages);
+        groups.insert(ToolGroup::Core);
+        groups.extend(preload);
+        let mut definitions = self
+            .tools
+            .values()
+            .filter(|tool| groups.contains(&tool.group()))
+            .map(|tool| tool.definition())
+            .collect::<Vec<_>>();
+        definitions.sort_by(|left, right| left.name.cmp(&right.name));
+        definitions
+    }
+
+    /// Every tool's definition, whatever its group.
+    #[cfg(test)]
     pub(crate) fn definitions(&self) -> Vec<ToolDefinition> {
         let mut definitions = self
             .tools

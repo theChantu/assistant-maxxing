@@ -12,7 +12,7 @@ use crate::{
 };
 
 use crate::tools::{
-    Tool, ToolContext, ToolError, ToolFuture, ToolPreparation, ToolPrepareFuture,
+    Tool, ToolContext, ToolError, ToolFuture, ToolGroup, ToolPreparation, ToolPrepareFuture,
     ToolRequestContext, ToolRisk,
 };
 
@@ -32,6 +32,10 @@ impl CreateAutomationTool {
 }
 
 impl Tool for CreateAutomationTool {
+    fn group(&self) -> ToolGroup {
+        ToolGroup::Routines
+    }
+
     fn name(&self) -> &'static str {
         "create_automation"
     }
@@ -168,6 +172,10 @@ impl ListAutomationsTool {
 }
 
 impl Tool for ListAutomationsTool {
+    fn group(&self) -> ToolGroup {
+        ToolGroup::Routines
+    }
+
     fn name(&self) -> &'static str {
         "list_automations"
     }
@@ -240,6 +248,10 @@ impl GetAutomationTool {
 }
 
 impl Tool for GetAutomationTool {
+    fn group(&self) -> ToolGroup {
+        ToolGroup::Routines
+    }
+
     fn name(&self) -> &'static str {
         "get_automation"
     }
@@ -321,6 +333,10 @@ impl MutateAutomationTool {
 }
 
 impl Tool for MutateAutomationTool {
+    fn group(&self) -> ToolGroup {
+        ToolGroup::Routines
+    }
+
     fn name(&self) -> &'static str {
         match self.kind {
             MutationKind::Pause => "pause_automation",

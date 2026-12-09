@@ -23,7 +23,7 @@ use crate::automation::tools::{
     schedule_properties, summary_text, truncate, valid_transition,
 };
 use crate::tools::{
-    Tool, ToolContext, ToolError, ToolFuture, ToolPreparation, ToolPrepareFuture,
+    Tool, ToolContext, ToolError, ToolFuture, ToolGroup, ToolPreparation, ToolPrepareFuture,
     ToolRequestContext, ToolRisk,
 };
 
@@ -48,6 +48,10 @@ pub(crate) struct CreateRoutineTool {
 }
 
 impl Tool for ListRoutinesTool {
+    fn group(&self) -> ToolGroup {
+        ToolGroup::Routines
+    }
+
     fn name(&self) -> &'static str {
         "list_routines"
     }
@@ -91,6 +95,10 @@ impl Tool for ListRoutinesTool {
 }
 
 impl Tool for GetRoutineTool {
+    fn group(&self) -> ToolGroup {
+        ToolGroup::Routines
+    }
+
     fn name(&self) -> &'static str {
         "get_routine"
     }
@@ -232,6 +240,10 @@ fn state_summary(args: &ParsedState, routine: &AgentRoutine, now: DateTime<Utc>)
 }
 
 impl Tool for ChangeRoutineStateTool {
+    fn group(&self) -> ToolGroup {
+        ToolGroup::Routines
+    }
+
     fn name(&self) -> &'static str {
         "change_routine_state"
     }
@@ -467,6 +479,10 @@ fn create_summary(
 }
 
 impl Tool for CreateRoutineTool {
+    fn group(&self) -> ToolGroup {
+        ToolGroup::Routines
+    }
+
     fn name(&self) -> &'static str {
         "create_routine"
     }

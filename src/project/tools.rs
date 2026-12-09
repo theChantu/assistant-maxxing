@@ -12,7 +12,7 @@ use crate::{
     },
 };
 
-use crate::tools::{Tool, ToolContext, ToolError, ToolFuture, ToolRisk};
+use crate::tools::{Tool, ToolContext, ToolError, ToolFuture, ToolGroup, ToolRisk};
 
 const DEFAULT_LIST_LIMIT: u32 = 10;
 const MAX_TOOL_LIST_LIMIT: u32 = 20;
@@ -40,6 +40,10 @@ fn rename_arguments(value: &Value) -> Result<RenameArguments, ToolError> {
 }
 
 impl Tool for RenameProjectTool {
+    fn group(&self) -> ToolGroup {
+        ToolGroup::Projects
+    }
+
     fn name(&self) -> &'static str {
         "rename_project"
     }
@@ -214,6 +218,10 @@ fn project_name(arguments: &Value) -> Result<String, ToolError> {
 }
 
 impl Tool for CreateProjectTool {
+    fn group(&self) -> ToolGroup {
+        ToolGroup::Projects
+    }
+
     fn name(&self) -> &'static str {
         "create_project"
     }
@@ -278,6 +286,10 @@ impl ListProjectsTool {
 }
 
 impl Tool for ListProjectsTool {
+    fn group(&self) -> ToolGroup {
+        ToolGroup::Projects
+    }
+
     fn name(&self) -> &'static str {
         "list_projects"
     }
@@ -349,6 +361,10 @@ impl GetProjectTool {
 }
 
 impl Tool for GetProjectTool {
+    fn group(&self) -> ToolGroup {
+        ToolGroup::Projects
+    }
+
     fn name(&self) -> &'static str {
         "get_project"
     }
@@ -401,6 +417,10 @@ impl ProjectDashboardTool {
 }
 
 impl Tool for ProjectDashboardTool {
+    fn group(&self) -> ToolGroup {
+        ToolGroup::Projects
+    }
+
     fn name(&self) -> &'static str {
         "project_dashboard"
     }
@@ -460,6 +480,10 @@ impl ProjectReviewTool {
 }
 
 impl Tool for ProjectReviewTool {
+    fn group(&self) -> ToolGroup {
+        ToolGroup::Projects
+    }
+
     fn name(&self) -> &'static str {
         "project_review"
     }

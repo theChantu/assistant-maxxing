@@ -152,7 +152,13 @@ owner exports, deleted with its conversation, and never copied into observabilit
 The `current_time`, reminder and automation list/get tools, todo list/get tools, `web_search`, and
 `web_fetch` run automatically when configured.
 Scheduling and natural-language writes require immutable, user-owned approvals. Tool calls are
-persisted and bounded to four model rounds, eight calls per turn, and four calls per parallel batch.
+persisted and bounded to five model rounds, eight calls per turn, and four calls per parallel batch.
+
+To keep every call small, chat turns are offered only the core tools (time, today, memories,
+reminders, todos, follow-ups, and viewing skills) plus `use_tools`. The model calls `use_tools` to
+load another group for the rest of the turn: projects, routines, calendar, web, history, or skills.
+A conversation attached to a project starts with the project tools, and a message containing a link
+starts with the web tools.
 
 - `/approval` lists actions waiting for approval.
 - `/approve <approval-id>` approves an action.

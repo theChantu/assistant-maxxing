@@ -18,7 +18,7 @@ use crate::{
 
 use crate::project::tools::{ProjectMatch, error_result, find_active_project, map_project_error};
 use crate::tools::{
-    Tool, ToolContext, ToolError, ToolFuture, ToolPreparation, ToolPrepareFuture,
+    Tool, ToolContext, ToolError, ToolFuture, ToolGroup, ToolPreparation, ToolPrepareFuture,
     ToolRequestContext, ToolRisk,
 };
 
@@ -151,6 +151,10 @@ fn record_summary(
 }
 
 impl Tool for RecordProjectNoteTool {
+    fn group(&self) -> ToolGroup {
+        ToolGroup::Projects
+    }
+
     fn name(&self) -> &'static str {
         "record_project_note"
     }
@@ -341,6 +345,10 @@ impl Tool for RecordProjectNoteTool {
 pub(crate) struct ProjectCatchUpTool(pub(crate) ProjectStore);
 
 impl Tool for ProjectCatchUpTool {
+    fn group(&self) -> ToolGroup {
+        ToolGroup::Projects
+    }
+
     fn name(&self) -> &'static str {
         "project_catch_up"
     }

@@ -12,7 +12,7 @@ use crate::{
 };
 
 use crate::tools::{
-    Tool, ToolContext, ToolError, ToolFuture, ToolPreparation, ToolPrepareFuture,
+    Tool, ToolContext, ToolError, ToolFuture, ToolGroup, ToolPreparation, ToolPrepareFuture,
     ToolRequestContext, ToolRisk,
 };
 
@@ -141,6 +141,10 @@ impl Tool for ViewSkillTool {
 }
 
 impl Tool for ProposeSkillTool {
+    fn group(&self) -> ToolGroup {
+        ToolGroup::Skills
+    }
+
     fn name(&self) -> &'static str {
         "propose_skill"
     }

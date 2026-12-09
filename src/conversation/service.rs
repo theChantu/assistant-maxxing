@@ -13,14 +13,15 @@ use crate::{
     memory::{ContextMemory, MAX_QUERY_BYTES, MemorySource, store::MemoryStore},
     model::types::{ModelMessage, ToolDefinition},
     project::section::ProjectSection,
-    tools::{PreparedToolCall, ToolContext, ToolRegistry, ToolRequestContext},
+    tools::{PreparedToolCall, ToolContext, ToolGroup, ToolRegistry, ToolRequestContext},
     web::public_urls_in_user_input,
 };
 
 use super::{
     ApprovalAuditEvent, ApprovalDecision, ApprovalProvenance, ApprovalResult, ApprovalSummary,
     ConversationError, ConversationExport, ConversationRole, ConversationSummary, InvocationOrigin,
-    InvocationPlan, RoundSuccess, StoredToolRun, ToolRunOutcome, TurnOutcome, TurnResult,
+    InvocationPlan, MAX_TOOL_ROUNDS, RoundSuccess, StoredToolRun, ToolRunOutcome, TurnOutcome,
+    TurnResult,
     context::{
         SAFETY_MARGIN_TOKENS, build_context, current_messages, output_limit, unavoidable_context,
         validate_model_request,
@@ -30,6 +31,18 @@ use super::{
 };
 
 type UserLocks = Arc<Mutex<HashMap<i64, Arc<Mutex<()>>>>>;
+
+/// Groups a turn clearly needs, loaded up front so it doesn't spend a round asking for them.
+fn preloaded_groups(in_project: bool, user_web_urls: &[String]) -> Vec<ToolGroup> {
+    let mut groups = Vec::new();
+    if in_project {
+        groups.push(ToolGroup::Projects);
+    }
+    if !user_web_urls.is_empty() {
+        groups.push(ToolGroup::Web);
+    }
+    groups
+}
 
 /// The user message a turn answers.
 struct TurnInput<'a> {
@@ -46,7 +59,8 @@ struct InvocationExecution {
     origin: InvocationOrigin,
     now: DateTime<Utc>,
     prepared: PreparedAssistantTurn,
-    tool_definitions: Vec<ToolDefinition>,
+    /// Groups preloaded for this turn; `None` when the model can't call tools.
+    tools: Option<Vec<ToolGroup>>,
     messages: Vec<ModelMessage>,
     requested_output_tokens: u32,
     invocation_id: String,
@@ -113,6 +127,15 @@ impl ConversationService {
     ) -> Self {
         self.sections.extend(sections);
         self
+    }
+
+    /// The tools a round offers. `preload` is `None` when the model can't call tools.
+    fn offered_tools(
+        &self,
+        preload: Option<&[ToolGroup]>,
+        messages: &[ModelMessage],
+    ) -> Vec<ToolDefinition> {
+        preload.map_or_else(Vec::new, |preload| self.tools.offered(messages, preload))
     }
 
     async fn system_prompt(
@@ -234,15 +257,15 @@ impl ConversationService {
         } = input;
         let prepared = self.assistant.prepare(user_id).await?;
         let behavior = self.behaviors.settings(user_id).await?;
-        let tool_definitions = if prepared.supports_tools() {
-            self.tools.definitions()
-        } else {
-            Vec::new()
-        };
         let project = self
             .store
             .conversation_project(user_id, conversation_id)
             .await?;
+        let user_web_urls = public_urls_in_user_input(content);
+        let tools = prepared
+            .supports_tools()
+            .then(|| preloaded_groups(project.is_some(), &user_web_urls));
+        let tool_definitions = self.offered_tools(tools.as_deref(), &[]);
         let system_prompt = self
             .system_prompt(
                 user_id,
@@ -338,12 +361,12 @@ impl ConversationService {
             origin,
             now,
             prepared,
-            tool_definitions,
+            tools,
             messages: context.messages,
             requested_output_tokens: context.requested_output_tokens,
             invocation_id,
             source: MemorySource::new(conversation_id.to_owned(), message_id.to_owned()),
-            user_web_urls: Arc::new(public_urls_in_user_input(content)),
+            user_web_urls: Arc::new(user_web_urls),
         })
         .await
     }
@@ -357,7 +380,7 @@ impl ConversationService {
             origin,
             now,
             prepared,
-            tool_definitions,
+            tools,
             mut messages,
             requested_output_tokens,
             invocation_id,
@@ -365,6 +388,8 @@ impl ConversationService {
             user_web_urls,
         } = execution;
         loop {
+            // Recomputed each round, so a group loaded with `use_tools` is offered next round.
+            let tool_definitions = self.offered_tools(tools.as_deref(), &messages);
             let choices = if messages
                 .last()
                 .is_some_and(|m| m.role == crate::model::types::MessageRole::Tool)
@@ -422,7 +447,7 @@ impl ConversationService {
             if step.tool_calls.len() > 4
                 || (!choices.is_empty() && !step.tool_calls.is_empty())
                 || (!prepared.supports_parallel_tools() && step.tool_calls.len() > 1)
-                || (round_number == 4 && !step.tool_calls.is_empty())
+                || (round_number == MAX_TOOL_ROUNDS && !step.tool_calls.is_empty())
             {
                 self.fail_for_tool_limit(user_id, &invocation_id, &round_id)
                     .await?;
@@ -836,11 +861,6 @@ impl ConversationService {
                 return Err(error.into());
             }
         };
-        let tool_definitions = if prepared.supports_tools() {
-            self.tools.definitions()
-        } else {
-            Vec::new()
-        };
         let history = self
             .store
             .invocation_context_messages(user_id, &resume.id)
@@ -877,6 +897,10 @@ impl ConversationService {
             .store
             .conversation_project(user_id, &claim.source.conversation_id)
             .await?;
+        let tools = prepared
+            .supports_tools()
+            .then(|| preloaded_groups(project.is_some(), &user_web_urls));
+        let tool_definitions = self.offered_tools(tools.as_deref(), &[]);
         let system_prompt = self
             .system_prompt(
                 user_id,
@@ -920,7 +944,7 @@ impl ConversationService {
                 origin,
                 now,
                 prepared,
-                tool_definitions,
+                tools,
                 messages: context.messages,
                 requested_output_tokens: resume.requested_output_tokens,
                 invocation_id: resume.id,
@@ -4025,6 +4049,160 @@ mod tests {
         assert_eq!(tool_result["error"]["actual_revision"], todo.revision + 1);
     }
 
+    /// Answers each model request with the next scripted response body.
+    struct ScriptedResponder {
+        bodies: Vec<serde_json::Value>,
+        calls: AtomicUsize,
+    }
+
+    impl Respond for ScriptedResponder {
+        fn respond(&self, _request: &Request) -> ResponseTemplate {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(200).set_body_json(self.bodies[call].clone())
+        }
+    }
+
+    fn tool_call_body(id: &str, name: &str, arguments: serde_json::Value) -> serde_json::Value {
+        json!({
+            "choices": [{
+                "finish_reason": "tool_calls",
+                "message": {"tool_calls": [{
+                    "id": id,
+                    "type": "function",
+                    "function": {"name": name, "arguments": arguments.to_string()}
+                }]}
+            }]
+        })
+    }
+
+    fn offered_tool_names(request: &Request) -> Vec<String> {
+        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+        body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["function"]["name"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_loaded_tool_group_is_offered_for_the_rest_of_the_turn_even_across_approval() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ScriptedResponder {
+                bodies: vec![
+                    tool_call_body("load-1", "use_tools", json!({"groups": ["projects"]})),
+                    tool_call_body("create-1", "create_project", json!({"name": "Garden"})),
+                    json!({"choices": [{"finish_reason": "stop", "message": {"content": "Created."}}]}),
+                ],
+                calls: AtomicUsize::new(0),
+            })
+            .expect(3)
+            .mount(&server)
+            .await;
+        let (service, _, _, _, user_id) = service_with_application_tools(&server).await;
+        let content = "Start a garden project";
+
+        let outcome = service
+            .respond(
+                user_id,
+                origin("load-group", content, chrono_tz::UTC, "original"),
+                content,
+                timestamp(),
+            )
+            .await
+            .unwrap();
+        let TurnOutcome::AwaitingApproval(approvals) = outcome else {
+            panic!("create_project should await approval");
+        };
+        let result = service
+            .decide_approval(ApprovalRequest {
+                user_id,
+                approval_id: &approvals[0].id,
+                decision: ApprovalDecision::Approve,
+                provenance: provenance(&service, user_id, "linked_decider").await,
+                now: timestamp(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(completed(result.outcome.unwrap()).text, "Created.");
+
+        let requests = server.received_requests().await.unwrap();
+        let first = offered_tool_names(&requests[0]);
+        assert!(first.contains(&"use_tools".to_owned()));
+        assert!(first.contains(&"create_todo".to_owned()));
+        assert!(!first.contains(&"create_project".to_owned()));
+        for later in &requests[1..] {
+            assert!(offered_tool_names(later).contains(&"create_project".to_owned()));
+        }
+    }
+
+    #[tokio::test]
+    async fn every_tool_group_has_tools_and_core_tools_fit_a_small_model() {
+        let server = MockServer::start().await;
+        let (service, _, _, _, _) = service_with_application_tools(&server).await;
+        let all = service.tools.definitions();
+        let use_tools = all
+            .iter()
+            .find(|tool| tool.name == "use_tools")
+            .expect("the registry has groups to load");
+        let listed = use_tools.parameters["properties"]["groups"]["items"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|group| group.as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert!(listed.contains(&"projects") && listed.contains(&"calendar"));
+        for group in listed {
+            let loaded = service.tools.offered(
+                &[crate::model::types::ModelMessage::assistant(
+                    None,
+                    vec![crate::model::types::ToolCall {
+                        id: "load".into(),
+                        name: "use_tools".into(),
+                        arguments: json!({"groups": [group]}),
+                    }],
+                )],
+                &[],
+            );
+            assert!(
+                loaded.len() > service.tools.offered(&[], &[]).len(),
+                "{group} has tools"
+            );
+        }
+        let core = service.tools.offered(&[], &[]);
+        assert!(
+            core.len() < all.len() / 2 + 2,
+            "core is a minority of tools"
+        );
+        let history = [crate::conversation::ContextMessage {
+            role: ConversationRole::User,
+            content: Some("hi".into()),
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+        }];
+        crate::conversation::context::build_context(
+            "You are a helpful assistant.",
+            None,
+            &history,
+            &[],
+            &core,
+            8_192,
+            2_048,
+        )
+        .expect("core tools and a short message fit an 8K-context model");
+    }
+
+    #[test]
+    fn a_project_conversation_or_a_link_preloads_its_tools() {
+        assert!(super::preloaded_groups(false, &[]).is_empty());
+        assert_eq!(
+            super::preloaded_groups(true, &["https://example.com".to_owned()]),
+            [super::ToolGroup::Projects, super::ToolGroup::Web]
+        );
+    }
+
     #[tokio::test]
     async fn remembers_only_after_approval_with_original_source_and_survives_source_deletion() {
         let server = MockServer::start().await;
@@ -4701,10 +4879,11 @@ mod tests {
         )
     }
 
+    /// The tools a turn offers before the model loads any group.
     fn wire_tool_definitions(registry: &ToolRegistry) -> serde_json::Value {
         serde_json::Value::Array(
             registry
-                .definitions()
+                .offered(&[], &[])
                 .into_iter()
                 .map(|definition| {
                     json!({

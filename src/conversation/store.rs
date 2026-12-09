@@ -666,7 +666,7 @@ impl ConversationStore {
             .await?
             .ok_or(ConversationError::NotFound)?;
         let round_number = invocation.total_rounds + 1;
-        if round_number > 4 {
+        if round_number > i64::from(super::MAX_TOOL_ROUNDS) {
             return Err(ConversationError::ToolLimitExceeded);
         }
         let round_id = Uuid::new_v4().to_string();
