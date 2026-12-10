@@ -254,14 +254,21 @@ impl ToolRegistry {
         let mut groups = groups::requested_groups(messages);
         groups.insert(ToolGroup::Core);
         groups.extend(preload);
-        let mut definitions = self
+        let mut offered = self
             .tools
             .values()
             .filter(|tool| groups.contains(&tool.group()))
-            .map(|tool| tool.definition())
+            .map(|tool| (tool.group(), tool.definition()))
             .collect::<Vec<_>>();
-        definitions.sort_by(|left, right| left.name.cmp(&right.name));
-        definitions
+        // Core tools first and always in the same order, so loading a group only appends to the
+        // list and the prompt prefix a provider cached stays the same.
+        offered.sort_by(|(left_group, left), (right_group, right)| {
+            (left_group, &left.name).cmp(&(right_group, &right.name))
+        });
+        offered
+            .into_iter()
+            .map(|(_, definition)| definition)
+            .collect()
     }
 
     /// Every tool's definition, whatever its group.

@@ -405,6 +405,12 @@ impl ConversationService {
             source,
             user_web_urls,
         } = execution;
+        // One key per conversation: its turns share the system prompt, tools and history.
+        let prepared = prepared.with_cache_key(crate::model::types::cache_key(
+            "conversation",
+            user_id,
+            &source.conversation_id,
+        ));
         loop {
             // Recomputed each round, so a group loaded with `use_tools` is offered next round.
             let tool_definitions = self.offered_tools(tools.as_deref(), &messages);
@@ -4447,9 +4453,18 @@ mod tests {
                 )],
                 &[],
             );
-            assert!(
-                loaded.len() > service.tools.offered(&[], &[]).len(),
-                "{group} has tools"
+            let core = service.tools.offered(&[], &[]);
+            assert!(loaded.len() > core.len(), "{group} has tools");
+            let names = |tools: &[crate::model::types::ToolDefinition]| {
+                tools
+                    .iter()
+                    .map(|tool| tool.name.clone())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                names(&loaded[..core.len()]),
+                names(&core),
+                "loading {group} keeps the core tools first, in order, for prompt caching"
             );
         }
         let core = service.tools.offered(&[], &[]);

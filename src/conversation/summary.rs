@@ -716,6 +716,7 @@ fn summary_request(claim: &SummaryClaim, model_max_output_tokens: u32) -> ModelR
         "messages": transcript,
     });
     ModelRequest {
+        cache_key: None,
         messages: vec![
             ModelMessage::text(MessageRole::System, SYSTEM_INSTRUCTION),
             ModelMessage::text(MessageRole::User, data.to_string()),

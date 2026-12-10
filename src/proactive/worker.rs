@@ -306,6 +306,7 @@ fn generation_request(claim: &ProactiveClaim, provider_max_output_tokens: u32) -
         instruction
     };
     ModelRequest {
+        cache_key: Some(crate::model::types::cache_key("checkin", claim.user_id, "")),
         messages: vec![
             ModelMessage::text(MessageRole::System, &instruction),
             ModelMessage::text(MessageRole::User, input.to_string()),

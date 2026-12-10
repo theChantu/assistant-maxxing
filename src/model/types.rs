@@ -10,6 +10,20 @@ pub(crate) struct ModelRequest {
     pub(crate) structured_output: Option<StructuredOutput>,
     pub(crate) max_output_tokens: Option<u32>,
     pub(crate) temperature: Option<f32>,
+    /// Groups requests that share a long prompt prefix, so a provider that caches prefixes can
+    /// reuse its work. Opaque: see [`cache_key`].
+    pub(crate) cache_key: Option<String>,
+}
+
+/// An opaque prompt-cache key for requests in one `scope`, such as a conversation. It is a hash,
+/// so the provider learns nothing about the owner from it.
+pub(crate) fn cache_key(scope: &str, user_id: crate::identity::UserId, id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("{scope}:{}:{id}", user_id.as_i64()));
+    digest[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 impl std::fmt::Debug for ModelRequest {
@@ -33,6 +47,7 @@ impl ModelRequest {
             structured_output: None,
             max_output_tokens: None,
             temperature: None,
+            cache_key: None,
         }
     }
 
@@ -344,5 +359,26 @@ mod tests {
         assert!(!format!("{request:?}").contains("private source content"));
         assert!(!format!("{:?}", request.messages[0]).contains("private source content"));
         assert!(!format!("{response:?}").contains("private response content"));
+    }
+}
+
+#[cfg(test)]
+mod cache_key_tests {
+    use super::cache_key;
+    use crate::identity::UserId;
+
+    #[test]
+    fn a_cache_key_is_stable_per_scope_and_reveals_nothing() {
+        let owner = UserId::from_i64(42);
+        let key = cache_key("conversation", owner, "conversation-1");
+        assert_eq!(key, cache_key("conversation", owner, "conversation-1"));
+        assert_ne!(key, cache_key("conversation", owner, "conversation-2"));
+        assert_ne!(
+            key,
+            cache_key("conversation", UserId::from_i64(43), "conversation-1")
+        );
+        assert_ne!(key, cache_key("checkin", owner, "conversation-1"));
+        assert_eq!(key.len(), 32);
+        assert!(key.chars().all(|character| character.is_ascii_hexdigit()));
     }
 }

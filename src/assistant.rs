@@ -30,6 +30,7 @@ impl Assistant {
     ) -> Result<PreparedAssistantTurn, AssistantError> {
         Ok(PreparedAssistantTurn {
             model: self.model_gateway.prepare(user_id).await?,
+            cache_key: None,
         })
     }
 
@@ -40,6 +41,7 @@ impl Assistant {
     ) -> Result<PreparedAssistantTurn, AssistantError> {
         Ok(PreparedAssistantTurn {
             model: self.model_gateway.prepare_alias(user_id, alias).await?,
+            cache_key: None,
         })
     }
 }
@@ -47,9 +49,16 @@ impl Assistant {
 #[derive(Clone)]
 pub(crate) struct PreparedAssistantTurn {
     model: PreparedModel,
+    /// Sent with every round of the turn; see [`crate::model::types::cache_key`].
+    cache_key: Option<String>,
 }
 
 impl PreparedAssistantTurn {
+    pub(crate) fn with_cache_key(mut self, key: String) -> Self {
+        self.cache_key = Some(key);
+        self
+    }
+
     pub(crate) fn model_alias(&self) -> &str {
         self.model.alias()
     }
@@ -88,6 +97,7 @@ impl PreparedAssistantTurn {
         let mut request = ModelRequest::text(messages);
         request.tools = tools;
         request.max_output_tokens = Some(max_output_tokens);
+        request.cache_key = self.cache_key.clone();
         let response = match on_text {
             Some(on_text) => self.model.complete_streaming(request, on_text).await?,
             None => self.model.complete(request).await?,

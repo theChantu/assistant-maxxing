@@ -78,6 +78,9 @@ fn payload(model: &str, request: &ModelRequest) -> Result<Value, ModelError> {
         }
     }
     let mut body = json!({"model":model,"input":input,"stream":true,"store":false});
+    if let Some(key) = &request.cache_key {
+        body["prompt_cache_key"] = key.as_str().into();
+    }
     if !request.tools.is_empty() {
         let tools=request.tools.iter().map(|t|json!({"type":"function","name":t.name,"description":t.description,"parameters":t.parameters,"strict":false})).collect::<Vec<_>>();
         body["tools"] = json!([{"type":"namespace","name":"assistant_tools","description":"Tools executed by the local assistant under its approval policy.","tools":tools}]);
@@ -359,5 +362,10 @@ mod tests {
         assert_eq!(body["store"], false);
         assert_eq!(body["stream"], true);
         assert!(body.get("max_output_tokens").is_none());
+        assert!(body.get("prompt_cache_key").is_none());
+
+        request.cache_key = Some("opaque".into());
+        let body = payload("test", &request).unwrap();
+        assert_eq!(body["prompt_cache_key"], "opaque");
     }
 }

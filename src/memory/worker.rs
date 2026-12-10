@@ -722,6 +722,7 @@ fn contains_precise_street_address(value: &str) -> bool {
 
 fn extraction_request(claim: &ExtractionClaim, provider_max_output_tokens: u32) -> ModelRequest {
     ModelRequest {
+        cache_key: None,
         messages: vec![
             ModelMessage::text(MessageRole::System, SYSTEM_INSTRUCTION),
             ModelMessage::text(MessageRole::User, &claim.source_content),

@@ -458,6 +458,20 @@ there is no separate unbounded analytics event log. Token usage and cost are sho
 provider returns them, with coverage stated explicitly. Deleting conversation history also deletes
 its invocation metadata.
 
+### Prompt caching
+
+Every model call sends the whole prompt again: the system prompt and its context, the summary and
+recent messages, recalled memories, your message, and the definitions of the offered tools. A turn
+that uses tools makes several calls. Providers that cache prompts reuse the work for a prefix they
+saw recently and bill those tokens at a discount; `/usage` shows how many input tokens were cached.
+
+The request is ordered so consecutive calls share a long identical prefix: stable content first,
+the memories recalled for this turn and the new message last, and the always-offered tools first in
+a fixed order, with a loaded tool group added after them. With ChatGPT sign-in, each request also
+carries a `prompt_cache_key` so newer models match the cache reliably. The key is a hash of the
+conversation (or, for check-ins, the owner), so it reveals nothing about you. Other providers don't
+get the key, because some OpenAI-compatible servers reject fields they don't know.
+
 ## Today
 
 `/today` builds a bounded, deterministic briefing directly from current owner-scoped data. It shows

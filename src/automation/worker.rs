@@ -261,6 +261,7 @@ impl AgentRoutineWorker {
             Vec::new()
         };
         let request = ModelRequest {
+            cache_key: None,
             messages: messages.clone(),
             tools: tool_definitions,
             structured_output: None,
@@ -353,6 +354,7 @@ impl AgentRoutineWorker {
                 messages.push(ModelMessage::tool(call_id, result));
             }
             let final_request = ModelRequest {
+                cache_key: None,
                 messages,
                 tools: Vec::new(),
                 structured_output: None,
