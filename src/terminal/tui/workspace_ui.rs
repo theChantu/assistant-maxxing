@@ -526,9 +526,9 @@ mod tests {
             ..ChatEntry::notice("Key saved")
         });
         let chat = super::super::inline::draw_live_for_test(&mut state, 0, 70, 30);
-        assert_eq!(cell_for(&chat, "> question").fg, Role::Accent.color());
+        assert_eq!(cell_for(&chat, "› question").fg, Role::Accent.color());
         assert_eq!(cell_for(&chat, "question").fg, Color::Reset);
-        assert_eq!(cell_for(&chat, "question").bg, Color::Reset);
+        assert_eq!(cell_for(&chat, "question").bg, Role::UserBand.color());
         assert_eq!(cell_for(&chat, "Waiting for reply").fg, Role::Muted.color());
         assert_eq!(
             cell_for(&chat, "Error: unavailable").fg,

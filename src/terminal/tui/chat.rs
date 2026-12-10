@@ -1,6 +1,6 @@
 use super::*;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum ChatFormat {
     Plain,
     Markdown,
@@ -9,7 +9,7 @@ pub(super) enum ChatFormat {
     Error,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct ChatEntry {
     pub(super) operation_id: Option<String>,
     /// The stored user message, for chat turns that reached the assistant.
@@ -63,35 +63,31 @@ pub(super) fn went_unanswered(entries: &[ChatEntry], index: usize) -> bool {
     }
 }
 
-/// The chat as styled lines: each message with its reply, separated by blank lines.
-pub(super) fn render_chat(entries: &[ChatEntry]) -> Vec<Line<'static>> {
+/// The chat as styled lines that fit `width` columns. The owner's messages sit on a band
+/// behind "›"; replies hang under "●"; command output under "⎿". Entries are separated by blank
+/// lines.
+pub(super) fn render_chat(entries: &[ChatEntry], width: u16) -> Vec<Line<'static>> {
+    let width = usize::from(width).max(8);
     let mut lines = Vec::new();
     for (index, entry) in entries.iter().enumerate() {
         if let Some(input) = entry.input.as_deref() {
-            for (n, line) in input.split('\n').enumerate() {
-                lines.push(Line::from(vec![
-                    Span::styled(if n == 0 { "> " } else { "  " }, theme::user()),
-                    Span::raw(line.to_owned()),
-                ]));
-            }
+            let band = Style::default().bg(Role::UserBand.color());
+            let message = input
+                .split('\n')
+                .map(|line| Line::from(line.to_owned()).style(band))
+                .collect::<Vec<_>>();
+            lines.extend(wrap::hang(
+                &message,
+                width,
+                Span::styled("› ", theme::user().bg(Role::UserBand.color())),
+                Span::styled("  ", band),
+            ));
             if !entry.response.is_empty() {
                 lines.push(Line::default());
             }
         }
-        if entry.format == ChatFormat::Markdown {
-            lines.extend(render_markdown(&entry.response));
-        } else if !entry.response.is_empty() {
-            let style = match entry.format {
-                ChatFormat::Pending => theme::muted(),
-                ChatFormat::Success => theme::success(),
-                ChatFormat::Error => theme::danger(),
-                _ => Style::default(),
-            };
-            lines.extend(
-                plain_lines(&entry.response)
-                    .into_iter()
-                    .map(|line| line.style(style)),
-            );
+        if !entry.response.is_empty() {
+            lines.extend(response_lines(entry, width));
         }
         if index + 1 < entries.len() {
             lines.push(Line::default());
@@ -100,14 +96,48 @@ pub(super) fn render_chat(entries: &[ChatEntry]) -> Vec<Line<'static>> {
     lines
 }
 
+/// A response under its marker: what kind of response it is shows in the first column.
+fn response_lines(entry: &ChatEntry, width: usize) -> Vec<Line<'static>> {
+    let (marker, body) = match entry.format {
+        ChatFormat::Markdown => (
+            Span::styled("● ", theme::fg(Role::Text)),
+            render_markdown(&entry.response, width.saturating_sub(2)),
+        ),
+        ChatFormat::Pending => (
+            Span::raw("  "),
+            styled_lines(&entry.response, theme::muted()),
+        ),
+        ChatFormat::Success => (
+            Span::styled("✓ ", theme::success()),
+            styled_lines(&entry.response, theme::success()),
+        ),
+        ChatFormat::Error => (
+            Span::styled("● ", theme::danger()),
+            styled_lines(&entry.response, theme::danger()),
+        ),
+        ChatFormat::Plain => (
+            Span::styled("⎿ ", theme::muted()),
+            plain_lines(&entry.response),
+        ),
+    };
+    wrap::hang(&body, width, marker, Span::raw("  "))
+}
+
+fn styled_lines(text: &str, style: Style) -> Vec<Line<'static>> {
+    plain_lines(text)
+        .into_iter()
+        .map(|line| line.style(style))
+        .collect()
+}
+
 pub(super) fn plain_lines(text: &str) -> Vec<Line<'static>> {
     text.split('\n')
         .map(|line| Line::from(line.to_owned()))
         .collect()
 }
 
-pub(super) fn render_markdown(markdown: &str) -> Vec<Line<'static>> {
-    MarkdownRenderer::default().render(markdown)
+pub(super) fn render_markdown(markdown: &str, width: usize) -> Vec<Line<'static>> {
+    MarkdownRenderer::new(width).render(markdown)
 }
 
 /// The messages the rewind picker offers, newest first: the owner's messages that reached the

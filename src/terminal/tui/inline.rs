@@ -67,10 +67,36 @@ fn settled(entry: &ChatEntry, in_flight: Option<&str>) -> bool {
         && (in_flight.is_none() || entry.operation_id.as_deref() != in_flight)
 }
 
-/// The lines one chat entry takes in the scrollback, followed by a blank line.
-pub(super) fn entry_lines(entry: &ChatEntry) -> Vec<Line<'static>> {
-    let mut lines = render_chat(std::slice::from_ref(entry));
+/// The lines one chat entry takes at `width`, followed by a blank line. The live area redraws
+/// every frame, so recent results are kept rather than parsing and highlighting again.
+pub(super) fn entry_lines(entry: &ChatEntry, width: u16) -> Vec<Line<'static>> {
+    thread_local! {
+        static RECENT: std::cell::RefCell<Vec<(u64, Vec<Line<'static>>)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let key = {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        entry.hash(&mut hasher);
+        width.hash(&mut hasher);
+        hasher.finish()
+    };
+    if let Some(lines) = RECENT.with_borrow(|recent| {
+        recent
+            .iter()
+            .find(|(cached, _)| *cached == key)
+            .map(|(_, lines)| lines.clone())
+    }) {
+        return lines;
+    }
+    let mut lines = render_chat(std::slice::from_ref(entry), width);
     lines.push(Line::default());
+    RECENT.with_borrow_mut(|recent| {
+        if recent.len() == 8 {
+            recent.remove(0);
+        }
+        recent.push((key, lines.clone()));
+    });
     lines
 }
 
@@ -160,7 +186,7 @@ impl ChatScreen {
         let size = self.terminal.size()?;
         let in_flight = state.activity.as_ref().map(|a| a.operation_id.clone());
         for entry in self.printer.take(&state.chat, in_flight.as_deref()) {
-            let lines = entry_lines(&entry);
+            let lines = entry_lines(&entry, size.width);
             let height = wrapped_height(&lines, size.width);
             self.terminal.insert_before(height, |buffer| {
                 Paragraph::new(Text::from(lines))
@@ -229,7 +255,7 @@ pub(super) fn live_view(
 ) -> LiveView {
     let reply = state.chat[printed.min(state.chat.len())..]
         .iter()
-        .flat_map(entry_lines)
+        .flat_map(|entry| entry_lines(entry, width))
         .collect::<Vec<_>>();
     let approval = state
         .active_approval()

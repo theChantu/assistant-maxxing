@@ -12,9 +12,13 @@ use ratatui::style::{Color, Modifier, Style};
 pub(super) enum Role {
     /// The brand colour: the prompt marker, busy borders, the spinner.
     Accent,
+    /// Body text where the terminal's own colour would be too dim, such as reply bullets.
+    Text,
     Muted,
     /// Background of selected rows and hints.
     SubtleBackground,
+    /// Background band behind the owner's own messages.
+    UserBand,
     Success,
     Danger,
     Warning,
@@ -35,8 +39,10 @@ impl Role {
     const fn values(self) -> ((u8, u8, u8), u8) {
         match self {
             Self::Accent => ((224, 122, 95), 173),
+            Self::Text => ((230, 230, 230), 254),
             Self::Muted => ((138, 143, 152), 245),
             Self::SubtleBackground => ((44, 48, 56), 236),
+            Self::UserBand => ((40, 43, 51), 235),
             Self::Success => ((127, 183, 126), 108),
             Self::Danger => ((224, 108, 117), 168),
             Self::Warning => ((229, 192, 123), 180),
@@ -90,6 +96,19 @@ fn depth_for(colorterm: &str) -> Depth {
 /// Truecolor until [`detect`] says otherwise, so tests see one stable palette.
 pub(super) fn depth() -> Depth {
     DEPTH.get().copied().unwrap_or(Depth::TrueColor)
+}
+
+/// Any RGB colour at the terminal's depth: exact on truecolor, the nearest step of the
+/// 256-colour cube otherwise.
+pub(super) fn rgb(red: u8, green: u8, blue: u8) -> Color {
+    match depth() {
+        Depth::TrueColor => Color::Rgb(red, green, blue),
+        Depth::Indexed => {
+            let step = |value: u8| (u16::from(value) * 5 + 127) / 255;
+            let index = 16 + 36 * step(red) + 6 * step(green) + step(blue);
+            Color::Indexed(u8::try_from(index).unwrap_or(u8::MAX))
+        }
+    }
 }
 
 pub(super) fn fg(role: Role) -> Style {

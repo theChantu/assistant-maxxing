@@ -362,6 +362,7 @@ fn input_history_is_bounded_and_deduplicates_adjacent_submissions() {
 fn markdown_renderer_styles_common_chat_blocks() {
     let lines = render_markdown(
         "# Heading\n\nUse **bold**, *care*, and `code`.\n\n- first\n- second\n\n[site](https://example.com)",
+        80,
     );
     let spans = lines
         .iter()
@@ -666,24 +667,27 @@ fn an_approval_waits_in_a_card_above_the_composer() {
 
 #[test]
 fn chat_renders_markdown_only_for_assistant_responses() {
-    let text = render_chat(&[
-        ChatEntry::response(
-            "show **literally**".to_owned(),
-            "This is **styled**.".to_owned(),
-            super::ChatFormat::Markdown,
-        ),
-        ChatEntry::response(
-            "/command".to_owned(),
-            "Keep **plain** markers.".to_owned(),
-            super::ChatFormat::Plain,
-        ),
-    ]);
+    let text = render_chat(
+        &[
+            ChatEntry::response(
+                "show **literally**".to_owned(),
+                "This is **styled**.".to_owned(),
+                super::ChatFormat::Markdown,
+            ),
+            ChatEntry::response(
+                "/command".to_owned(),
+                "Keep **plain** markers.".to_owned(),
+                super::ChatFormat::Plain,
+            ),
+        ],
+        80,
+    );
 
     assert!(
         text[0]
             .spans
             .iter()
-            .any(|span| span.content.contains("**literally**")
+            .any(|span| span.content.contains("**literally")
                 && !span.style.add_modifier.contains(Modifier::BOLD))
     );
     assert!(text.iter().flat_map(|line| &line.spans).any(|span| {
@@ -1139,4 +1143,52 @@ async fn f2_opens_the_workspace_and_esc_returns_to_the_chat() {
     .await
     .unwrap();
     assert_eq!(detach, Some(super::Exit::Detach));
+}
+
+#[test]
+fn each_kind_of_turn_has_its_marker_and_wrapped_text_hangs_under_it() {
+    let entries = vec![
+        ChatEntry::response(
+            "a message long enough to wrap".into(),
+            "Reply".into(),
+            super::ChatFormat::Markdown,
+        ),
+        ChatEntry::response(
+            "/todo add".into(),
+            "Added".into(),
+            super::ChatFormat::Success,
+        ),
+        ChatEntry::response(
+            "/usage".into(),
+            "Tokens\nCost".into(),
+            super::ChatFormat::Plain,
+        ),
+        ChatEntry::notice("Error: down"),
+    ];
+    let mut entries = entries;
+    entries[3].format = super::ChatFormat::Error;
+    let rows = render_chat(&entries, 20)
+        .iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        })
+        .filter(|row| !row.trim().is_empty())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rows,
+        [
+            "› a message long ",
+            "  enough to wrap",
+            "● Reply",
+            "› /todo add",
+            "✓ Added",
+            "› /usage",
+            "⎿ Tokens",
+            "  Cost",
+            "● Error: down",
+        ]
+    );
 }

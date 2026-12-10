@@ -33,6 +33,7 @@ serde_json = "1.0.149"
 sha2 = "0.10.9"
 sqlx = { version = "0.9.0", default-features = false, features = ["macros", "runtime-tokio", "sqlite-bundled"] }
 subtle = "2.6.1"
+syntect = { version = "5.2", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }
 teloxide = { version = "0.17.0", default-features = false, features = ["rustls"] }
 tempfile = "3.23.0"
 thiserror = "2.0.18"
@@ -40,6 +41,7 @@ tokio = { version = "1.52.3", features = ["macros", "net", "process", "rt-multi-
 tower = "0.5.2"
 tracing = "0.1.44"
 tracing-subscriber = "0.3.23"
+unicode-width = "0.2"
 uuid = { version = "1.24.0", features = ["v4"] }
 
 [dev-dependencies]
