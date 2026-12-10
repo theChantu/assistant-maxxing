@@ -175,6 +175,7 @@ impl App {
             )) as Arc<dyn crate::conversation::sections::ContextSection>,
             Arc::new(crate::skill::section::SkillIndex(ctx.skills.clone())),
             Arc::new(crate::moment::section::RecentMoments(ctx.moments.clone())),
+            Arc::new(crate::mood::section::MoodHint(ctx.moods.clone())),
         ])
         .with_self_section(Arc::new(crate::companion::section::SelfSection(
             ctx.companions.clone(),

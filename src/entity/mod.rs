@@ -30,6 +30,7 @@ pub(crate) mod model_invocation_summary;
 pub(crate) mod model_profile;
 pub(crate) mod model_provider;
 pub(crate) mod moment;
+pub(crate) mod mood_entry;
 pub(crate) mod proactive_run;
 pub(crate) mod proactive_setting;
 pub(crate) mod project;

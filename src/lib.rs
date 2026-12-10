@@ -22,6 +22,7 @@ mod identity;
 mod memory;
 mod model;
 mod moment;
+mod mood;
 mod observability;
 mod proactive;
 mod project;

@@ -88,6 +88,7 @@ pub(crate) struct ApplicationServices {
     skills: SkillStore,
     companions: CompanionStore,
     moments: crate::moment::store::MomentStore,
+    moods: crate::mood::store::MoodStore,
     calendars: CalendarService,
     user_data: UserDataStore,
     game_sessions: GameSessionStore,
@@ -197,6 +198,9 @@ impl ApplicationServices {
             follow_ups: FollowUpStore::from_connection(productivity.projects.connection()),
             companions: CompanionStore::from_connection(productivity.projects.connection()),
             moments: crate::moment::store::MomentStore::from_connection(
+                productivity.projects.connection(),
+            ),
+            moods: crate::mood::store::MoodStore::from_connection(
                 productivity.projects.connection(),
             ),
             projects: productivity.projects,
@@ -367,6 +371,10 @@ impl ApplicationServices {
     /// directly.
     pub(crate) fn moments(&self) -> &crate::moment::store::MomentStore {
         &self.moments
+    }
+
+    pub(crate) fn moods(&self) -> &crate::mood::store::MoodStore {
+        &self.moods
     }
 
     pub(crate) async fn companion_self(

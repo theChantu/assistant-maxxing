@@ -66,7 +66,7 @@ impl ToolGroup {
             Self::Skills => "propose a new reusable skill",
             Self::Companion => {
                 "your about-yourself and about-the-owner notes, and moments you and the owner \
-                 shared: recall them or propose saving one"
+                 shared, and noting the owner's mood when they tell you how they feel"
             }
         }
     }
