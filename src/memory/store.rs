@@ -2237,7 +2237,8 @@ fn creation_payload_hash(request: &CreateRequest<'_>) -> String {
     format!("{:x}", digest.finalize())
 }
 
-fn safe_fts_query(query: &str) -> String {
+/// Words from `query` as a safe FTS5 OR-query of prefixes, without stop words.
+pub(crate) fn safe_fts_query(query: &str) -> String {
     query
         .split(|character: char| !character.is_alphanumeric() && character != '_')
         .map(str::to_lowercase)

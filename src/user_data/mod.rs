@@ -91,6 +91,7 @@ impl UserDataStore {
         let calendar_sources = crate::calendar::archive::export(&transaction, user_id).await?;
         let skills = crate::skill::archive::export(&transaction, user_id).await?;
         let companion = crate::companion::archive::export(&transaction, user_id).await?;
+        let moments = crate::moment::archive::export(&transaction, user_id).await?;
         transaction.commit().await?;
 
         let archive = UserDataArchive {
@@ -107,6 +108,7 @@ impl UserDataStore {
             skills,
             calendar_sources,
             companion,
+            moments,
         };
         let encoded = serde_json::to_vec(&archive)
             .map_err(|_| UserDataError::InvalidArchive("serialization"))?;
@@ -256,6 +258,13 @@ impl UserDataStore {
             &archive_instance,
         )
         .await?;
+        crate::moment::archive::restore(
+            &transaction,
+            user_id_value,
+            &archive.moments,
+            &archive_instance,
+        )
+        .await?;
         let todo_map = crate::todo::archive::restore(
             &transaction,
             user_id_value,
@@ -352,6 +361,7 @@ pub(crate) struct UserDataArchive {
     pub(crate) calendar_sources: Vec<ArchivedCalendarSource>,
     /// Every revision of the companion's self, oldest first.
     pub(crate) companion: Vec<ArchivedSelfRevision>,
+    pub(crate) moments: Vec<crate::moment::archive::ArchivedMoment>,
 }
 
 impl fmt::Debug for UserDataArchive {
@@ -370,6 +380,7 @@ impl fmt::Debug for UserDataArchive {
             .field("skill_count", &self.skills.len())
             .field("calendar_source_count", &self.calendar_sources.len())
             .field("companion_revision_count", &self.companion.len())
+            .field("moment_count", &self.moments.len())
             .finish()
     }
 }
@@ -389,6 +400,7 @@ impl UserDataArchive {
             self.projects.len(),
             self.calendar_sources.len(),
             self.companion.len(),
+            self.moments.len(),
         ] {
             if count > MAX_RECORDS_PER_SECTION {
                 return Err(UserDataError::ArchiveTooLarge);
@@ -471,6 +483,16 @@ impl UserDataArchive {
             {
                 return Err(UserDataError::InvalidArchive("memory supersession"));
             }
+        }
+        let mut moment_ids = std::collections::HashSet::new();
+        for moment in &self.moments {
+            moment.validate()?;
+            if !moment_ids.insert(moment.archive_id.as_str()) {
+                return Err(UserDataError::InvalidArchive("duplicate moment"));
+            }
+        }
+        if self.moments.len() > crate::moment::MAX_MOMENTS {
+            return Err(UserDataError::InvalidArchive("moments"));
         }
         let mut follow_up_ids = std::collections::HashSet::new();
         for follow_up in &self.follow_ups {
@@ -793,6 +815,7 @@ async fn clear_portable_state<C: ConnectionTrait>(
 ) -> Result<(), UserDataError> {
     for table in [
         crate::companion::archive::TABLE,
+        crate::moment::archive::TABLE,
         crate::skill::archive::TABLE,
         crate::calendar::archive::TABLE,
         crate::project::archive::TABLE,

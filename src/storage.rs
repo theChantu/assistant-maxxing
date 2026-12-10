@@ -155,6 +155,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0034_create_companion_self",
         include_str!("../migrations/0034_create_companion_self.sql"),
     ),
+    (
+        "0035_create_moments",
+        include_str!("../migrations/0035_create_moments.sql"),
+    ),
 ];
 
 pub(crate) async fn connect(

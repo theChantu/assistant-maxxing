@@ -171,6 +171,7 @@ pub(crate) fn commands() -> &'static [CommandSpec] {
             crate::conversation::commands::SPECS,
             crate::memory::commands::SPECS,
             crate::follow_up::commands::SPECS,
+            crate::moment::commands::SPECS,
             crate::reminder::commands::SPECS,
             crate::todo::commands::SPECS,
             super::today::SPECS,

@@ -87,6 +87,7 @@ pub(crate) struct ApplicationServices {
     follow_ups: FollowUpStore,
     skills: SkillStore,
     companions: CompanionStore,
+    moments: crate::moment::store::MomentStore,
     calendars: CalendarService,
     user_data: UserDataStore,
     game_sessions: GameSessionStore,
@@ -195,6 +196,9 @@ impl ApplicationServices {
             terminal_inbox: productivity.terminal_inbox,
             follow_ups: FollowUpStore::from_connection(productivity.projects.connection()),
             companions: CompanionStore::from_connection(productivity.projects.connection()),
+            moments: crate::moment::store::MomentStore::from_connection(
+                productivity.projects.connection(),
+            ),
             projects: productivity.projects,
             skills: productivity.skills,
             calendars: productivity.calendars,
@@ -357,6 +361,12 @@ impl ApplicationServices {
     /// Live progress of running chat turns.
     pub(crate) fn turn_events(&self) -> &crate::conversation::progress::TurnEvents {
         self.conversations.turn_events()
+    }
+
+    /// Moments are owner data with no rules across features, so their commands use the store
+    /// directly.
+    pub(crate) fn moments(&self) -> &crate::moment::store::MomentStore {
+        &self.moments
     }
 
     pub(crate) async fn companion_self(

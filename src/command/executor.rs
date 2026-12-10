@@ -78,6 +78,9 @@ pub(crate) async fn execute(
         Command::FollowUp(command) => {
             crate::follow_up::commands::execute(services, command, context).await
         }
+        Command::Moment(command) => {
+            crate::moment::commands::execute(services, command, context).await
+        }
         Command::Memory(command) => {
             crate::memory::commands::execute(services, command, context).await
         }
