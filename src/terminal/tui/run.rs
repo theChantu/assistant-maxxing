@@ -1,4 +1,4 @@
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 use tokio::sync::mpsc;
 
 use super::*;
@@ -64,6 +64,9 @@ pub(super) async fn run_attached(client: &LocalControlClient) -> Result<Exit, Tu
     let mut events = EventStream::new();
     let mut last_live_refresh = tokio::time::Instant::now();
     let mut refreshing = false;
+    // Events that arrived together with one being handled, waiting their turn.
+    let mut queued = std::collections::VecDeque::new();
+    let mut last_paste = None;
     loop {
         finish_pending(client, &mut state).await?;
         window::finish(client, &mut state).await;
@@ -88,7 +91,10 @@ pub(super) async fn run_attached(client: &LocalControlClient) -> Result<Exit, Tu
         } else {
             IDLE_WAKE
         };
-        let event = tokio::select! {
+        let event = if let Some(event) = queued.pop_front() {
+            event
+        } else {
+            tokio::select! {
             event = events.next() => match event {
                 Some(event) => event?,
                 None => return Ok(Exit::Detach),
@@ -108,7 +114,23 @@ pub(super) async fn run_attached(client: &LocalControlClient) -> Result<Exit, Tu
                 continue;
             }
             () = tokio::time::sleep(wake) => continue,
+            }
         };
+        if paste::is_text(&event) {
+            while let Some(Some(next)) = events.next().now_or_never() {
+                queued.push_back(next?);
+            }
+            let now = std::time::Instant::now();
+            if let Some((text, used)) =
+                paste::burst(std::iter::once(&event).chain(&queued), last_paste, now)
+            {
+                queued.drain(..used - 1);
+                last_paste = Some(now);
+                state.selection = None;
+                state.paste(&text);
+                continue;
+            }
+        }
         let key = match event {
             Event::Key(key) => key,
             Event::Mouse(mouse) => {
@@ -124,6 +146,7 @@ pub(super) async fn run_attached(client: &LocalControlClient) -> Result<Exit, Tu
         if key.kind != KeyEventKind::Press {
             continue;
         }
+        state.selection = None;
         if key.code == KeyCode::F(9)
             && !state.windows.is_open()
             && state.provider_prompt.is_none()

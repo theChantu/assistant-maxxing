@@ -45,10 +45,12 @@ mod live;
 mod markdown;
 mod motion;
 mod operations;
+mod paste;
 mod theme;
 use theme::Role;
 mod refresh;
 mod run;
+mod selection;
 mod state;
 mod window;
 mod workspace_ui;
@@ -281,6 +283,10 @@ struct WorkspaceState {
     /// The approval in the chat's card and when it appeared, so its border pulses a few times
     /// and then rests.
     approval_seen: Option<(String, std::time::Instant)>,
+    /// Text being or just selected with the mouse.
+    selection: Option<selection::Selection>,
+    /// When a selection was last copied, for the status line.
+    copied: Option<std::time::Instant>,
 }
 
 type PendingCommandResult = (
@@ -348,6 +354,8 @@ impl Default for WorkspaceState {
             drawn_tab: Tab::Chat,
             tab_slide: None,
             approval_seen: None,
+            selection: None,
+            copied: None,
         }
     }
 }

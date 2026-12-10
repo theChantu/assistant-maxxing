@@ -65,7 +65,10 @@ approvals. Your messages sit on a band behind `›`; replies hang under `●`, c
 `⎿`. Replies render Markdown, with syntax-highlighted code blocks on their own background and
 tables with aligned columns. Colours use truecolor when the terminal reports it (`COLORTERM` or
 Windows Terminal) and the 256-colour palette otherwise. The workspace takes the mouse for scrolling
-and clicks, so select text to copy with `Shift` held (in most terminals).
+and clicks. To copy, drag over text in the chat, a workspace tab or a window: letting go copies the
+highlighted text to the clipboard and the status line says "Copied". The selection stays inside the
+area where the drag started, and a click or key clears it. Pasted text goes into the input at once,
+with its line breaks, even on Windows, where a paste arrives as separate keypresses.
 
 | Key | In the chat |
 | --- | --- |

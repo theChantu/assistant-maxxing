@@ -13,6 +13,7 @@ pub(super) fn draw_screen(frame: &mut ratatui::Frame<'_>, state: &mut WorkspaceS
     }
     window::draw(frame, state);
     highlight_hover(frame, state);
+    super::selection::draw(frame, state);
 }
 
 /// Lights up the control under the mouse, so it is clear what a click would do.
@@ -283,6 +284,12 @@ pub(super) fn status_line(state: &WorkspaceState, width: u16) -> Line<'static> {
     let mut parts = Vec::new();
     if let Some(name) = &state.status.companion_name {
         parts.push(StatusPart::new(name.clone(), theme::user(), 0));
+    }
+    if state
+        .copied
+        .is_some_and(|at| at.elapsed() < super::selection::COPIED_NOTICE)
+    {
+        parts.push(StatusPart::new("Copied".to_owned(), theme::user(), 0));
     }
     if let Some(error) = state.transcript_error {
         parts.push(StatusPart::new(error.to_owned(), theme::danger(), 0));

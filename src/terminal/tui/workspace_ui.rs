@@ -417,6 +417,9 @@ pub(super) async fn handle_mouse(
         .find(|(area, _)| area.contains((mouse.column, mouse.row).into()))
         .map(|(_, target)| *target);
     state.hover = Some((mouse.column, mouse.row));
+    if super::selection::mouse(state, mouse) {
+        return Ok(());
+    }
     if mouse.kind == MouseEventKind::Moved {
         return Ok(());
     }
