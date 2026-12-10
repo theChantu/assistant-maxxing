@@ -87,6 +87,47 @@ pub(super) fn shimmer(text: &str, elapsed: Duration) -> Vec<Span<'static>> {
         .collect()
 }
 
+/// Slows an animation to a stop: fast at first, gentle at the end.
+pub(super) fn ease_out(progress: f32) -> f32 {
+    let remaining = 1.0 - progress.clamp(0.0, 1.0);
+    1.0 - remaining * remaining * remaining
+}
+
+/// How far an animation of `duration` has run, from 0.0 to 1.0.
+pub(super) fn progress(age: Duration, duration: Duration) -> f32 {
+    if duration.is_zero() {
+        return 1.0;
+    }
+    (age.as_secs_f32() / duration.as_secs_f32()).min(1.0)
+}
+
+/// How long a new tool line takes to fade in: three frames.
+pub(super) const FADE_IN: Duration = Duration::from_millis(180);
+/// How long the tab underline takes to slide to a new tab.
+pub(super) const TAB_SLIDE: Duration = Duration::from_millis(150);
+const PULSE_PERIOD: Duration = Duration::from_millis(1600);
+/// A pulse breathes three times, then rests, so a waiting approval doesn't keep the terminal
+/// drawing.
+pub(super) const PULSE_LENGTH: Duration = Duration::from_millis(1600 * 3);
+
+/// A slow breath from 0.0 to 1.0 and back, for borders that ask for attention.
+pub(super) fn pulse(elapsed: Duration) -> f32 {
+    if elapsed >= PULSE_LENGTH {
+        return 0.0;
+    }
+    let phase = elapsed.as_secs_f32() / PULSE_PERIOD.as_secs_f32() * std::f32::consts::TAU;
+    (1.0 - phase.cos()) / 2.0
+}
+
+/// Where the underline sits `amount` of the way between two tabs' (start, width).
+pub(super) fn slide(from: (u16, u16), to: (u16, u16), amount: f32) -> (u16, u16) {
+    let lerp = |a: u16, b: u16| {
+        let value = f32::from(a) + (f32::from(b) - f32::from(a)) * amount.clamp(0.0, 1.0);
+        value.round() as u16
+    };
+    (lerp(from.0, to.0), lerp(from.1, to.1))
+}
+
 /// Shows streamed text at a steady pace, so bursts of tokens don't jump onto the screen.
 #[derive(Debug, Default, Clone)]
 pub(super) struct Reveal {
@@ -196,5 +237,28 @@ mod tests {
         reveal.push("tail");
         reveal.tick();
         assert_eq!(reveal.visible(), "tai");
+    }
+
+    #[test]
+    fn eased_progress_and_slides_reach_their_ends() {
+        assert_eq!(ease_out(0.0), 0.0);
+        assert_eq!(ease_out(1.0), 1.0);
+        assert!(ease_out(0.5) > 0.5);
+        assert_eq!(
+            progress(Duration::from_millis(75), Duration::from_millis(150)),
+            0.5
+        );
+        assert_eq!(progress(Duration::from_secs(1), Duration::ZERO), 1.0);
+        assert_eq!(slide((0, 4), (10, 8), 0.0), (0, 4));
+        assert_eq!(slide((0, 4), (10, 8), 0.5), (5, 6));
+        assert_eq!(slide((10, 8), (0, 4), 1.0), (0, 4));
+    }
+
+    #[test]
+    fn the_pulse_breathes_between_its_ends() {
+        assert!(pulse(Duration::ZERO).abs() < 1e-6);
+        assert!((pulse(PULSE_PERIOD / 2) - 1.0).abs() < 1e-6);
+        assert!(pulse(PULSE_PERIOD).abs() < 1e-5);
+        assert_eq!(pulse(PULSE_LENGTH + PULSE_PERIOD / 2), 0.0, "then it rests");
     }
 }

@@ -267,6 +267,12 @@ struct WorkspaceState {
     history_draft: String,
     /// The composer's cursor, as a distance in bytes from the end of `input`.
     cursor_back: usize,
+    /// The tab the workspace last drew, and the tab its underline is sliding away from.
+    drawn_tab: Tab,
+    tab_slide: Option<(Tab, std::time::Instant)>,
+    /// The approval in the chat's card and when it appeared, so its border pulses a few times
+    /// and then rests.
+    approval_seen: Option<(String, std::time::Instant)>,
 }
 
 type PendingCommandResult = (
@@ -326,6 +332,9 @@ impl Default for WorkspaceState {
             history_index: None,
             history_draft: String::new(),
             cursor_back: 0,
+            drawn_tab: Tab::Chat,
+            tab_slide: None,
+            approval_seen: None,
         }
     }
 }

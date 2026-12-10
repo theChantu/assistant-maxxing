@@ -1,21 +1,66 @@
 use super::*;
 
+/// A dashboard tab's text in sections. Sections that are items can be selected and clicked;
+/// the selected one is drawn on a highlight.
 #[derive(Default)]
-pub(super) struct Dashboard(pub(super) Vec<(String, Option<usize>)>);
+pub(super) struct Dashboard {
+    pub(super) sections: Vec<(String, Option<usize>)>,
+    pub(super) selected: Option<usize>,
+}
 
 impl Dashboard {
     pub(super) fn section(&mut self, text: String, item: Option<usize>) {
-        if !self.0.is_empty() {
-            self.0.push((String::new(), None));
+        if !self.sections.is_empty() {
+            self.sections.push((String::new(), None));
         }
-        self.0.push((text, item));
+        self.sections.push((text, item));
     }
+
+    /// An item section directly under the one before it, with no blank line between.
+    fn item(&mut self, text: String, index: usize) {
+        self.sections.push((text, Some(index)));
+    }
+
+    /// The whole dashboard as plain text.
     pub(super) fn text(&self) -> String {
-        self.0
+        self.sections
             .iter()
             .map(|(text, _)| text.as_str())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// The text of the selected item, if one is selected and shown.
+    #[cfg(test)]
+    pub(super) fn selected_text(&self) -> Option<&str> {
+        self.sections
+            .iter()
+            .find(|(_, item)| item.is_some() && *item == self.selected)
+            .map(|(text, _)| text.as_str())
+    }
+
+    /// The dashboard as styled lines: items indented, the selected one behind an accent bar
+    /// on the subtle background.
+    pub(super) fn lines(&self) -> Vec<Line<'static>> {
+        self.sections
+            .iter()
+            .flat_map(|(text, item)| self.section_lines(text, *item))
+            .collect()
+    }
+
+    pub(super) fn section_lines(&self, text: &str, item: Option<usize>) -> Vec<Line<'static>> {
+        let selected = item.is_some() && item == self.selected;
+        text.split('\n')
+            .map(|line| match item {
+                None => Line::from(line.to_owned()),
+                Some(_) if selected => Line::from(vec![
+                    Span::styled("▌ ", theme::fg(Role::Accent)),
+                    Span::raw(line.to_owned()),
+                ])
+                .style(Style::default().bg(Role::SubtleBackground.color())),
+                Some(_) => Line::from(vec![Span::raw("  "), Span::raw(line.to_owned())]),
+            })
+            .collect()
     }
 }
 
@@ -44,19 +89,17 @@ pub(super) fn format_today(state: &WorkspaceState) -> Dashboard {
                 output.section(item.section.clone(), None);
                 section = Some(item.section.as_str());
             }
-            output.0.push((
-                format_today_item(item, index == state.selected_today),
-                Some(index),
-            ));
+            output.item(format_today_item(item), index);
         }
     }
+    output.selected = Some(state.selected_today);
     if let Some(notice) = state.today_notice.as_deref() {
         output.section(notice.into(), None);
     }
     output
 }
 
-pub(super) fn format_today_item(item: &TodayControlItem, selected: bool) -> String {
+pub(super) fn format_today_item(item: &TodayControlItem) -> String {
     let summary = item
         .summary
         .split_whitespace()
@@ -77,8 +120,7 @@ pub(super) fn format_today_item(item: &TodayControlItem, selected: bool) -> Stri
         summary.push_str("...");
     }
     format!(
-        "{} [{}] {} | {} | {}\n  {}",
-        if selected { ">" } else { " " },
+        "[{}] {} | {} | {}\n  {}",
         item.kind,
         item.id,
         item.status,
@@ -95,10 +137,7 @@ pub(super) fn format_routines(state: &WorkspaceState) -> Dashboard {
         sections.section("No active routines.".to_owned(), None);
     } else {
         for (index, routine) in state.routines.iter().enumerate() {
-            sections.section(
-                format_routine_dashboard_item(routine, index == state.selected_routine),
-                Some(index),
-            );
+            sections.section(format_routine_dashboard_item(routine), Some(index));
         }
     }
     if let Some(notice) = state.routine_notice.as_deref() {
@@ -118,16 +157,13 @@ pub(super) fn format_routines(state: &WorkspaceState) -> Dashboard {
             None,
         );
     }
+    sections.selected = Some(state.selected_routine);
     sections
 }
 
-pub(super) fn format_routine_dashboard_item(
-    item: &RoutineDashboardControlItem,
-    selected: bool,
-) -> String {
+pub(super) fn format_routine_dashboard_item(item: &RoutineDashboardControlItem) -> String {
     format!(
-        "{} {} | {} | {}\nNext: {} | Latest: {}\nRecent: {} delivered, {} failed, {} total | Pending actions: {}",
-        if selected { ">" } else { " " },
+        "{} | {} | {}\nNext: {} | Latest: {}\nRecent: {} delivered, {} failed, {} total | Pending actions: {}",
         item.routine_id,
         item.health,
         item.routine_status,
@@ -176,19 +212,16 @@ pub(super) fn format_actions(state: &WorkspaceState) -> Dashboard {
         sections.section("No active routine actions.".to_owned(), None);
     } else {
         for (index, action) in state.actions.iter().enumerate() {
-            sections.section(
-                format_action(action, index == state.selected_action),
-                Some(index),
-            );
+            sections.section(format_action(action), Some(index));
         }
     }
+    sections.selected = Some(state.selected_action);
     sections
 }
 
-pub(super) fn format_action(action: &RoutineActionControlItem, selected: bool) -> String {
+pub(super) fn format_action(action: &RoutineActionControlItem) -> String {
     format!(
-        "{} {} | {} | {}\nTool: {} | Attempts: {} | Created: {} | Expires: {}\n{}",
-        if selected { ">" } else { " " },
+        "{} | {} | {}\nTool: {} | Attempts: {} | Created: {} | Expires: {}\n{}",
         action.id,
         action.status,
         action.risk,

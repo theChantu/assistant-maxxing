@@ -622,8 +622,31 @@ impl WorkspaceState {
     }
 
     /// Whether anything on screen moves, so the loop redraws at the frame rate.
+    /// How long the approval now on screen has been there, starting the clock for a new one.
+    pub(super) fn approval_age(&mut self) -> std::time::Duration {
+        let id = self.active_approval().map(|approval| approval.id.clone());
+        match (&self.approval_seen, id) {
+            (Some((seen, at)), Some(id)) if *seen == id => at.elapsed(),
+            (_, Some(id)) => {
+                self.approval_seen = Some((id, std::time::Instant::now()));
+                std::time::Duration::ZERO
+            }
+            (_, None) => {
+                self.approval_seen = None;
+                std::time::Duration::ZERO
+            }
+        }
+    }
+
     pub(super) fn animating(&self) -> bool {
         self.activity.is_some()
+            || self
+                .approval_seen
+                .as_ref()
+                .is_some_and(|(_, seen)| seen.elapsed() < motion::PULSE_LENGTH)
+            || self
+                .tab_slide
+                .is_some_and(|(_, started)| started.elapsed() < motion::TAB_SLIDE)
             || self.completions.pending.is_some()
             || self
                 .live

@@ -35,12 +35,15 @@ pub(super) fn draw(frame: &mut ratatui::Frame<'_>, state: &mut WorkspaceState) {
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(1),
+            Constraint::Length(1),
             Constraint::Min(4),
             Constraint::Length(popup_height(state)),
             Constraint::Length(composer_height(state, frame.area().width)),
         ])
         .split(frame.area());
     workspace_ui::header(frame, chunks[0], state, &mut hits);
+    workspace_ui::tab_strip(frame, chunks[1], state, &mut hits);
+    let chunks = [chunks[0], chunks[2], chunks[3], chunks[4]];
     if let Some(selected) = state
         .workspace_menu
         .filter(|_| state.provider_prompt.is_none())
@@ -58,7 +61,8 @@ pub(super) fn draw(frame: &mut ratatui::Frame<'_>, state: &mut WorkspaceState) {
     let block = Block::default()
         .borders(Borders::TOP)
         .border_style(theme::fg(Role::Border))
-        .title(Span::styled(error_title.unwrap_or(""), theme::danger()));
+        .title(Span::styled(error_title.unwrap_or(""), theme::danger()))
+        .title_alignment(ratatui::layout::Alignment::Right);
     let inner = block.inner(chunks[1]);
     let dashboard = match state.tab {
         Tab::Today => Some(format_today(state)),
@@ -66,9 +70,10 @@ pub(super) fn draw(frame: &mut ratatui::Frame<'_>, state: &mut WorkspaceState) {
         Tab::Routines => Some(format_routines(state)),
         _ => None,
     };
-    let text = dashboard
-        .as_ref()
-        .map_or_else(|| state.content(), Dashboard::text);
+    let text = dashboard.as_ref().map_or_else(
+        || Text::from(state.content()),
+        |dashboard| Text::from(dashboard.lines()),
+    );
     let paragraph = Paragraph::new(text).wrap(Wrap { trim: false });
     let overflow = paragraph
         .line_count(inner.width)
@@ -77,6 +82,7 @@ pub(super) fn draw(frame: &mut ratatui::Frame<'_>, state: &mut WorkspaceState) {
         .scroll
         .min(u16::try_from(overflow).unwrap_or(u16::MAX));
     frame.render_widget(paragraph.block(block).scroll((state.scroll, 0)), chunks[1]);
+    workspace_ui::tab_underline(frame, chunks[1], state);
     hits.push((inner, Click::Content));
     if let Some(dashboard) = dashboard {
         workspace_ui::dashboard_rows(&dashboard, inner, state.scroll, &mut hits);
@@ -153,7 +159,11 @@ fn draw_approval_card(
     state: &mut WorkspaceState,
     lines: &[Line<'static>],
 ) {
-    let card = approval_card("Approval requested");
+    let card = approval_card("Approval requested").border_style(Style::default().fg(theme::blend(
+        Role::Warning,
+        Role::Border,
+        motion::pulse(state.approval_age()) * 0.7,
+    )));
     let inner = card.inner(area);
     frame.render_widget(card, area);
     let body = Rect::new(
@@ -479,7 +489,7 @@ pub(super) fn composer_height(state: &WorkspaceState, width: u16) -> u16 {
 pub(super) fn activity_line(
     activity: &Activity,
     elapsed: std::time::Duration,
-    tool: Option<&str>,
+    tool: Option<&live::ToolActivity>,
 ) -> Line<'static> {
     let mut spans = vec![
         Span::styled(motion::spinner(elapsed), theme::fg(Role::Accent)),
@@ -491,7 +501,13 @@ pub(super) fn activity_line(
         theme::muted(),
     ));
     if let Some(tool) = tool {
-        spans.push(Span::styled(format!(" · {tool}"), theme::muted()));
+        // A new tool fades in from the border colour over a few frames.
+        let fade = motion::progress(tool.started.elapsed(), motion::FADE_IN);
+        spans.push(Span::styled(" · ", theme::muted()));
+        spans.push(Span::styled(
+            tool.name.clone(),
+            Style::default().fg(theme::blend(Role::Border, Role::Text, fade)),
+        ));
     }
     Line::from(spans)
 }

@@ -44,6 +44,85 @@ fn button(
     remaining.width -= used;
 }
 
+/// Where each tab's label sits in a strip starting at `x`: (tab, start, width). Tabs that
+/// don't fit are left off.
+pub(super) fn tab_positions(x: u16, width: u16) -> Vec<(Tab, u16, u16)> {
+    let mut positions = Vec::new();
+    let mut tab = Tab::Chat;
+    let mut start = x;
+    loop {
+        let label = u16::try_from(tab.title().len()).unwrap_or(u16::MAX) + 2;
+        if start + label > x + width {
+            break;
+        }
+        positions.push((tab, start, label));
+        start += label + 1;
+        tab = tab.next();
+        if tab == Tab::Chat {
+            break;
+        }
+    }
+    positions
+}
+
+/// The row of tab names under the header. Each can be clicked; the current one is bold.
+pub(super) fn tab_strip(
+    frame: &mut ratatui::Frame<'_>,
+    area: Rect,
+    state: &mut WorkspaceState,
+    hits: &mut Vec<Hit>,
+) {
+    if state.tab != state.drawn_tab {
+        state.tab_slide = Some((state.drawn_tab, std::time::Instant::now()));
+        state.drawn_tab = state.tab;
+    }
+    for (tab, start, width) in tab_positions(area.x, area.width) {
+        let style = if tab == state.tab {
+            theme::fg(Role::Accent).add_modifier(Modifier::BOLD)
+        } else {
+            theme::muted()
+        };
+        let rect = Rect::new(start, area.y, width, 1);
+        frame.render_widget(
+            Paragraph::new(format!(" {} ", tab.title())).style(style),
+            rect,
+        );
+        hits.push((rect, Click::Workspace(tab)));
+    }
+}
+
+/// The accent underline under the current tab, drawn over the top border of `area`. After a
+/// switch it slides from the old tab with an ease-out.
+pub(super) fn tab_underline(frame: &mut ratatui::Frame<'_>, area: Rect, state: &WorkspaceState) {
+    let positions = tab_positions(area.x, area.width);
+    let place = |tab: Tab| {
+        positions
+            .iter()
+            .find(|(candidate, ..)| *candidate == tab)
+            .map(|&(_, start, width)| (start, width))
+    };
+    let Some(target) = place(state.tab) else {
+        return;
+    };
+    let (start, width) = match state.tab_slide {
+        Some((from, started)) => match place(from) {
+            Some(from) => motion::slide(
+                from,
+                target,
+                motion::ease_out(motion::progress(started.elapsed(), motion::TAB_SLIDE)),
+            ),
+            None => target,
+        },
+        None => target,
+    };
+    let buffer = frame.buffer_mut();
+    for x in start..(start + width).min(area.right()) {
+        if let Some(cell) = buffer.cell_mut((x, area.y)) {
+            cell.set_symbol("━").set_fg(Role::Accent.color());
+        }
+    }
+}
+
 /// "Juno / Chat ▾" (or "Assistant / …" before the companion has a name); just the tab when
 /// the terminal is narrow.
 fn header_title(name: Option<&str>, tab: &str, width: u16) -> String {
@@ -255,9 +334,9 @@ pub(super) fn dashboard_rows(dashboard: &Dashboard, area: Rect, scroll: u16, hit
     let mut start = 0usize;
     let top = usize::from(scroll);
     let bottom = top + usize::from(area.height);
-    for (text, item) in &dashboard.0 {
+    for (text, item) in &dashboard.sections {
         let end = start
-            + Paragraph::new(text.as_str())
+            + Paragraph::new(dashboard.section_lines(text, *item))
                 .wrap(Wrap { trim: false })
                 .line_count(area.width);
         if let Some(index) = item {
@@ -560,13 +639,75 @@ mod tests {
         dashboard.section("12345 67890".into(), Some(0));
         dashboard.section("other".into(), Some(1));
         let mut hits = Vec::new();
-        dashboard_rows(&dashboard, Rect::new(1, 2, 5, 3), 1, &mut hits);
+        dashboard_rows(&dashboard, Rect::new(1, 2, 7, 3), 1, &mut hits);
         assert_eq!(
             hits,
             vec![
-                (Rect::new(1, 2, 5, 1), Click::Dashboard(0)),
-                (Rect::new(1, 4, 5, 1), Click::Dashboard(1))
+                (Rect::new(1, 2, 7, 1), Click::Dashboard(0)),
+                (Rect::new(1, 4, 7, 1), Click::Dashboard(1))
             ]
         );
+    }
+
+    #[test]
+    fn the_selected_dashboard_item_sits_on_a_highlight_behind_a_bar() {
+        let mut dashboard = Dashboard::default();
+        dashboard.section("Heading".into(), None);
+        dashboard.section("first".into(), Some(0));
+        dashboard.section("second\ndetail".into(), Some(1));
+        dashboard.selected = Some(1);
+        let lines = dashboard.lines();
+        let text = |line: &Line<'_>| -> String {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect()
+        };
+        assert_eq!(
+            lines.iter().map(text).collect::<Vec<_>>(),
+            ["Heading", "", "  first", "", "▌ second", "▌ detail"]
+        );
+        assert_eq!(lines[4].style.bg, Some(Role::SubtleBackground.color()));
+        assert_eq!(lines[2].style.bg, None);
+        assert_eq!(dashboard.selected_text(), Some("second\ndetail"));
+    }
+
+    #[test]
+    fn the_tab_underline_slides_from_the_old_tab_to_the_new_one() {
+        let positions = tab_positions(0, 20);
+        assert_eq!(positions, [(Tab::Chat, 0, 6), (Tab::Today, 7, 7)]);
+
+        let underline = |state: &mut WorkspaceState| {
+            let mut terminal = Terminal::new(TestBackend::new(100, 12)).unwrap();
+            terminal.draw(|frame| draw(frame, state)).unwrap();
+            let buffer = terminal.backend().buffer().clone();
+            (0..100)
+                .filter(|&x| buffer[(x, 2)].symbol() == "━")
+                .collect::<Vec<u16>>()
+        };
+        let place = |tab: Tab| {
+            tab_positions(0, 100)
+                .into_iter()
+                .find(|(candidate, ..)| *candidate == tab)
+                .map(|(_, start, width)| (start..start + width).collect::<Vec<u16>>())
+                .unwrap()
+        };
+        let mut state = WorkspaceState::default();
+        state.tab = Tab::Today;
+        state.drawn_tab = Tab::Today;
+        assert_eq!(underline(&mut state), place(Tab::Today));
+
+        state.tab = Tab::Memory;
+        assert_eq!(
+            underline(&mut state),
+            place(Tab::Today),
+            "the switch starts where the old tab was"
+        );
+        assert_eq!(state.tab_slide.map(|(from, _)| from), Some(Tab::Today));
+        assert!(state.animating());
+
+        state.tab_slide = Some((Tab::Today, std::time::Instant::now() - motion::TAB_SLIDE));
+        assert_eq!(underline(&mut state), place(Tab::Memory));
+        assert!(!state.animating());
     }
 }

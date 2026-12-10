@@ -65,12 +65,9 @@ impl LiveReply {
     }
 
     /// The tool that started most recently, for the spinner line.
-    pub(super) fn current_tool(&self) -> Option<&str> {
-        self.tools
-            .iter()
-            .rev()
-            .find(|tool| tool.ok.is_none())
-            .map(|tool| tool.name.as_str())
+    /// The tool running now, if any.
+    pub(super) fn current_tool(&self) -> Option<&ToolActivity> {
+        self.tools.iter().rev().find(|tool| tool.ok.is_none())
     }
 
     /// Markdown for the reply so far: one line per tool used, then the text written so far.
@@ -126,7 +123,10 @@ mod tests {
             sender.send(event).unwrap();
         }
         live.advance();
-        assert_eq!(live.current_tool(), Some("list_todos"));
+        assert_eq!(
+            live.current_tool().map(|tool| tool.name.as_str()),
+            Some("list_todos")
+        );
         assert_eq!(live.markdown(), "⎿ list_todos …");
 
         sender
@@ -137,7 +137,7 @@ mod tests {
             .unwrap();
         sender.send(TurnEvent::Text { text: "Two".into() }).unwrap();
         live.advance();
-        assert_eq!(live.current_tool(), None);
+        assert!(live.current_tool().is_none());
         assert_eq!(live.markdown(), "⎿ list_todos ✓\n\nTwo");
     }
 

@@ -735,8 +735,14 @@ fn today_selection_survives_refresh_and_bounds_single_line_content() {
     ]);
 
     assert_eq!(state.selected_today().unwrap().id, "second");
-    let text = format_today(&state).text();
-    assert!(text.contains("> [approval] second"));
+    let dashboard = format_today(&state);
+    assert!(
+        dashboard
+            .selected_text()
+            .unwrap()
+            .starts_with("[approval] second")
+    );
+    let text = dashboard.text();
     assert!(text.contains("Scheduled Today delivery: active"));
     assert!(!text.contains("unsafe\nline"));
     assert!(!text.contains('\u{1b}'));
@@ -815,8 +821,14 @@ fn action_review_preserves_selection_and_formats_safe_metadata() {
     ]);
 
     assert_eq!(state.selected_action().unwrap().id, "second");
-    let text = format_actions(&state).text();
-    assert!(text.contains("> second | running | internal_write"));
+    let dashboard = format_actions(&state);
+    assert!(
+        dashboard
+            .selected_text()
+            .unwrap()
+            .starts_with("second | running | internal_write")
+    );
+    let text = dashboard.text();
     assert!(text.contains("Review the quarterly plan"));
     assert!(!text.contains("arguments"));
 }
@@ -863,9 +875,9 @@ fn routine_runs_format_only_status_metadata() {
 
 #[test]
 fn routine_dashboard_formats_health_without_content() {
-    let text = format_routine_dashboard_item(&routine("routine-id", "active"), true);
+    let text = format_routine_dashboard_item(&routine("routine-id", "active"));
 
-    assert!(text.contains("> routine-id | healthy | active"));
+    assert!(text.starts_with("routine-id | healthy | active"));
     assert!(text.contains("3 delivered, 1 failed, 4 total"));
     assert!(!text.contains("goal"));
     assert!(!text.contains("output"));
@@ -888,8 +900,9 @@ fn routine_selection_survives_refresh_and_formats_the_selected_item() {
     assert_eq!(state.selected_routine().unwrap().routine_id, "second");
     assert!(
         format_routines(&state)
-            .text()
-            .contains("> second | healthy | paused")
+            .selected_text()
+            .unwrap()
+            .starts_with("second | healthy | paused")
     );
 }
 
@@ -966,7 +979,17 @@ fn a_running_command_shows_a_spinner_a_verb_and_the_time_so_far() {
         verb: "Pondering",
     };
     let elapsed = std::time::Duration::from_millis(4_200);
-    let line = super::activity_line(&activity, elapsed, Some("list_todos"));
+    let tool = super::live::ToolActivity {
+        name: "list_todos".into(),
+        ok: None,
+        started: std::time::Instant::now(),
+    };
+    let line = super::activity_line(&activity, elapsed, Some(&tool));
+    assert_eq!(
+        line.spans.last().unwrap().style.fg,
+        Some(super::theme::blend(Role::Border, Role::Text, 0.0)),
+        "a new tool starts faint"
+    );
     let text = line
         .spans
         .iter()
