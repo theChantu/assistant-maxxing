@@ -175,15 +175,33 @@ impl WindowAction {
 /// that fails before it reaches its handler.
 #[cfg(test)]
 pub(crate) fn assert_commands_parse(window: &Window) {
+    use crate::command::{Command, ParsedInput, catalog, parse};
+    let composed = window
+        .items
+        .iter()
+        .flat_map(|item| item.actions.iter())
+        .filter(|action| action.after == After::Compose)
+        .map(|action| action.command.as_str())
+        .collect::<Vec<_>>();
     for command in window.commands() {
+        if composed.contains(&command) {
+            // The owner finishes it in the composer, so it only has to name a command.
+            let words = command
+                .trim_start_matches('/')
+                .split_whitespace()
+                .collect::<Vec<_>>();
+            assert!(
+                catalog::resolve(&words).is_some_and(|(_, used)| used == words.len()),
+                "{command:?} doesn't name a command"
+            );
+            continue;
+        }
         let complete = if command.ends_with(' ') {
             format!("{command}x")
         } else {
             command.to_owned()
         };
-        use crate::command::{Command, ParsedInput, parse};
-        let parsed = parse(&complete);
-        let fits = match parsed {
+        let fits = match parse(&complete) {
             // A command given the wrong number of arguments parses as its usage page.
             ParsedInput::Command(Command::Docs { .. }) => command.starts_with("/docs"),
             ParsedInput::Command(_) => true,

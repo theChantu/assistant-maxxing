@@ -296,6 +296,58 @@ pub(crate) fn topic_window(topic: &str) -> Option<super::window::Window> {
     Some(window)
 }
 
+/// Every command to filter and run, with the ones in `recent` (what the owner typed, newest last)
+/// first.
+pub(crate) fn palette_window<'a>(
+    recent: impl DoubleEndedIterator<Item = &'a str>,
+) -> super::window::Window {
+    use super::window::{Window, WindowItem};
+    let mut used = Vec::new();
+    for input in recent.rev() {
+        let Some(path) = input.trim().strip_prefix('/') else {
+            continue;
+        };
+        let words = path.split_whitespace().collect::<Vec<_>>();
+        if let Some((spec, _)) = resolve(&words)
+            && !used
+                .iter()
+                .any(|known: &&CommandSpec| known.name == spec.name)
+        {
+            used.push(spec);
+        }
+        if used.len() == 5 {
+            break;
+        }
+    }
+    let item = |spec: &CommandSpec, recent: bool| {
+        let arguments = spec
+            .usage
+            .strip_prefix(&format!("/{}", spec.name))
+            .unwrap_or(spec.usage)
+            .trim();
+        let meta = match (recent, arguments.is_empty()) {
+            (true, _) => "recent".to_owned(),
+            (false, true) => String::new(),
+            (false, false) => arguments.to_owned(),
+        };
+        let mut item = WindowItem::new(format!("/{}", spec.name)).detail(spec.usage);
+        if !meta.is_empty() {
+            item = item.meta(meta);
+        }
+        item.action(use_action(spec))
+    };
+    let mut window = Window::new("Commands", "/docs").empty("No commands.");
+    for spec in &used {
+        window = window.item(item(spec, true));
+    }
+    for spec in commands() {
+        if !used.iter().any(|known| known.name == spec.name) {
+            window = window.item(item(spec, false));
+        }
+    }
+    window
+}
+
 /// Using a command from the docs: run it when it needs nothing more, otherwise start it in the
 /// composer.
 fn use_action(spec: &CommandSpec) -> super::window::WindowAction {
@@ -503,5 +555,30 @@ mod tests {
         let new = super::topic_window("new").unwrap();
         assert_eq!(new.items[0].actions[0].command, "/new");
         assert!(super::topic_window("nope").is_none());
+    }
+
+    #[test]
+    fn the_palette_lists_recent_commands_first_and_every_command_once() {
+        use crate::command::window::After;
+        let recent = ["hello", "/todo open", "/new", "/todo all", "/nonsense"];
+        let window = super::palette_window(recent.into_iter());
+        crate::command::window::assert_commands_parse(&window);
+        let labels = window
+            .items
+            .iter()
+            .map(|item| item.label.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(labels[..2], ["/todo", "/new"]);
+        assert_eq!(window.items[0].meta.as_deref(), Some("recent"));
+        assert_eq!(labels.len(), commands().len(), "no command is listed twice");
+        let new = &window.items[1].actions[0];
+        assert_eq!((new.command.as_str(), new.after), ("/new", After::Open));
+        let create = window
+            .items
+            .iter()
+            .find(|item| item.label == "/todo create")
+            .unwrap();
+        assert_eq!(create.meta.as_deref(), Some("<title>"));
+        assert_eq!(create.actions[0].after, After::Compose);
     }
 }

@@ -305,7 +305,7 @@ pub(super) fn status_line(state: &WorkspaceState, width: u16) -> Line<'static> {
         ));
     }
     parts.push(StatusPart::new(
-        "F2 workspace".to_owned(),
+        "Ctrl+K commands · F2 workspace".to_owned(),
         theme::muted(),
         1,
     ));
@@ -606,15 +606,15 @@ mod tests {
         state.approval_count = Some(2);
         assert_eq!(
             text(&status_line(&state, 200)),
-            "  Juno · 2 approvals · gpt-5 · project: garden · F2 workspace · PgUp scroll · Esc Esc rewind · Ctrl+D detach"
+            "  Juno · 2 approvals · gpt-5 · project: garden · Ctrl+K commands · F2 workspace · PgUp scroll · Esc Esc rewind · Ctrl+D detach"
         );
         assert_eq!(
-            text(&status_line(&state, 70)),
-            "  Juno · 2 approvals · gpt-5 · project: garden · F2 workspace"
+            text(&status_line(&state, 80)),
+            "  Juno · 2 approvals · gpt-5 · project: garden · Ctrl+K commands · F2 workspace"
         );
         assert_eq!(
-            text(&status_line(&state, 45)),
-            "  Juno · 2 approvals · gpt-5 · F2 workspace"
+            text(&status_line(&state, 62)),
+            "  Juno · 2 approvals · gpt-5 · Ctrl+K commands · F2 workspace"
         );
         assert_eq!(text(&status_line(&state, 10)), "  Juno · 2 approvals");
     }

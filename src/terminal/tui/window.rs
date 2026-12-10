@@ -198,6 +198,17 @@ impl Windows {
     }
 }
 
+/// Ctrl+K: every command, to filter and run, over whatever is open.
+pub(super) fn open_palette(state: &mut WorkspaceState) {
+    let palette =
+        crate::command::catalog::palette_window(state.input_history.iter().map(String::as_str));
+    if state.windows.is_open() {
+        state.windows.stack.push(OpenWindow::new(palette));
+    } else {
+        state.windows.open(palette);
+    }
+}
+
 /// Opens a window by running `command`, showing `title` while it loads. Used by buttons and the
 /// palette, which know they open one.
 pub(super) fn launch(
@@ -347,6 +358,17 @@ fn back(client: &LocalControlClient, state: &mut WorkspaceState) {
 pub(super) fn key(client: &LocalControlClient, state: &mut WorkspaceState, key: KeyEvent) {
     let control = key.modifiers.contains(KeyModifiers::CONTROL);
     let word = control || key.modifiers.contains(KeyModifiers::ALT);
+    if control && key.code == KeyCode::Char('k') {
+        if state
+            .windows
+            .stack
+            .last()
+            .is_some_and(|top| top.window.title != "Commands")
+        {
+            open_palette(state);
+        }
+        return;
+    }
     if key.code == KeyCode::Esc {
         back(client, state);
         return;
@@ -1479,5 +1501,42 @@ mod tests {
         state.windows.stack[1].changed = true;
         key(&client, &mut state, press(KeyCode::Esc));
         assert_eq!(running(&state), Some(("/todo", Purpose::Reload)));
+    }
+
+    #[tokio::test]
+    async fn the_palette_runs_a_command_or_starts_it_in_the_composer() {
+        let client = client();
+        let mut state = WorkspaceState::default();
+        state.record_input("/new");
+        open_palette(&mut state);
+        assert_eq!(state.windows.stack[0].window.items[0].label, "/new");
+        key(&client, &mut state, press(KeyCode::Enter));
+        assert_eq!(
+            running(&state),
+            Some(("/new", Purpose::Action(After::Open)))
+        );
+
+        state.windows.close();
+        open_palette(&mut state);
+        for c in "todocreate".chars() {
+            key(&client, &mut state, press(KeyCode::Char(c)));
+        }
+        key(&client, &mut state, press(KeyCode::Enter));
+        assert!(!state.windows.is_open());
+        assert_eq!(state.input, "/todo create ");
+    }
+
+    #[tokio::test]
+    async fn ctrl_k_opens_the_palette_over_a_window_once() {
+        let client = client();
+        let mut state = WorkspaceState::default();
+        open(&mut state);
+        let ctrl_k = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL);
+        key(&client, &mut state, ctrl_k);
+        key(&client, &mut state, ctrl_k);
+        assert_eq!(state.windows.stack.len(), 2);
+        assert_eq!(state.windows.stack[1].window.title, "Commands");
+        key(&client, &mut state, press(KeyCode::Esc));
+        assert_eq!(state.windows.stack[0].window.title, "Todos");
     }
 }

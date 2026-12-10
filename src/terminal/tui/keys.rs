@@ -13,6 +13,10 @@ pub(super) async fn handle_key(
         window::key(client, state, key);
         return Ok(None);
     }
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('k') {
+        window::open_palette(state);
+        return Ok(None);
+    }
     if key.modifiers.contains(KeyModifiers::CONTROL)
         && key.code == KeyCode::Char('d')
         && state.input.is_empty()
