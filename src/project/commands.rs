@@ -186,7 +186,8 @@ pub(crate) async fn execute(
             Ok(project_mutation_outcome(outcome, "Project created"))
         }
         ProjectCommand::List { filter } => {
-            let filter = match filter.as_deref().unwrap_or("active") {
+            let filter_name = filter.as_deref().unwrap_or("active");
+            let filter = match filter_name {
                 "active" => ProjectListFilter::Active,
                 "archived" => ProjectListFilter::Archived,
                 "all" => ProjectListFilter::All,
@@ -199,7 +200,13 @@ pub(crate) async fn execute(
                 Ok(projects) => projects,
                 Err(error) => return project_failure(error),
             };
-            Ok(display(crate::project::presentation::projects(&projects)))
+            Ok(CommandOutcome {
+                window: Some(crate::project::presentation::project_window(
+                    &projects,
+                    filter_name,
+                )),
+                ..display(crate::project::presentation::projects(&projects))
+            })
         }
         ProjectCommand::Show { id } => {
             let Some(id) = id.and_then(|value| value.parse::<ProjectId>().ok()) else {
@@ -209,7 +216,12 @@ pub(crate) async fn execute(
                 Ok(details) => details,
                 Err(error) => return project_failure(error),
             };
-            Ok(display(crate::project::presentation::project(&details)))
+            Ok(CommandOutcome {
+                window: Some(crate::project::presentation::project_detail_window(
+                    &details,
+                )),
+                ..display(crate::project::presentation::project(&details))
+            })
         }
         ProjectCommand::Resume { id } => {
             let Some(id) = id.and_then(|value| value.parse::<ProjectId>().ok()) else {

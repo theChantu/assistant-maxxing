@@ -210,7 +210,8 @@ pub(crate) async fn execute(
             })
         }
         MemoryCommand::List { filter } => {
-            let filter = match filter.as_deref() {
+            let filter_name = filter.as_deref();
+            let filter = match filter_name {
                 None | Some("all") => MemoryFilter::All,
                 Some("explicit") => MemoryFilter::Explicit,
                 Some("inferred") => MemoryFilter::Inferred,
@@ -223,10 +224,18 @@ pub(crate) async fn execute(
                 Ok(memories) => memories,
                 Err(error) => return memory_failure(error),
             };
-            Ok(display(crate::memory::presentation::memories(
-                &memories,
-                context.now,
-            )))
+            Ok(CommandOutcome {
+                window: Some(crate::memory::presentation::memory_window(
+                    &memories,
+                    filter_name,
+                    user.timezone,
+                    context.now,
+                )),
+                ..display(crate::memory::presentation::memories(
+                    &memories,
+                    context.now,
+                ))
+            })
         }
         MemoryCommand::Show { id } => {
             let Some(id) = id.and_then(|value| value.parse::<MemoryId>().ok()) else {
@@ -236,10 +245,13 @@ pub(crate) async fn execute(
                 Ok(memory) => memory,
                 Err(error) => return memory_failure(error),
             };
-            Ok(display(crate::memory::presentation::memory(
-                &memory,
-                context.now,
-            )))
+            Ok(CommandOutcome {
+                window: Some(crate::memory::presentation::memory_detail_window(
+                    &memory,
+                    context.now,
+                )),
+                ..display(crate::memory::presentation::memory(&memory, context.now))
+            })
         }
         MemoryCommand::Edit { arguments } => {
             let Some(split_at) = arguments.find(char::is_whitespace) else {

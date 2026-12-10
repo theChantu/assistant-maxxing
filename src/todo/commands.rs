@@ -146,11 +146,19 @@ pub(crate) async fn execute(
                 Ok(todos) => todos,
                 Err(error) => return todo_failure(error),
             };
-            Ok(display(crate::todo::presentation::todos(
-                &todos,
-                user.timezone,
-                context.now,
-            )))
+            Ok(CommandOutcome {
+                window: Some(crate::todo::presentation::todo_window(
+                    &todos,
+                    &arguments,
+                    user.timezone,
+                    context.now,
+                )),
+                ..display(crate::todo::presentation::todos(
+                    &todos,
+                    user.timezone,
+                    context.now,
+                ))
+            })
         }
         TodoCommand::Show { id } => {
             let Some(id) = id.and_then(|value| value.parse::<TodoId>().ok()) else {
@@ -160,11 +168,18 @@ pub(crate) async fn execute(
                 Ok(details) => details,
                 Err(error) => return todo_failure(error),
             };
-            Ok(display(crate::todo::presentation::todo(
-                &details,
-                user.timezone,
-                context.now,
-            )))
+            Ok(CommandOutcome {
+                window: Some(crate::todo::presentation::todo_detail_window(
+                    &details,
+                    user.timezone,
+                    context.now,
+                )),
+                ..display(crate::todo::presentation::todo(
+                    &details,
+                    user.timezone,
+                    context.now,
+                ))
+            })
         }
         TodoCommand::Update { arguments } => {
             let Some((id, remainder)) = split_argument(&arguments) else {

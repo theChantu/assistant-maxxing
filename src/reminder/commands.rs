@@ -83,7 +83,8 @@ pub(crate) async fn execute(
     let user = context.user;
     match command {
         ReminderCommand::List { filter } => {
-            let filter = match filter.as_deref() {
+            let filter_name = filter.as_deref();
+            let filter = match filter_name {
                 None | Some("active") => ReminderListFilter::Active,
                 Some("all") => ReminderListFilter::All,
                 Some(_) => return Ok(validation("Usage: /reminder [active|all]")),
@@ -92,10 +93,18 @@ pub(crate) async fn execute(
                 .list_reminders(user, filter, REMINDER_LIST_LIMIT)
                 .await
                 .map_err(CommandError::internal)?;
-            Ok(display(crate::reminder::presentation::reminders(
-                &reminders,
-                user.timezone,
-            )))
+            Ok(CommandOutcome {
+                window: Some(crate::reminder::presentation::reminder_window(
+                    &reminders,
+                    filter_name,
+                    user.timezone,
+                    context.now,
+                )),
+                ..display(crate::reminder::presentation::reminders(
+                    &reminders,
+                    user.timezone,
+                ))
+            })
         }
         ReminderCommand::Cancel { arguments } => {
             let fields = arguments.split_whitespace().collect::<Vec<_>>();

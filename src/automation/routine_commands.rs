@@ -315,7 +315,8 @@ pub(crate) async fn execute(
             ))
         }
         RoutineCommand::List { filter } => {
-            let filter = match filter.as_deref().unwrap_or("active") {
+            let filter_name = filter.as_deref().unwrap_or("active");
+            let filter = match filter_name {
                 "active" => AutomationListFilter::Active,
                 "all" => AutomationListFilter::All,
                 _ => return Ok(validation("Usage: /routine [active|all]")),
@@ -327,9 +328,13 @@ pub(crate) async fn execute(
                 Ok(routines) => routines,
                 Err(error) => return automation_failure(error),
             };
-            Ok(display(crate::automation::presentation::agent_routines(
-                &routines,
-            )))
+            Ok(CommandOutcome {
+                window: Some(crate::automation::presentation::routine_window(
+                    &routines,
+                    filter_name,
+                )),
+                ..display(crate::automation::presentation::agent_routines(&routines))
+            })
         }
         RoutineCommand::Show { id } => {
             let Some(id) = id.and_then(|value| value.parse::<AutomationId>().ok()) else {
@@ -339,9 +344,12 @@ pub(crate) async fn execute(
                 Ok(routine) => routine,
                 Err(error) => return automation_failure(error),
             };
-            Ok(display(crate::automation::presentation::agent_routine(
-                &routine,
-            )))
+            Ok(CommandOutcome {
+                window: Some(crate::automation::presentation::routine_detail_window(
+                    &routine,
+                )),
+                ..display(crate::automation::presentation::agent_routine(&routine))
+            })
         }
         RoutineCommand::Run { id } => {
             let Some(id) = id.and_then(|value| value.parse::<AutomationId>().ok()) else {
@@ -612,7 +620,8 @@ pub(crate) async fn execute(
             Ok(automation_mutation_outcome(outcome, "Routine cancelled"))
         }
         RoutineCommand::Actions { filter } => {
-            let active_only = match filter.as_deref().unwrap_or("pending") {
+            let filter_name = filter.as_deref().unwrap_or("pending");
+            let active_only = match filter_name {
                 "pending" => true,
                 "all" => false,
                 _ => return Ok(validation("Usage: /routine actions [pending|all]")),
@@ -624,10 +633,18 @@ pub(crate) async fn execute(
                 Ok(actions) => actions,
                 Err(error) => return agent_action_failure(error),
             };
-            Ok(display(crate::automation::presentation::agent_actions(
-                &actions,
-                user.timezone,
-            )))
+            Ok(CommandOutcome {
+                window: Some(crate::automation::presentation::routine_action_window(
+                    &actions,
+                    filter_name,
+                    user.timezone,
+                    context.now,
+                )),
+                ..display(crate::automation::presentation::agent_actions(
+                    &actions,
+                    user.timezone,
+                ))
+            })
         }
         RoutineCommand::ShowAction { id } => {
             let Some(id) = id.filter(|id| valid_uuid(id)) else {

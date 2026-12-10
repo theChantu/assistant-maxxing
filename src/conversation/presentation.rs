@@ -3,7 +3,7 @@
 use chrono::{DateTime, Utc};
 
 use crate::{
-    command::presentation::*,
+    command::{presentation::*, window::Window},
     conversation::{ConversationStatus, ConversationSummary},
 };
 
@@ -74,6 +74,53 @@ pub(crate) fn history(conversations: &[ConversationSummary]) -> String {
     format!("Recent conversations:\n\n{lines}")
 }
 
+/// Recent conversations to open, export or delete, from `/history`.
+pub(crate) fn history_window(conversations: &[ConversationSummary]) -> Window {
+    use crate::command::window::{After, WindowAction, WindowItem};
+    let mut window = Window::new("Conversations", "/history")
+        .intro("Search older ones with /history search <phrase>.")
+        .empty("No conversation history yet.");
+    for conversation in conversations {
+        let id = &conversation.id;
+        let when = DateTime::<Utc>::from_timestamp(conversation.updated_at_unix, 0)
+            .map(|value| value.format("%b %-d %H:%M").to_string())
+            .unwrap_or_default();
+        let mut meta = format!("{when} · {} messages", conversation.message_count);
+        if conversation.status == ConversationStatus::Archived {
+            meta.push_str(" · archived");
+        }
+        let label = conversation.preview.as_deref().map_or_else(
+            || "(empty)".to_owned(),
+            crate::command::presentation::one_line,
+        );
+        window = window.item(
+            WindowItem::new(label)
+                .meta(meta)
+                .detail(format!("Conversation {id}"))
+                .action(WindowAction::new(
+                    "Open",
+                    format!("/history open {id}"),
+                    After::Close,
+                ))
+                .action(WindowAction::new(
+                    "Export",
+                    format!("/history export {id}"),
+                    After::Close,
+                ))
+                // Closes, so the chat behind reloads when the open conversation was the one.
+                .action(
+                    WindowAction::new(
+                        "Delete",
+                        format!("/history delete {id} confirm"),
+                        After::Close,
+                    )
+                    .confirmed(),
+                ),
+        );
+    }
+    window
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -96,5 +143,24 @@ mod tests {
         assert!(output.contains("Hello there"));
         assert!(!output.contains("provider"));
         assert_eq!(history(&[]), "No conversation history yet.");
+
+        let window = history_window(&[ConversationSummary {
+            id: "550e8400-e29b-41d4-a716-446655440000".into(),
+            status: ConversationStatus::Archived,
+            message_count: 2,
+            preview: Some("Hello\nthere".into()),
+            created_at_unix: 1_786_000_000,
+            updated_at_unix: 1_786_000_000,
+        }]);
+        crate::command::window::assert_commands_parse(&window);
+        let item = &window.items[0];
+        assert_eq!(item.label, "Hello there");
+        assert!(
+            item.meta
+                .as_deref()
+                .unwrap()
+                .ends_with("2 messages · archived")
+        );
+        assert!(item.actions[2].confirm);
     }
 }

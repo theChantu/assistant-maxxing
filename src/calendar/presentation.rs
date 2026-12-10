@@ -5,7 +5,10 @@ use chrono_tz::Tz;
 
 use crate::{
     calendar::{CalendarAgenda, CalendarSource},
-    command::presentation::*,
+    command::{
+        presentation::*,
+        window::{After, Window, WindowAction, WindowItem},
+    },
     project::presentation::MAX_PROJECT_OUTPUT_BYTES,
 };
 
@@ -177,5 +180,105 @@ mod tests {
         assert!(output.contains("Calendar sync attention: 1"));
         assert!(output.contains("retry_wait | attempt 2"));
         assert!(output.contains("Work"));
+    }
+}
+
+/// Calendar sources to refresh, sync or remove, from `/calendar list`.
+pub(crate) fn calendar_window(
+    sources: &[CalendarSource],
+    timezone: Tz,
+    now: DateTime<Utc>,
+) -> Window {
+    let mut window = Window::new("Calendars", "/calendar list")
+        .intro("See what's coming with /calendar agenda.")
+        .empty("No calendars. Add one with /calendar add <name> | <path or https URL>.");
+    for source in sources {
+        let (id, revision) = (&source.id, source.revision);
+        let mut item = WindowItem::new(one_line(&source.name)).meta(format!(
+            "{} events · sync {}",
+            source.event_count,
+            source.effective_sync_status(now).as_str()
+        ));
+        item = item.detail(match source.refreshed_at {
+            Some(at) => format!("Refreshed {}", short_time(at, timezone, now)),
+            None => "Never refreshed".to_owned(),
+        });
+        if let Some(error) = &source.last_sync_error {
+            item = item.detail(format!("Last sync failed: {}", one_line(error)));
+        }
+        window = window.item(
+            item.detail(format!("Calendar {id} · revision {revision}"))
+                .action(WindowAction::new(
+                    "Refresh now",
+                    format!("/calendar refresh {id} {revision}"),
+                    After::Refresh,
+                ))
+                .action(
+                    WindowAction::new(
+                        "Set sync",
+                        format!("/calendar sync {id} {revision} "),
+                        After::Refresh,
+                    )
+                    .asking(
+                        "Sync off, hourly, 6h or daily",
+                        source.sync_cadence.map_or("off", |cadence| match cadence {
+                            crate::calendar::CalendarSyncCadence::SixHourly => "6h",
+                            other => other.as_str(),
+                        }),
+                    ),
+                )
+                .action(
+                    WindowAction::new(
+                        "Remove",
+                        format!("/calendar remove {id} {revision} confirm"),
+                        After::Refresh,
+                    )
+                    .confirmed(),
+                ),
+        );
+    }
+    window
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+    use crate::{
+        calendar::{CalendarSourceId, CalendarSourceKind, CalendarSyncCadence, CalendarSyncStatus},
+        identity::UserId,
+    };
+
+    #[test]
+    fn calendar_actions_carry_the_revision_and_current_cadence() {
+        let now = Utc::now();
+        let source = CalendarSource {
+            id: CalendarSourceId::new(),
+            user_id: UserId::from_i64(1),
+            revision: 7,
+            name: "Work".into(),
+            kind: CalendarSourceKind::Https,
+            locator: "https://example.com/work.ics".into(),
+            refreshed_at: None,
+            event_count: 12,
+            sync_cadence: Some(CalendarSyncCadence::SixHourly),
+            sync_status: CalendarSyncStatus::Scheduled,
+            next_refresh_at: None,
+            sync_attempt: 0,
+            last_sync_error: None,
+        };
+        let window = calendar_window(std::slice::from_ref(&source), chrono_tz::UTC, now);
+        crate::command::window::assert_commands_parse(&window);
+        let item = &window.items[0];
+        assert!(item.meta.as_deref().unwrap().starts_with("12 events"));
+        assert_eq!(
+            item.actions[0].command,
+            format!("/calendar refresh {} 7", source.id)
+        );
+        assert_eq!(item.actions[1].input.as_ref().unwrap().initial, "6h");
+        assert!(item.actions[2].confirm && item.actions[2].command.ends_with(" 7 confirm"));
+        assert!(
+            !item.detail.join(" ").contains("example.com"),
+            "the locator stays private"
+        );
     }
 }

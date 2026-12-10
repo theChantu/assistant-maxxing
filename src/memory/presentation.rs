@@ -3,8 +3,11 @@
 use chrono::{DateTime, Utc};
 
 use crate::{
-    command::presentation::*,
-    memory::{MemoryOrigin, MemoryRecord},
+    command::{
+        presentation::*,
+        window::{After, Window, WindowAction, WindowItem},
+    },
+    memory::{MemoryOrigin, MemoryRecord, MemoryState},
 };
 
 const MEMORY_PREVIEW_CHARS: usize = 96;
@@ -45,6 +48,80 @@ pub(crate) fn memories(memories: &[MemoryRecord], now: DateTime<Utc>) -> String 
         output.push_str(&line);
     }
     output
+}
+
+/// Memories to browse, from `/memory [all|explicit|inferred]`.
+pub(crate) fn memory_window(
+    memories: &[MemoryRecord],
+    filter: Option<&str>,
+    timezone: chrono_tz::Tz,
+    now: DateTime<Utc>,
+) -> Window {
+    let filter = filter.unwrap_or("all");
+    let mut window = Window::new("Memories", format!("/memory {filter}"))
+        .empty("No memories here. Save one with /remember <text>.")
+        .view("All", "/memory all")
+        .view("Explicit", "/memory explicit")
+        .view("Inferred", "/memory inferred");
+    for memory in memories {
+        let mut meta = vec![
+            memory.category.as_str().to_owned(),
+            memory.current_origin.as_str().to_owned(),
+        ];
+        let state = memory.state_at(now);
+        if state != MemoryState::Active {
+            meta.push(state.as_str().to_owned());
+        }
+        let mut item = WindowItem::new(one_line(&memory.content)).meta(meta.join(" · "));
+        if let Some(project) = &memory.project {
+            item = item.detail(format!("Project: {}", one_line(&project.name)));
+        }
+        if let Some(expires_at) = memory.expires_at {
+            item = item.detail(format!("Expires {}", short_time(expires_at, timezone, now)));
+        }
+        item = item.detail(format!(
+            "Updated {} · Memory {}",
+            short_time(memory.updated_at, timezone, now),
+            memory.id
+        ));
+        item.actions = memory_actions(memory);
+        window = window.item(item);
+    }
+    window
+}
+
+/// One memory in full, from `/memory show`, with what can be done to it.
+pub(crate) fn memory_detail_window(record: &MemoryRecord, now: DateTime<Utc>) -> Window {
+    let actions = memory_actions(record)
+        .into_iter()
+        .filter(|action| action.label != "Details");
+    Window::new(
+        truncate_chars(&one_line(&record.content), 48),
+        format!("/memory show {}", record.id),
+    )
+    .intro(memory(record, now))
+    .actions(actions)
+}
+
+fn memory_actions(memory: &MemoryRecord) -> Vec<WindowAction> {
+    let id = &memory.id;
+    vec![
+        WindowAction::new("Edit", format!("/memory edit {id} "), After::Refresh)
+            .asking("Replace with", safe_content(&memory.content)),
+        WindowAction::new(
+            "Set expiry",
+            format!("/memory expire {id} "),
+            After::Refresh,
+        )
+        .asking("Expire in how many days, or never", "never"),
+        WindowAction::new("Details", format!("/memory show {id}"), After::Open),
+        WindowAction::new(
+            "Forget",
+            format!("/memory forget {id} confirm"),
+            After::Refresh,
+        )
+        .confirmed(),
+    ]
 }
 
 /// Why each memory was given to the model for the latest answer.
@@ -239,6 +316,25 @@ mod tests {
         assert!(detail.contains("Source conversation: conversation-1"));
         assert!(detail.contains("Source message: message-1"));
         assert!(detail.contains("Extractor version: v1?unsafe"));
+
+        let window = memory_window(
+            std::slice::from_ref(&record),
+            Some("inferred"),
+            chrono_tz::UTC,
+            now,
+        );
+        crate::command::window::assert_commands_parse(&window);
+        assert_eq!(window.source, "/memory inferred");
+        let item = &window.items[0];
+        assert_eq!(item.meta.as_deref(), Some("preference · inferred"));
+        assert!(!item.label.contains('\n') && !item.label.contains('\u{1b}'));
+        let forget = item.actions.last().unwrap();
+        assert!(forget.confirm && forget.command.ends_with(" confirm"));
+
+        let detail = memory_detail_window(&record, now);
+        crate::command::window::assert_commands_parse(&detail);
+        assert!(detail.intro.unwrap().contains("Confidence: 0.875"));
+        assert!(detail.items.iter().all(|item| item.label != "Details"));
     }
 
     #[test]

@@ -151,7 +151,10 @@ pub(crate) async fn execute(
     let user = context.user;
     match command {
         SkillCommand::List => match services.list_skills(user).await {
-            Ok(skills) => Ok(display(crate::skill::presentation::skills(&skills))),
+            Ok(skills) => Ok(CommandOutcome {
+                window: Some(crate::skill::presentation::skill_window(&skills)),
+                ..display(crate::skill::presentation::skills(&skills))
+            }),
             Err(error) => skill_failure(error),
         },
         SkillCommand::Run { arguments } => {
@@ -188,10 +191,13 @@ pub(crate) async fn execute(
                 _ => return Ok(validation("Usage: /skill show <name> [revision]")),
             };
             match services.show_skill(user, name, revision).await {
-                Ok(skill) => Ok(display(crate::skill::presentation::skill(
-                    &skill,
-                    user.timezone,
-                ))),
+                Ok(skill) => Ok(CommandOutcome {
+                    window: Some(crate::skill::presentation::skill_detail_window(
+                        &skill,
+                        user.timezone,
+                    )),
+                    ..display(crate::skill::presentation::skill(&skill, user.timezone))
+                }),
                 Err(error) => skill_failure(error),
             }
         }
@@ -200,11 +206,22 @@ pub(crate) async fn execute(
                 return Ok(validation("Usage: /skill history <name>"));
             };
             match services.skill_history(user, &name).await {
-                Ok(revisions) => Ok(display(crate::skill::presentation::skill_history(
-                    &name.to_ascii_lowercase(),
-                    &revisions,
-                    user.timezone,
-                ))),
+                Ok(revisions) => {
+                    let name = name.to_ascii_lowercase();
+                    Ok(CommandOutcome {
+                        window: Some(crate::skill::presentation::skill_history_window(
+                            &name,
+                            &revisions,
+                            user.timezone,
+                            context.now,
+                        )),
+                        ..display(crate::skill::presentation::skill_history(
+                            &name,
+                            &revisions,
+                            user.timezone,
+                        ))
+                    })
+                }
                 Err(error) => skill_failure(error),
             }
         }

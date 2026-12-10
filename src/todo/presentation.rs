@@ -4,8 +4,11 @@ use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 
 use crate::{
-    command::presentation::*,
-    todo::{Todo, TodoDetails, TodoStatus},
+    command::{
+        presentation::*,
+        window::{After, Window, WindowAction, WindowItem},
+    },
+    todo::{Todo, TodoDetails, TodoPriority, TodoStatus},
 };
 
 const TODO_PREVIEW_CHARS: usize = 96;
@@ -82,6 +85,120 @@ pub(crate) fn todo(details: &TodoDetails, timezone: Tz, now: DateTime<Utc>) -> S
     truncate_utf8_bytes(output, MAX_TODO_DETAILS_BYTES)
 }
 
+/// The views a todo window switches between, by the status argument each passes.
+const TODO_VIEWS: [(&str, &str); 4] = [
+    ("Open", "open"),
+    ("Completed", "completed"),
+    ("Cancelled", "cancelled"),
+    ("All", "all"),
+];
+
+/// Todos to browse, from `/todo <arguments>`.
+pub(crate) fn todo_window(
+    todos: &[Todo],
+    arguments: &str,
+    timezone: Tz,
+    now: DateTime<Utc>,
+) -> Window {
+    let arguments = if arguments.trim().is_empty() {
+        "open"
+    } else {
+        arguments.trim()
+    };
+    let mut window = Window::new("Todos", format!("/todo {arguments}"))
+        .empty("No todos here. Add one with /todo create <title>.");
+    for (label, status) in TODO_VIEWS {
+        window = window.view(label, format!("/todo {status}"));
+    }
+    for todo in todos {
+        let mut meta = Vec::new();
+        if todo.priority != TodoPriority::None {
+            meta.push(todo.priority.as_str().to_owned());
+        }
+        if let Some(due_at) = todo.due_at {
+            let overdue = todo.status == TodoStatus::Open && due_at < now;
+            meta.push(format!(
+                "{} {}",
+                if overdue { "overdue" } else { "due" },
+                short_time(due_at, timezone, now)
+            ));
+        }
+        if todo.status != TodoStatus::Open {
+            meta.push(todo.status.as_str().to_owned());
+        }
+        let mut item = WindowItem::new(one_line(&todo.title));
+        if !meta.is_empty() {
+            item = item.meta(meta.join(" · "));
+        }
+        if let Some(notes) = &todo.notes {
+            item = item.detail(one_line(notes));
+        }
+        item = item.detail(format!("Todo {}", todo.id));
+        item.actions = todo_actions(todo);
+        window = window.item(item);
+    }
+    window
+}
+
+/// One todo in full, from `/todo show`, with what can be done to it.
+pub(crate) fn todo_detail_window(
+    details: &TodoDetails,
+    timezone: Tz,
+    now: DateTime<Utc>,
+) -> Window {
+    let todo = &details.todo;
+    let actions = todo_actions(todo)
+        .into_iter()
+        .filter(|action| action.label != "Details");
+    Window::new(one_line(&todo.title), format!("/todo show {}", todo.id))
+        .intro(self::todo(details, timezone, now))
+        .actions(actions)
+}
+
+fn todo_actions(todo: &Todo) -> Vec<WindowAction> {
+    let id = &todo.id;
+    let details = WindowAction::new("Details", format!("/todo show {id}"), After::Open);
+    if todo.status != TodoStatus::Open {
+        return vec![
+            WindowAction::new("Reopen", format!("/todo reopen {id}"), After::Refresh),
+            details,
+        ];
+    }
+    let update = |label: &str, field: &str, prompt: &str, initial: String| {
+        WindowAction::new(label, format!("/todo update {id} {field} "), After::Refresh)
+            .asking(prompt, initial)
+    };
+    vec![
+        WindowAction::new("Complete", format!("/todo complete {id}"), After::Refresh),
+        update("Rename", "title", "New title", one_line(&todo.title)),
+        update(
+            "Set due",
+            "due_at",
+            "Due, as 2026-08-20T09:00:00Z, or clear",
+            todo.due_at.map(|at| at.to_rfc3339()).unwrap_or_default(),
+        ),
+        update(
+            "Set priority",
+            "priority",
+            "Priority: none, low, medium or high",
+            todo.priority.as_str().to_owned(),
+        ),
+        update(
+            "Edit notes",
+            "notes",
+            "Notes, or clear",
+            todo.notes.as_deref().map(one_line).unwrap_or_default(),
+        ),
+        details,
+        WindowAction::new(
+            "Cancel",
+            format!("/todo cancel {id} confirm"),
+            After::Refresh,
+        )
+        .confirmed(),
+    ]
+}
+
 fn todo_due(todo: &Todo, timezone: Tz, now: DateTime<Utc>) -> String {
     match todo.due_at {
         Some(due_at) => {
@@ -156,5 +273,58 @@ mod tests {
         assert!(!detail.contains(&reminder_id.to_string()));
         assert!(!detail.contains('\u{1b}'));
         assert!(detail.len() <= 12 * 1024);
+
+        let window = todo_window(
+            std::slice::from_ref(&record),
+            "",
+            chrono_tz::America::New_York,
+            now,
+        );
+        crate::command::window::assert_commands_parse(&window);
+        assert_eq!(window.source, "/todo open");
+        assert_eq!(window.views[0], ("Open".into(), "/todo open".into()));
+        let item = &window.items[0];
+        assert!(!item.label.contains('\n') && !item.label.contains('\u{1b}'));
+        assert_eq!(item.meta.as_deref(), Some("high · overdue Aug 20 07:00"));
+        let labels = item
+            .actions
+            .iter()
+            .map(|a| a.label.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            labels,
+            [
+                "Complete",
+                "Rename",
+                "Set due",
+                "Set priority",
+                "Edit notes",
+                "Details",
+                "Cancel"
+            ]
+        );
+        let cancel = item.actions.last().unwrap();
+        assert!(cancel.confirm && cancel.command.ends_with(" confirm"));
+        assert_eq!(item.actions[1].input.as_ref().unwrap().initial, item.label);
+
+        let detail = todo_detail_window(&details, chrono_tz::America::New_York, now);
+        crate::command::window::assert_commands_parse(&detail);
+        assert!(detail.intro.unwrap().contains("created -> open"));
+        assert!(detail.items.iter().all(|item| item.label != "Details"));
+        assert_eq!(detail.items[0].actions[0].after, After::Refresh);
+
+        let done = Todo {
+            status: TodoStatus::Completed,
+            ..record
+        };
+        let window = todo_window(&[done], "completed", chrono_tz::UTC, now);
+        assert_eq!(window.items[0].actions[0].label, "Reopen");
+        assert!(
+            window.items[0]
+                .meta
+                .as_deref()
+                .unwrap()
+                .ends_with("completed")
+        );
     }
 }

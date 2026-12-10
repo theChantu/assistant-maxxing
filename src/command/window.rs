@@ -87,7 +87,6 @@ impl Window {
         self
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "list windows use it next"))]
     pub(crate) fn view(mut self, label: impl Into<String>, command: impl Into<String>) -> Self {
         self.views.push((label.into(), command.into()));
         self
@@ -95,6 +94,18 @@ impl Window {
 
     pub(crate) fn item(mut self, item: WindowItem) -> Self {
         self.items.push(item);
+        self
+    }
+
+    /// One row per action, for a window about a single thing: its text is the intro and the
+    /// rows are what can be done with it.
+    pub(crate) fn actions(mut self, actions: impl IntoIterator<Item = WindowAction>) -> Self {
+        self.items
+            .extend(actions.into_iter().map(|action| WindowItem {
+                label: action.label.clone(),
+                actions: vec![action],
+                ..WindowItem::default()
+            }));
         self
     }
 
@@ -154,7 +165,6 @@ impl WindowAction {
     }
 
     /// Asks before running, for actions that can't be taken back.
-    #[cfg_attr(not(test), expect(dead_code, reason = "list windows use it next"))]
     pub(crate) fn confirmed(mut self) -> Self {
         self.confirm = true;
         self

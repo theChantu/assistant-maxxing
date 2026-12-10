@@ -30,6 +30,8 @@ struct OpenWindow {
     intro_scroll: u16,
     mode: Mode,
     notice: Option<Notice>,
+    /// Whether an action here changed something, so the window below may be out of date.
+    changed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -82,6 +84,7 @@ impl OpenWindow {
             intro_scroll: 0,
             mode: Mode::Browse,
             notice: None,
+            changed: false,
         }
     }
 
@@ -149,13 +152,17 @@ impl Windows {
         self.stack.clear();
     }
 
-    /// Goes back to the window before, or closes the last one.
-    fn pop(&mut self) {
-        if self.stack.len() > 1 {
-            self.stack.pop();
-        } else {
+    /// Goes back to the window before, or closes the last one. Returns the command that brings
+    /// the window it returns to up to date, when what was left changed something.
+    fn pop(&mut self) -> Option<String> {
+        if self.stack.len() < 2 {
             self.close();
+            return None;
         }
+        let left = self.stack.pop().expect("two windows");
+        let below = self.stack.last_mut().expect("one window");
+        below.changed |= left.changed;
+        left.changed.then(|| below.window.source.clone())
     }
 
     /// Whether a window is still moving in or out.
@@ -303,7 +310,7 @@ fn switch_view(client: &LocalControlClient, state: &mut WorkspaceState, forward:
 }
 
 /// Esc: back out of the current step, then clear the filter, then go back a window.
-fn back(state: &mut WorkspaceState) {
+fn back(client: &LocalControlClient, state: &mut WorkspaceState) {
     if state.windows.applying() {
         return;
     }
@@ -331,7 +338,9 @@ fn back(state: &mut WorkspaceState) {
         top.selected = 0;
         return;
     }
-    state.windows.pop();
+    if let Some(source) = state.windows.pop() {
+        run(client, state, source, Purpose::Reload);
+    }
 }
 
 /// Keys while a window is open. Every key stops here, so nothing reaches the chat behind it.
@@ -339,7 +348,7 @@ pub(super) fn key(client: &LocalControlClient, state: &mut WorkspaceState, key: 
     let control = key.modifiers.contains(KeyModifiers::CONTROL);
     let word = control || key.modifiers.contains(KeyModifiers::ALT);
     if key.code == KeyCode::Esc {
-        back(state);
+        back(client, state);
         return;
     }
     let Some(top) = state.windows.top() else {
@@ -525,6 +534,7 @@ async fn receive(
             let source = state.windows.top().map(|top| {
                 let summary = response.text.lines().next().unwrap_or("Done.").to_owned();
                 top.notice = Some(Notice::Done(summary));
+                top.changed = true;
                 top.window.source.clone()
             });
             if let Some(source) = source {
@@ -584,7 +594,7 @@ pub(super) fn mouse(
                     run(client, state, command, Purpose::Action(After::Replace));
                 }
             }
-            Some(Click::WindowBack) => back(state),
+            Some(Click::WindowBack) => back(client, state),
             // A click beside the card dismisses it, unless what it started must be seen through.
             None if !state.windows.applying() => state.windows.close(),
             _ => {}
@@ -1445,5 +1455,29 @@ mod tests {
         state.hover = Some((row.x + 4, row.y));
         let buffer = chat_view::draw_chat_for_test(&mut state, 90, 30);
         assert_eq!(buffer[(row.x + 4, row.y)].bg, Role::UserBand.color());
+    }
+
+    #[tokio::test]
+    async fn going_back_after_a_change_reloads_the_window_below() {
+        let client = client();
+        let mut state = WorkspaceState::default();
+        open(&mut state);
+        state
+            .windows
+            .stack
+            .push(OpenWindow::new(Window::new("Buy milk", "/todo show t1")));
+        key(&client, &mut state, press(KeyCode::Esc));
+        assert!(
+            running(&state).is_none(),
+            "nothing changed, so nothing reloads"
+        );
+
+        state
+            .windows
+            .stack
+            .push(OpenWindow::new(Window::new("Buy milk", "/todo show t1")));
+        state.windows.stack[1].changed = true;
+        key(&client, &mut state, press(KeyCode::Esc));
+        assert_eq!(running(&state), Some(("/todo", Purpose::Reload)));
     }
 }

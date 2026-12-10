@@ -8,7 +8,10 @@ use crate::{
         AgentRunActivity, AgentRunActivityDetail, Automation, AutomationStatus, RecurrenceKind,
         RecurrenceRule,
     },
-    command::presentation::*,
+    command::{
+        presentation::*,
+        window::{After, Window, WindowAction, WindowItem},
+    },
 };
 
 const AUTOMATION_PREVIEW_CHARS: usize = 96;
@@ -274,6 +277,142 @@ pub(crate) fn agent_action(action: &AgentActionSummary, timezone: Tz) -> String 
     )
 }
 
+/// Routines to browse, from `/routine [active|all]`.
+pub(crate) fn routine_window(routines: &[AgentRoutine], filter: &str) -> Window {
+    let mut window = Window::new("Routines", format!("/routine {filter}"))
+        .empty("No routines here. Ask in the chat for something to be done on a schedule.")
+        .view("Active", "/routine active")
+        .view("All", "/routine all");
+    for routine in routines {
+        let automation = &routine.automation;
+        let mut meta = recurrence(automation);
+        if automation.status != AutomationStatus::Active {
+            meta = format!("{meta} · {}", automation.status.as_str());
+        }
+        let mut item = WindowItem::new(one_line(&automation.content))
+            .meta(meta)
+            .detail(format!(
+                "Model {} · actions {} · tools {}",
+                routine.model_alias,
+                routine.action_policy.as_str(),
+                routine.action_scope.as_str()
+            ))
+            .detail(format!(
+                "Last run {}",
+                routine
+                    .latest_run
+                    .as_ref()
+                    .map_or("never", |run| run.status.as_str())
+            ));
+        item.actions = routine_actions(
+            &automation.id.to_string(),
+            automation.status,
+            &automation.content,
+        );
+        window = window.item(item);
+    }
+    window
+}
+
+/// One routine in full, from `/routine show`.
+pub(crate) fn routine_detail_window(routine: &AgentRoutine) -> Window {
+    let automation = &routine.automation;
+    let actions = routine_actions(
+        &automation.id.to_string(),
+        automation.status,
+        &automation.content,
+    )
+    .into_iter()
+    .filter(|action| action.label != "Details");
+    Window::new(
+        truncate_chars(&one_line(&automation.content), 48),
+        format!("/routine show {}", automation.id),
+    )
+    .intro(agent_routine(routine))
+    .actions(actions)
+}
+
+fn routine_actions(id: &str, status: AutomationStatus, goal: &str) -> Vec<WindowAction> {
+    let details = WindowAction::new("Details", format!("/routine show {id}"), After::Open);
+    let runs = WindowAction::new("Recent runs", format!("/routine runs {id}"), After::Close);
+    let cancel = WindowAction::new(
+        "Cancel",
+        format!("/routine cancel {id} confirm"),
+        After::Refresh,
+    )
+    .confirmed();
+    match status {
+        AutomationStatus::Cancelled => vec![details, runs],
+        AutomationStatus::Paused | AutomationStatus::NeedsAttention => vec![
+            WindowAction::new("Resume", format!("/routine resume {id}"), After::Refresh),
+            details,
+            runs,
+            cancel,
+        ],
+        AutomationStatus::Active => vec![
+            WindowAction::new("Run now", format!("/routine run {id}"), After::Refresh),
+            details,
+            runs,
+            WindowAction::new(
+                "Change goal",
+                format!("/routine goal {id} "),
+                After::Refresh,
+            )
+            .asking("Goal", one_line(goal)),
+            WindowAction::new(
+                "Reschedule",
+                format!("/routine schedule {id} "),
+                After::Refresh,
+            )
+            .asking("When, as daily 08:00 or weekly mon,wed 18:30", ""),
+            WindowAction::new("Pause", format!("/routine pause {id}"), After::Refresh),
+            cancel,
+        ],
+    }
+}
+
+/// Actions routines want to take, from `/routine actions [pending|all]`, to approve or reject.
+pub(crate) fn routine_action_window(
+    actions: &[AgentActionSummary],
+    filter: &str,
+    timezone: Tz,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Window {
+    let mut window = Window::new("Routine actions", format!("/routine actions {filter}"))
+        .empty("No routine actions are waiting.")
+        .view("Pending", "/routine actions pending")
+        .view("All", "/routine actions all");
+    for action in actions {
+        let id = &action.id;
+        let mut item = WindowItem::new(one_line(&action.summary))
+            .meta(format!("{} · {}", action.risk, action.status))
+            .detail(format!(
+                "{} · expires {}",
+                safe_metadata(&action.tool_name),
+                short_time(action.expires_at, timezone, now)
+            ));
+        if action.status == "pending_decision" {
+            item = item
+                .action(WindowAction::new(
+                    "Approve",
+                    format!("/routine action approve {id}"),
+                    After::Refresh,
+                ))
+                .action(WindowAction::new(
+                    "Reject",
+                    format!("/routine action reject {id}"),
+                    After::Refresh,
+                ));
+        }
+        window = window.item(item.action(WindowAction::new(
+            "Details",
+            format!("/routine action show {id}"),
+            After::Close,
+        )));
+    }
+    window
+}
+
 pub(crate) fn recurrence(automation: &Automation) -> String {
     schedule(automation.recurrence, automation.timezone)
 }
@@ -333,5 +472,67 @@ mod tests {
         assert!(!output.contains("goal"));
         assert!(!output.contains("arguments"));
         assert_eq!(agent_routine_dashboard(&[]), "No active routines.");
+    }
+
+    #[test]
+    fn routine_windows_offer_what_each_status_allows() {
+        let id = uuid::Uuid::nil().to_string();
+        let labels = |status| {
+            routine_actions(&id, status, "Plan\nmeals")
+                .into_iter()
+                .map(|action| action.label)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            labels(AutomationStatus::Active),
+            [
+                "Run now",
+                "Details",
+                "Recent runs",
+                "Change goal",
+                "Reschedule",
+                "Pause",
+                "Cancel"
+            ]
+        );
+        assert_eq!(labels(AutomationStatus::Paused)[0], "Resume");
+        assert_eq!(
+            labels(AutomationStatus::Cancelled),
+            ["Details", "Recent runs"]
+        );
+        let window = Window::new("Routines", "/routine").actions(routine_actions(
+            &id,
+            AutomationStatus::Active,
+            "Plan\nmeals",
+        ));
+        crate::command::window::assert_commands_parse(&window);
+        let goal = &window.items[3].actions[0];
+        assert_eq!(goal.input.as_ref().unwrap().initial, "Plan meals");
+        assert!(window.items[6].actions[0].confirm);
+
+        let now = Utc
+            .with_ymd_and_hms(2026, 9, 25, 12, 0, 0)
+            .single()
+            .unwrap();
+        let action = |status: &str| AgentActionSummary {
+            id: uuid::Uuid::nil().to_string(),
+            tool_name: "create_todo".into(),
+            risk: "internal_write".into(),
+            summary: "Add a todo".into(),
+            status: status.into(),
+            attempt_count: 0,
+            failure_kind: None,
+            expires_at: now,
+            created_at: now,
+        };
+        let window = routine_action_window(
+            &[action("pending_decision"), action("pending_execution")],
+            "pending",
+            chrono_tz::UTC,
+            now,
+        );
+        crate::command::window::assert_commands_parse(&window);
+        assert_eq!(window.items[0].actions[0].label, "Approve");
+        assert_eq!(window.items[1].actions.len(), 1);
     }
 }

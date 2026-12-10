@@ -123,10 +123,17 @@ pub(crate) async fn execute(
                 Ok(sources) => sources,
                 Err(error) => return calendar_failure(error),
             };
-            Ok(display(crate::calendar::presentation::calendar_sources(
-                &sources,
-                context.now,
-            )))
+            Ok(CommandOutcome {
+                window: Some(crate::calendar::presentation::calendar_window(
+                    &sources,
+                    user.timezone,
+                    context.now,
+                )),
+                ..display(crate::calendar::presentation::calendar_sources(
+                    &sources,
+                    context.now,
+                ))
+            })
         }
         CalendarCommand::Refresh { arguments } => {
             let fields = arguments.split_whitespace().collect::<Vec<_>>();

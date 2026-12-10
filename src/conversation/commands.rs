@@ -163,9 +163,10 @@ pub(crate) async fn execute(
                 .list_conversations(user, HISTORY_LIMIT)
                 .await
                 .map_err(conversation_error)?;
-            Ok(display(crate::conversation::presentation::history(
-                &history,
-            )))
+            Ok(CommandOutcome {
+                window: Some(crate::conversation::presentation::history_window(&history)),
+                ..display(crate::conversation::presentation::history(&history))
+            })
         }
         ConversationCommand::Search { query } => {
             let Some(search) =

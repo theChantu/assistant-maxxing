@@ -3,8 +3,11 @@
 use chrono_tz::Tz;
 
 use crate::{
-    command::presentation::*,
-    project::{Project, ProjectDetails, ProjectHealth, ProjectReviewItem},
+    command::{
+        presentation::*,
+        window::{After, Window, WindowAction, WindowItem},
+    },
+    project::{Project, ProjectDetails, ProjectHealth, ProjectReviewItem, ProjectStatus},
 };
 
 pub(crate) const MAX_PROJECT_OUTPUT_BYTES: usize = 8 * 1024;
@@ -252,4 +255,106 @@ pub(crate) fn project_review(items: &[ProjectReviewItem], timezone: Tz) -> Strin
         output.push_str(&line);
     }
     output
+}
+
+/// Projects to browse, from `/project [active|archived|all]`.
+pub(crate) fn project_window(projects: &[Project], filter: &str) -> Window {
+    let mut window = Window::new("Projects", format!("/project {filter}"))
+        .empty("No projects here. Start one with /project create <name>.")
+        .view("Active", "/project active")
+        .view("Archived", "/project archived")
+        .view("All", "/project all");
+    for project in projects {
+        let mut item = WindowItem::new(one_line(&project.name)).detail(format!(
+            "Project {} · revision {}",
+            project.id, project.revision
+        ));
+        if project.status != ProjectStatus::Active {
+            item = item.meta(project.status.as_str());
+        }
+        item.actions = project_actions(project);
+        window = window.item(item);
+    }
+    window
+}
+
+/// One project in full, from `/project show`.
+pub(crate) fn project_detail_window(details: &ProjectDetails) -> Window {
+    let project = &details.project;
+    let actions = project_actions(project)
+        .into_iter()
+        .filter(|action| action.label != "Details");
+    Window::new(
+        one_line(&project.name),
+        format!("/project show {}", project.id),
+    )
+    .intro(self::project(details))
+    .actions(actions)
+}
+
+fn project_actions(project: &Project) -> Vec<WindowAction> {
+    let (id, revision) = (&project.id, project.revision);
+    let details = WindowAction::new("Details", format!("/project show {id}"), After::Open);
+    if project.status != ProjectStatus::Active {
+        return vec![details];
+    }
+    vec![
+        WindowAction::new("Resume", format!("/project resume {id}"), After::Close),
+        details,
+        WindowAction::new("Notes", format!("/project notes {id}"), After::Close),
+        WindowAction::new("Catch up", format!("/project catchup {id}"), After::Close),
+        WindowAction::new(
+            "Rename",
+            format!("/project rename {id} {revision} "),
+            After::Refresh,
+        )
+        .asking("New name", one_line(&project.name)),
+        WindowAction::new(
+            "Archive",
+            format!("/project archive {id} {revision} confirm"),
+            After::Refresh,
+        )
+        .confirmed(),
+    ]
+}
+
+#[cfg(test)]
+mod window_tests {
+    use chrono::Utc;
+
+    use super::*;
+    use crate::{identity::UserId, project::ProjectId};
+
+    #[test]
+    fn project_actions_carry_the_revision_they_were_shown_at() {
+        let project = Project {
+            id: ProjectId::new(),
+            user_id: UserId::from_i64(1),
+            revision: 4,
+            name: "Move\nhouse".into(),
+            status: ProjectStatus::Active,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            archived_at: None,
+        };
+        let window = project_window(std::slice::from_ref(&project), "active");
+        crate::command::window::assert_commands_parse(&window);
+        let item = &window.items[0];
+        assert_eq!(item.label, "Move house");
+        let archive = item.actions.last().unwrap();
+        assert!(archive.confirm);
+        assert_eq!(
+            archive.command,
+            format!("/project archive {} 4 confirm", project.id)
+        );
+        assert!(item.actions[4].command.ends_with(" 4 "));
+
+        let archived = Project {
+            status: ProjectStatus::Archived,
+            ..project
+        };
+        let window = project_window(&[archived], "archived");
+        assert_eq!(window.items[0].meta.as_deref(), Some("archived"));
+        assert_eq!(window.items[0].actions.len(), 1);
+    }
 }

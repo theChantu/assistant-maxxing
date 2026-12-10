@@ -149,10 +149,17 @@ pub(crate) async fn execute(
                 .list_api_tokens(user)
                 .await
                 .map_err(api_token_error)?;
-            Ok(display(crate::command::presentation::api_tokens(
-                &tokens,
-                context.now,
-            )))
+            Ok(CommandOutcome {
+                window: Some(crate::command::presentation::api_token_window(
+                    &tokens,
+                    user.timezone,
+                    context.now,
+                )),
+                ..display(crate::command::presentation::api_tokens(
+                    &tokens,
+                    context.now,
+                ))
+            })
         }
         AccountCommand::RevokeToken { arguments } => {
             let fields = arguments.split_whitespace().collect::<Vec<_>>();

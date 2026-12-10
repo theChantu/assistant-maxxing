@@ -4,7 +4,10 @@
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 
-use super::outcome::{PlainDisplay, PresentedApproval};
+use super::{
+    outcome::{PlainDisplay, PresentedApproval},
+    window::{After, Window, WindowAction, WindowItem},
+};
 use crate::{
     api_token::ApiTokenMetadata,
     automation::{Automation, AutomationStatus},
@@ -357,13 +360,7 @@ pub(crate) fn api_tokens(tokens: &[ApiTokenMetadata], now: DateTime<Utc>) -> Str
     tokens
         .iter()
         .map(|token| {
-            let status = if token.revoked_at.is_some() {
-                "revoked"
-            } else if token.expires_at <= now {
-                "expired"
-            } else {
-                "active"
-            };
+            let status = token_status(token, now);
             format!(
                 "{} | {} | {status} | created {} | expires {}",
                 token.id,
@@ -374,6 +371,58 @@ pub(crate) fn api_tokens(tokens: &[ApiTokenMetadata], now: DateTime<Utc>) -> Str
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn token_status(token: &ApiTokenMetadata, now: DateTime<Utc>) -> &'static str {
+    if token.revoked_at.is_some() {
+        "revoked"
+    } else if token.expires_at <= now {
+        "expired"
+    } else {
+        "active"
+    }
+}
+
+/// API tokens to create or revoke, from `/token`.
+pub(crate) fn api_token_window(
+    tokens: &[ApiTokenMetadata],
+    timezone: Tz,
+    now: DateTime<Utc>,
+) -> Window {
+    let mut window = Window::new("API tokens", "/token").item(
+        WindowItem::new("New token")
+            .detail("The secret is shown once, in the chat.")
+            .action(
+                WindowAction::new("Create", "/token create ", After::Close)
+                    .asking("Label, such as work laptop", ""),
+            ),
+    );
+    for token in tokens {
+        let status = token_status(token, now);
+        let mut item = WindowItem::new(one_line(&token.label))
+            .meta(if status == "active" {
+                format!("expires {}", short_time(token.expires_at, timezone, now))
+            } else {
+                status.to_owned()
+            })
+            .detail(format!(
+                "Created {} · Token {}",
+                short_time(token.created_at, timezone, now),
+                token.id
+            ));
+        if status == "active" {
+            item = item.action(
+                WindowAction::new(
+                    "Revoke",
+                    format!("/token revoke {} confirm", token.id),
+                    After::Refresh,
+                )
+                .confirmed(),
+            );
+        }
+        window = window.item(item);
+    }
+    window
 }
 
 pub(crate) fn calendar_event_line(event: &CalendarEvent, timezone: Tz) -> String {
@@ -464,6 +513,24 @@ pub(crate) fn approval_audit(
         ));
     }
     output
+}
+
+/// Text for one row of a window: safe to show, on one line, and not too long.
+pub(crate) fn one_line(value: &str) -> String {
+    let joined = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    truncate_chars(&safe_content(&joined), 120)
+}
+
+/// A time as the owner reads it at a glance: "Aug 20 07:00", with the year when it isn't this
+/// year.
+pub(crate) fn short_time(at: DateTime<Utc>, timezone: Tz, now: DateTime<Utc>) -> String {
+    use chrono::Datelike;
+    let local = at.with_timezone(&timezone);
+    if local.year() == now.with_timezone(&timezone).year() {
+        local.format("%b %-d %H:%M").to_string()
+    } else {
+        local.format("%b %-d %Y %H:%M").to_string()
+    }
 }
 
 pub(crate) fn truncate_chars(value: &str, max_chars: usize) -> String {
@@ -710,5 +777,24 @@ mod tests {
         assert!(output.contains("DUE TODAY\n- "));
         assert!(output.contains("Call the dentist"));
         assert!(output.contains("Shipped feature"));
+    }
+
+    #[test]
+    fn token_windows_create_and_revoke_only_active_tokens() {
+        use crate::api_token::{ApiTokenId, ApiTokenMetadata};
+        let now = Utc::now();
+        let token = |revoked: bool| ApiTokenMetadata {
+            id: ApiTokenId::try_from(uuid::Uuid::new_v4().to_string().as_str()).unwrap(),
+            label: "laptop".into(),
+            created_at: now,
+            expires_at: now + chrono::TimeDelta::days(30),
+            revoked_at: revoked.then_some(now),
+        };
+        let window = api_token_window(&[token(false), token(true)], chrono_tz::UTC, now);
+        crate::command::window::assert_commands_parse(&window);
+        assert_eq!(window.items[0].actions[0].after, After::Close);
+        assert!(window.items[1].actions[0].confirm);
+        assert_eq!(window.items[2].meta.as_deref(), Some("revoked"));
+        assert!(window.items[2].actions.is_empty());
     }
 }

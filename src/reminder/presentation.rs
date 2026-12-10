@@ -1,13 +1,64 @@
 //! How reminder command results are shown to the owner.
 
+use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 
 use crate::{
-    command::presentation::*,
+    command::{
+        presentation::*,
+        window::{After, Window, WindowAction, WindowItem},
+    },
     reminder::{Reminder, ReminderStatus},
 };
 
 const REMINDER_PREVIEW_CHARS: usize = 80;
+
+fn status(reminder: &Reminder) -> &'static str {
+    match reminder.status {
+        ReminderStatus::Pending => "pending",
+        ReminderStatus::Queued => "queued for delivery",
+        ReminderStatus::Delivered => "delivered",
+        ReminderStatus::Failed => "delivery failed",
+        ReminderStatus::Cancelled => "cancelled",
+    }
+}
+
+/// Reminders to browse, from `/reminder [active|all]`.
+pub(crate) fn reminder_window(
+    reminders: &[Reminder],
+    filter: Option<&str>,
+    timezone: Tz,
+    now: DateTime<Utc>,
+) -> Window {
+    let filter = filter.unwrap_or("active");
+    let mut window = Window::new("Reminders", format!("/reminder {filter}"))
+        .empty("No reminders here. Ask in the chat to be reminded of something.")
+        .view("Active", "/reminder active")
+        .view("All", "/reminder all");
+    for reminder in reminders {
+        let mut item = WindowItem::new(one_line(&reminder.content))
+            .meta(short_time(reminder.due_at, timezone, now))
+            .detail(format!("{} · Reminder {}", status(reminder), reminder.id));
+        if reminder.status == ReminderStatus::Pending {
+            let id = reminder.id;
+            item = item
+                .action(
+                    WindowAction::new("Snooze", format!("/reminder snooze {id} "), After::Refresh)
+                        .asking("Snooze for, as 2h or 1d", "1h"),
+                )
+                .action(
+                    WindowAction::new(
+                        "Cancel",
+                        format!("/reminder cancel {id} confirm"),
+                        After::Refresh,
+                    )
+                    .confirmed(),
+                );
+        }
+        window = window.item(item);
+    }
+    window
+}
 
 pub(crate) fn reminders(reminders: &[Reminder], timezone: Tz) -> String {
     if reminders.is_empty() {
@@ -16,13 +67,7 @@ pub(crate) fn reminders(reminders: &[Reminder], timezone: Tz) -> String {
     reminders
         .iter()
         .map(|reminder| {
-            let status = match reminder.status {
-                ReminderStatus::Pending => "pending",
-                ReminderStatus::Queued => "queued for delivery",
-                ReminderStatus::Delivered => "delivered",
-                ReminderStatus::Failed => "delivery failed",
-                ReminderStatus::Cancelled => "cancelled",
-            };
+            let status = status(reminder);
             format!(
                 "{} | {} | {} | {}",
                 reminder.id,
@@ -65,9 +110,20 @@ mod tests {
             cancelled_at: None,
         };
 
-        let output = reminders(&[reminder], chrono_tz::America::New_York);
+        let output = reminders(
+            std::slice::from_ref(&reminder),
+            chrono_tz::America::New_York,
+        );
         assert!(output.contains("2026-08-05T12:00:00-04:00"));
         assert!(output.contains("Call Mom"));
         assert_eq!(truncate_chars("🙂🙂🙂", 2), "🙂🙂...");
+
+        let window = reminder_window(&[reminder], None, chrono_tz::America::New_York, due_at);
+        crate::command::window::assert_commands_parse(&window);
+        assert_eq!(window.source, "/reminder active");
+        let item = &window.items[0];
+        assert_eq!(item.meta.as_deref(), Some("Aug 5 12:00"));
+        assert_eq!(item.actions[0].label, "Snooze");
+        assert!(item.actions[1].confirm);
     }
 }
