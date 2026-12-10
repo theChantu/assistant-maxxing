@@ -8,9 +8,14 @@ pub(super) enum Click {
     Switcher,
     Workspace(Tab),
     Docs,
+    Models,
+    PanelRow(usize),
+    PanelActivate,
+    PanelBack,
     Content,
     /// The conversation on the chat screen.
     Transcript,
+    JumpToBottom,
     Dashboard(usize),
     Model(usize),
     Argument(usize),
@@ -26,7 +31,7 @@ pub(super) enum MessageAction {
     Revert,
 }
 
-fn button(
+pub(super) fn button(
     frame: &mut ratatui::Frame<'_>,
     remaining: &mut Rect,
     label: &str,
@@ -157,7 +162,7 @@ pub(super) fn header(
     let approvals = state
         .approval_count
         .map_or_else(|| "Approvals".into(), |n| format!("Approvals ({n})"));
-    let right_width = (approvals.len() + 6) as u16;
+    let right_width = (approvals.len() + 13) as u16;
     if area.width >= right_width {
         let mut right = Rect::new(area.right() - right_width, area.y, right_width, area.height);
         area.width -= right_width;
@@ -178,6 +183,14 @@ pub(super) fn header(
             &mut right,
             "Docs",
             Click::Docs,
+            theme::control(),
+            hits,
+        );
+        button(
+            frame,
+            &mut right,
+            "Models",
+            Click::Models,
             theme::control(),
             hits,
         );
@@ -400,6 +413,26 @@ pub(super) async fn handle_mouse(
         .rev()
         .find(|(area, _)| area.contains((mouse.column, mouse.row).into()))
         .map(|(_, target)| *target);
+    if state.panel.is_some() {
+        match mouse.kind {
+            MouseEventKind::ScrollUp => panel::key(client, state, KeyCode::Up),
+            MouseEventKind::ScrollDown => panel::key(client, state, KeyCode::Down),
+            MouseEventKind::Down(MouseButton::Left) => match target {
+                Some(Click::PanelBack) => panel::key(client, state, KeyCode::Esc),
+                Some(Click::PanelActivate) => panel::key(client, state, KeyCode::Enter),
+                Some(Click::PanelRow(i)) if state.pending.is_none() => {
+                    let panel = state.panel.as_mut().unwrap();
+                    panel.select(i);
+                    if panel.is_docs() {
+                        panel::key(client, state, KeyCode::Enter);
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        return Ok(());
+    }
     if matches!(
         mouse.kind,
         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
@@ -449,6 +482,10 @@ pub(super) async fn handle_mouse(
         return Ok(());
     }
     let key = match target {
+        Some(Click::JumpToBottom) => {
+            state.chat_scroll = 0;
+            None
+        }
         Some(Click::Switcher) => {
             state.workspace_menu = if state.workspace_menu.is_some() {
                 None
@@ -461,11 +498,16 @@ pub(super) async fn handle_mouse(
             open_tab(client, state, tab).await;
             None
         }
-        Some(Click::Docs) if state.pending.is_none() => {
+        Some(Click::Docs | Click::Models) if state.pending.is_none() => {
             state.workspace_menu = None;
             state.start_command(
                 client,
-                "/docs".into(),
+                if target == Some(Click::Docs) {
+                    "/docs"
+                } else {
+                    "/model"
+                }
+                .into(),
                 uuid::Uuid::new_v4().to_string(),
                 Tab::Chat,
             );

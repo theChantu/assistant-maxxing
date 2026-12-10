@@ -76,6 +76,7 @@ and clicks, so select text to copy with `Shift` held (in most terminals).
 | `Ctrl+W`, `Ctrl+U` | Delete the word before the cursor, or back to the line start |
 | `↑` `↓` | Move between lines, then walk the last 100 messages and commands |
 | `PgUp` `PgDn`, mouse wheel | Scroll the conversation |
+| `Ctrl+End` or click **↓ Jump to bottom** | Return to the newest message and follow new replies |
 | `a` / `r` / `l` | Approve, reject, or decide later on an approval card |
 | `Esc Esc` | Clear the draft, or open the rewind picker: `r` retries an unanswered message, `v` reverts one |
 | `F2` | Open the workspace |
@@ -104,7 +105,8 @@ anything. In the workspace, click its name or press `F2` for the workspace switc
 refreshes, and `Ctrl+R` marks terminal inbox notifications as read. Returned artifacts are saved under sanitized filenames and never overwrite
 existing files.
 
-Click **Docs** or run `/docs` for controls and the command index. `/docs model_use`, for example,
+Click **Docs** or run `/docs` to browse controls and commands without adding them to chat.
+Click a topic or press Enter to read it; Esc returns to the index, then closes it. `/docs model use`, for example,
 shows that command's arguments. Typing `/` shows matching command names from the same catalog.
 Click a suggestion to fill the input, or press Tab or Enter to fill the highlighted one (the
 first, unless you move the highlight with Up/Down). Enter submits instead when there are no
@@ -942,8 +944,9 @@ on a different machine or runtime OS account, run setup again. Linux requires an
 Service; Windows uses Credential Manager and macOS uses Keychain. An existing environment key is used
 until a key is saved for that provider. Initial model bootstrap and unrelated application settings
 still use the existing configuration.
-In the terminal, use ↑/↓ and Enter to fill the next command; edit it and press Enter to submit.
-Selecting a model fills in its source and choice code. You can also type its exact cached model ID.
+In the terminal, click **Models** or type `/model` to open the picker. Click or use ↑/↓ to highlight
+a model, then click **Use model** or press Enter to switch. Esc dismisses the picker without applying the selection.
+For a catalog model, type optional limits or an alias in the panel before applying. You can also type its exact cached model ID in `/model use`.
 The local alias is optional: `/model use openrouter google/gemma-4-31b-it:free` uses the existing
 alias or creates `google-gemma-4-31b-it-free`. Supply limits if the catalog doesn't report them.
 The same workflow is available as plain commands in Telegram, HTTP, and the CLI:

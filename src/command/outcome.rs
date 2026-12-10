@@ -138,8 +138,18 @@ impl CommandStatus {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum TerminalView {
+    #[default]
+    Chat,
+    Docs,
+    Models,
+    Confirmation,
+}
+
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct CommandOutcome {
+    pub(crate) terminal_view: TerminalView,
     pub(crate) credential_prompt: Option<String>,
     pub(crate) model_choices: Vec<(String, String)>,
     /// Shown instead of the full display by clients that render `model_choices` as a menu,

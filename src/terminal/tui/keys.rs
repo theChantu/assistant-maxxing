@@ -17,6 +17,10 @@ pub(super) async fn handle_key(
         state.cancel_pending();
         return Ok(Some(Exit::Detach));
     }
+    if state.panel.is_some() {
+        panel::key(client, state, key.code);
+        return Ok(None);
+    }
     if let Some(prompt) = state.provider_prompt.as_mut() {
         match key.code {
             KeyCode::Esc => state.provider_prompt = None,
@@ -99,6 +103,11 @@ pub(super) async fn handle_key(
             }
             _ => {}
         }
+        return Ok(None);
+    }
+    if state.tab == Tab::Chat && key.code == KeyCode::End && key.modifiers == KeyModifiers::CONTROL
+    {
+        state.chat_scroll = 0;
         return Ok(None);
     }
     if handle_editing_key(state, key) {
@@ -232,7 +241,9 @@ pub(super) async fn handle_key(
             } else if state.pending.is_none() {
                 let input = std::mem::take(&mut state.input);
                 state.cursor_back = 0;
-                state.chat_scroll = 0;
+                if panel::view_for(&input).is_none() {
+                    state.chat_scroll = 0;
+                }
                 state.command_hint_index = 0;
                 state.record_input(&input);
                 let operation_id = state

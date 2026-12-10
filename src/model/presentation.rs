@@ -191,6 +191,7 @@ pub(crate) fn discovered_models(
         format!("/setup {source}"),
     ));
     outcome.model_choices = choices;
+    outcome.terminal_view = crate::command::outcome::TerminalView::Models;
     outcome.menu_text = Some(menu_lines.join("\n"));
     outcome
 }

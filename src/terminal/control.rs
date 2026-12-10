@@ -1478,6 +1478,8 @@ struct ExecuteControlRequest {
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct ExecuteControlResponse {
     #[serde(default)]
+    pub(crate) terminal_view: crate::command::outcome::TerminalView,
+    #[serde(default)]
     pub(crate) mutation_performed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) credential_prompt: Option<String>,
@@ -1510,6 +1512,7 @@ impl fmt::Debug for ExecuteControlResponse {
 impl ExecuteControlResponse {
     fn error(message: impl Into<String>) -> Self {
         Self {
+            terminal_view: Default::default(),
             ok: false,
             mutation_performed: false,
             credential_prompt: None,
@@ -1525,12 +1528,16 @@ impl ExecuteControlResponse {
     fn from_outcome(outcome: CommandOutcome) -> Self {
         let status = outcome.status;
         Self {
+            terminal_view: outcome.terminal_view,
             ok: status == CommandStatus::Success,
             mutation_performed: outcome.mutation_performed,
             credential_prompt: outcome.credential_prompt,
             text: outcome
                 .menu_text
-                .filter(|_| !outcome.model_choices.is_empty())
+                .filter(|_| {
+                    !outcome.model_choices.is_empty()
+                        || outcome.terminal_view != crate::command::outcome::TerminalView::Chat
+                })
                 .unwrap_or_else(|| outcome.display.render()),
             model_choices: outcome.model_choices,
             status: status.as_str().to_owned(),
@@ -1924,6 +1931,7 @@ mod tests {
     fn execute_response_debug_redacts_rendered_content_and_artifacts() {
         let sentinel = "private-response-content";
         let response = ExecuteControlResponse {
+            terminal_view: Default::default(),
             mutation_performed: false,
             credential_prompt: None,
             model_choices: Vec::new(),

@@ -163,6 +163,14 @@ impl ModelCommand {
     }
 }
 
+fn model_confirmation(alias: &str, display: String) -> CommandOutcome {
+    CommandOutcome {
+        terminal_view: crate::command::outcome::TerminalView::Confirmation,
+        menu_text: Some(format!("Switched to {alias}.")),
+        ..mutated(display)
+    }
+}
+
 pub(crate) async fn execute(
     services: &ApplicationServices,
     command: ModelCommand,
@@ -190,6 +198,7 @@ pub(crate) async fn execute(
                 text.push_str("\nBrowse models by source: /model browse");
             }
             let mut outcome = display(text);
+            outcome.terminal_view = crate::command::outcome::TerminalView::Models;
             outcome.menu_text =
                 Some(crate::model::presentation::selectable_models_heading(&models).to_owned());
             if user.is_admin() {
@@ -226,6 +235,7 @@ pub(crate) async fn execute(
                 let mut outcome =
                     display(format!("Choose a configured source:\n{}", lines.join("\n")));
                 outcome.menu_text = Some("Choose a configured source:".into());
+                outcome.terminal_view = crate::command::outcome::TerminalView::Models;
                 outcome.model_choices = choices;
                 return Ok(outcome);
             };
@@ -295,9 +305,12 @@ pub(crate) async fn execute(
                 .enable_model_choice(user, source, choice, alias, options, context.now)
                 .await
             {
-                Ok(alias) => Ok(mutated(format!(
-                    "Enabled and selected {alias} from {source}. The deployment default is unchanged."
-                ))),
+                Ok(alias) => Ok(model_confirmation(
+                    &alias,
+                    format!(
+                        "Enabled and selected {alias} from {source}. The deployment default is unchanged."
+                    ),
+                )),
                 Err(error) => catalog_failure(error),
             }
         }
@@ -306,7 +319,10 @@ pub(crate) async fn execute(
                 return Ok(validation("Usage: /model set <alias>"));
             };
             match services.select_model(user, &alias, context.now).await {
-                Ok(()) => Ok(mutated(format!("Model selected: {alias}"))),
+                Ok(()) => Ok(model_confirmation(
+                    &alias,
+                    format!("Model selected: {alias}"),
+                )),
                 Err(CatalogError::ModelUnavailable) => Ok(not_found(
                     "That model alias is unavailable. Use /model to see available choices.",
                 )),

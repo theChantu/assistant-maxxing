@@ -30,6 +30,21 @@ pub(super) async fn finish_pending(
     let mut reverted = None;
     state.approval_count = client.approval_count().await.ok();
     state.status = client.status().await.unwrap_or_default();
+    if destination == Tab::Chat {
+        match &response {
+            Ok(result) if panel::receive(state, result) => {
+                if let Some(panel) = &mut state.panel {
+                    panel.set_docs_topic(&input);
+                }
+                return Ok(());
+            }
+            Err(error) if state.panel.is_some() => {
+                state.panel.as_mut().unwrap().message = format!("Error: {error}");
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
     let (text, format) = match response {
         Ok(mut response) => {
             message_id = response.message_id.take();

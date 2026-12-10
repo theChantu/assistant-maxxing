@@ -700,6 +700,7 @@ fn semantic_command_failures_are_visibly_errors() {
         mutation_performed: false,
         credential_prompt: None,
         model_choices: Vec::new(),
+        terminal_view: Default::default(),
         ok: false,
         status: "conflict".to_owned(),
         text: "The selected item changed.".to_owned(),
@@ -1256,6 +1257,69 @@ fn each_kind_of_turn_has_its_marker_and_wrapped_text_hangs_under_it() {
             "● Error: down",
         ]
     );
+}
+
+#[tokio::test]
+async fn jump_to_bottom_by_click_or_ctrl_end_resumes_following_without_editing() {
+    use super::{Click, MouseButton, MouseEvent, MouseEventKind, chat_view::draw_chat_for_test};
+    let client =
+        super::LocalControlClient::new("127.0.0.1:1".parse().unwrap(), "test".into()).unwrap();
+    let mut state = WorkspaceState::default();
+    state.set_input("unfinished draft".into());
+    state.cursor_back = 3;
+    for n in 0..36 {
+        state.append_chat(ChatEntry::notice(format!("note {n}")));
+    }
+    for width in [60, 18] {
+        draw_chat_for_test(&mut state, width, 14);
+        state.scroll_chat(-25);
+        let buffer = draw_chat_for_test(&mut state, width, 14);
+        let (rect, _) = state
+            .hits
+            .iter()
+            .find(|(_, hit)| *hit == Click::JumpToBottom)
+            .unwrap();
+        let label = buffer
+            .content
+            .chunks(usize::from(width))
+            .nth(usize::from(rect.y))
+            .unwrap()
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<String>();
+        assert!(label.contains("Jump to bottom"));
+        if width == 60 {
+            assert!(label.contains("Ctrl+End"));
+            super::handle_key(
+                &client,
+                &mut state,
+                KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL),
+            )
+            .await
+            .unwrap();
+        } else {
+            let click = MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: rect.right() - 1,
+                row: rect.y,
+                modifiers: KeyModifiers::NONE,
+            };
+            super::handle_mouse(&client, &mut state, click)
+                .await
+                .unwrap();
+        }
+        state.append_chat(ChatEntry::notice("new reply"));
+        draw_chat_for_test(&mut state, width, 14);
+        assert_eq!(state.chat_scroll, 0);
+        assert!(
+            !state
+                .hits
+                .iter()
+                .any(|(_, hit)| *hit == Click::JumpToBottom)
+        );
+        assert_eq!(state.input, "unfinished draft");
+        assert_eq!(state.cursor_back, 3);
+    }
 }
 
 #[tokio::test]

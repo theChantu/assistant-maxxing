@@ -45,6 +45,7 @@ mod live;
 mod markdown;
 mod motion;
 mod operations;
+mod panel;
 mod theme;
 use theme::Role;
 mod refresh;
@@ -210,6 +211,7 @@ struct ProviderPrompt {
 }
 
 struct WorkspaceState {
+    panel: Option<panel::Panel>,
     hits: Vec<Hit>,
     workspace_menu: Option<Tab>,
     approval_count: Option<usize>,
@@ -292,6 +294,7 @@ impl Default for WorkspaceState {
             completions: ArgumentCompletions::default(),
             provider_prompt: None,
             hits: Vec::new(),
+            panel: None,
             workspace_menu: None,
             approval_count: None,
             status: Default::default(),

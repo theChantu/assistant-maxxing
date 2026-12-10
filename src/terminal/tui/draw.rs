@@ -6,6 +6,9 @@ use super::chat_view::{approval_card, chat_view};
 
 /// The full-screen workspace: every tab but the chat, which lives inline.
 pub(super) fn draw(frame: &mut ratatui::Frame<'_>, state: &mut WorkspaceState) {
+    if panel::draw(frame, state) {
+        return;
+    }
     let mut hits = Vec::new();
     if let Some(approval) = state.active_approval() {
         let areas = Layout::default()
@@ -102,6 +105,9 @@ pub(super) fn draw(frame: &mut ratatui::Frame<'_>, state: &mut WorkspaceState) {
 
 /// The chat's live area, under what the scrollback already holds.
 pub(super) fn draw_chat(frame: &mut ratatui::Frame<'_>, state: &mut WorkspaceState) {
+    if panel::draw(frame, state) {
+        return;
+    }
     let view = chat_view(state, frame.area().width, frame.area().height);
     let layout = view.layout;
     let areas = Layout::default()
@@ -141,7 +147,57 @@ pub(super) fn draw_chat(frame: &mut ratatui::Frame<'_>, state: &mut WorkspaceSta
     }
     draw_composer(frame, areas[3], state, Line::default());
     draw_popups(frame, areas[4], state, &mut hits);
-    frame.render_widget(Paragraph::new(status_line(state, areas[5].width)), areas[5]);
+    let mut status = areas[5];
+    if state.chat_scroll > 0
+        && state.active_approval().is_none()
+        && state.provider_prompt.is_none()
+        && state.rewind.is_none()
+        && state.workspace_menu.is_none()
+    {
+        let label = [
+            "↓ Jump to bottom (Ctrl+End)",
+            "↓ Jump to bottom",
+            "↓ Bottom",
+            "↓",
+        ]
+        .into_iter()
+        .find(|s| Line::from(*s).width() <= usize::from(status.width))
+        .unwrap_or("↓");
+        workspace_ui::button(
+            frame,
+            &mut status,
+            label,
+            Click::JumpToBottom,
+            theme::control(),
+            &mut hits,
+        );
+    }
+    if status.width >= 54
+        && state.active_approval().is_none()
+        && state.provider_prompt.is_none()
+        && state.workspace_menu.is_none()
+        && state.rewind.is_none()
+    {
+        let mut controls = Rect::new(status.right() - 12, status.y, 12, status.height);
+        status.width -= 12;
+        workspace_ui::button(
+            frame,
+            &mut controls,
+            "Docs",
+            Click::Docs,
+            theme::control(),
+            &mut hits,
+        );
+        workspace_ui::button(
+            frame,
+            &mut controls,
+            "Models",
+            Click::Models,
+            theme::control(),
+            &mut hits,
+        );
+    }
+    frame.render_widget(Paragraph::new(status_line(state, status.width)), status);
     state.hits = hits;
 }
 
@@ -198,13 +254,6 @@ pub(super) fn status_line(state: &WorkspaceState, width: u16) -> Line<'static> {
     }
     if let Some(error) = state.transcript_error {
         parts.push(StatusPart::new(error.to_owned(), theme::danger(), 0));
-    }
-    if state.tab == Tab::Chat && state.chat_scroll > 0 {
-        parts.push(StatusPart::new(
-            "↓ newer below · PgDn".to_owned(),
-            theme::fg(Role::Accent),
-            0,
-        ));
     }
     if let Some(count) = state.approval_count.filter(|count| *count > 0) {
         parts.push(StatusPart::new(
@@ -536,12 +585,6 @@ mod tests {
             "  Juno · 2 approvals · gpt-5 · F2 workspace"
         );
         assert_eq!(text(&status_line(&state, 10)), "  Juno · 2 approvals");
-        state.chat_scroll = 5;
-        assert_eq!(
-            text(&status_line(&state, 40)),
-            "  Juno · ↓ newer below · PgDn · 2 approvals",
-            "scrolled up, the way back stays in sight"
-        );
     }
 
     #[test]

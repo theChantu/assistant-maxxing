@@ -124,6 +124,7 @@ pub(super) async fn run_attached(client: &LocalControlClient) -> Result<Exit, Tu
             continue;
         }
         if key.code == KeyCode::F(9)
+            && state.panel.is_none()
             && state.provider_prompt.is_none()
             && state.active_approval().is_none()
         {
