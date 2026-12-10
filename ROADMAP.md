@@ -762,9 +762,15 @@ CLI.
 - [x] A multi-line composer with cursor editing and a status line.
 - [x] Motion: a spinner with a shimmering verb, smoothly revealed text, fading tool names, a
   pulsing approval card, and a sliding tab underline. Nothing animates while idle.
+- [x] Windows: lists, settings, docs and models open as a centred card over the dimmed chat, with
+  a filter, views, per-row actions that ask for text or confirmation when needed, and Esc
+  stepping back. Commands describe their windows, so each action matches the record's current
+  state. `/settings` gathers every setting; `Ctrl+K` opens a palette of every command. Windows
+  ease in and out, light up under the mouse, and close on a click outside.
 - **Acceptance:** in Windows Terminal and a 256-colour terminal, a long reply streams smoothly and
   can be scrolled back while it streams; resizing mid-stream keeps the composer in place; idle CPU
-  stays near zero.
+  stays near zero. A todo completed from its window refreshes the list without touching the chat,
+  and a list stays usable while a reply streams.
 
 ### Delivery and Verification
 

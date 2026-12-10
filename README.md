@@ -79,9 +79,31 @@ and clicks, so select text to copy with `Shift` held (in most terminals).
 | `Ctrl+End` or click **↓ Jump to bottom** | Return to the newest message and follow new replies |
 | `a` / `r` / `l` | Approve, reject, or decide later on an approval card |
 | `Esc Esc` | Clear the draft, or open the rewind picker: `r` retries an unanswered message, `v` reverts one |
+| `Ctrl+K` | Open the command palette |
 | `F2` | Open the workspace |
 | `Ctrl+D` | Detach (on an empty composer), leaving workers running |
 | `Ctrl+C` | Shut down the runtime |
+
+Commands that list or configure something open a window over the dimmed chat instead of printing
+into it: `/todo`, `/memory`, `/reminder`, `/project`, `/skill`, `/routine`, `/routine actions`,
+`/followup`, `/history`, `/calendar list`, `/token`, `/model`, `/docs`, and the settings under
+`/settings` (`/companion`, `/proactive`, `/timezone`, `/usage`, and `/status` for admins). `Ctrl+K`
+opens the same kind of window listing every command, recently used ones first.
+
+| Key | In a window |
+| --- | --- |
+| Type | Filter the rows (letters in order, any case) |
+| `↑` `↓`, mouse wheel | Select a row |
+| `Enter`, click the selected row | Run its action, or list its actions when it has several |
+| `Tab` | List the selected row's actions |
+| `←` `→`, click a view | Switch views, such as open and completed todos |
+| `PgUp` `PgDn` | Scroll the text above the rows |
+| `Esc`, click outside | Step back: out of a prompt or the action list, then clear the filter, then back to the previous window, then close |
+
+Actions that need text, such as renaming a todo, ask for it on the top line, starting from the
+current value. Destructive ones ask first. Most actions report in the window and refresh it;
+opening a conversation, resuming a project, or switching the model closes the window and continues
+in the chat. A window's commands run beside the chat, so a reply keeps streaming while you browse.
 
 `F2` opens the workspace: Today, Todos, Projects, Schedule, Approvals, Actions,
 Routines, Inbox, Memory, and Status tabs over the same application services as Telegram and HTTP.
@@ -944,9 +966,10 @@ on a different machine or runtime OS account, run setup again. Linux requires an
 Service; Windows uses Credential Manager and macOS uses Keychain. An existing environment key is used
 until a key is saved for that provider. Initial model bootstrap and unrelated application settings
 still use the existing configuration.
-In the terminal, click **Models** or type `/model` to open the picker. Click or use ↑/↓ to highlight
-a model, then click **Use model** or press Enter to switch. Esc dismisses the picker without applying the selection.
-For a catalog model, type optional limits or an alias in the panel before applying. You can also type its exact cached model ID in `/model use`.
+In the terminal, click **Models** or type `/model` to open the models window. Select a model and
+press Enter to switch; Esc closes the window without changing anything. Admins can browse a
+provider's catalog from there: enabling a catalog model asks for an optional alias and limits
+first. You can also type its exact cached model ID in `/model use`.
 The local alias is optional: `/model use openrouter google/gemma-4-31b-it:free` uses the existing
 alias or creates `google-gemma-4-31b-it-free`. Supply limits if the catalog doesn't report them.
 The same workflow is available as plain commands in Telegram, HTTP, and the CLI:
