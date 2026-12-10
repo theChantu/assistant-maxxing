@@ -66,6 +66,7 @@ pub(super) async fn run_attached(client: &LocalControlClient) -> Result<Exit, Tu
     let mut refreshing = false;
     loop {
         finish_pending(client, &mut state).await?;
+        window::finish(client, &mut state).await;
         state.refresh_completions(client).await;
         if !refreshing
             && state
@@ -124,7 +125,7 @@ pub(super) async fn run_attached(client: &LocalControlClient) -> Result<Exit, Tu
             continue;
         }
         if key.code == KeyCode::F(9)
-            && state.panel.is_none()
+            && !state.windows.is_open()
             && state.provider_prompt.is_none()
             && state.active_approval().is_none()
         {
@@ -199,13 +200,7 @@ impl Screen {
     }
 
     pub(super) fn render(&mut self, state: &mut WorkspaceState) -> Result<(), TuiError> {
-        self.terminal.draw(|frame| {
-            if state.tab == Tab::Chat {
-                draw_chat(frame, state);
-            } else {
-                draw(frame, state);
-            }
-        })?;
+        self.terminal.draw(|frame| draw_screen(frame, state))?;
         Ok(())
     }
 }

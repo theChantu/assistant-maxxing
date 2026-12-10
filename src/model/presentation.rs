@@ -2,6 +2,7 @@
 
 use chrono::{DateTime, Utc};
 
+use crate::command::window::{After, Window, WindowAction, WindowItem};
 use crate::model::{ModelProfile, ModelProvider, catalog::SelectableModels};
 
 pub(crate) fn providers(providers: &[ModelProvider]) -> String {
@@ -111,9 +112,13 @@ pub(crate) fn discovered_models(
         ));
     }
     let pages = matches.len().div_ceil(PAGE_SIZE);
-    // A menu shows the summary lines and lists the models itself.
-    let mut menu_lines = lines.clone();
-    let mut choices = Vec::new();
+    let filter = if tools { " --tools" } else { "" };
+    let mut window = Window::new(
+        label,
+        format!("/model browse {source}{filter} page={page} {query}"),
+    )
+    .intro(lines.join("\n"))
+    .empty("No models match. Search again or refresh from the provider.");
     for m in matches
         .into_iter()
         .skip((page - 1).saturating_mul(PAGE_SIZE))
@@ -128,72 +133,136 @@ pub(crate) fn discovered_models(
             .models
             .iter()
             .find(|profile| profile.source == source && profile.model_id == m.id);
-        let action = existing.map(|profile| format!("/model set {}", profile.alias));
-        let details = format!(
-            "{}{} | context={} output={} | {}",
+        let capabilities = m
+            .capabilities
+            .as_deref()
+            .unwrap_or("capabilities unreported; defaults to text");
+        let mut item = WindowItem::new(m.id.clone())
+            .meta(format!(
+                "context {} · output {}",
+                limit(m.context),
+                limit(m.output)
+            ))
+            .detail(format!("Capabilities: {capabilities}"));
+        if let Some(name) = m.name.as_ref().filter(|n| *n != &m.id) {
+            item = item.detail(format!("Name: {name}"));
+        }
+        let action = match existing {
+            Some(profile) => {
+                item = item.detail(format!("Enabled as {}", profile.alias));
+                WindowAction::new("Use", format!("/model set {}", profile.alias), After::Close)
+            }
+            None => WindowAction::new(
+                "Enable and use",
+                format!("/model use {source} {key} "),
+                After::Close,
+            )
+            .asking(
+                "Alias and limits, optional: alias context=N output=N caps=text,tools",
+                "",
+            ),
+        };
+        lines.push(format!(
+            "{key}  {} | context={} output={} | {capabilities}{}",
             m.id,
-            m.name
-                .as_ref()
-                .filter(|n| *n != &m.id)
-                .map(|n| format!(" ({n})"))
-                .unwrap_or_default(),
             limit(m.context),
             limit(m.output),
-            m.capabilities
-                .as_deref()
-                .unwrap_or("capabilities unreported; defaults to text"),
-        );
-        choices.push((
-            format!(
-                "{details}{}",
-                if action.is_some() { " | enabled" } else { "" }
-            ),
-            action
-                .clone()
-                .unwrap_or_else(|| format!("/model use {source} {key} ")),
-        ));
-        lines.push(format!(
-            "{key}  {details}{}",
-            action
-                .map(|cmd| format!(" | already enabled: {cmd}"))
+            existing
+                .map(|profile| format!(" | already enabled: /model set {}", profile.alias))
                 .unwrap_or_default()
         ));
+        window = window.item(item.action(action));
     }
-    let usage = format!(
+    lines.push(format!(
         "Enable and use: /model use {source} <model-id|choice> [alias] [context=N] [output=N] [caps=...]"
-    );
-    lines.push(usage.clone());
-    menu_lines.push(usage);
-    let filter = if tools { " --tools" } else { "" };
+    ));
+    let page_item = |label: &str, page: usize| {
+        WindowItem::new(label).action(WindowAction::new(
+            label,
+            format!("/model browse {source}{filter} page={page} {query}"),
+            After::Replace,
+        ))
+    };
     if page < pages {
-        choices.push((
-            "Next page".into(),
-            format!("/model browse {source}{filter} page={} {query}", page + 1),
-        ));
+        window = window.item(page_item("Next page", page + 1));
     }
     if page > 1 {
-        choices.push((
-            "Previous page".into(),
-            format!("/model browse {source}{filter} page={} {query}", page - 1),
-        ));
+        window = window.item(page_item("Previous page", page - 1));
     }
-    choices.push((
-        "Search this source".into(),
-        format!("/model browse {source}{filter} "),
-    ));
-    choices.push((
-        "Refresh from provider".into(),
-        format!("/model browse {source}{filter} --refresh page={page} {query}"),
-    ));
+    window = window
+        .item(
+            WindowItem::new("Search this source").action(
+                WindowAction::new(
+                    "Search",
+                    format!("/model browse {source}{filter} "),
+                    After::Replace,
+                )
+                .asking("Search models", query.clone()),
+            ),
+        )
+        .item(
+            WindowItem::new("Refresh from provider").action(WindowAction::new(
+                "Refresh",
+                format!("/model browse {source}{filter} --refresh page={page} {query}"),
+                After::Replace,
+            )),
+        )
+        .item(
+            WindowItem::new("Set up provider credentials").action(WindowAction::new(
+                "Set up",
+                format!("/setup {source}"),
+                After::Close,
+            )),
+        );
     let mut outcome = crate::command::outcome::CommandOutcome::display(lines.join("\n"));
-    choices.push((
-        "Set up provider credentials".into(),
-        format!("/setup {source}"),
-    ));
-    outcome.model_choices = choices;
-    outcome.terminal_view = crate::command::outcome::TerminalView::Models;
-    outcome.menu_text = Some(menu_lines.join("\n"));
+    outcome.window = Some(window);
     outcome
+}
+
+/// `/model` as a window: every model the owner can choose, and for administrators the way to
+/// browse provider catalogs.
+pub(crate) fn models_window(models: &SelectableModels, admin: bool) -> Window {
+    let mut window = Window::new("Models", "/model")
+        .intro(selectable_models_heading(models))
+        .empty("No models are available yet.");
+    for model in &models.models {
+        let mut markers = Vec::new();
+        if model.is_current {
+            markers.push("current");
+        }
+        if model.is_default {
+            markers.push("default");
+        }
+        if model.unlisted {
+            markers.push("not in latest provider list");
+        }
+        let mut item = WindowItem::new(model.alias.clone())
+            .meta(markers.join(" · "))
+            .detail(format!("Source: {}", model.source))
+            .detail(format!("Model: {}", model.model_id))
+            .detail(format!(
+                "Capabilities: {}",
+                model.capabilities.names().join(", ")
+            ));
+        if !model.is_current {
+            item = item.action(WindowAction::new(
+                "Use",
+                format!("/model set {}", model.alias),
+                After::Close,
+            ));
+        }
+        window = window.item(item);
+    }
+    if admin {
+        window = window.item(
+            WindowItem::new("Browse provider catalogs").action(WindowAction::new(
+                "Browse",
+                "/model browse",
+                After::Open,
+            )),
+        );
+    }
+    window
 }
 
 pub(crate) fn model_catalog(default: &ModelProfile, models: &[ModelProfile]) -> String {
@@ -294,24 +363,32 @@ mod tests {
         let result = discovered_models("here", "here", &list, "FRIENDLY", true, 1, &enabled);
         assert!(result.display.render().contains("1 matches"));
         assert!(result.display.render().contains("Showing cached results"));
+        let window = result.window.expect("browse results open a window");
+        crate::command::window::assert_commands_parse(&window);
+        let first = &window.items[0];
+        assert_eq!(first.label, "vendor/chat");
+        assert_eq!(first.meta.as_deref(), Some("context 8192 · output 512"));
+        assert!(first.detail.contains(&"Name: Friendly model".to_owned()));
+        let enable = &first.actions[0];
         assert_eq!(
-            result.model_choices[0].1,
+            enable.command,
             format!("/model use here {} ", supported.choice("here"))
         );
-        assert_eq!(
-            result.model_choices[0].0,
-            "vendor/chat (Friendly model) | context=8192 output=512 | text,tools"
-        );
-        let menu = result
-            .menu_text
-            .expect("browse results have a menu heading");
-        assert!(menu.contains("1 matches") && menu.contains("Showing cached results"));
+        assert!(enable.input.is_some(), "limits and an alias can be added");
+        let intro = window.intro.expect("a summary above the models");
+        assert!(intro.contains("1 matches") && intro.contains("Showing cached results"));
         assert!(
-            !menu.contains("vendor/chat"),
-            "the menu lists models itself"
+            !intro.contains("vendor/chat"),
+            "the window lists models itself"
         );
+
         let result = discovered_models("elsewhere", "elsewhere", &list, "chat", true, 1, &enabled);
-        assert_eq!(result.model_choices[0].1, "/model set already");
-        assert!(result.model_choices[0].0.ends_with(" | enabled"));
+        let window = result.window.unwrap();
+        assert_eq!(window.items[0].actions[0].command, "/model set already");
+        assert!(
+            window.items[0]
+                .detail
+                .contains(&"Enabled as already".to_owned())
+        );
     }
 }

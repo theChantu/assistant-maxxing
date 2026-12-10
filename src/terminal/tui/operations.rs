@@ -16,6 +16,23 @@ pub(super) async fn finish_pending(
     state.busy = false;
     state.activity = None;
     state.live = None;
+    apply_response(client, state, input, operation_id, destination, response).await;
+    Ok(())
+}
+
+/// Shows what a command returned: a window to browse, a notice on a workspace tab, or the
+/// turn's reply in the chat.
+pub(super) async fn apply_response(
+    client: &LocalControlClient,
+    state: &mut WorkspaceState,
+    input: String,
+    operation_id: String,
+    destination: Tab,
+    response: Result<
+        crate::terminal::control::ExecuteControlResponse,
+        crate::terminal::control::LocalControlError,
+    >,
+) {
     let rewind = match crate::command::parse(&input) {
         crate::command::ParsedInput::Command(crate::command::Command::Conversation(command)) => {
             Some(command)
@@ -30,20 +47,14 @@ pub(super) async fn finish_pending(
     let mut reverted = None;
     state.approval_count = client.approval_count().await.ok();
     state.status = client.status().await.unwrap_or_default();
-    if destination == Tab::Chat {
-        match &response {
-            Ok(result) if panel::receive(state, result) => {
-                if let Some(panel) = &mut state.panel {
-                    panel.set_docs_topic(&input);
-                }
-                return Ok(());
-            }
-            Err(error) if state.panel.is_some() => {
-                state.panel.as_mut().unwrap().message = format!("Error: {error}");
-                return Ok(());
-            }
-            _ => {}
-        }
+    if destination == Tab::Chat
+        && let Ok(response) = &response
+        && response.ok
+        && let Some(window) = &response.window
+    {
+        state.queue_approvals(&response.approvals);
+        state.windows.open(window.as_ref().clone());
+        return;
     }
     let (text, format) = match response {
         Ok(mut response) => {
@@ -145,7 +156,6 @@ pub(super) async fn finish_pending(
         state.tab = Tab::Chat;
     }
     state.scroll = 0;
-    Ok(())
 }
 
 pub(super) fn start_action_decision(

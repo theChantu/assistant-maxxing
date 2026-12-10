@@ -442,12 +442,6 @@ impl WorkspaceState {
         destination: Tab,
     ) {
         self.busy = true;
-        if destination == Tab::Chat
-            && self.panel.is_none()
-            && let Some(view) = panel::view_for(&input)
-        {
-            self.panel = Some(panel::Panel::loading(view));
-        }
         self.activity = Some(Activity {
             started: std::time::Instant::now(),
             verb: motion::verb(&operation_id),
@@ -660,6 +654,7 @@ impl WorkspaceState {
 
     pub(super) fn animating(&self) -> bool {
         self.activity.is_some()
+            || self.windows.busy()
             || self
                 .approval_seen
                 .as_ref()
@@ -677,10 +672,8 @@ impl WorkspaceState {
     /// A paste arrives as one piece of text. The composer is a single line, so line breaks
     /// become spaces; the private-key prompt keeps only the first line.
     pub(super) fn paste(&mut self, text: &str) {
-        if let Some(panel) = &mut self.panel {
-            if let Some(field) = &mut panel.field {
-                field.push_str(&text.split_whitespace().collect::<Vec<_>>().join(" "));
-            }
+        if self.windows.is_open() {
+            window::paste(self, text);
             return;
         }
         if let Some(prompt) = &mut self.provider_prompt {

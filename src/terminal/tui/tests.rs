@@ -700,7 +700,7 @@ fn semantic_command_failures_are_visibly_errors() {
         mutation_performed: false,
         credential_prompt: None,
         model_choices: Vec::new(),
-        terminal_view: Default::default(),
+        window: None,
         ok: false,
         status: "conflict".to_owned(),
         text: "The selected item changed.".to_owned(),

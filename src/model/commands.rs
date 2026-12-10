@@ -163,14 +163,6 @@ impl ModelCommand {
     }
 }
 
-fn model_confirmation(alias: &str, display: String) -> CommandOutcome {
-    CommandOutcome {
-        terminal_view: crate::command::outcome::TerminalView::Confirmation,
-        menu_text: Some(format!("Switched to {alias}.")),
-        ..mutated(display)
-    }
-}
-
 pub(crate) async fn execute(
     services: &ApplicationServices,
     command: ModelCommand,
@@ -198,20 +190,10 @@ pub(crate) async fn execute(
                 text.push_str("\nBrowse models by source: /model browse");
             }
             let mut outcome = display(text);
-            outcome.terminal_view = crate::command::outcome::TerminalView::Models;
-            outcome.menu_text =
-                Some(crate::model::presentation::selectable_models_heading(&models).to_owned());
-            if user.is_admin() {
-                outcome
-                    .model_choices
-                    .push(("Browse provider catalogs".into(), "/model browse".into()));
-            }
-            outcome.model_choices.extend(models.models.iter().map(|m| {
-                (
-                    crate::model::presentation::selectable_model(m),
-                    format!("/model set {}", m.alias),
-                )
-            }));
+            outcome.window = Some(crate::model::presentation::models_window(
+                &models,
+                user.is_admin(),
+            ));
             Ok(outcome)
         }
         ModelCommand::Browse { arguments } => {
@@ -222,21 +204,27 @@ pub(crate) async fn execute(
             }
             let mut fields = arguments.split_whitespace();
             let Some(source) = fields.next() else {
+                use crate::command::window::{After, Window, WindowAction, WindowItem};
                 let sources = services.list_providers(user).await.map_err(catalog_error)?;
-                let choices = sources
+                let enabled = sources.iter().filter(|p| p.enabled).collect::<Vec<_>>();
+                let lines = enabled
                     .iter()
-                    .filter(|p| p.enabled)
-                    .map(|p| (p.label(), format!("/model browse {}", p.name)))
+                    .map(|p| format!("{}: /model browse {}", p.label(), p.name))
                     .collect::<Vec<_>>();
-                let lines = choices
-                    .iter()
-                    .map(|(label, command)| format!("{label}: {command}"))
-                    .collect::<Vec<_>>();
+                let mut window = Window::new("Model sources", "/model browse")
+                    .intro("Choose a configured source:")
+                    .empty("No sources are configured. Set one up with /setup.");
+                for source in enabled {
+                    window =
+                        window.item(WindowItem::new(source.label()).action(WindowAction::new(
+                            "Browse",
+                            format!("/model browse {}", source.name),
+                            After::Open,
+                        )));
+                }
                 let mut outcome =
                     display(format!("Choose a configured source:\n{}", lines.join("\n")));
-                outcome.menu_text = Some("Choose a configured source:".into());
-                outcome.terminal_view = crate::command::outcome::TerminalView::Models;
-                outcome.model_choices = choices;
+                outcome.window = Some(window);
                 return Ok(outcome);
             };
             let mut refresh = false;
@@ -305,12 +293,9 @@ pub(crate) async fn execute(
                 .enable_model_choice(user, source, choice, alias, options, context.now)
                 .await
             {
-                Ok(alias) => Ok(model_confirmation(
-                    &alias,
-                    format!(
-                        "Enabled and selected {alias} from {source}. The deployment default is unchanged."
-                    ),
-                )),
+                Ok(alias) => Ok(mutated(format!(
+                    "Enabled and selected {alias} from {source}. The deployment default is unchanged."
+                ))),
                 Err(error) => catalog_failure(error),
             }
         }
@@ -319,10 +304,7 @@ pub(crate) async fn execute(
                 return Ok(validation("Usage: /model set <alias>"));
             };
             match services.select_model(user, &alias, context.now).await {
-                Ok(()) => Ok(model_confirmation(
-                    &alias,
-                    format!("Model selected: {alias}"),
-                )),
+                Ok(()) => Ok(mutated(format!("Model selected: {alias}"))),
                 Err(CatalogError::ModelUnavailable) => Ok(not_found(
                     "That model alias is unavailable. Use /model to see available choices.",
                 )),

@@ -9,9 +9,12 @@ pub(super) enum Click {
     Workspace(Tab),
     Docs,
     Models,
-    PanelRow(usize),
-    PanelActivate,
-    PanelBack,
+    /// The open window's card; clicks on it don't fall through to the screen behind.
+    WindowCard,
+    WindowRow(usize),
+    WindowAction(usize),
+    WindowView(usize),
+    WindowBack,
     Content,
     /// The conversation on the chat screen.
     Transcript,
@@ -413,24 +416,8 @@ pub(super) async fn handle_mouse(
         .rev()
         .find(|(area, _)| area.contains((mouse.column, mouse.row).into()))
         .map(|(_, target)| *target);
-    if state.panel.is_some() {
-        match mouse.kind {
-            MouseEventKind::ScrollUp => panel::key(client, state, KeyCode::Up),
-            MouseEventKind::ScrollDown => panel::key(client, state, KeyCode::Down),
-            MouseEventKind::Down(MouseButton::Left) => match target {
-                Some(Click::PanelBack) => panel::key(client, state, KeyCode::Esc),
-                Some(Click::PanelActivate) => panel::key(client, state, KeyCode::Enter),
-                Some(Click::PanelRow(i)) if state.pending.is_none() => {
-                    let panel = state.panel.as_mut().unwrap();
-                    panel.select(i);
-                    if panel.is_docs() {
-                        panel::key(client, state, KeyCode::Enter);
-                    }
-                }
-                _ => {}
-            },
-            _ => {}
-        }
+    if state.windows.is_open() {
+        window::mouse(client, state, mouse, target);
         return Ok(());
     }
     if matches!(
@@ -498,19 +485,14 @@ pub(super) async fn handle_mouse(
             open_tab(client, state, tab).await;
             None
         }
-        Some(Click::Docs | Click::Models) if state.pending.is_none() => {
+        Some(Click::Docs) => {
             state.workspace_menu = None;
-            state.start_command(
-                client,
-                if target == Some(Click::Docs) {
-                    "/docs"
-                } else {
-                    "/model"
-                }
-                .into(),
-                uuid::Uuid::new_v4().to_string(),
-                Tab::Chat,
-            );
+            window::launch(client, state, "Docs", "/docs");
+            None
+        }
+        Some(Click::Models) => {
+            state.workspace_menu = None;
+            window::launch(client, state, "Models", "/model");
             None
         }
         Some(Click::Dashboard(i)) => {

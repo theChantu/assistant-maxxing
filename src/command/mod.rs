@@ -10,6 +10,7 @@ pub(crate) mod prelude;
 pub(crate) mod presentation;
 pub(crate) mod settings;
 pub(crate) mod today;
+pub(crate) mod window;
 
 pub(crate) use executor::{CommandContext, execute};
 pub(crate) use outcome::CommandOutcome;

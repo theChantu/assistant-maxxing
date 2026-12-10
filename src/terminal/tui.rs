@@ -45,12 +45,12 @@ mod live;
 mod markdown;
 mod motion;
 mod operations;
-mod panel;
 mod theme;
 use theme::Role;
 mod refresh;
 mod run;
 mod state;
+mod window;
 mod workspace_ui;
 mod wrap;
 use chat::*;
@@ -211,7 +211,8 @@ struct ProviderPrompt {
 }
 
 struct WorkspaceState {
-    panel: Option<panel::Panel>,
+    /// Windows open over the screen, such as a list to browse.
+    windows: window::Windows,
     hits: Vec<Hit>,
     workspace_menu: Option<Tab>,
     approval_count: Option<usize>,
@@ -294,7 +295,7 @@ impl Default for WorkspaceState {
             completions: ArgumentCompletions::default(),
             provider_prompt: None,
             hits: Vec::new(),
-            panel: None,
+            windows: Default::default(),
             workspace_menu: None,
             approval_count: None,
             status: Default::default(),

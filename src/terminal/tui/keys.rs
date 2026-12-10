@@ -9,6 +9,10 @@ pub(super) async fn handle_key(
         state.cancel_pending();
         return Ok(Some(Exit::Shutdown));
     }
+    if state.windows.is_open() {
+        window::key(client, state, key);
+        return Ok(None);
+    }
     if key.modifiers.contains(KeyModifiers::CONTROL)
         && key.code == KeyCode::Char('d')
         && state.input.is_empty()
@@ -16,10 +20,6 @@ pub(super) async fn handle_key(
     {
         state.cancel_pending();
         return Ok(Some(Exit::Detach));
-    }
-    if state.panel.is_some() {
-        panel::key(client, state, key.code);
-        return Ok(None);
     }
     if let Some(prompt) = state.provider_prompt.as_mut() {
         match key.code {
@@ -241,7 +241,7 @@ pub(super) async fn handle_key(
             } else if state.pending.is_none() {
                 let input = std::mem::take(&mut state.input);
                 state.cursor_back = 0;
-                if panel::view_for(&input).is_none() {
+                if !input.trim_start().starts_with('/') {
                     state.chat_scroll = 0;
                 }
                 state.command_hint_index = 0;

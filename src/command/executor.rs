@@ -24,6 +24,9 @@ pub(crate) struct CommandContext<'a> {
     pub(crate) now: DateTime<Utc>,
 }
 
+/// How the terminal works, above the command index in `/docs`.
+const DOCS_GUIDE: &str = "Workspace guide\nScroll the chat with the mouse wheel or PgUp/PgDn; click Jump to bottom or press Ctrl+End to follow new replies. Hold Shift to select text to copy. F2 opens the workspace (Today, Todos, Routines…); Esc returns to the chat. Tab / Shift+Tab cycles workspaces. Press Tab to fill a suggestion; Enter submits, Shift+Enter or Ctrl+J starts a new line, Ctrl+W and Ctrl+U delete a word or line, and Up/Down recall earlier messages. Esc Esc clears your draft, or opens the rewind picker to retry or revert a message. F5 refreshes. F9 opens the game. Ctrl+D detaches; Ctrl+C shuts down.\n\nToday: select an item for its available actions. Actions: F6 approve, F7 reject. Routines: Enter history, F6 run, F7 pause, F8 resume. Inbox: Ctrl+R marks items read.";
+
 pub(crate) async fn execute(
     services: &ApplicationServices,
     command: Command,
@@ -80,25 +83,19 @@ pub(crate) async fn execute(
         }
         Command::Docs { topic } => {
             if let Some(topic) = topic {
-                let mut outcome = match super::catalog::usage(&topic) {
-                    Some(usage) => display(usage),
+                return Ok(match super::catalog::usage(&topic) {
+                    Some(usage) => CommandOutcome {
+                        window: super::catalog::topic_window(&topic),
+                        ..display(usage)
+                    },
                     None => not_found("Unknown command. Open /docs for the command index."),
-                };
-                outcome.terminal_view = super::outcome::TerminalView::Docs;
-                return Ok(outcome);
+                });
             }
-            let commands = super::catalog::index();
             let mut outcome = display(format!(
-                "Workspace guide\nScroll the chat with the mouse wheel or PgUp/PgDn; click Jump to bottom or press Ctrl+End to follow new replies. Hold Shift to select text to copy. F2 opens the workspace (Today, Todos, Routines…); Esc returns to the chat. Tab / Shift+Tab cycles workspaces. Press Tab to fill a suggestion; Enter submits, Shift+Enter or Ctrl+J starts a new line, Ctrl+W and Ctrl+U delete a word or line, and Up/Down recall earlier messages. Esc Esc clears your draft, or opens the rewind picker to retry or revert a message. F5 refreshes. F9 opens the game. Ctrl+D detaches; Ctrl+C shuts down.\n\nToday: select an item for its available actions. Actions: F6 approve, F7 reject. Routines: Enter history, F6 run, F7 pause, F8 resume. Inbox: Ctrl+R marks items read.\n\nCommands\nUse /docs <command> for its arguments. Administrator permissions still apply.\n\n{commands}"
+                "{DOCS_GUIDE}\n\nCommands\nUse /docs <command> for its arguments. Administrator permissions still apply.\n\n{}",
+                super::catalog::index()
             ));
-            outcome.terminal_view = super::outcome::TerminalView::Docs;
-            outcome.menu_text = outcome.display.messages[0]
-                .split_once("\n\nCommands\n")
-                .map(|(guide, _)| guide.to_owned());
-            outcome.model_choices = super::catalog::top_level()
-                .into_iter()
-                .map(|name| (format!("/{name}"), format!("/docs {name}")))
-                .collect();
+            outcome.window = Some(super::catalog::docs_window(DOCS_GUIDE));
             Ok(outcome)
         }
         Command::SubmitText { content } => {

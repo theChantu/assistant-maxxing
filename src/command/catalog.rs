@@ -244,6 +244,69 @@ pub(crate) fn usage(topic: &str) -> Option<String> {
     }
 }
 
+/// `/docs` as a window: the guide above every command group. Opening a group lists its commands.
+pub(crate) fn docs_window(guide: &str) -> super::window::Window {
+    use super::window::{After, Window, WindowAction, WindowItem};
+    let mut window = Window::new("Docs", "/docs").intro(guide);
+    for name in top_level() {
+        let specs = in_group(name).collect::<Vec<_>>();
+        let mut item = WindowItem::new(format!("/{name}"));
+        for spec in &specs {
+            item = item.detail(spec.usage);
+        }
+        item = match specs.as_slice() {
+            [spec] => item.action(use_action(spec)),
+            specs => item
+                .meta(format!("{} commands", specs.len()))
+                .action(WindowAction::new(
+                    "Open",
+                    format!("/docs {name}"),
+                    After::Open,
+                )),
+        };
+        window = window.item(item);
+    }
+    window
+}
+
+/// `/docs <topic>` as a window: each matching command with its usage, ready to use.
+pub(crate) fn topic_window(topic: &str) -> Option<super::window::Window> {
+    use super::window::{Window, WindowItem};
+    let topic = topic
+        .trim_start_matches('/')
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let specs = if topic.contains(' ') {
+        find(&topic).into_iter().collect::<Vec<_>>()
+    } else {
+        in_group(&topic).collect()
+    };
+    if specs.is_empty() {
+        return None;
+    }
+    let mut window = Window::new(format!("/{topic}"), format!("/docs {topic}"));
+    for spec in specs {
+        window = window.item(
+            WindowItem::new(format!("/{}", spec.name))
+                .detail(spec.usage)
+                .action(use_action(spec)),
+        );
+    }
+    Some(window)
+}
+
+/// Using a command from the docs: run it when it needs nothing more, otherwise start it in the
+/// composer.
+fn use_action(spec: &CommandSpec) -> super::window::WindowAction {
+    use super::window::{After, WindowAction};
+    if spec.arguments.accepts(0) && !spec.arguments.accepts(1) {
+        WindowAction::new("Run", format!("/{}", spec.name), After::Open)
+    } else {
+        WindowAction::new("Write", format!("/{} ", spec.name), After::Compose)
+    }
+}
+
 /// The `/docs` index: single commands on one line, then each group with its actions.
 pub(crate) fn index() -> String {
     let mut single = Vec::new();
@@ -409,5 +472,36 @@ mod tests {
             find("proactive").unwrap().arguments,
             ArgumentCount::AtMost(3)
         );
+    }
+
+    #[test]
+    fn the_docs_windows_list_every_group_and_offer_commands_that_parse() {
+        use crate::command::window::After;
+        let window = super::docs_window("guide");
+        assert_eq!(window.items.len(), top_level().len());
+        crate::command::window::assert_commands_parse(&window);
+        let todo = window
+            .items
+            .iter()
+            .find(|item| item.label == "/todo")
+            .unwrap();
+        assert_eq!(todo.actions[0].command, "/docs todo");
+        assert_eq!(todo.actions[0].after, After::Open);
+
+        let topic = super::topic_window("todo").unwrap();
+        crate::command::window::assert_commands_parse(&topic);
+        let create = topic
+            .items
+            .iter()
+            .find(|item| item.label == "/todo create")
+            .unwrap();
+        assert_eq!(
+            create.actions[0].after,
+            After::Compose,
+            "it needs a title first"
+        );
+        let new = super::topic_window("new").unwrap();
+        assert_eq!(new.items[0].actions[0].command, "/new");
+        assert!(super::topic_window("nope").is_none());
     }
 }

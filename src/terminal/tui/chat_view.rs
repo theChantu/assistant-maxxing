@@ -203,7 +203,7 @@ pub(super) fn draw_chat_for_test(
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
         .expect("test terminal");
     terminal
-        .draw(|frame| draw::draw_chat(frame, state))
+        .draw(|frame| draw::draw_screen(frame, state))
         .expect("draw");
     terminal.backend().buffer().clone()
 }

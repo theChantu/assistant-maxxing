@@ -4,11 +4,20 @@ use ratatui::widgets::BorderType;
 
 use super::chat_view::{approval_card, chat_view};
 
+/// Everything on screen: the chat or a workspace tab, and any window open over it.
+pub(super) fn draw_screen(frame: &mut ratatui::Frame<'_>, state: &mut WorkspaceState) {
+    if state.tab == Tab::Chat {
+        draw_chat(frame, state);
+    } else {
+        draw(frame, state);
+    }
+    if state.windows.is_open() {
+        window::draw(frame, state);
+    }
+}
+
 /// The full-screen workspace: every tab but the chat, which lives inline.
 pub(super) fn draw(frame: &mut ratatui::Frame<'_>, state: &mut WorkspaceState) {
-    if panel::draw(frame, state) {
-        return;
-    }
     let mut hits = Vec::new();
     if let Some(approval) = state.active_approval() {
         let areas = Layout::default()
@@ -105,9 +114,6 @@ pub(super) fn draw(frame: &mut ratatui::Frame<'_>, state: &mut WorkspaceState) {
 
 /// The chat's live area, under what the scrollback already holds.
 pub(super) fn draw_chat(frame: &mut ratatui::Frame<'_>, state: &mut WorkspaceState) {
-    if panel::draw(frame, state) {
-        return;
-    }
     let view = chat_view(state, frame.area().width, frame.area().height);
     let layout = view.layout;
     let areas = Layout::default()
