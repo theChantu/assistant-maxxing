@@ -551,6 +551,9 @@ pub(crate) enum ConversationError {
     Companion(#[from] crate::companion::CompanionError),
 
     #[error(transparent)]
+    Moment(#[from] crate::moment::MomentError),
+
+    #[error(transparent)]
     CheckIns(#[from] crate::proactive::ProactiveError),
 
     #[error(transparent)]

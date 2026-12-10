@@ -3506,6 +3506,58 @@ mod tests {
         );
     }
 
+    /// Acceptance: a moment saved weeks earlier is recalled with its date when the owner refers
+    /// back to it.
+    #[tokio::test]
+    async fn a_moment_is_recalled_weeks_later_with_its_date() {
+        use crate::moment::{NewMoment, Source, store::MomentStore};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(|request: &Request| {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let last = body["messages"].as_array().unwrap().last().unwrap().clone();
+                let content = last["content"].as_str().unwrap_or_default().to_owned();
+                if last["role"] == "tool" && content.contains("\"moments\"") {
+                    return chat_text(&content);
+                }
+                if last["role"] == "tool" {
+                    return chat_call("recall_moments", json!({"query": "hike Sam"}));
+                }
+                chat_call("use_tools", json!({"groups": ["self"]}))
+            })
+            .mount(&server)
+            .await;
+        let (service, _, _, _, owner) = service_with_application_tools(&server).await;
+        let moments = MomentStore::new(service.store.pool.clone());
+        let hiked = chrono::NaiveDate::from_ymd_opt(2026, 7, 10).unwrap();
+        let moment = NewMoment::new(
+            owner,
+            hiked,
+            "Hiked Mount Tam with Sam",
+            Source::Owner,
+            "hike",
+            timestamp() - chrono::Duration::weeks(4),
+        )
+        .unwrap();
+        moments.add(&moment).await.unwrap();
+
+        let TurnOutcome::Completed(reply) = service
+            .respond(
+                owner,
+                origin("hike", "When did I hike with Sam?", chrono_tz::UTC, "1"),
+                "When did I hike with Sam?",
+                timestamp(),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("recalling needs no approval");
+        };
+        assert!(reply.text.contains("2026-07-10"), "{}", reply.text);
+        assert!(reply.text.contains("Hiked Mount Tam with Sam"));
+    }
+
     /// Acceptance: the owner mentions an interview, approves a follow-up, is asked how it went
     /// after it, and the assistant understands the reply. Cancelled follow-ups are never asked,
     /// and low-energy mode holds one back until it expires.

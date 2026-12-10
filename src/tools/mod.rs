@@ -183,8 +183,9 @@ impl ToolRegistry {
     /// Every feature's tools. Unattended routines use the same registry: each tool declares
     /// whether routines may use it.
     pub(crate) fn from_features(ctx: &crate::app_context::AppContext) -> Result<Self, ToolError> {
-        let features: [FeatureTools; 12] = [
+        let features: [FeatureTools; 13] = [
             crate::follow_up::tools::tools,
+            crate::moment::tools::tools,
             crate::memory::tools::tools,
             crate::reminder::tools::tools,
             crate::todo::tools::tools,

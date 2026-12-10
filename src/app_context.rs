@@ -14,6 +14,7 @@ use crate::{
     follow_up::store::FollowUpStore,
     memory::store::MemoryStore,
     model::catalog::ModelCatalogStore,
+    moment::store::MomentStore,
     proactive::store::ProactiveStore,
     project::store::ProjectStore,
     reminder::store::ReminderStore,
@@ -40,6 +41,7 @@ pub(crate) struct AppContext {
     pub(crate) proactive: ProactiveStore,
     pub(crate) skills: SkillStore,
     pub(crate) companions: CompanionStore,
+    pub(crate) moments: MomentStore,
     pub(crate) calendars: CalendarService,
     /// Present only when web search is configured.
     pub(crate) web: Option<WebService>,
@@ -66,6 +68,7 @@ impl AppContext {
             proactive: ProactiveStore::from_connection(db.clone()),
             skills: SkillStore::from_connection(db.clone()),
             companions: CompanionStore::from_connection(db.clone()),
+            moments: MomentStore::from_connection(db.clone()),
             calendars: CalendarService::from_connection(db.clone()),
             web,
             delivery_locks,

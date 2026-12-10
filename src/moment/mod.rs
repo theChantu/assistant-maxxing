@@ -13,7 +13,9 @@ use crate::identity::UserId;
 pub(crate) mod archive;
 pub(crate) mod commands;
 pub(crate) mod presentation;
+pub(crate) mod section;
 pub(crate) mod store;
+pub(crate) mod tools;
 
 pub(crate) const MAX_TEXT_BYTES: usize = 300;
 pub(crate) const MAX_IDEMPOTENCY_KEY_BYTES: usize = 512;

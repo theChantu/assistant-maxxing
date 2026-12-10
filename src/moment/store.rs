@@ -154,6 +154,20 @@ impl MomentStore {
         self.recall(user_id, &Recall::default(), MAX_LISTED).await
     }
 
+    /// Moments since `since`, newest first.
+    pub(crate) async fn recent(
+        &self,
+        user_id: UserId,
+        since: NaiveDate,
+        limit: u64,
+    ) -> Result<Vec<Moment>, MomentError> {
+        let recall = Recall {
+            from: Some(since),
+            ..Recall::default()
+        };
+        self.recall(user_id, &recall, limit).await
+    }
+
     /// Moments matching `recall`: by words, best match first, or by date alone, newest first. A
     /// query without searchable words finds nothing.
     pub(crate) async fn recall(
