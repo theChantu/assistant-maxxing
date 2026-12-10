@@ -60,12 +60,20 @@ pub(crate) async fn execute(
                         .scheduled_follow_ups(user)
                         .await
                         .map_err(CommandError::internal)?;
-                    Ok(display(crate::proactive::presentation::proactive(
-                        &settings,
-                        follow_ups,
-                        user.timezone,
-                        context.now,
-                    )))
+                    Ok(CommandOutcome {
+                        window: Some(crate::proactive::presentation::proactive_window(
+                            &settings,
+                            follow_ups,
+                            user.timezone,
+                            context.now,
+                        )),
+                        ..display(crate::proactive::presentation::proactive(
+                            &settings,
+                            follow_ups,
+                            user.timezone,
+                            context.now,
+                        ))
+                    })
                 }
                 ["on"] => {
                     let applied = match services

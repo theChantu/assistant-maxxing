@@ -227,11 +227,15 @@ pub(crate) async fn execute(
                 Ok(current) => current,
                 Err(error) => return companion_failure(error),
             };
-            Ok(display(presentation::overview(
-                &settings,
-                &current,
-                context.now,
-            )))
+            Ok(CommandOutcome {
+                window: Some(presentation::companion_window(
+                    &settings,
+                    &current,
+                    user.timezone,
+                    context.now,
+                )),
+                ..display(presentation::overview(&settings, &current, context.now))
+            })
         }
         CompanionCommand::Show {
             revision: Some(revision),
@@ -265,7 +269,14 @@ pub(crate) async fn execute(
             }
         }
         CompanionCommand::History => match services.companion_history(user).await {
-            Ok(history) => Ok(display(presentation::history(&history, user.timezone))),
+            Ok(history) => Ok(CommandOutcome {
+                window: Some(presentation::history_window(
+                    &history,
+                    user.timezone,
+                    context.now,
+                )),
+                ..display(presentation::history(&history, user.timezone))
+            }),
             Err(error) => companion_failure(error),
         },
         CompanionCommand::Undo => match services.undo_companion_self(user, context.now).await {

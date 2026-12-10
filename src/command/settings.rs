@@ -1,11 +1,18 @@
-//! Settings commands: time zone and usage.
+//! Settings commands: one place to reach every setting, the time zone, and usage.
 
 use crate::{
-    command::{account::identity_error, prelude::*},
+    command::{
+        account::identity_error,
+        prelude::*,
+        window::{After, Window, WindowAction, WindowItem},
+    },
     observability::ObservabilityError,
 };
 
 pub(crate) const SPECS: &[CommandSpec] = &[
+    spec("settings", "/settings", ArgumentCount::Exactly(0), |_| {
+        Command::Settings(SettingsCommand::Overview)
+    }),
     spec(
         "timezone",
         "/timezone [iana-timezone]",
@@ -42,6 +49,7 @@ pub(crate) const SPECS: &[CommandSpec] = &[
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum SettingsCommand {
+    Overview,
     Timezone {
         value: Option<String>,
     },
@@ -55,6 +63,7 @@ impl SettingsCommand {
     /// A content-free name for logs.
     pub(crate) fn name(&self) -> &'static str {
         match self {
+            Self::Overview => "Settings",
             Self::Timezone { .. } => "Timezone",
             Self::Usage { .. } => "Usage",
         }
@@ -62,7 +71,9 @@ impl SettingsCommand {
 
     pub(crate) fn class(&self) -> CommandClass {
         match self {
-            Self::Usage { .. } | Self::Timezone { value: None } => CommandClass::Read,
+            Self::Overview | Self::Usage { .. } | Self::Timezone { value: None } => {
+                CommandClass::Read
+            }
             _ => CommandClass::Mutation,
         }
     }
@@ -75,12 +86,14 @@ pub(crate) async fn execute(
 ) -> Result<CommandOutcome, CommandError> {
     let user = context.user;
     match command {
+        SettingsCommand::Overview => Ok(overview(user.is_admin())),
         SettingsCommand::Timezone { value } => {
             let Some(value) = value else {
-                return Ok(display(format!(
-                    "Your timezone is {}.",
-                    user.timezone.name()
-                )));
+                let current = format!("Your timezone is {}.", user.timezone.name());
+                return Ok(CommandOutcome {
+                    window: Some(timezone_window(user.timezone)),
+                    ..display(current)
+                });
             };
             let Ok(timezone) = value.parse::<chrono_tz::Tz>() else {
                 return Ok(validation(
@@ -120,13 +133,85 @@ pub(crate) async fn execute(
                 }
                 Err(error) => return Err(observability_error(error)),
             };
-            if all_users {
-                Ok(display(crate::command::presentation::reliability(&report)))
+            let text = if all_users {
+                crate::command::presentation::reliability(&report)
             } else {
-                Ok(display(crate::command::presentation::usage(&report)))
-            }
+                crate::command::presentation::usage(&report)
+            };
+            Ok(CommandOutcome {
+                window: Some(usage_window(&text, report.window.as_str(), all_users)),
+                ..display(text)
+            })
         }
     }
+}
+
+/// The settings, each a row that opens its own window.
+const SETTINGS: [(&str, &str, &str); 6] = [
+    (
+        "Companion",
+        "Name, personality, tone and low-energy mode",
+        "/companion",
+    ),
+    (
+        "Check-ins",
+        "Whether and when your companion reaches out",
+        "/proactive",
+    ),
+    (
+        "Timezone",
+        "Used for reminders, quiet hours and dates",
+        "/timezone",
+    ),
+    ("Model", "Which model answers", "/model"),
+    ("Usage", "Tokens, cost and model calls", "/usage"),
+    ("API tokens", "Access for scripts and other apps", "/token"),
+];
+
+fn overview(admin: bool) -> CommandOutcome {
+    let mut window = Window::new("Settings", "/settings");
+    let mut text = String::from("Settings:");
+    let admin_rows = admin.then_some(("System status", "Reliability across all users", "/status"));
+    for (label, about, command) in SETTINGS.into_iter().chain(admin_rows) {
+        text.push_str(&format!("\n{command} — {about}"));
+        window = window.item(
+            WindowItem::new(label)
+                .meta(command)
+                .detail(about)
+                .action(WindowAction::new("Open", command, After::Open)),
+        );
+    }
+    CommandOutcome {
+        window: Some(window),
+        ..display(text)
+    }
+}
+
+fn timezone_window(timezone: chrono_tz::Tz) -> Window {
+    Window::new("Timezone", "/timezone")
+        .intro(format!("Your timezone is {}.", timezone.name()))
+        .item(
+            WindowItem::new("Change timezone")
+                .meta(timezone.name())
+                .action(
+                    WindowAction::new("Change", "/timezone ", After::Refresh)
+                        .asking("IANA timezone, such as Europe/London", timezone.name()),
+                ),
+        )
+}
+
+/// A usage report with its period to switch, for `/usage` or, across all users, `/status`.
+fn usage_window(report: &str, period: &str, all_users: bool) -> Window {
+    let (title, command) = if all_users {
+        ("System status", "/status")
+    } else {
+        ("Usage", "/usage")
+    };
+    let mut window = Window::new(title, format!("{command} {period}")).intro(report);
+    for period in ["24h", "7d", "30d"] {
+        window = window.view(period, format!("{command} {period}"));
+    }
+    window
 }
 
 pub(crate) fn observability_usage(all_users: bool) -> CommandOutcome {
@@ -139,4 +224,36 @@ pub(crate) fn observability_usage(all_users: bool) -> CommandOutcome {
 
 pub(crate) fn observability_error(error: ObservabilityError) -> CommandError {
     CommandError::internal(error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_settings_window_opens_each_setting_and_status_only_for_admins() {
+        let owner = overview(false).window.unwrap();
+        crate::command::window::assert_commands_parse(&owner);
+        assert_eq!(owner.items.len(), SETTINGS.len());
+        assert!(
+            owner
+                .items
+                .iter()
+                .all(|item| item.actions[0].after == After::Open)
+        );
+        let admin = overview(true).window.unwrap();
+        assert_eq!(admin.items.last().unwrap().actions[0].command, "/status");
+
+        let usage = usage_window("Usage (7d)", "7d", false);
+        crate::command::window::assert_commands_parse(&usage);
+        assert_eq!(usage.source, "/usage 7d");
+        assert_eq!(usage.views[2], ("30d".into(), "/usage 30d".into()));
+
+        let timezone = timezone_window(chrono_tz::Europe::London);
+        crate::command::window::assert_commands_parse(&timezone);
+        assert_eq!(
+            timezone.items[0].actions[0].input.as_ref().unwrap().initial,
+            "Europe/London"
+        );
+    }
 }
