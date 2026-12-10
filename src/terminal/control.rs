@@ -155,7 +155,7 @@ impl LocalControlServer {
         let active_session = Router::new()
             .route("/execute", post(execute_input))
             .route("/approval-count", get(approval_count))
-            .route("/companion-name", get(companion_name))
+            .route("/status", get(status))
             .route("/turn-events/{operation_id}", get(turn_events))
             .route("/transcript", post(active_transcript))
             .route("/completion-values", post(completion_values))
@@ -643,22 +643,39 @@ async fn approval_count(State(state): State<ControlState>) -> Result<Json<usize>
     ))
 }
 
-/// The companion's name for the header, or `null` when it has none.
-async fn companion_name(
+/// Who and what the terminal is talking to, for its header and status line. A part that can't
+/// be read is left out rather than failing the rest.
+async fn status(
     State(state): State<ControlState>,
-) -> Result<Json<Option<String>>, StatusCode> {
+) -> Result<Json<StatusControlResponse>, StatusCode> {
     let user = state
         .services
         .resolve_principal(&state.principal)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .ok_or(StatusCode::FORBIDDEN)?;
-    state
-        .services
-        .companion_self(&user)
-        .await
-        .map(|current| Json(current.fields.name))
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    Ok(Json(StatusControlResponse {
+        companion_name: state
+            .services
+            .companion_self(&user)
+            .await
+            .ok()
+            .and_then(|current| current.fields.name),
+        model: state.services.selected_model_alias(&user).await.ok(),
+        project: state
+            .services
+            .active_project_name(&user)
+            .await
+            .ok()
+            .flatten(),
+    }))
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StatusControlResponse {
+    pub(crate) companion_name: Option<String>,
+    pub(crate) model: Option<String>,
+    pub(crate) project: Option<String>,
 }
 
 /// Streams the progress of the chat turn the terminal is about to send with `operation_id`.
@@ -1270,9 +1287,9 @@ impl LocalControlClient {
         .await
     }
 
-    pub(crate) async fn companion_name(&self) -> Result<Option<String>, LocalControlError> {
+    pub(crate) async fn status(&self) -> Result<StatusControlResponse, LocalControlError> {
         decode(
-            self.authenticated(self.client.get(self.url("companion-name")?))?
+            self.authenticated(self.client.get(self.url("status")?))?
                 .send()
                 .await?,
         )

@@ -57,7 +57,7 @@ pub(super) async fn run_attached(client: &LocalControlClient) -> Result<Exit, Tu
     let mut state = WorkspaceState::default();
     state.reload_transcript(client).await;
     state.approval_count = client.approval_count().await.ok();
-    state.companion_name = client.companion_name().await.ok().flatten();
+    state.status = client.status().await.unwrap_or_default();
     refresh_current(client, &mut state).await;
     let (sender, mut background) = mpsc::unbounded_channel();
     let _tasks = BackgroundTasks(vec![spawn_heartbeat(client.clone(), sender.clone())]);

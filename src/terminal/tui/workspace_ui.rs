@@ -61,7 +61,7 @@ pub(super) fn header(
     hits: &mut Vec<Hit>,
 ) {
     let title = header_title(
-        state.companion_name.as_deref(),
+        state.status.companion_name.as_deref(),
         state.tab.title(),
         area.width,
     );

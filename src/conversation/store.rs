@@ -2022,6 +2022,25 @@ impl ConversationStore {
         Ok(rows)
     }
 
+    /// The name of the project the owner's active conversation is attached to, if any.
+    pub(crate) async fn active_project_name(
+        &self,
+        owner: UserId,
+    ) -> Result<Option<String>, ConversationError> {
+        let active = conversation_entity::Entity::find()
+            .filter(conversation_entity::Column::UserId.eq(owner.as_i64()))
+            .filter(conversation_entity::Column::Status.eq("active"))
+            .one(&self.db)
+            .await?;
+        let Some(active) = active else {
+            return Ok(None);
+        };
+        Ok(self
+            .conversation_project(owner, &active.id)
+            .await?
+            .map(|(_, name)| name))
+    }
+
     /// The active project a conversation is attached to, with its name.
     pub(crate) async fn conversation_project(
         &self,

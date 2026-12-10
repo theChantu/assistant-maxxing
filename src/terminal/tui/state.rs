@@ -148,7 +148,7 @@ impl WorkspaceState {
             .position(|entry| entry.message_id.as_deref() == Some(message_id))
         {
             if let Some(input) = self.chat[index].input.take() {
-                self.input = input;
+                self.set_input(input);
                 self.reset_history_navigation();
             }
             self.chat.truncate(index);
@@ -298,7 +298,7 @@ impl WorkspaceState {
             }
         };
         self.history_index = Some(index);
-        self.input.clone_from(&self.input_history[index]);
+        self.set_input(self.input_history[index].clone());
         self.retry_operation_id = None;
         self.command_hint_index = 0;
     }
@@ -310,13 +310,41 @@ impl WorkspaceState {
         if index + 1 < self.input_history.len() {
             let next = index + 1;
             self.history_index = Some(next);
-            self.input.clone_from(&self.input_history[next]);
+            self.set_input(self.input_history[next].clone());
         } else {
             self.history_index = None;
-            self.input = std::mem::take(&mut self.history_draft);
+            let draft = std::mem::take(&mut self.history_draft);
+            self.set_input(draft);
         }
         self.retry_operation_id = None;
         self.command_hint_index = 0;
+    }
+
+    /// Replaces the composer's text, with the cursor at its end.
+    pub(super) fn set_input(&mut self, input: String) {
+        self.input = input;
+        self.cursor_back = 0;
+    }
+
+    /// Changes the composer's text at the cursor. An edit ends history browsing and a pending
+    /// retry, and starts the command hints over.
+    pub(super) fn edit_input(&mut self, edit: impl FnOnce(&mut String, &mut usize)) {
+        edit(&mut self.input, &mut self.cursor_back);
+        self.retry_operation_id = None;
+        self.command_hint_index = 0;
+        self.reset_history_navigation();
+    }
+
+    /// Moves the composer's cursor without changing the text.
+    pub(super) fn move_cursor(&mut self, motion: impl FnOnce(&str, &mut usize)) {
+        motion(&self.input, &mut self.cursor_back);
+    }
+
+    /// Moves the cursor a line up or down in a message of several lines. `false` when there is
+    /// no line that way, so Up and Down can recall history instead.
+    pub(super) fn move_cursor_vertically(&mut self, down: bool) -> bool {
+        composer::is_multiline(&self.input)
+            && composer::vertical(&self.input, &mut self.cursor_back, down)
     }
 
     pub(super) fn reset_history_navigation(&mut self) {
@@ -358,10 +386,11 @@ impl WorkspaceState {
         let spec = hints.specs[self
             .command_hint_index
             .min(hints.specs.len().saturating_sub(1))];
-        self.input = format!("/{}", spec.name);
+        let mut completed = format!("/{}", spec.name);
         if opens_group(spec) || spec.usage.contains(' ') {
-            self.input.push(' ');
+            completed.push(' ');
         }
+        self.set_input(completed);
         self.retry_operation_id = None;
         self.command_hint_index = 0;
         self.reset_history_navigation();
@@ -610,9 +639,8 @@ impl WorkspaceState {
                 .key
                 .push_str(text.lines().next().unwrap_or_default().trim());
         } else if self.active_approval().is_none() {
-            self.input
-                .push_str(&text.replace("\r\n", " ").replace(['\r', '\n'], " "));
-            self.command_hint_index = 0;
+            let text = text.replace("\r\n", "\n").replace('\r', "\n");
+            self.edit_input(|input, back| composer::insert(input, back, &text));
         }
     }
 }

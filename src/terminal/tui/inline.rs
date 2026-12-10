@@ -126,6 +126,7 @@ impl LiveLayout {
         reply_rows: u16,
         approval_rows: u16,
         busy: bool,
+        composer_rows: u16,
         popup_rows: u16,
         available: u16,
     ) -> Self {
@@ -133,7 +134,7 @@ impl LiveLayout {
             reply: 0,
             approval: 0,
             activity: u16::from(busy) * 2,
-            composer: 3,
+            composer: composer_rows,
             popup: popup_rows,
             status: 1,
         };
@@ -266,6 +267,7 @@ pub(super) fn live_view(
             wrapped_height(lines, width.saturating_sub(4)) + 3
         }),
         state.activity.is_some(),
+        draw::composer_height(state, width),
         draw::popup_height(state),
         height,
     );
@@ -357,7 +359,7 @@ mod tests {
 
     #[test]
     fn the_composer_keeps_its_rows_when_space_runs_out() {
-        let roomy = LiveLayout::measure(5, 0, true, 2, 40);
+        let roomy = LiveLayout::measure(5, 0, true, 3, 2, 40);
         assert_eq!(
             roomy,
             LiveLayout {
@@ -371,7 +373,7 @@ mod tests {
         );
         assert_eq!(roomy.total(), 13);
 
-        let tight = LiveLayout::measure(30, 10, false, 0, 12);
+        let tight = LiveLayout::measure(30, 10, false, 3, 0, 12);
         assert_eq!((tight.composer, tight.status), (3, 1));
         assert_eq!(tight.approval, 8);
         assert_eq!(tight.reply, 0);

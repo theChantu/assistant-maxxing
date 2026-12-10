@@ -29,7 +29,7 @@ pub(super) async fn finish_pending(
     let mut message_id = None;
     let mut reverted = None;
     state.approval_count = client.approval_count().await.ok();
-    state.companion_name = client.companion_name().await.ok().flatten();
+    state.status = client.status().await.unwrap_or_default();
     let (text, format) = match response {
         Ok(mut response) => {
             message_id = response.message_id.take();

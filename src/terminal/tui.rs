@@ -34,6 +34,7 @@ use ratatui::{
 use thiserror::Error;
 mod chat;
 mod completion;
+mod composer;
 mod dashboards;
 mod draw;
 mod game;
@@ -215,7 +216,8 @@ struct WorkspaceState {
     workspace_menu: Option<Tab>,
     approval_count: Option<usize>,
     /// Shown in the header in place of "Assistant" once the owner names the companion.
-    companion_name: Option<String>,
+    /// The companion's name, model and project, for the header and status line.
+    status: super::control::StatusControlResponse,
     transcript_error: Option<&'static str>,
     approval_queue: std::collections::VecDeque<super::control::ControlApproval>,
     approval_selection: usize,
@@ -263,6 +265,8 @@ struct WorkspaceState {
     input_history: Vec<String>,
     history_index: Option<usize>,
     history_draft: String,
+    /// The composer's cursor, as a distance in bytes from the end of `input`.
+    cursor_back: usize,
 }
 
 type PendingCommandResult = (
@@ -281,7 +285,7 @@ impl Default for WorkspaceState {
             hits: Vec::new(),
             workspace_menu: None,
             approval_count: None,
-            companion_name: None,
+            status: Default::default(),
             transcript_error: None,
             approval_queue: Default::default(),
             approval_selection: 0,
@@ -321,6 +325,7 @@ impl Default for WorkspaceState {
             input_history: Vec::new(),
             history_index: None,
             history_draft: String::new(),
+            cursor_back: 0,
         }
     }
 }

@@ -37,7 +37,7 @@ pub(super) fn draw(frame: &mut ratatui::Frame<'_>, state: &mut WorkspaceState) {
             Constraint::Length(1),
             Constraint::Min(4),
             Constraint::Length(popup_height(state)),
-            Constraint::Length(3),
+            Constraint::Length(composer_height(state, frame.area().width)),
         ])
         .split(frame.area());
     workspace_ui::header(frame, chunks[0], state, &mut hits);
@@ -143,7 +143,7 @@ pub(super) fn draw_chat(
     let mut hits = Vec::new();
     draw_composer(frame, areas[3], state, Line::default());
     draw_popups(frame, areas[4], state, &mut hits);
-    frame.render_widget(Paragraph::new(status_line(state)), areas[5]);
+    frame.render_widget(Paragraph::new(status_line(state, areas[5].width)), areas[5]);
 }
 
 /// An approval in the chat: its summary in a rounded card, and the keys that decide it.
@@ -195,19 +195,90 @@ fn draw_approval_card(
 }
 
 /// "F2 workspace · Ctrl+D detach", and the approvals waiting, if any.
-pub(super) fn status_line(state: &WorkspaceState) -> Line<'static> {
-    let mut spans = vec![Span::styled(
-        "  F2 workspace · Esc Esc rewind · Ctrl+D detach",
-        theme::muted(),
-    )];
+pub(super) fn status_line(state: &WorkspaceState, width: u16) -> Line<'static> {
+    let mut parts = Vec::new();
+    if let Some(name) = &state.status.companion_name {
+        parts.push(StatusPart::new(name.clone(), theme::user(), 0));
+    }
     if let Some(error) = state.transcript_error {
-        spans.push(Span::styled(format!(" · {error}"), theme::danger()));
+        parts.push(StatusPart::new(error.to_owned(), theme::danger(), 0));
     }
     if let Some(count) = state.approval_count.filter(|count| *count > 0) {
-        spans.push(Span::styled(
-            format!(" · {count} approval{}", if count == 1 { "" } else { "s" }),
+        parts.push(StatusPart::new(
+            format!("{count} approval{}", if count == 1 { "" } else { "s" }),
             theme::attention(),
+            0,
         ));
+    }
+    if let Some(model) = &state.status.model {
+        parts.push(StatusPart::new(model.clone(), theme::muted(), 2));
+    }
+    if let Some(project) = &state.status.project {
+        parts.push(StatusPart::new(
+            format!("project: {project}"),
+            theme::muted(),
+            3,
+        ));
+    }
+    parts.push(StatusPart::new(
+        "F2 workspace".to_owned(),
+        theme::muted(),
+        1,
+    ));
+    parts.push(StatusPart::new(
+        "Esc Esc rewind · Ctrl+D detach".to_owned(),
+        theme::muted(),
+        4,
+    ));
+    fit_status(parts, usize::from(width))
+}
+
+/// One piece of the status line. Pieces with a higher `drop_order` go first when it is too
+/// narrow.
+struct StatusPart {
+    text: String,
+    style: Style,
+    drop_order: u8,
+}
+
+impl StatusPart {
+    fn new(text: String, style: Style, drop_order: u8) -> Self {
+        Self {
+            text,
+            style,
+            drop_order,
+        }
+    }
+}
+
+/// The parts that fit in `width`, separated by dots, dropping the least useful first.
+fn fit_status(mut parts: Vec<StatusPart>, width: usize) -> Line<'static> {
+    const LEAD: &str = "  ";
+    const SEPARATOR: &str = " · ";
+    let total = |parts: &[StatusPart]| {
+        LEAD.len()
+            + parts
+                .iter()
+                .map(|part| wrap::width(&part.text))
+                .sum::<usize>()
+            + SEPARATOR.chars().count() * parts.len().saturating_sub(1)
+    };
+    while total(&parts) > width
+        && let Some(index) = parts
+            .iter()
+            .enumerate()
+            .filter(|(_, part)| part.drop_order > 0)
+            .max_by_key(|(_, part)| part.drop_order)
+            .map(|(index, _)| index)
+    {
+        parts.remove(index);
+    }
+    let mut spans = vec![Span::raw(LEAD)];
+    for (index, part) in parts.into_iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::styled(SEPARATOR, theme::muted()));
+        }
+        spans.push(Span::styled(part.text, part.style));
     }
     Line::from(spans)
 }
@@ -328,32 +399,79 @@ fn draw_composer(
         .border_type(BorderType::Rounded)
         .border_style(theme::fg(if busy { Role::Accent } else { Role::Border }))
         .title(title);
-    let input_area = composer.inner(area);
-    let input_display = match &state.provider_prompt {
-        Some(prompt) if !prompt.key.is_empty() => "••••••••",
-        Some(_) => "",
-        None => state.input.as_str(),
-    };
-    let content = if input_display.is_empty() && state.provider_prompt.is_none() {
-        Span::styled("Type a message or /command", theme::muted())
-    } else {
-        Span::raw(input_display)
-    };
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![Span::styled("› ", theme::user()), content]))
-            .block(composer),
-        area,
-    );
-    if input_area.width > 2 && input_area.height > 0 {
-        frame.set_cursor_position((
-            input_area.x
-                + 2
-                + u16::try_from(Line::from(input_display).width())
-                    .unwrap_or(u16::MAX)
-                    .min(input_area.width - 3),
-            input_area.y,
-        ));
+    let inner = composer.inner(area);
+    frame.render_widget(composer, area);
+    if inner.width <= PROMPT_WIDTH || inner.height == 0 {
+        return;
     }
+    let prompt = Span::styled("› ", theme::user());
+    let (rows, cursor) = match &state.provider_prompt {
+        Some(prompt) => {
+            let shown = if prompt.key.is_empty() {
+                ""
+            } else {
+                "••••••••"
+            };
+            (vec![shown.to_owned()], (0, wrap::width(shown)))
+        }
+        None if state.input.is_empty() => {
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    prompt,
+                    Span::styled("Type a message or /command", theme::muted()),
+                ])),
+                inner,
+            );
+            frame.set_cursor_position((inner.x + PROMPT_WIDTH, inner.y));
+            return;
+        }
+        None => composer::layout(
+            &state.input,
+            state.cursor_back,
+            usize::from(inner.width - PROMPT_WIDTH),
+        ),
+    };
+    // Keep the cursor's row in sight when the text is taller than the box.
+    let first = (cursor.0 + 1).saturating_sub(usize::from(inner.height));
+    let lines = rows
+        .into_iter()
+        .enumerate()
+        .skip(first)
+        .map(|(index, row)| {
+            let lead = if index == 0 {
+                prompt.clone()
+            } else {
+                Span::raw("  ")
+            };
+            Line::from(vec![lead, Span::raw(row)])
+        })
+        .collect::<Vec<_>>();
+    frame.render_widget(Paragraph::new(lines), inner);
+    let column = u16::try_from(cursor.1).unwrap_or(u16::MAX);
+    let row = u16::try_from(cursor.0 - first).unwrap_or(u16::MAX);
+    frame.set_cursor_position((
+        inner.x + PROMPT_WIDTH + column.min(inner.width - PROMPT_WIDTH - 1),
+        inner.y + row.min(inner.height - 1),
+    ));
+}
+
+/// Columns taken by the composer's "› " prompt.
+const PROMPT_WIDTH: u16 = 2;
+/// The most rows of text the composer grows to before it scrolls.
+const MAX_COMPOSER_ROWS: usize = 6;
+
+/// The composer's height at `width`, borders included: one row per wrapped line of the draft,
+/// up to six.
+pub(super) fn composer_height(state: &WorkspaceState, width: u16) -> u16 {
+    if state.provider_prompt.is_some() || state.input.is_empty() {
+        return 3;
+    }
+    let text_width = usize::from(width.saturating_sub(2 + PROMPT_WIDTH)).max(1);
+    let rows = composer::layout(&state.input, state.cursor_back, text_width)
+        .0
+        .len()
+        .clamp(1, MAX_COMPOSER_ROWS);
+    u16::try_from(rows).unwrap_or(1) + 2
 }
 
 /// "✻ Pondering… (4s)": the spinner, a shimmering verb and the time so far.
@@ -376,4 +494,48 @@ pub(super) fn activity_line(
         spans.push(Span::styled(format!(" · {tool}"), theme::muted()));
     }
     Line::from(spans)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(line: &Line<'_>) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn the_status_line_drops_hints_then_project_then_model_when_narrow() {
+        let mut state = WorkspaceState::default();
+        state.status.companion_name = Some("Juno".into());
+        state.status.model = Some("gpt-5".into());
+        state.status.project = Some("garden".into());
+        state.approval_count = Some(2);
+        assert_eq!(
+            text(&status_line(&state, 200)),
+            "  Juno · 2 approvals · gpt-5 · project: garden · F2 workspace · Esc Esc rewind · Ctrl+D detach"
+        );
+        assert_eq!(
+            text(&status_line(&state, 70)),
+            "  Juno · 2 approvals · gpt-5 · project: garden · F2 workspace"
+        );
+        assert_eq!(
+            text(&status_line(&state, 45)),
+            "  Juno · 2 approvals · gpt-5 · F2 workspace"
+        );
+        assert_eq!(text(&status_line(&state, 10)), "  Juno · 2 approvals");
+    }
+
+    #[test]
+    fn the_composer_grows_with_its_text_up_to_six_rows() {
+        let mut state = WorkspaceState::default();
+        assert_eq!(composer_height(&state, 40), 3);
+        state.set_input("one\ntwo\nthree".into());
+        assert_eq!(composer_height(&state, 40), 5);
+        state.set_input("x\n".repeat(20));
+        assert_eq!(composer_height(&state, 40), 8);
+    }
 }

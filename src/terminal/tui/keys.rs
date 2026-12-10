@@ -112,6 +112,9 @@ pub(super) async fn handle_key(
         }
         return Ok(None);
     }
+    if handle_editing_key(state, key) {
+        return Ok(None);
+    }
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('r') {
         if state.tab == Tab::Inbox {
             let response = client.inbox().await?;
@@ -142,7 +145,7 @@ pub(super) async fn handle_key(
             state.model_index = (state.model_index + 1).min(state.model_choices.len() - 1);
         }
         KeyCode::Enter if state.picking_model() => {
-            state.input = state.model_choices[state.model_index].1.clone();
+            state.set_input(state.model_choices[state.model_index].1.clone());
             state.model_choices.clear();
             state.retry_operation_id = None;
             state.reset_history_navigation();
@@ -153,10 +156,10 @@ pub(super) async fn handle_key(
             state.tab = Tab::Chat;
         }
         KeyCode::Esc if double_escape && !state.input.is_empty() => {
-            state.input.clear();
-            state.retry_operation_id = None;
-            state.command_hint_index = 0;
-            state.reset_history_navigation();
+            state.edit_input(|input, back| {
+                input.clear();
+                *back = 0;
+            });
         }
         KeyCode::Esc if double_escape && !rewind_candidates(&state.chat).is_empty() => {
             state.rewind = Some(0);
@@ -184,6 +187,8 @@ pub(super) async fn handle_key(
         KeyCode::F(5) => refresh_current(client, state).await,
         KeyCode::Up if state.move_argument(false) => {}
         KeyCode::Down if state.move_argument(true) => {}
+        KeyCode::Up if state.tab == Tab::Chat && state.move_cursor_vertically(false) => {}
+        KeyCode::Down if state.tab == Tab::Chat && state.move_cursor_vertically(true) => {}
         KeyCode::Up if state.history_navigation_active() => state.recall_previous_input(),
         KeyCode::Down if state.history_navigation_active() => state.recall_next_input(),
         KeyCode::Up if state.command_hints_active() => state.select_previous_command_hint(),
@@ -224,12 +229,7 @@ pub(super) async fn handle_key(
         KeyCode::Down => state.scroll = state.scroll.saturating_add(1),
         KeyCode::PageUp => scroll_view(state, -10),
         KeyCode::PageDown => scroll_view(state, 10),
-        KeyCode::Backspace => {
-            state.input.pop();
-            state.retry_operation_id = None;
-            state.command_hint_index = 0;
-            state.reset_history_navigation();
-        }
+        KeyCode::Backspace => state.edit_input(composer::backspace),
         KeyCode::Enter if state.accept_selected_suggestion() => {}
         KeyCode::Enter => {
             if state.input.trim().is_empty() && state.tab == Tab::Routines {
@@ -240,6 +240,7 @@ pub(super) async fn handle_key(
                 refresh_current(client, state).await;
             } else if state.pending.is_none() {
                 let input = std::mem::take(&mut state.input);
+                state.cursor_back = 0;
                 state.command_hint_index = 0;
                 state.record_input(&input);
                 let operation_id = state
@@ -254,14 +255,42 @@ pub(super) async fn handle_key(
                 .modifiers
                 .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
         {
-            state.input.push(character);
-            state.retry_operation_id = None;
-            state.command_hint_index = 0;
-            state.reset_history_navigation();
+            state.edit_input(|input, back| {
+                composer::insert(input, back, character.encode_utf8(&mut [0; 4]));
+            });
         }
         _ => {}
     }
     Ok(None)
+}
+
+/// Keys that edit the composer or move its cursor, the same on every tab: Shift+Enter or
+/// Ctrl+J for a new line, arrows, Home/End, word motion and the readline deletions. Returns
+/// whether the key was one of them.
+fn handle_editing_key(state: &mut WorkspaceState, key: KeyEvent) -> bool {
+    let control = key.modifiers.contains(KeyModifiers::CONTROL);
+    let word = control || key.modifiers.contains(KeyModifiers::ALT);
+    match key.code {
+        KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
+            state.edit_input(|input, back| composer::insert(input, back, "\n"));
+        }
+        KeyCode::Char('j') if control => {
+            state.edit_input(|input, back| composer::insert(input, back, "\n"));
+        }
+        KeyCode::Char('w') if control => state.edit_input(composer::delete_word_before),
+        KeyCode::Char('u') if control => state.edit_input(composer::delete_to_line_start),
+        KeyCode::Char('a') if control => state.move_cursor(composer::line_start),
+        KeyCode::Char('e') if control => state.move_cursor(composer::line_end),
+        KeyCode::Left if word => state.move_cursor(composer::word_left),
+        KeyCode::Right if word => state.move_cursor(composer::word_right),
+        KeyCode::Left => state.move_cursor(composer::left),
+        KeyCode::Right => state.move_cursor(composer::right),
+        KeyCode::Home => state.move_cursor(composer::line_start),
+        KeyCode::End => state.move_cursor(composer::line_end),
+        KeyCode::Delete => state.edit_input(composer::delete),
+        _ => return false,
+    }
+    true
 }
 
 /// How quickly a second Esc must follow the first to rewind or clear the composer.

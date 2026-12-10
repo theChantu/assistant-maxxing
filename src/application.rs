@@ -1065,6 +1065,18 @@ impl ApplicationServices {
             .await
     }
 
+    /// The project the owner's active conversation is attached to, for the terminal's status
+    /// line.
+    pub(crate) async fn active_project_name(
+        &self,
+        user: &User,
+    ) -> Result<Option<String>, ConversationError> {
+        self.conversations
+            .store()
+            .active_project_name(user.id)
+            .await
+    }
+
     pub(crate) async fn selected_model_alias(&self, user: &User) -> Result<String, CatalogError> {
         Ok(self.model_catalog.model_for_user(user.id).await?.alias)
     }

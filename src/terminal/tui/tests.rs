@@ -987,11 +987,58 @@ fn a_running_command_shows_a_spinner_a_verb_and_the_time_so_far() {
 }
 
 #[test]
-fn a_paste_lands_in_the_composer_as_one_line() {
+fn a_paste_lands_at_the_cursor_with_its_lines_kept() {
     let mut state = WorkspaceState::default();
-    state.input = "note: ".into();
-    state.paste("first\r\nsecond\nthird");
-    assert_eq!(state.input, "note: first second third");
+    state.set_input("note:  end".into());
+    state.cursor_back = 4;
+    state.paste("first\r\nsecond");
+    assert_eq!(state.input, "note: first\nsecond end");
+    assert_eq!(state.cursor_back, 4);
+}
+
+#[tokio::test]
+async fn the_composer_edits_mid_line_and_takes_new_lines_before_sending() {
+    let client =
+        super::LocalControlClient::new("127.0.0.1:1".parse().unwrap(), "test".into()).unwrap();
+    let mut state = WorkspaceState::default();
+    let press = |code, modifiers| KeyEvent::new(code, modifiers);
+    for event in [
+        press(KeyCode::Char('h'), KeyModifiers::NONE),
+        press(KeyCode::Char('i'), KeyModifiers::NONE),
+        press(KeyCode::Left, KeyModifiers::NONE),
+        press(KeyCode::Char('e'), KeyModifiers::NONE),
+        press(KeyCode::End, KeyModifiers::NONE),
+        press(KeyCode::Enter, KeyModifiers::SHIFT),
+        press(KeyCode::Char('x'), KeyModifiers::NONE),
+        press(KeyCode::Char('j'), KeyModifiers::CONTROL),
+        press(KeyCode::Char('y'), KeyModifiers::NONE),
+    ] {
+        super::handle_key(&client, &mut state, event).await.unwrap();
+    }
+    assert_eq!(state.input, "hei\nx\ny");
+
+    // Up moves between the lines before it reaches history.
+    state.record_input("earlier");
+    state.set_input("hei\nx\ny".into());
+    super::handle_key(&client, &mut state, key(KeyCode::Up))
+        .await
+        .unwrap();
+    assert_eq!(state.input, "hei\nx\ny");
+    super::handle_key(
+        &client,
+        &mut state,
+        press(KeyCode::Char('w'), KeyModifiers::CONTROL),
+    )
+    .await
+    .unwrap();
+    assert_eq!(state.input, "hei\n\ny");
+    super::handle_key(&client, &mut state, key(KeyCode::Up))
+        .await
+        .unwrap();
+    super::handle_key(&client, &mut state, key(KeyCode::Up))
+        .await
+        .unwrap();
+    assert_eq!(state.input, "earlier", "the first line recalls history");
 }
 
 #[test]
