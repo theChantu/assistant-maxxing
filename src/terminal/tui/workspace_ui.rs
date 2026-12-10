@@ -835,13 +835,19 @@ mod tests {
         assert_eq!(underline(&mut state), place(Tab::Today));
 
         state.tab = Tab::Memory;
+        underline(&mut state);
+        assert_eq!(state.tab_slide.map(|(from, _)| from), Some(Tab::Today));
+        assert!(state.animating());
+        // Hold the slide at its first frame, however long drawing takes on a busy machine.
+        state.tab_slide = Some((
+            Tab::Today,
+            std::time::Instant::now() + std::time::Duration::from_secs(60),
+        ));
         assert_eq!(
             underline(&mut state),
             place(Tab::Today),
             "the switch starts where the old tab was"
         );
-        assert_eq!(state.tab_slide.map(|(from, _)| from), Some(Tab::Today));
-        assert!(state.animating());
 
         state.tab_slide = Some((Tab::Today, std::time::Instant::now() - motion::TAB_SLIDE));
         assert_eq!(underline(&mut state), place(Tab::Memory));
