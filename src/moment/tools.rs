@@ -13,7 +13,7 @@ use super::{
 use crate::{
     model::types::ToolDefinition,
     tools::{
-        Tool, ToolContext, ToolError, ToolFuture, ToolGroup, ToolPreparation, ToolPrepareFuture,
+        Tool, ToolContext, ToolError, ToolFuture, ToolPreparation, ToolPrepareFuture,
         ToolRequestContext, ToolRisk,
     },
 };
@@ -70,10 +70,6 @@ fn parse_recall(arguments: &Value) -> Result<Recall, ToolError> {
 }
 
 impl Tool for RecallMomentsTool {
-    fn group(&self) -> ToolGroup {
-        ToolGroup::Companion
-    }
-
     fn name(&self) -> &'static str {
         "recall_moments"
     }
@@ -89,13 +85,13 @@ impl Tool for RecallMomentsTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: self.name().into(),
-            description: "Find moments you and the owner saved, such as a trip or a talk, by words, by date, or both. Use it when the owner refers back to something that happened, and say when it was.".into(),
+            description: "Find saved moments by words and/or dates when the owner refers back to something that happened.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "Words from the moment, such as \"hike Sam\"."},
-                    "from": {"type": "string", "description": "Earliest date, YYYY-MM-DD."},
-                    "to": {"type": "string", "description": "Latest date, YYYY-MM-DD."}
+                    "query": {"type": "string"},
+                    "from": {"type": "string", "description": "YYYY-MM-DD"},
+                    "to": {"type": "string", "description": "YYYY-MM-DD"}
                 },
                 "minProperties": 1,
                 "additionalProperties": false
@@ -147,10 +143,6 @@ fn save_summary(text: &str, date: NaiveDate) -> String {
 }
 
 impl Tool for SaveMomentTool {
-    fn group(&self) -> ToolGroup {
-        ToolGroup::Companion
-    }
-
     fn name(&self) -> &'static str {
         "save_moment"
     }
@@ -166,12 +158,12 @@ impl Tool for SaveMomentTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: self.name().into(),
-            description: "Offer to remember a moment the owner shared that is worth recalling later: an outing, a milestone, a good talk. One line in the owner's words, on the day it happened; call current_time first for relative dates. Not for tasks or facts about the owner. The owner approves it.".into(),
+            description: "Offer to keep a moment the owner shared (an outing, a milestone, a good talk): one line, on the day it happened. Not for tasks or facts. The owner approves it.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "text": {"type": "string", "minLength": 1, "maxLength": MAX_TEXT_BYTES, "description": "What happened, in one line."},
-                    "date": {"type": "string", "description": "The day it happened, YYYY-MM-DD."}
+                    "text": {"type": "string", "maxLength": MAX_TEXT_BYTES},
+                    "date": {"type": "string", "description": "YYYY-MM-DD"}
                 },
                 "required": ["text", "date"],
                 "additionalProperties": false

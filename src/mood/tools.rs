@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
     model::types::ToolDefinition,
-    tools::{Tool, ToolContext, ToolError, ToolFuture, ToolGroup, ToolRisk},
+    tools::{Tool, ToolContext, ToolError, ToolFuture, ToolRisk},
 };
 
 pub(crate) fn tools(ctx: &crate::app_context::AppContext) -> Vec<Arc<dyn Tool>> {
@@ -47,10 +47,6 @@ fn parse(arguments: &Value) -> Result<(MoodLevel, Option<String>), ToolError> {
 }
 
 impl Tool for LogMoodTool {
-    fn group(&self) -> ToolGroup {
-        ToolGroup::Companion
-    }
-
     fn name(&self) -> &'static str {
         "log_mood"
     }
@@ -66,12 +62,12 @@ impl Tool for LogMoodTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: self.name().into(),
-            description: "Offer to note how the owner is feeling today, only after they tell you, such as \"rough day\" or \"feeling great\". Never ask them for it, and don't offer twice in a conversation. It stays private and only makes you gentler. The owner approves it.".into(),
+            description: "Offer to note the owner's mood after they say how they feel (\"rough day\"). Never ask for it; offer at most once a conversation. Private; the owner approves it.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "level": {"type": "string", "enum": MoodLevel::ALL.map(MoodLevel::as_str)},
-                    "note": {"type": "string", "maxLength": MAX_NOTE_BYTES, "description": "A few words in the owner's terms, optional."}
+                    "note": {"type": "string", "maxLength": MAX_NOTE_BYTES}
                 },
                 "required": ["level"],
                 "additionalProperties": false

@@ -64,10 +64,7 @@ impl ToolGroup {
             Self::Web => "search the web and fetch pages",
             Self::History => "search and open past conversations",
             Self::Skills => "propose a new reusable skill",
-            Self::Companion => {
-                "your about-yourself and about-the-owner notes, and moments you and the owner \
-                 shared, and noting the owner's mood when they tell you how they feel"
-            }
+            Self::Companion => "propose changes to your about-yourself or about-the-owner notes",
         }
     }
 

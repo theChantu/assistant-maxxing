@@ -3518,13 +3518,11 @@ mod tests {
                 let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
                 let last = body["messages"].as_array().unwrap().last().unwrap().clone();
                 let content = last["content"].as_str().unwrap_or_default().to_owned();
-                if last["role"] == "tool" && content.contains("\"moments\"") {
+                if last["role"] == "tool" {
                     return chat_text(&content);
                 }
-                if last["role"] == "tool" {
-                    return chat_call("recall_moments", json!({"query": "hike Sam"}));
-                }
-                chat_call("use_tools", json!({"groups": ["self"]}))
+                // Offered without loading a group first.
+                chat_call("recall_moments", json!({"query": "hike Sam"}))
             })
             .mount(&server)
             .await;
@@ -3556,6 +3554,41 @@ mod tests {
         };
         assert!(reply.text.contains("2026-07-10"), "{}", reply.text);
         assert!(reply.text.contains("Hiked Mount Tam with Sam"));
+    }
+
+    /// When the owner says how they feel, the mood tool is already offered, so the companion can
+    /// propose an entry without loading anything first.
+    #[tokio::test]
+    async fn mentioning_a_rough_day_can_be_offered_as_a_mood_entry_at_once() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(|_: &Request| {
+                chat_call(
+                    "log_mood",
+                    json!({"level": "rough", "note": "long day at work"}),
+                )
+            })
+            .mount(&server)
+            .await;
+        let (service, _, _, _, owner) = service_with_application_tools(&server).await;
+        let TurnOutcome::AwaitingApproval(approvals) = service
+            .respond(
+                owner,
+                origin("mood", "Rough day at work", chrono_tz::UTC, "1"),
+                "Rough day at work",
+                timestamp(),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("logging a mood needs approval");
+        };
+        assert_eq!(
+            approvals[0].summary,
+            "Note your mood today as rough: long day at work"
+        );
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1, "no group had to be loaded first");
     }
 
     /// Acceptance: the owner mentions an interview, approves a follow-up, is asked how it went
@@ -4430,10 +4463,17 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(names.contains(&"create_todo") && names.contains(&"schedule_reminder"));
         assert!(!names.contains(&"list_todos") && !names.contains(&"cancel_reminder"));
-        // Core tools are sent on every call; keep them small.
+        // The owner mentions moods and moments in passing, so those tools are always offered.
+        for name in ["log_mood", "save_moment", "recall_moments"] {
+            assert!(names.contains(&name), "{name} is core");
+        }
+        assert!(!names.contains(&"propose_companion_update"));
+        // Core tools are sent on every call; keep them small. The cap went from 5,000 to 6,500
+        // bytes when the mood and moment tools became core: models don't think to load a group
+        // when the owner mentions a feeling in passing.
         let core_bytes = wire_tool_definitions(&service.tools).to_string().len();
         assert!(
-            core_bytes < 5_000,
+            core_bytes < 6_500,
             "core tool definitions are {core_bytes} bytes"
         );
         let history = [crate::conversation::ContextMessage {
