@@ -103,6 +103,9 @@ pub(super) fn progress(age: Duration, duration: Duration) -> f32 {
 
 /// How long a new tool line takes to fade in: three frames.
 pub(super) const FADE_IN: Duration = Duration::from_millis(180);
+/// How long a window takes to rise into place, and to fade away.
+pub(super) const WINDOW_OPEN: Duration = Duration::from_millis(150);
+pub(super) const WINDOW_CLOSE: Duration = Duration::from_millis(120);
 /// How long the tab underline takes to slide to a new tab.
 pub(super) const TAB_SLIDE: Duration = Duration::from_millis(150);
 const PULSE_PERIOD: Duration = Duration::from_millis(1600);

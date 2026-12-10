@@ -654,7 +654,7 @@ impl WorkspaceState {
 
     pub(super) fn animating(&self) -> bool {
         self.activity.is_some()
-            || self.windows.busy()
+            || self.windows.animating()
             || self
                 .approval_seen
                 .as_ref()

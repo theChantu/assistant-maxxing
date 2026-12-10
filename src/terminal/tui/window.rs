@@ -15,6 +15,10 @@ type Response = Result<ExecuteControlResponse, LocalControlError>;
 pub(super) struct Windows {
     stack: Vec<OpenWindow>,
     task: Option<WindowTask>,
+    /// When the first window appeared, for its entrance.
+    opened: Option<std::time::Instant>,
+    /// The last window, kept on screen while it fades out.
+    closing: Option<(OpenWindow, std::time::Instant)>,
 }
 
 struct OpenWindow {
@@ -130,12 +134,38 @@ impl Windows {
     /// Opens `window` on its own, closing any others.
     pub(super) fn open(&mut self, window: Window) {
         self.abort();
+        if self.stack.is_empty() {
+            self.opened = Some(std::time::Instant::now());
+        }
+        self.closing = None;
         self.stack = vec![OpenWindow::new(window)];
     }
 
     pub(super) fn close(&mut self) {
         self.abort();
+        if let Some(last) = self.stack.pop() {
+            self.closing = Some((last, std::time::Instant::now()));
+        }
         self.stack.clear();
+    }
+
+    /// Goes back to the window before, or closes the last one.
+    fn pop(&mut self) {
+        if self.stack.len() > 1 {
+            self.stack.pop();
+        } else {
+            self.close();
+        }
+    }
+
+    /// Whether a window is still moving in or out.
+    pub(super) fn animating(&self) -> bool {
+        self.busy()
+            || self.closing.is_some()
+            || (self.is_open()
+                && self
+                    .opened
+                    .is_some_and(|at| at.elapsed() < motion::WINDOW_OPEN))
     }
 
     pub(super) fn busy(&self) -> bool {
@@ -301,7 +331,7 @@ fn back(state: &mut WorkspaceState) {
         top.selected = 0;
         return;
     }
-    state.windows.stack.pop();
+    state.windows.pop();
 }
 
 /// Keys while a window is open. Every key stops here, so nothing reaches the chat behind it.
@@ -555,6 +585,8 @@ pub(super) fn mouse(
                 }
             }
             Some(Click::WindowBack) => back(state),
+            // A click beside the card dismisses it, unless what it started must be seen through.
+            None if !state.windows.applying() => state.windows.close(),
             _ => {}
         },
         _ => {}
@@ -579,23 +611,72 @@ pub(super) fn card_area(area: Rect) -> Rect {
     )
 }
 
-/// Fades everything already drawn, so the window stands out from what is behind it.
-fn dim(frame: &mut ratatui::Frame<'_>) {
+/// Fades everything already drawn `amount` of the way, so the window stands out from what is
+/// behind it.
+fn dim(frame: &mut ratatui::Frame<'_>, amount: f32) {
     let area = frame.area();
     let buffer = frame.buffer_mut();
     for y in area.top()..area.bottom() {
         for x in area.left()..area.right() {
             if let Some(cell) = buffer.cell_mut((x, y)) {
-                cell.set_fg(Role::Border.color());
-                cell.set_bg(ratatui::style::Color::Reset);
-                cell.modifier = Modifier::empty();
+                cell.set_fg(theme::fade(cell.fg, Role::Border, amount));
+                cell.set_bg(theme::fade(cell.bg, Role::CodeBackground, amount));
+                if amount >= 0.5 {
+                    cell.modifier = Modifier::empty();
+                }
             }
         }
     }
 }
 
-/// Draws the top window over what is on screen. Its controls replace the screen's.
+/// How much of a window shows: 0.0 hidden, 1.0 fully in place. It eases in on opening and out
+/// on closing.
+pub(super) fn shown(
+    opened: Option<std::time::Duration>,
+    closing: Option<std::time::Duration>,
+) -> f32 {
+    match closing {
+        Some(age) => 1.0 - motion::ease_out(motion::progress(age, motion::WINDOW_CLOSE)),
+        None => opened.map_or(1.0, |age| {
+            motion::ease_out(motion::progress(age, motion::WINDOW_OPEN))
+        }),
+    }
+}
+
+/// The card lowered by up to two rows while it isn't fully shown, so it rises into place.
+pub(super) fn placed(card: Rect, screen: Rect, shown: f32) -> Rect {
+    let drop = ((1.0 - shown.clamp(0.0, 1.0)) * 2.0).round() as u16;
+    let lowest = screen.bottom().saturating_sub(card.height);
+    Rect {
+        y: (card.y + drop).min(lowest.max(card.y)),
+        ..card
+    }
+}
+
+/// Draws the top window, or the last one fading out, over what is on screen. An open window's
+/// controls replace the screen's.
 pub(super) fn draw(frame: &mut ratatui::Frame<'_>, state: &mut WorkspaceState) {
+    let screen = frame.area();
+    if !state.windows.is_open() {
+        let Some((closing, at)) = state.windows.closing.as_mut() else {
+            return;
+        };
+        let amount = shown(None, Some(at.elapsed()));
+        if amount <= 0.0 {
+            state.windows.closing = None;
+            return;
+        }
+        dim(frame, amount);
+        let titles = [closing.window.title.clone()];
+        draw_card(
+            frame,
+            closing,
+            &titles,
+            None,
+            placed(card_area(screen), screen, amount),
+        );
+        return;
+    }
     let busy = state
         .windows
         .task
@@ -607,18 +688,27 @@ pub(super) fn draw(frame: &mut ratatui::Frame<'_>, state: &mut WorkspaceState) {
         .iter()
         .map(|open| open.window.title.clone())
         .collect::<Vec<_>>();
-    let Some(top) = state.windows.top() else {
-        return;
-    };
-    dim(frame);
-    let card = card_area(frame.area());
+    let amount = shown(state.windows.opened.map(|at| at.elapsed()), None);
+    dim(frame, amount);
+    let card = placed(card_area(screen), screen, amount);
+    let top = state.windows.stack.last_mut().expect("an open window");
+    state.hits = draw_card(frame, top, &titles, busy, card);
+}
+
+fn draw_card(
+    frame: &mut ratatui::Frame<'_>,
+    top: &mut OpenWindow,
+    titles: &[String],
+    busy: Option<std::time::Duration>,
+    card: Rect,
+) -> Vec<Hit> {
     let mut hits = vec![(card, Click::WindowCard)];
     frame.render_widget(ratatui::widgets::Clear, card);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Rounded)
         .border_style(theme::fg(Role::Border))
-        .title(Line::from(breadcrumb(&titles)));
+        .title(Line::from(breadcrumb(titles)));
     let inner = block.inner(card).inner(ratatui::layout::Margin::new(1, 0));
     frame.render_widget(block, card);
 
@@ -797,7 +887,7 @@ pub(super) fn draw(frame: &mut ratatui::Frame<'_>, state: &mut WorkspaceState) {
     frame.render_widget(Paragraph::new(hints).style(theme::muted()), hint_area);
     let back = Rect::new(hint_area.x, footer.y, 3.min(hint_width), 1);
     hits.push((back, Click::WindowBack));
-    state.hits = hits;
+    hits
 }
 
 fn breadcrumb(titles: &[String]) -> Vec<Span<'static>> {
@@ -1239,6 +1329,7 @@ mod tests {
         let mut state = WorkspaceState::default();
         state.append_chat(ChatEntry::notice("behind the window"));
         open(&mut state);
+        state.windows.opened = None;
         let buffer = chat_view::draw_chat_for_test(&mut state, 90, 30);
         let text = buffer
             .content
@@ -1263,5 +1354,96 @@ mod tests {
                 .iter()
                 .any(|(_, hit)| *hit == Click::WindowRow(1))
         );
+    }
+
+    #[test]
+    fn the_card_rises_into_place_and_fades_out() {
+        use std::time::Duration;
+        assert_eq!(shown(Some(Duration::ZERO), None), 0.0);
+        let midway = shown(Some(motion::WINDOW_OPEN / 2), None);
+        assert!(
+            midway > 0.5 && midway < 1.0,
+            "ease-out is past halfway at half time"
+        );
+        assert_eq!(shown(Some(motion::WINDOW_OPEN), None), 1.0);
+        assert_eq!(shown(None, Some(motion::WINDOW_CLOSE)), 0.0);
+
+        let screen = Rect::new(0, 0, 100, 40);
+        let card = card_area(screen);
+        assert_eq!(placed(card, screen, 0.0).y, card.y + 2);
+        assert_eq!(placed(card, screen, 1.0), card);
+    }
+
+    #[tokio::test]
+    async fn closing_keeps_the_window_until_it_has_faded_then_stops_animating() {
+        let mut state = WorkspaceState::default();
+        open(&mut state);
+        assert!(state.windows.animating(), "it is rising in");
+        state.windows.close();
+        assert!(!state.windows.is_open());
+        assert!(state.windows.animating(), "it is fading out");
+        let buffer = chat_view::draw_chat_for_test(&mut state, 90, 30);
+        let text = buffer
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(text.contains("Todos"), "the fading card is still drawn");
+
+        state.windows.closing = state
+            .windows
+            .closing
+            .take()
+            .map(|(window, _)| (window, std::time::Instant::now() - motion::WINDOW_CLOSE));
+        chat_view::draw_chat_for_test(&mut state, 90, 30);
+        assert!(!state.windows.animating());
+    }
+
+    #[tokio::test]
+    async fn a_click_beside_the_card_closes_it_and_the_wheel_moves_the_selection() {
+        let client = client();
+        let mut state = WorkspaceState::default();
+        open(&mut state);
+        let at = |kind| MouseEvent {
+            kind,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        };
+        mouse(&client, &mut state, at(MouseEventKind::ScrollDown), None);
+        assert_eq!(state.windows.stack[0].selected, 1);
+        mouse(
+            &client,
+            &mut state,
+            at(MouseEventKind::Down(MouseButton::Left)),
+            Some(Click::WindowCard),
+        );
+        assert!(
+            state.windows.is_open(),
+            "a click on the card itself does nothing"
+        );
+        mouse(
+            &client,
+            &mut state,
+            at(MouseEventKind::Down(MouseButton::Left)),
+            None,
+        );
+        assert!(!state.windows.is_open());
+    }
+
+    #[test]
+    fn the_row_under_the_mouse_lights_up() {
+        let mut state = WorkspaceState::default();
+        open(&mut state);
+        state.windows.opened = None;
+        chat_view::draw_chat_for_test(&mut state, 90, 30);
+        let (row, _) = *state
+            .hits
+            .iter()
+            .find(|(_, hit)| *hit == Click::WindowRow(1))
+            .unwrap();
+        state.hover = Some((row.x + 4, row.y));
+        let buffer = chat_view::draw_chat_for_test(&mut state, 90, 30);
+        assert_eq!(buffer[(row.x + 4, row.y)].bg, Role::UserBand.color());
     }
 }

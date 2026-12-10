@@ -416,6 +416,10 @@ pub(super) async fn handle_mouse(
         .rev()
         .find(|(area, _)| area.contains((mouse.column, mouse.row).into()))
         .map(|(_, target)| *target);
+    state.hover = Some((mouse.column, mouse.row));
+    if mouse.kind == MouseEventKind::Moved {
+        return Ok(());
+    }
     if state.windows.is_open() {
         window::mouse(client, state, mouse, target);
         return Ok(());

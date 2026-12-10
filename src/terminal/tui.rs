@@ -213,6 +213,8 @@ struct ProviderPrompt {
 struct WorkspaceState {
     /// Windows open over the screen, such as a list to browse.
     windows: window::Windows,
+    /// Where the mouse is, to light up the control under it.
+    hover: Option<(u16, u16)>,
     hits: Vec<Hit>,
     workspace_menu: Option<Tab>,
     approval_count: Option<usize>,
@@ -296,6 +298,7 @@ impl Default for WorkspaceState {
             provider_prompt: None,
             hits: Vec::new(),
             windows: Default::default(),
+            hover: None,
             workspace_menu: None,
             approval_count: None,
             status: Default::default(),

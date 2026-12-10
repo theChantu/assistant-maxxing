@@ -11,8 +11,34 @@ pub(super) fn draw_screen(frame: &mut ratatui::Frame<'_>, state: &mut WorkspaceS
     } else {
         draw(frame, state);
     }
-    if state.windows.is_open() {
-        window::draw(frame, state);
+    window::draw(frame, state);
+    highlight_hover(frame, state);
+}
+
+/// Lights up the control under the mouse, so it is clear what a click would do.
+fn highlight_hover(frame: &mut ratatui::Frame<'_>, state: &WorkspaceState) {
+    let Some(position) = state.hover else {
+        return;
+    };
+    let Some((area, _)) = state.hits.iter().rev().find(|(area, target)| {
+        area.contains(position.into())
+            && !matches!(
+                target,
+                Click::Content | Click::Transcript | Click::WindowCard
+            )
+    }) else {
+        return;
+    };
+    let area = area.intersection(frame.area());
+    let buffer = frame.buffer_mut();
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            if let Some(cell) = buffer.cell_mut((x, y))
+                && cell.bg == ratatui::style::Color::Reset
+            {
+                cell.set_bg(Role::UserBand.color());
+            }
+        }
     }
 }
 

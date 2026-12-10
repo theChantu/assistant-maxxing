@@ -165,9 +165,42 @@ pub(super) fn blend(from: Role, to: Role, amount: f32) -> Color {
     }
 }
 
+/// Moves any drawn colour `amount` of the way toward `role`, such as fading the screen behind a
+/// window. Colours the theme can't mix, like the terminal's own, switch halfway.
+pub(super) fn fade(color: Color, role: Role, amount: f32) -> Color {
+    let amount = amount.clamp(0.0, 1.0);
+    let Color::Rgb(red, green, blue) = color else {
+        return if amount < 0.5 { color } else { role.color() };
+    };
+    let target = role.rgb();
+    let mix = |x: u8, y: u8| {
+        let value = f32::from(x) + (f32::from(y) - f32::from(x)) * amount;
+        value.round().clamp(0.0, 255.0) as u8
+    };
+    Color::Rgb(
+        mix(red, target.0),
+        mix(green, target.1),
+        mix(blue, target.2),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fading_mixes_drawn_colours_and_switches_the_terminal_s_own_halfway() {
+        assert_eq!(
+            fade(Color::Rgb(0, 0, 0), Role::Accent, 0.0),
+            Color::Rgb(0, 0, 0)
+        );
+        assert_eq!(
+            fade(Color::Rgb(0, 0, 0), Role::Border, 1.0),
+            Color::Rgb(88, 94, 110)
+        );
+        assert_eq!(fade(Color::Reset, Role::Border, 0.4), Color::Reset);
+        assert_eq!(fade(Color::Reset, Role::Border, 0.6), Role::Border.color());
+    }
 
     #[test]
     fn colorterm_selects_truecolor_or_the_256_colour_fallback() {
