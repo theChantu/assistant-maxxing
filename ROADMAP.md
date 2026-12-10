@@ -747,6 +747,24 @@ lookups and clarifications do not mutate state. Do not expose a generic command 
 
 Approval decisions, credential issuance, and administrator policy changes remain direct user actions.
 
+### Milestone: Terminal UI
+
+**Status: implemented; not yet checked live.** The terminal looks and moves like a modern coding
+CLI.
+
+- [x] The chat runs inline in the terminal's scrollback; the workspace tabs open full-screen on
+  `F2`, and `Esc` returns to the chat.
+- [x] Replies stream token by token from OpenAI-compatible providers and the ChatGPT backend, over
+  a per-turn event stream from the runtime; the final reply stays authoritative.
+- [x] Turn markers, syntax-highlighted code blocks, and aligned tables; one dark theme with a
+  256-colour fallback.
+- [x] A multi-line composer with cursor editing and a status line.
+- [x] Motion: a spinner with a shimmering verb, smoothly revealed text, fading tool names, a
+  pulsing approval card, and a sliding tab underline. Nothing animates while idle.
+- **Acceptance:** in Windows Terminal and a 256-colour terminal, a long reply streams smoothly and
+  lands in native scrollback; resizing mid-stream keeps the live area intact; idle CPU stays near
+  zero.
+
 ### Delivery and Verification
 
 **Budgets:** Interactive turns allow at most four model rounds and eight tool calls. Routine runs

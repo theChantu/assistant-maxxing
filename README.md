@@ -48,7 +48,7 @@ UTC-day quotas default to 50 searches and 100 fetches and may be changed with
 
 ## Terminal Workspace
 
-The main binary opens a full-screen workspace by default:
+The main binary opens the chat in your terminal by default:
 
 ```powershell
 cargo run --
@@ -56,11 +56,34 @@ cargo run -- --headless
 cargo run -- --attach
 ```
 
-The workspace provides Chat, Today, Todos, Projects, Schedule, Approvals, Actions, Routines, Inbox, Memory, and
-Status tabs over the same application services as Telegram and HTTP. The Today tab refreshes a
+The chat runs inline, like a coding CLI: finished messages become ordinary terminal text, so your
+terminal's own scrolling, selection, and copy work on them. Below them, a live area shows the reply
+as it streams in, a spinner with the time so far and the tool being used, any approval waiting on
+you, the composer, and a status line with the companion's name, the model, the project, and pending
+approvals. Your messages sit on a band behind `›`; replies hang under `●`, command output under
+`⎿`. Replies render Markdown, with syntax-highlighted code blocks on their own background and
+tables with aligned columns. Colours use truecolor when the terminal reports it (`COLORTERM` or
+Windows Terminal) and the 256-colour palette otherwise.
+
+| Key | In the chat |
+| --- | --- |
+| `Enter` | Send |
+| `Shift+Enter`, `Ctrl+J` | New line (the composer grows to six rows) |
+| `←` `→`, `Home` `End`, `Ctrl+A` `Ctrl+E` | Move the cursor |
+| `Ctrl+←` `→`, `Alt+←` `→` | Move by word |
+| `Ctrl+W`, `Ctrl+U` | Delete the word before the cursor, or back to the line start |
+| `↑` `↓` | Move between lines, then walk the last 100 messages and commands |
+| `a` / `r` / `l` | Approve, reject, or decide later on an approval card |
+| `Esc Esc` | Clear the draft, or open the rewind picker: `r` retries an unanswered message, `v` reverts one |
+| `F2` | Open the workspace |
+| `Ctrl+D` | Detach (on an empty composer), leaving workers running |
+| `Ctrl+C` | Shut down the runtime |
+
+`F2` opens the workspace full-screen: Today, Todos, Projects, Schedule, Approvals, Actions,
+Routines, Inbox, Memory, and Status tabs over the same application services as Telegram and HTTP.
+Click a tab name or use `Tab` and `Shift+Tab` to switch; `Esc` returns to the chat with its
+scrollback as it was. The Today tab refreshes a
 deterministic local-day briefing every 30 seconds without calling a model or storing generated text.
-Assistant chat responses render common Markdown formatting, including headings, emphasis, code,
-lists, blockquotes, links, and simplified tables; user input and operational views remain plain text.
 Its selection survives refreshes: `Enter` opens available details, `F6` completes the selected todo
 or approves a selected approval or routine proposal, and cancels a selected reminder. `F7` rejects
 a selected approval or routine proposal, or snoozes a selected reminder for one hour. The tab also shows scheduled-delivery status; `F8` pauses
@@ -74,10 +97,8 @@ budgets, proposal counts, failures, and delivery state. Select a routine with th
 `Enter` for its history, `F6` to run it now, `F7` to pause it, or `F8` to resume it. DST attention
 still requires an explicit `earlier`, `later`, or `skip` choice through `/routine resume`. Decisions
 use the same owner-scoped command boundary as other transports and recheck state before changing
-anything. Click the workspace name or press `F2` to open the workspace switcher. `Tab` and
-`Shift+Tab` cycle workspaces, `F5` refreshes, `Ctrl+R` marks terminal inbox
-notifications as read, `Esc` detaches without stopping workers, and `Ctrl+C` requests a coordinated
-runtime shutdown. Returned artifacts are saved under sanitized filenames and never overwrite
+anything. In the workspace, click its name or press `F2` for the workspace switcher, `F5`
+refreshes, and `Ctrl+R` marks terminal inbox notifications as read. Returned artifacts are saved under sanitized filenames and never overwrite
 existing files.
 
 Click **Docs** or run `/docs` for controls and the command index. `/docs model_use`, for example,
@@ -90,8 +111,8 @@ For model commands, type a space after the command to see choices for an existin
 model alias (for example, `/model browse ` or `/model `). Type a prefix to filter, use Up/Down
 to scroll and Tab or Enter to fill the argument; press Enter again to submit. Suggestions come from the enabled local
 catalog; typing does not contact OpenRouter or another provider.
-In the Chat tab, Up/Down otherwise walks through the last 100 submitted messages and commands;
-moving forward past the newest entry restores the unfinished draft. Page Up/Down scrolls the chat.
+In the chat, Up/Down otherwise walks through the last 100 submitted messages and commands;
+moving forward past the newest entry restores the unfinished draft.
 
 The runtime prints a random attach code at startup. A later default invocation detects the local
 runtime automatically, while `--attach` requires one; both prompt for that code before opening the
