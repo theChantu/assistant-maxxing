@@ -609,6 +609,14 @@ live.
 
 ### Phase 22: Shared Moments and Mood
 
+**Status: implemented.** `/moment` and `/mood` with windows, `recall_moments`, and approval-gated
+`save_moment` and `log_mood`. The recent-moments section shows the last two weeks' moments as data.
+A fixed rule decides a hard week (no model call, no notes sent): the model then gets one line asking
+it to be gentle, todo nudges wait, check-ins are capped at one a day and worded gently, and the
+owner is never told why. Follow-up check-ins carry related moments. Both are part of export and
+restore. Decided with the owner: no proactive "how are you?" check-ins for now, and there is no
+tool to read mood back. Covered by tests against a scripted model; not yet checked live.
+
 - Let the owner (or the companion, with approval) keep moments worth remembering and a light mood
   check-in. Follow-ups and check-ins can refer back to them. Mood data is private, exportable, and
   deletable, and is never used to pressure the owner.

@@ -147,7 +147,7 @@ pub(crate) async fn execute(
 }
 
 /// The settings, each a row that opens its own window.
-const SETTINGS: [(&str, &str, &str); 6] = [
+const SETTINGS: [(&str, &str, &str); 8] = [
     (
         "Companion",
         "Name, personality, tone and low-energy mode",
@@ -158,6 +158,8 @@ const SETTINGS: [(&str, &str, &str); 6] = [
         "Whether and when your companion reaches out",
         "/proactive",
     ),
+    ("Moments", "Moments worth remembering, by date", "/moment"),
+    ("Mood", "How you've been feeling; only you see it", "/mood"),
     (
         "Timezone",
         "Used for reminders, quiet hours and dates",

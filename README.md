@@ -391,6 +391,53 @@ The name is used on every channel. Replies use it through the prompt. The termin
 display name follows the administrator's companion name: it is checked every 30 seconds and sent
 to Telegram only after a change. Clearing the name restores the name set in BotFather.
 
+### Moments and Mood
+
+Moments are things worth remembering together: a trip, a milestone, a good talk. Each is one line
+(at most 300 bytes) on the local date it happened, and you can keep 500.
+
+```text
+/moment add 2026-11-15 Hiked Mount Tam with Sam
+/moment add Finished the first draft
+/moment search hike Sam
+/moment
+/moment edit <id> Hiked Mount Tam with Sam and Ana
+/moment date <id> 2026-11-16
+/moment forget <id> confirm
+```
+
+Without a date, `/moment add` uses today in your timezone. `/moment` opens a window to edit, redate,
+or forget them. In chat, the companion can find them with `recall_moments` (by words, dates, or
+both), so "when did I hike with Sam?" gets an answer with the date. When you share something worth
+keeping, it may propose `save_moment`; the approval card shows the exact text and date, and moments
+can't be in the future. The last two weeks' moments (at most three) are shown to the model as data,
+and a follow-up check-in may mention up to two moments that share words with its topic.
+
+Mood is a light, private note of how you've been feeling: a level (great, good, okay, low or rough)
+and an optional note of at most 200 bytes, at most three a day.
+
+```text
+/mood low long week
+/mood
+/mood 30d
+/mood forget <id> confirm
+/mood forget all confirm
+```
+
+`/mood` shows the last 7 or 30 days with a plain summary. When you tell the companion how you feel,
+it may propose `log_mood`; it never asks for your mood, and there is no tool to read it back.
+
+Mood is only ever used to be gentler:
+
+- A fixed rule decides whether your week has been hard: at least two entries in the last seven
+  days that average low or worse, or two low or rough days with no great one.
+- In a hard week the model gets one line asking it to be gentle and not to mention your mood
+  unless you do. It never sees the entries or notes.
+- In a hard week todo nudges wait, follow-ups you asked for still go, at most one check-in goes
+  out a day, and it is worded especially gently. You are never told why.
+- Entries stay on your machine, are part of the export and restore, and can be forgotten one at a
+  time or all at once. Routines can't use any of these tools.
+
 ## Usage And Reliability
 
 Usage and reliability reports are derived from content-free model invocation metadata. They never
