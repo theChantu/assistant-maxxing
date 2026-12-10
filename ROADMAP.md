@@ -571,6 +571,12 @@ delivery target.
 
 ### Phase 20: Feature Modules
 
+**Status: mostly implemented.** Features own their command specs, handlers and presentation;
+their tools, each declaring whether routines may use it; their context sections; and their archive
+export and restore. One application context builds every store. Two places still need a few lines
+per feature rather than one: the portable archive in `user_data` (its field, validation, export,
+restore, and counts) and the stores held by the shared application services.
+
 Today a new feature touches about ten central files. This phase makes each feature own its pieces in
 its folder, so the companion phases below each add one module. There are no behaviour changes:
 command names, tool names, and every user-visible string stay the same.
