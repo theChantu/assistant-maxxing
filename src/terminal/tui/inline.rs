@@ -9,7 +9,7 @@ use std::io::{self, Stdout};
 
 use ratatui::{
     Terminal, TerminalOptions, Viewport,
-    backend::CrosstermBackend,
+    backend::{Backend, CrosstermBackend},
     text::{Line, Span, Text},
     widgets::{Block, BorderType, Borders, Paragraph, Widget, Wrap},
 };
@@ -151,19 +151,35 @@ impl LiveLayout {
     }
 }
 
-type ChatBackend = CrosstermBackend<Stdout>;
+/// A backend the chat can start a new inline viewport on. Each viewport needs its own handle
+/// to the same screen.
+pub(super) trait ChatBackend: Backend + Sized {
+    fn reopen(&self) -> Self;
+}
+
+impl ChatBackend for CrosstermBackend<Stdout> {
+    fn reopen(&self) -> Self {
+        CrosstermBackend::new(io::stdout())
+    }
+}
 
 /// The inline viewport at the bottom of the terminal, and what it has printed above itself.
-pub(super) struct ChatScreen {
-    terminal: Terminal<ChatBackend>,
+pub(super) struct ChatScreen<B: ChatBackend = CrosstermBackend<Stdout>> {
+    terminal: Terminal<B>,
     height: u16,
     pub(super) printer: Printer,
 }
 
 impl ChatScreen {
     pub(super) fn new() -> Result<Self, TuiError> {
+        Self::on(CrosstermBackend::new(io::stdout()))
+    }
+}
+
+impl<B: ChatBackend> ChatScreen<B> {
+    pub(super) fn on(backend: B) -> Result<Self, TuiError> {
         Ok(Self {
-            terminal: inline_terminal(1)?,
+            terminal: inline_terminal(backend, 1)?,
             height: 1,
             printer: Printer::default(),
         })
@@ -208,16 +224,17 @@ impl ChatScreen {
         let height = height.max(1);
         if height != self.height {
             self.terminal.clear()?;
-            self.terminal = inline_terminal(height)?;
+            let backend = self.terminal.backend().reopen();
+            self.terminal = inline_terminal(backend, height)?;
             self.height = height;
         }
         Ok(())
     }
 }
 
-fn inline_terminal(height: u16) -> io::Result<Terminal<ChatBackend>> {
+fn inline_terminal<B: Backend>(backend: B, height: u16) -> io::Result<Terminal<B>> {
     Terminal::with_options(
-        CrosstermBackend::new(io::stdout()),
+        backend,
         TerminalOptions {
             viewport: Viewport::Inline(height),
         },
@@ -378,5 +395,88 @@ mod tests {
         assert_eq!(tight.approval, 8);
         assert_eq!(tight.reply, 0);
         assert_eq!(tight.total(), 12);
+    }
+
+    impl ChatBackend for ratatui::backend::TestBackend {
+        fn reopen(&self) -> Self {
+            self.clone()
+        }
+    }
+
+    /// Everything the terminal holds, scrollback first, as text rows.
+    fn everything(screen: &ChatScreen<ratatui::backend::TestBackend>) -> Vec<String> {
+        let backend = screen.terminal.backend();
+        let rows = |buffer: &ratatui::buffer::Buffer| {
+            (0..buffer.area.height)
+                .map(|y| {
+                    (0..buffer.area.width)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                        .trim_end()
+                        .to_owned()
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut all = rows(backend.scrollback());
+        all.extend(rows(backend.buffer()));
+        all
+    }
+
+    /// Sends `input` and lets its reply arrive, rendering as the event loop would.
+    fn exchange(
+        screen: &mut ChatScreen<ratatui::backend::TestBackend>,
+        state: &mut WorkspaceState,
+        input: &str,
+        reply: &str,
+    ) {
+        let operation = format!("op-{input}");
+        state.show_chat_turn(
+            input.into(),
+            &operation,
+            "Waiting for reply…".into(),
+            ChatFormat::Pending,
+        );
+        state.activity = Some(super::super::Activity {
+            operation_id: operation.clone(),
+            started: std::time::Instant::now(),
+            verb: "Pondering",
+        });
+        screen.render(state).unwrap();
+        screen.render(state).unwrap();
+        state.activity = None;
+        state.show_chat_turn(input.into(), &operation, reply.into(), ChatFormat::Markdown);
+        screen.render(state).unwrap();
+        screen.render(state).unwrap();
+    }
+
+    /// Starts with the prompt at the bottom of the screen, as after running a command, so each
+    /// finished turn has to scroll earlier ones into the scrollback.
+    #[test]
+    fn earlier_turns_stay_on_screen_or_in_the_scrollback() {
+        let mut backend = ratatui::backend::TestBackend::new(80, 20);
+        backend.set_cursor_position((0, 19)).unwrap();
+        let mut screen = ChatScreen::on(backend).unwrap();
+        let mut state = WorkspaceState::default();
+        let has = |screen: &ChatScreen<_>, text: &str| {
+            everything(screen).iter().any(|row| row.contains(text))
+        };
+        exchange(&mut screen, &mut state, "first question", "first answer");
+        assert!(has(&screen, "first question"), "{:#?}", everything(&screen));
+        assert!(has(&screen, "first answer"), "{:#?}", everything(&screen));
+        for n in 2..=6 {
+            exchange(
+                &mut screen,
+                &mut state,
+                &format!("question {n}"),
+                &format!("answer {n}"),
+            );
+            for text in ["first question", "first answer"] {
+                assert!(
+                    has(&screen, text),
+                    "lost {text:?} after turn {n}: {:#?}",
+                    everything(&screen)
+                );
+            }
+        }
     }
 }
