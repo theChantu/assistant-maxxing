@@ -369,7 +369,9 @@ impl ProactiveStore {
             if !candidate_policy_allows(&transaction, &row, now).await? {
                 continue;
             }
-            let claim = claim_pending(&transaction, row, now).await?;
+            let mut claim = claim_pending(&transaction, row, now).await?;
+            claim.gentle = hard_week(&transaction, claim.user_id, now).await?;
+            claim.related_moments = related_moments(&transaction, &claim).await?;
             transaction.commit().await?;
             return Ok(Some(claim));
         }
@@ -395,6 +397,16 @@ impl ProactiveStore {
             ) {
                 continue;
             }
+            // In a hard week, only check-ins the owner asked for go out, at most one a day.
+            let gentle = hard_week(&transaction, UserId::from_i64(candidate.user_id), now).await?;
+            if gentle && candidate.subject.subject_kind == "todo" {
+                continue;
+            }
+            let daily_limit = if gentle {
+                candidate.daily_limit.min(1)
+            } else {
+                candidate.daily_limit
+            };
             let local_date = now.with_timezone(&policy.timezone).date_naive();
             let used = local_day_usage(
                 &transaction,
@@ -404,10 +416,10 @@ impl ProactiveStore {
                 now,
             )
             .await?;
-            if used >= candidate.daily_limit {
+            if used >= daily_limit {
                 continue;
             }
-            let claim = insert_claim(
+            let mut claim = insert_claim(
                 &transaction,
                 candidate,
                 policy.timezone,
@@ -416,6 +428,8 @@ impl ProactiveStore {
                 now,
             )
             .await?;
+            claim.gentle = gentle;
+            claim.related_moments = related_moments(&transaction, &claim).await?;
             transaction.commit().await?;
             return Ok(Some(claim));
         }
@@ -651,7 +665,41 @@ async fn insert_claim<C: ConnectionTrait>(
         model_alias: model_alias.to_owned(),
         claim_token,
         attempt: 1,
+        gentle: false,
+        related_moments: Vec::new(),
     })
+}
+
+/// The most moments a follow-up check-in may mention.
+const MAX_RELATED_MOMENTS: u64 = 2;
+
+/// Whether the owner's week has been hard, by the fixed rule in [`crate::mood::hard_week`].
+async fn hard_week<C: ConnectionTrait>(
+    connection: &C,
+    user_id: UserId,
+    now: DateTime<Utc>,
+) -> Result<bool, ProactiveError> {
+    let entries =
+        crate::mood::store::entries_since(connection, user_id, now - crate::mood::WEEK).await?;
+    Ok(crate::mood::hard_week(&entries, now))
+}
+
+/// Saved moments that share words with a follow-up's topic.
+async fn related_moments<C: ConnectionTrait>(
+    connection: &C,
+    claim: &ProactiveClaim,
+) -> Result<Vec<crate::moment::Moment>, ProactiveError> {
+    let ProactiveSubject::FollowUp { topic, .. } = &claim.subject else {
+        return Ok(Vec::new());
+    };
+    let recall = crate::moment::Recall {
+        query: Some(topic.clone()),
+        ..Default::default()
+    };
+    Ok(
+        crate::moment::store::recall(connection, claim.user_id, &recall, MAX_RELATED_MOMENTS)
+            .await?,
+    )
 }
 
 async fn fresh_candidates<C: ConnectionTrait>(
@@ -1397,6 +1445,8 @@ impl RetryRow {
             model_alias: self.model_alias,
             claim_token,
             attempt,
+            gentle: false,
+            related_moments: Vec::new(),
         })
     }
 }
@@ -1854,6 +1904,81 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(matches!(claim.subject, ProactiveSubject::FollowUp { id, .. } if id == later.id));
+    }
+
+    /// In a hard week only the follow-ups the owner asked for go out, at most one a day, worded
+    /// gently and with any moment they may connect to.
+    #[tokio::test]
+    async fn a_hard_week_holds_back_todo_nudges_and_softens_follow_ups() {
+        use crate::{
+            moment::store::{MomentStore, tests::add as add_moment},
+            mood::{
+                MoodLevel,
+                store::{MoodStore, tests::log as log_mood},
+            },
+        };
+
+        let now = timestamp();
+        let (_directory, pool, user_id) = test_database(now).await;
+        let store = ProactiveStore::new(pool.clone());
+        store
+            .set_enabled(user_id, true, Some(&test_delivery_target("owner")), now)
+            .await
+            .unwrap();
+        store.set_daily_limit(user_id, 3, now).await.unwrap();
+        insert_todo(
+            &pool,
+            user_id,
+            "overdue",
+            "high",
+            now - TimeDelta::hours(3),
+            now,
+        )
+        .await;
+        let interview = schedule_follow_up(&pool, user_id, "the interview", now).await;
+        add_moment(
+            &MomentStore::new(pool.clone()),
+            user_id,
+            "2026-08-28",
+            "Practiced interview questions with Ana",
+        )
+        .await;
+        let moods = MoodStore::new(pool.clone());
+        log_mood(&moods, user_id, MoodLevel::Rough, now - TimeDelta::days(1)).await;
+        log_mood(&moods, user_id, MoodLevel::Low, now - TimeDelta::days(2)).await;
+
+        let claim = store
+            .claim_next("checkin", now, now - TimeDelta::minutes(5))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(claim.subject, ProactiveSubject::FollowUp { id, .. } if id == interview.id)
+        );
+        assert!(claim.gentle);
+        assert_eq!(claim.related_moments.len(), 1);
+        assert!(!format!("{claim:?}").contains("gentle"), "never logged");
+        store
+            .fail_claim(&claim, "permanent", None, now)
+            .await
+            .unwrap();
+
+        // The overdue todo waits, and the day's single check-in is spent.
+        let later = now + TimeDelta::hours(MIN_INTERVAL_HOURS + 1);
+        let claim_later = async || {
+            store
+                .claim_next("checkin", later, later - TimeDelta::minutes(5))
+                .await
+                .unwrap()
+        };
+        assert!(claim_later().await.is_none());
+
+        // Once the week is no longer hard, the todo nudge goes out as usual.
+        moods.forget_all(user_id).await.unwrap();
+        let claim = claim_later().await.unwrap();
+        assert!(matches!(claim.subject, ProactiveSubject::Todo { .. }));
+        assert!(!claim.gentle);
+        assert!(claim.related_moments.is_empty());
     }
 
     #[tokio::test]

@@ -128,6 +128,11 @@ pub(crate) struct ProactiveClaim {
     pub(crate) model_alias: String,
     pub(crate) claim_token: Uuid,
     pub(crate) attempt: u32,
+    /// Whether the owner's week has been hard, so the message should be especially gentle. Never
+    /// shown to the owner or logged.
+    pub(crate) gentle: bool,
+    /// Moments that may relate to a follow-up's topic, which the message may mention.
+    pub(crate) related_moments: Vec<crate::moment::Moment>,
 }
 
 impl fmt::Debug for ProactiveClaim {
@@ -181,6 +186,10 @@ pub(crate) fn is_quiet(time: NaiveTime, start: NaiveTime, end: NaiveTime) -> boo
 pub(crate) enum ProactiveError {
     #[error("proactive database operation failed")]
     Orm(#[from] sea_orm::DbErr),
+    #[error(transparent)]
+    Mood(#[from] crate::mood::MoodError),
+    #[error(transparent)]
+    Moment(#[from] crate::moment::MomentError),
     #[error("proactive check-ins are unavailable")]
     Unavailable,
     #[error("proactive setting is invalid")]

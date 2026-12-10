@@ -176,60 +176,71 @@ impl MomentStore {
         recall: &Recall,
         limit: u64,
     ) -> Result<Vec<Moment>, MomentError> {
-        let from = recall.from.map(|date| date.format(DATE_FORMAT).to_string());
-        let to = recall.to.map(|date| date.format(DATE_FORMAT).to_string());
-        let Some(query) = &recall.query else {
-            let mut select = moment_entity::Entity::find()
-                .filter(moment_entity::Column::UserId.eq(user_id.as_i64()));
-            if let Some(from) = from {
-                select = select.filter(moment_entity::Column::HappenedOn.gte(from));
-            }
-            if let Some(to) = to {
-                select = select.filter(moment_entity::Column::HappenedOn.lte(to));
-            }
-            return select
-                .order_by_desc(moment_entity::Column::HappenedOn)
-                .order_by_desc(moment_entity::Column::CreatedAtUnix)
-                .limit(limit)
-                .all(&self.db)
-                .await?
-                .into_iter()
-                .map(Moment::try_from)
-                .collect();
-        };
-        let fts_query = safe_fts_query(query);
-        if fts_query.is_empty() {
-            return Ok(Vec::new());
+        self::recall(&self.db, user_id, recall, limit).await
+    }
+}
+
+/// Moments matching `recall`, on any connection, so a check-in claim can read them inside its own
+/// transaction.
+pub(crate) async fn recall<C: ConnectionTrait>(
+    connection: &C,
+    user_id: UserId,
+    recall: &Recall,
+    limit: u64,
+) -> Result<Vec<Moment>, MomentError> {
+    let from = recall.from.map(|date| date.format(DATE_FORMAT).to_string());
+    let to = recall.to.map(|date| date.format(DATE_FORMAT).to_string());
+    let Some(query) = &recall.query else {
+        let mut select = moment_entity::Entity::find()
+            .filter(moment_entity::Column::UserId.eq(user_id.as_i64()));
+        if let Some(from) = from {
+            select = select.filter(moment_entity::Column::HappenedOn.gte(from));
         }
-        moment_entity::Entity::find()
-            .from_raw_sql(Statement::from_sql_and_values(
-                DbBackend::Sqlite,
-                r#"
-                SELECT moments.id, moments.user_id, moments.happened_on, moments.text,
-                       moments.source, moments.idempotency_key, moments.created_at_unix,
-                       moments.updated_at_unix
-                FROM moments_fts
-                JOIN moments ON moments.rowid = moments_fts.rowid
-                WHERE moments_fts MATCH ?1 AND moments.user_id = ?2
-                    AND (?3 IS NULL OR moments.happened_on >= ?3)
-                    AND (?4 IS NULL OR moments.happened_on <= ?4)
-                ORDER BY bm25(moments_fts), moments.happened_on DESC
-                LIMIT ?5
-                "#,
-                [
-                    fts_query.into(),
-                    user_id.as_i64().into(),
-                    from.into(),
-                    to.into(),
-                    i64::try_from(limit).unwrap_or(i64::MAX).into(),
-                ],
-            ))
-            .all(&self.db)
+        if let Some(to) = to {
+            select = select.filter(moment_entity::Column::HappenedOn.lte(to));
+        }
+        return select
+            .order_by_desc(moment_entity::Column::HappenedOn)
+            .order_by_desc(moment_entity::Column::CreatedAtUnix)
+            .limit(limit)
+            .all(connection)
             .await?
             .into_iter()
             .map(Moment::try_from)
-            .collect()
+            .collect();
+    };
+    let fts_query = safe_fts_query(query);
+    if fts_query.is_empty() {
+        return Ok(Vec::new());
     }
+    moment_entity::Entity::find()
+        .from_raw_sql(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            r#"
+            SELECT moments.id, moments.user_id, moments.happened_on, moments.text,
+                   moments.source, moments.idempotency_key, moments.created_at_unix,
+                   moments.updated_at_unix
+            FROM moments_fts
+            JOIN moments ON moments.rowid = moments_fts.rowid
+            WHERE moments_fts MATCH ?1 AND moments.user_id = ?2
+                AND (?3 IS NULL OR moments.happened_on >= ?3)
+                AND (?4 IS NULL OR moments.happened_on <= ?4)
+            ORDER BY bm25(moments_fts), moments.happened_on DESC
+            LIMIT ?5
+            "#,
+            [
+                fts_query.into(),
+                user_id.as_i64().into(),
+                from.into(),
+                to.into(),
+                i64::try_from(limit).unwrap_or(i64::MAX).into(),
+            ],
+        ))
+        .all(connection)
+        .await?
+        .into_iter()
+        .map(Moment::try_from)
+        .collect()
 }
 
 async fn fetch<C: ConnectionTrait>(

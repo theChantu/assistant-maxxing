@@ -234,6 +234,8 @@ pub(crate) fn proactive_failure(error: ProactiveError) -> Result<CommandOutcome,
             "The proactive operation conflicts with its current state.",
         )),
         ProactiveError::Orm(_)
+        | ProactiveError::Mood(_)
+        | ProactiveError::Moment(_)
         | ProactiveError::Catalog(_)
         | ProactiveError::Identity(_)
         | ProactiveError::InvalidStoredValue(_)
