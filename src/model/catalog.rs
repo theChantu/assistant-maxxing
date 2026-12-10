@@ -417,15 +417,22 @@ impl ModelCatalogStore {
         now: DateTime<Utc>,
     ) -> Result<(), CatalogError> {
         self.require_admin(actor).await?;
+        let tx = self
+            .db
+            .begin_with_options(TransactionOptions {
+                sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+                ..Default::default()
+            })
+            .await?;
         let provider_id = model_provider::Entity::find()
             .filter(model_provider::Column::Name.eq(&model.provider_name))
             .filter(model_provider::Column::Enabled.eq(1))
-            .one(&self.db)
+            .one(&tx)
             .await?
             .ok_or(CatalogError::NotFound)?
             .id;
-        insert_profile(
-            &self.db,
+        let profile_id = insert_profile(
+            &tx,
             &model.alias,
             provider_id,
             &model.model_id,
@@ -435,6 +442,8 @@ impl ModelCatalogStore {
             now.timestamp(),
         )
         .await?;
+        set_first_default(&tx, profile_id, now).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -773,9 +782,7 @@ impl ModelCatalogStore {
                 .await?
             }
         };
-        tx.execute_raw(Statement::from_sql_and_values(DbBackend::Sqlite,
-            "INSERT INTO model_catalog_settings(id,default_model_profile_id,updated_at_unix) VALUES(1,?,?) ON CONFLICT(id) DO NOTHING",
-            [id.into(),now.timestamp().into()])).await?;
+        set_first_default(&tx, id, now).await?;
         let updated = user_setting::Entity::update_many()
             .col_expr(
                 user_setting::Column::SelectedModelProfileId,
@@ -955,6 +962,21 @@ fn capabilities_for(profile: &model_profile::Model) -> ModelCapabilities {
         parallel_tools: profile.supports_parallel_tools != 0,
         tool_choice: profile.supports_tool_choice != 0,
     }
+}
+
+async fn set_first_default(
+    tx: &sea_orm::DatabaseTransaction,
+    profile_id: i64,
+    now: DateTime<Utc>,
+) -> Result<(), sea_orm::DbErr> {
+    tx.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Sqlite,
+        "INSERT INTO model_catalog_settings(id,default_model_profile_id,updated_at_unix)
+         VALUES(1,?,?) ON CONFLICT(id) DO NOTHING",
+        [profile_id.into(), now.timestamp().into()],
+    ))
+    .await?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1452,9 +1474,7 @@ mod tests {
         assert_eq!(first, second);
     }
 
-    #[tokio::test]
-    async fn new_installation_can_offer_chatgpt_before_a_default_model_is_chosen() {
-        use sea_orm::EntityTrait;
+    async fn empty_catalog() -> (tempfile::TempDir, ModelCatalogStore, crate::identity::User) {
         let directory = tempfile::tempdir().expect("temp directory should be created");
         let options = SqliteConnectOptions::new()
             .filename(directory.path().join("assistant.db"))
@@ -1470,6 +1490,47 @@ mod tests {
         let catalog = ModelCatalogStore::new(pool);
 
         catalog.initialize(None, timestamp()).await.unwrap();
+        (directory, catalog, owner)
+    }
+
+    #[tokio::test]
+    async fn manual_model_add_sets_only_the_first_default() {
+        let (_dir, catalog, owner) = empty_catalog().await;
+        catalog.ensure_chatgpt_source(timestamp()).await.unwrap();
+        for alias in ["first", "second"] {
+            let model = NewModelProfile::new(
+                alias,
+                "chatgpt",
+                alias,
+                ModelCapabilities::default(),
+                8192,
+                2048,
+            )
+            .unwrap();
+            catalog
+                .add_model(owner.id, &model, timestamp())
+                .await
+                .unwrap();
+            assert_eq!(catalog.default_model().await.unwrap().alias, "first");
+            assert_eq!(
+                catalog.model_for_user(owner.id).await.unwrap().alias,
+                "first"
+            );
+        }
+        catalog
+            .set_default_model(owner.id, "second", timestamp())
+            .await
+            .unwrap();
+        assert_eq!(
+            catalog.model_for_user(owner.id).await.unwrap().alias,
+            "second"
+        );
+    }
+
+    #[tokio::test]
+    async fn new_installation_can_offer_chatgpt_before_a_default_model_is_chosen() {
+        use sea_orm::EntityTrait;
+        let (_dir, catalog, owner) = empty_catalog().await;
         catalog.ensure_chatgpt_source(timestamp()).await.unwrap();
         catalog.ensure_chatgpt_source(timestamp()).await.unwrap();
         let row = super::model_provider::Entity::find()

@@ -123,7 +123,7 @@ pub(super) fn draw_chat(frame: &mut ratatui::Frame<'_>, state: &mut WorkspaceSta
         areas[0],
     );
     if let Some(lines) = view.approval.as_ref().filter(|_| layout.approval > 0) {
-        draw_approval_card(frame, areas[1], state, lines);
+        draw_approval_card(frame, areas[1], state, lines, &mut hits);
     }
     if let Some(activity) = &state.activity {
         let line = activity_line(
@@ -151,6 +151,7 @@ fn draw_approval_card(
     area: Rect,
     state: &mut WorkspaceState,
     lines: &[Line<'static>],
+    hits: &mut Vec<Hit>,
 ) {
     let card = approval_card("Approval requested").border_style(Style::default().fg(theme::blend(
         Role::Warning,
@@ -173,28 +174,20 @@ fn draw_approval_card(
         .approval_scroll
         .min(u16::try_from(max_scroll).unwrap_or(u16::MAX));
     frame.render_widget(review.scroll((state.approval_scroll, 0)), body);
-    let mut keys = vec![Span::raw(" ")];
-    for (index, (key, label)) in [("l", "Later"), ("a", "Approve"), ("r", "Reject")]
-        .into_iter()
-        .enumerate()
-    {
-        let base = if index == 2 {
-            theme::danger()
-        } else {
-            theme::control()
-        };
-        keys.push(Span::styled(
-            format!(" {key} {label} "),
-            theme::selected(base, state.approval_selection == index),
-        ));
-        keys.push(Span::raw(" "));
-    }
-    keys.push(Span::styled("· Enter confirms", theme::muted()));
-    if max_scroll > 0 {
-        keys.push(Span::styled(" · PgUp/PgDn scroll", theme::muted()));
-    }
-    let row = Rect::new(inner.x, inner.bottom().saturating_sub(1), inner.width, 1);
-    frame.render_widget(Paragraph::new(Line::from(keys)), row);
+    hits.push((body, Click::Content));
+    let row = Rect::new(
+        inner.x,
+        inner.bottom().saturating_sub(1),
+        inner.width,
+        inner.height.min(1),
+    );
+    let remaining = workspace_ui::approval_controls(frame, row, state.approval_selection, hits);
+    let hint = if max_scroll > 0 {
+        "Enter confirms · PgUp/PgDn scroll"
+    } else {
+        "Enter confirms"
+    };
+    frame.render_widget(Paragraph::new(hint).style(theme::muted()), remaining);
 }
 
 /// "F2 workspace · Ctrl+D detach", and the approvals waiting, if any.

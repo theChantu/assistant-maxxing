@@ -250,9 +250,25 @@ pub(super) fn approval_buttons(
     hits: &mut Vec<Hit>,
 ) {
     let block = Block::default().borders(Borders::TOP);
-    let mut row = block.inner(area);
+    let row = block.inner(area);
     frame.render_widget(block, area);
-    for (index, label) in ["Later", "Approve", "Reject"].iter().enumerate() {
+    approval_controls(frame, row, selected, hits);
+}
+
+pub(super) fn approval_controls(
+    frame: &mut ratatui::Frame<'_>,
+    mut row: Rect,
+    selected: usize,
+    hits: &mut Vec<Hit>,
+) -> Rect {
+    let labels = if row.width >= 34 {
+        ["l Later", "a Approve", "r Reject"]
+    } else if row.width >= 28 {
+        ["Later", "Approve", "Reject"]
+    } else {
+        ["l", "a", "r"]
+    };
+    for (index, label) in labels.iter().enumerate() {
         button(
             frame,
             &mut row,
@@ -281,6 +297,7 @@ pub(super) fn approval_buttons(
         },
         hits,
     );
+    row
 }
 
 pub(super) fn choice_rows<'a>(
@@ -426,6 +443,11 @@ pub(super) async fn handle_mouse(
     if mouse.kind != MouseEventKind::Down(MouseButton::Left) {
         return Ok(());
     }
+    if state.active_approval().is_some()
+        && !matches!(target, Some(Click::Approval(_) | Click::Confirm))
+    {
+        return Ok(());
+    }
     let key = match target {
         Some(Click::Switcher) => {
             state.workspace_menu = if state.workspace_menu.is_some() {
@@ -567,6 +589,90 @@ mod tests {
         assert!(state.pending.is_none());
         assert!(state.active_approval().is_some());
         click(&mut state, Click::Confirm, 50, 12).await;
+        assert!(state.pending.is_some());
+        assert!(state.approval_queue.is_empty());
+    }
+
+    #[tokio::test]
+    async fn chat_approval_clicks_follow_visible_labels_after_resizing() {
+        let client =
+            LocalControlClient::new("127.0.0.1:1".parse().unwrap(), "test".into()).unwrap();
+        for width in [64, 30] {
+            let mut state = WorkspaceState::default();
+            state.queue_approvals(&[crate::terminal::control::ControlApproval {
+                id: "pending".into(),
+                text: "Review the proposed change before deciding on this request".into(),
+            }]);
+            for (label, selection) in [
+                ("deciding", 0),
+                ("Reject", 2),
+                ("Later", 0),
+                ("Approve", 1),
+                ("Confirm", 1),
+            ] {
+                let buffer = super::super::chat_view::draw_chat_for_test(&mut state, width, 20);
+                let (column, row) = buffer
+                    .content
+                    .chunks(usize::from(width))
+                    .enumerate()
+                    .find_map(|(y, row)| {
+                        let line = row.iter().map(|cell| cell.symbol()).collect::<String>();
+                        line.find(label)
+                            .map(|offset| (line[..offset].chars().count() as u16, y as u16))
+                    })
+                    .expect("label should be visible");
+                handle_mouse(
+                    &client,
+                    &mut state,
+                    MouseEvent {
+                        kind: MouseEventKind::Down(MouseButton::Left),
+                        column,
+                        row,
+                        modifiers: KeyModifiers::NONE,
+                    },
+                )
+                .await
+                .unwrap();
+                if label == "Confirm" {
+                    assert!(state.pending.is_some());
+                    assert!(state.approval_queue.is_empty());
+                } else {
+                    assert_eq!(state.approval_selection, selection);
+                    assert!(state.active_approval().is_some());
+                    assert!(state.pending.is_none());
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_approval_shortcuts_only_select_until_enter() {
+        let client =
+            LocalControlClient::new("127.0.0.1:1".parse().unwrap(), "test".into()).unwrap();
+        let mut state = WorkspaceState::default();
+        state.queue_approvals(&[crate::terminal::control::ControlApproval {
+            id: "pending".into(),
+            text: "Review".into(),
+        }]);
+        for (key, index) in [('a', 1), ('r', 2), ('l', 0), ('a', 1)] {
+            handle_key(
+                &client,
+                &mut state,
+                KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE),
+            )
+            .await
+            .unwrap();
+            assert_eq!(state.approval_selection, index);
+            assert!(state.active_approval().is_some());
+            assert!(state.pending.is_none());
+        }
+        handle_key(
+            &client,
+            &mut state,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        )
+        .await
+        .unwrap();
         assert!(state.pending.is_some());
         assert!(state.approval_queue.is_empty());
     }

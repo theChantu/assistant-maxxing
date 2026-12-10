@@ -73,21 +73,10 @@ pub(super) async fn handle_key(
         return Ok(None);
     }
     if state.active_approval().is_some() {
-        let shortcut = match key.code {
-            KeyCode::Char('l') => Some(0),
-            KeyCode::Char('a') => Some(1),
-            KeyCode::Char('r') => Some(2),
-            _ => None,
-        };
-        if let Some(selection) = shortcut {
-            state.approval_selection = selection;
-        }
-        let key_code = if shortcut.is_some() {
-            KeyCode::Enter
-        } else {
-            key.code
-        };
-        match key_code {
+        match key.code {
+            KeyCode::Char('l') => state.approval_selection = 0,
+            KeyCode::Char('a') => state.approval_selection = 1,
+            KeyCode::Char('r') => state.approval_selection = 2,
             KeyCode::Left | KeyCode::Up => {
                 state.approval_selection = (state.approval_selection + 2) % 3
             }
