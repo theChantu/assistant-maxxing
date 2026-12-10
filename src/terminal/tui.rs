@@ -33,13 +33,13 @@ use ratatui::{
 };
 use thiserror::Error;
 mod chat;
+mod chat_view;
 mod completion;
 mod composer;
 mod dashboards;
 mod draw;
 mod game;
 mod highlight;
-mod inline;
 mod keys;
 mod live;
 mod markdown;
@@ -57,7 +57,6 @@ use completion::*;
 use dashboards::*;
 use draw::*;
 use game::*;
-use inline::ChatScreen;
 use keys::*;
 use live::LiveReply;
 use markdown::*;
@@ -201,7 +200,6 @@ impl Tab {
 
 #[derive(Clone, Debug)]
 struct Activity {
-    operation_id: String,
     started: std::time::Instant,
     verb: &'static str,
 }
@@ -267,6 +265,11 @@ struct WorkspaceState {
     history_draft: String,
     /// The composer's cursor, as a distance in bytes from the end of `input`.
     cursor_back: usize,
+    /// How many rows the chat is scrolled up from the newest message; 0 follows new messages.
+    chat_scroll: usize,
+    /// The conversation's height in rows when last drawn, and the rows it had to show it in.
+    chat_rows: usize,
+    chat_page: u16,
     /// The tab the workspace last drew, and the tab its underline is sliding away from.
     drawn_tab: Tab,
     tab_slide: Option<(Tab, std::time::Instant)>,
@@ -332,6 +335,9 @@ impl Default for WorkspaceState {
             history_index: None,
             history_draft: String::new(),
             cursor_back: 0,
+            chat_scroll: 0,
+            chat_rows: 0,
+            chat_page: 0,
             drawn_tab: Tab::Chat,
             tab_slide: None,
             approval_seen: None,

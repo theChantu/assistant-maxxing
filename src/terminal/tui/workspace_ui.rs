@@ -9,6 +9,8 @@ pub(super) enum Click {
     Workspace(Tab),
     Docs,
     Content,
+    /// The conversation on the chat screen.
+    Transcript,
     Dashboard(usize),
     Model(usize),
     Argument(usize),
@@ -409,6 +411,11 @@ pub(super) async fn handle_mouse(
                     state.model_index.saturating_sub(1)
                 }
             }
+            Some(Click::Transcript) => state.scroll_chat(if down {
+                crate::terminal::tui::chat_view::WHEEL_ROWS
+            } else {
+                -crate::terminal::tui::chat_view::WHEEL_ROWS
+            }),
             Some(Click::Content | Click::Dashboard(_)) => {
                 scroll_view(state, if down { 3 } else { -3 })
             }
@@ -604,7 +611,7 @@ mod tests {
             format: ChatFormat::Success,
             ..ChatEntry::notice("Key saved")
         });
-        let chat = super::super::inline::draw_live_for_test(&mut state, 0, 70, 30);
+        let chat = super::super::chat_view::draw_chat_for_test(&mut state, 70, 30);
         assert_eq!(cell_for(&chat, "› question").fg, Role::Accent.color());
         assert_eq!(cell_for(&chat, "question").fg, Color::Reset);
         assert_eq!(cell_for(&chat, "question").bg, Role::UserBand.color());

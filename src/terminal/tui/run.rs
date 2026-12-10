@@ -53,7 +53,7 @@ const IDLE_WAKE: Duration = Duration::from_millis(250);
 
 pub(super) async fn run_attached(client: &LocalControlClient) -> Result<Exit, TuiError> {
     theme::detect();
-    let mut screens = Screens::enter()?;
+    let mut screen = Screen::enter()?;
     let mut state = WorkspaceState::default();
     state.reload_transcript(client).await;
     state.approval_count = client.approval_count().await.ok();
@@ -81,7 +81,7 @@ pub(super) async fn run_attached(client: &LocalControlClient) -> Result<Exit, Tu
             });
         }
         state.advance_frame();
-        screens.render(&mut state)?;
+        screen.render(&mut state)?;
         let wake = if state.animating() {
             motion::FRAME
         } else {
@@ -135,13 +135,9 @@ pub(super) async fn run_attached(client: &LocalControlClient) -> Result<Exit, Tu
                 continue;
             }
             drop(events);
-            // The conversation stays in the scrollback while the game runs; keep track of it so
-            // returning doesn't print it again.
-            let printer = std::mem::take(&mut screens.chat.printer);
-            drop(screens);
+            drop(screen);
             let game_result = launch_game(client).await;
-            screens = Screens::enter()?;
-            screens.chat.printer = printer;
+            screen = Screen::enter()?;
             events = EventStream::new();
             record_game_result(&mut state, game_result);
             last_live_refresh = tokio::time::Instant::now();
@@ -167,11 +163,10 @@ pub(super) fn scroll_view(state: &mut WorkspaceState, delta: i16) {
     }
 }
 
-/// The terminal while the workspace is attached: the inline chat on the main screen, and the
-/// full-screen workspace on the alternate screen while a workspace tab is open.
-pub(super) struct Screens {
-    chat: ChatScreen,
-    workspace: Option<Terminal<CrosstermBackend<io::Stdout>>>,
+/// The terminal while the workspace is attached: the full screen, with the chat or a workspace
+/// tab drawn on it, and the mouse reporting clicks and the wheel.
+pub(super) struct Screen {
+    terminal: Terminal<CrosstermBackend<io::Stdout>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -180,63 +175,54 @@ pub(super) enum Exit {
     Shutdown,
 }
 
-impl Screens {
+impl Screen {
     pub(super) fn enter() -> Result<Self, TuiError> {
         enable_raw_mode()?;
-        if let Err(error) = execute!(io::stdout(), EnableBracketedPaste) {
-            let _ = disable_raw_mode();
+        let mut stdout = io::stdout();
+        if let Err(error) = execute!(
+            stdout,
+            EnterAlternateScreen,
+            EnableMouseCapture,
+            EnableBracketedPaste
+        ) {
+            restore_terminal();
             return Err(error.into());
         }
-        match ChatScreen::new() {
-            Ok(chat) => Ok(Self {
-                chat,
-                workspace: None,
-            }),
+        match Terminal::new(CrosstermBackend::new(stdout)) {
+            Ok(terminal) => Ok(Self { terminal }),
             Err(error) => {
-                let _ = execute!(io::stdout(), DisableBracketedPaste);
-                let _ = disable_raw_mode();
-                Err(error)
+                restore_terminal();
+                Err(error.into())
             }
         }
     }
 
-    /// Draws the chat inline, or the workspace full-screen when a workspace tab is open,
-    /// switching screens when the tab moves between them.
     pub(super) fn render(&mut self, state: &mut WorkspaceState) -> Result<(), TuiError> {
-        if state.tab == Tab::Chat {
-            if let Some(mut workspace) = self.workspace.take() {
-                execute!(
-                    workspace.backend_mut(),
-                    DisableMouseCapture,
-                    LeaveAlternateScreen
-                )?;
-                self.chat.redraw()?;
+        self.terminal.draw(|frame| {
+            if state.tab == Tab::Chat {
+                draw_chat(frame, state);
+            } else {
+                draw(frame, state);
             }
-            return self.chat.render(state);
-        }
-        if self.workspace.is_none() {
-            let mut stdout = io::stdout();
-            execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
-            self.workspace = Some(Terminal::new(CrosstermBackend::new(stdout))?);
-        }
-        if let Some(workspace) = &mut self.workspace {
-            workspace.draw(|frame| draw(frame, state))?;
-        }
+        })?;
         Ok(())
     }
 }
 
-impl Drop for Screens {
+impl Drop for Screen {
     fn drop(&mut self) {
-        if let Some(mut workspace) = self.workspace.take() {
-            let _ = execute!(
-                workspace.backend_mut(),
-                DisableMouseCapture,
-                LeaveAlternateScreen
-            );
-        }
-        let _ = self.chat.clear();
-        let _ = execute!(io::stdout(), DisableBracketedPaste);
-        let _ = disable_raw_mode();
+        let _ = self.terminal.show_cursor();
+        restore_terminal();
     }
+}
+
+/// Gives the terminal back as it was before the workspace attached.
+fn restore_terminal() {
+    let _ = execute!(
+        io::stdout(),
+        DisableBracketedPaste,
+        DisableMouseCapture,
+        LeaveAlternateScreen
+    );
+    let _ = disable_raw_mode();
 }

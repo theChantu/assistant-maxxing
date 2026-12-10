@@ -2,7 +2,7 @@ use super::*;
 
 use ratatui::widgets::BorderType;
 
-use super::inline::{LiveView, approval_card};
+use super::chat_view::{approval_card, chat_view};
 
 /// The full-screen workspace: every tab but the chat, which lives inline.
 pub(super) fn draw(frame: &mut ratatui::Frame<'_>, state: &mut WorkspaceState) {
@@ -101,16 +101,13 @@ pub(super) fn draw(frame: &mut ratatui::Frame<'_>, state: &mut WorkspaceState) {
 }
 
 /// The chat's live area, under what the scrollback already holds.
-pub(super) fn draw_chat(
-    frame: &mut ratatui::Frame<'_>,
-    state: &mut WorkspaceState,
-    view: &LiveView,
-) {
+pub(super) fn draw_chat(frame: &mut ratatui::Frame<'_>, state: &mut WorkspaceState) {
+    let view = chat_view(state, frame.area().width, frame.area().height);
     let layout = view.layout;
     let areas = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(layout.reply),
+            Constraint::Length(layout.transcript),
             Constraint::Length(layout.approval),
             Constraint::Length(layout.activity),
             Constraint::Length(layout.composer),
@@ -118,17 +115,13 @@ pub(super) fn draw_chat(
             Constraint::Length(layout.status),
         ])
         .split(frame.area());
-    if layout.reply > 0 {
-        // Only the newest lines of a long reply fit; the whole reply prints once it is done.
-        let reply = Paragraph::new(Text::from(view.reply.clone())).wrap(Wrap { trim: false });
-        let overflow = reply
-            .line_count(areas[0].width)
-            .saturating_sub(usize::from(areas[0].height));
-        frame.render_widget(
-            reply.scroll((u16::try_from(overflow).unwrap_or(u16::MAX), 0)),
-            areas[0],
-        );
-    }
+    let mut hits = vec![(areas[0], Click::Transcript)];
+    frame.render_widget(
+        Paragraph::new(Text::from(view.transcript))
+            .wrap(Wrap { trim: false })
+            .scroll((view.skip, 0)),
+        areas[0],
+    );
     if let Some(lines) = view.approval.as_ref().filter(|_| layout.approval > 0) {
         draw_approval_card(frame, areas[1], state, lines);
     }
@@ -146,10 +139,10 @@ pub(super) fn draw_chat(
         );
         frame.render_widget(Paragraph::new(line), row);
     }
-    let mut hits = Vec::new();
     draw_composer(frame, areas[3], state, Line::default());
     draw_popups(frame, areas[4], state, &mut hits);
     frame.render_widget(Paragraph::new(status_line(state, areas[5].width)), areas[5]);
+    state.hits = hits;
 }
 
 /// An approval in the chat: its summary in a rounded card, and the keys that decide it.
@@ -213,6 +206,13 @@ pub(super) fn status_line(state: &WorkspaceState, width: u16) -> Line<'static> {
     if let Some(error) = state.transcript_error {
         parts.push(StatusPart::new(error.to_owned(), theme::danger(), 0));
     }
+    if state.tab == Tab::Chat && state.chat_scroll > 0 {
+        parts.push(StatusPart::new(
+            "↓ newer below · PgDn".to_owned(),
+            theme::fg(Role::Accent),
+            0,
+        ));
+    }
     if let Some(count) = state.approval_count.filter(|count| *count > 0) {
         parts.push(StatusPart::new(
             format!("{count} approval{}", if count == 1 { "" } else { "s" }),
@@ -236,7 +236,7 @@ pub(super) fn status_line(state: &WorkspaceState, width: u16) -> Line<'static> {
         1,
     ));
     parts.push(StatusPart::new(
-        "Esc Esc rewind · Ctrl+D detach".to_owned(),
+        "PgUp scroll · Esc Esc rewind · Ctrl+D detach".to_owned(),
         theme::muted(),
         4,
     ));
@@ -532,7 +532,7 @@ mod tests {
         state.approval_count = Some(2);
         assert_eq!(
             text(&status_line(&state, 200)),
-            "  Juno · 2 approvals · gpt-5 · project: garden · F2 workspace · Esc Esc rewind · Ctrl+D detach"
+            "  Juno · 2 approvals · gpt-5 · project: garden · F2 workspace · PgUp scroll · Esc Esc rewind · Ctrl+D detach"
         );
         assert_eq!(
             text(&status_line(&state, 70)),
@@ -543,6 +543,12 @@ mod tests {
             "  Juno · 2 approvals · gpt-5 · F2 workspace"
         );
         assert_eq!(text(&status_line(&state, 10)), "  Juno · 2 approvals");
+        state.chat_scroll = 5;
+        assert_eq!(
+            text(&status_line(&state, 40)),
+            "  Juno · ↓ newer below · PgDn · 2 approvals",
+            "scrolled up, the way back stays in sight"
+        );
     }
 
     #[test]

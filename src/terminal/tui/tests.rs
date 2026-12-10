@@ -607,7 +607,7 @@ async fn submission_shows_message_before_request_finishes_and_retry_reuses_turn(
 }
 
 #[test]
-fn the_live_area_shows_the_reply_being_written_above_the_composer() {
+fn the_reply_being_written_shows_its_newest_words_above_the_composer() {
     let mut state = WorkspaceState::default();
     state.append_chat(ChatEntry::notice("already printed"));
     state.show_chat_turn(
@@ -617,24 +617,20 @@ fn the_live_area_shows_the_reply_being_written_above_the_composer() {
         super::ChatFormat::Markdown,
     );
     state.activity = Some(super::Activity {
-        operation_id: "op".into(),
         started: std::time::Instant::now(),
         verb: "Pondering",
     });
-    let mut printer = super::inline::Printer::default();
-    assert_eq!(
-        printer.take(&state.chat, Some("op")),
-        [ChatEntry::notice("already printed")]
-    );
-
-    let buffer = super::inline::draw_live_for_test(&mut state, printer.printed(), 36, 14);
+    let buffer = super::chat_view::draw_chat_for_test(&mut state, 36, 14);
     let rows = buffer
         .content
         .chunks(36)
         .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
         .collect::<Vec<_>>();
     let screen = rows.join("\n");
-    assert!(!screen.contains("already printed"), "{screen}");
+    assert!(
+        !screen.contains("already printed"),
+        "older messages scroll out of sight: {screen}"
+    );
     assert!(screen.contains("latest words"), "{screen}");
     assert!(screen.contains("Pondering…"), "{screen}");
     assert!(rows.iter().any(|row| row.starts_with("╭")), "{screen}");
@@ -653,7 +649,7 @@ fn an_approval_waits_in_a_card_above_the_composer() {
         id: "first".into(),
         text: "Create todo\nBuy milk".into(),
     }]);
-    let buffer = super::inline::draw_live_for_test(&mut state, 0, 60, 20);
+    let buffer = super::chat_view::draw_chat_for_test(&mut state, 60, 20);
     let screen = buffer
         .content
         .chunks(60)
@@ -974,7 +970,6 @@ fn action(id: &str, status: &str) -> RoutineActionControlItem {
 #[test]
 fn a_running_command_shows_a_spinner_a_verb_and_the_time_so_far() {
     let activity = super::Activity {
-        operation_id: "op".into(),
         started: std::time::Instant::now(),
         verb: "Pondering",
     };
@@ -1261,4 +1256,24 @@ fn each_kind_of_turn_has_its_marker_and_wrapped_text_hangs_under_it() {
             "● Error: down",
         ]
     );
+}
+
+#[tokio::test]
+async fn page_keys_scroll_the_chat_a_screen_at_a_time() {
+    let client =
+        super::LocalControlClient::new("127.0.0.1:1".parse().unwrap(), "test".into()).unwrap();
+    let mut state = WorkspaceState::default();
+    for n in 0..30 {
+        state.append_chat(ChatEntry::notice(format!("note {n}")));
+    }
+    super::chat_view::draw_chat_for_test(&mut state, 40, 16);
+    assert_eq!(state.chat_page, 12);
+    super::handle_key(&client, &mut state, key(KeyCode::PageUp))
+        .await
+        .unwrap();
+    assert_eq!(state.chat_scroll, 10);
+    super::handle_key(&client, &mut state, key(KeyCode::PageDown))
+        .await
+        .unwrap();
+    assert_eq!(state.chat_scroll, 0);
 }

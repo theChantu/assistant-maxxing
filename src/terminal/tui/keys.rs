@@ -227,6 +227,8 @@ pub(super) async fn handle_key(
         KeyCode::Down if state.tab == Tab::Today => state.select_next_today(),
         KeyCode::Up => state.scroll = state.scroll.saturating_sub(1),
         KeyCode::Down => state.scroll = state.scroll.saturating_add(1),
+        KeyCode::PageUp if state.tab == Tab::Chat => state.scroll_chat(-state.chat_page_rows()),
+        KeyCode::PageDown if state.tab == Tab::Chat => state.scroll_chat(state.chat_page_rows()),
         KeyCode::PageUp => scroll_view(state, -10),
         KeyCode::PageDown => scroll_view(state, 10),
         KeyCode::Backspace => state.edit_input(composer::backspace),
@@ -241,6 +243,7 @@ pub(super) async fn handle_key(
             } else if state.pending.is_none() {
                 let input = std::mem::take(&mut state.input);
                 state.cursor_back = 0;
+                state.chat_scroll = 0;
                 state.command_hint_index = 0;
                 state.record_input(&input);
                 let operation_id = state

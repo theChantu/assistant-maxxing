@@ -56,14 +56,16 @@ cargo run -- --headless
 cargo run -- --attach
 ```
 
-The chat runs inline, like a coding CLI: finished messages become ordinary terminal text, so your
-terminal's own scrolling, selection, and copy work on them. Below them, a live area shows the reply
-as it streams in, a spinner with the time so far and the tool being used, any approval waiting on
-you, the composer, and a status line with the companion's name, the model, the project, and pending
+The chat fills the terminal. The conversation scrolls above a composer that stays at the bottom,
+following the newest message until you scroll up with the mouse wheel or `PgUp`; new messages then
+wait below without moving what you're reading. Between the two sit the reply as it streams in, a
+spinner with the time so far and the tool being used, and any approval waiting on you; under the
+composer, a status line with the companion's name, the model, the project, and pending
 approvals. Your messages sit on a band behind `›`; replies hang under `●`, command output under
 `⎿`. Replies render Markdown, with syntax-highlighted code blocks on their own background and
 tables with aligned columns. Colours use truecolor when the terminal reports it (`COLORTERM` or
-Windows Terminal) and the 256-colour palette otherwise.
+Windows Terminal) and the 256-colour palette otherwise. The workspace takes the mouse for scrolling
+and clicks, so select text to copy with `Shift` held (in most terminals).
 
 | Key | In the chat |
 | --- | --- |
@@ -73,16 +75,17 @@ Windows Terminal) and the 256-colour palette otherwise.
 | `Ctrl+←` `→`, `Alt+←` `→` | Move by word |
 | `Ctrl+W`, `Ctrl+U` | Delete the word before the cursor, or back to the line start |
 | `↑` `↓` | Move between lines, then walk the last 100 messages and commands |
+| `PgUp` `PgDn`, mouse wheel | Scroll the conversation |
 | `a` / `r` / `l` | Approve, reject, or decide later on an approval card |
 | `Esc Esc` | Clear the draft, or open the rewind picker: `r` retries an unanswered message, `v` reverts one |
 | `F2` | Open the workspace |
 | `Ctrl+D` | Detach (on an empty composer), leaving workers running |
 | `Ctrl+C` | Shut down the runtime |
 
-`F2` opens the workspace full-screen: Today, Todos, Projects, Schedule, Approvals, Actions,
+`F2` opens the workspace: Today, Todos, Projects, Schedule, Approvals, Actions,
 Routines, Inbox, Memory, and Status tabs over the same application services as Telegram and HTTP.
-Click a tab name or use `Tab` and `Shift+Tab` to switch; `Esc` returns to the chat with its
-scrollback as it was. The Today tab refreshes a
+Click a tab name or use `Tab` and `Shift+Tab` to switch; `Esc` returns to the chat where you
+left it. The Today tab refreshes a
 deterministic local-day briefing every 30 seconds without calling a model or storing generated text.
 Its selection survives refreshes: `Enter` opens available details, `F6` completes the selected todo
 or approves a selected approval or routine proposal, and cancels a selected reminder. `F7` rejects

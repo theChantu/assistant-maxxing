@@ -320,6 +320,21 @@ impl WorkspaceState {
         self.command_hint_index = 0;
     }
 
+    /// Scrolls the chat by `delta` rows: negative toward older messages, positive back toward
+    /// the newest. Drawing keeps it within the conversation.
+    pub(super) fn scroll_chat(&mut self, delta: isize) {
+        self.chat_scroll = if delta < 0 {
+            self.chat_scroll.saturating_add(delta.unsigned_abs())
+        } else {
+            self.chat_scroll.saturating_sub(delta.unsigned_abs())
+        };
+    }
+
+    /// Rows a Page Up or Page Down moves the chat: a screenful, keeping two rows of context.
+    pub(super) fn chat_page_rows(&self) -> isize {
+        isize::try_from(self.chat_page.saturating_sub(2).max(1)).unwrap_or(1)
+    }
+
     /// Replaces the composer's text, with the cursor at its end.
     pub(super) fn set_input(&mut self, input: String) {
         self.input = input;
@@ -428,7 +443,6 @@ impl WorkspaceState {
     ) {
         self.busy = true;
         self.activity = Some(Activity {
-            operation_id: operation_id.clone(),
             started: std::time::Instant::now(),
             verb: motion::verb(&operation_id),
         });
