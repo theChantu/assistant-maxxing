@@ -169,9 +169,33 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ),
 ];
 
+/// Makes the sqlite-vec extension (`vec0` tables and `vec_*` functions) available to every SQLite
+/// connection opened from now on in this process. Idempotent; call it before opening a pool.
+pub(crate) fn register_sqlite_vec() {
+    static REGISTER: std::sync::Once = std::sync::Once::new();
+    REGISTER.call_once(|| {
+        type EntryPoint = unsafe extern "C" fn(
+            *mut libsqlite3_sys::sqlite3,
+            *mut *mut std::ffi::c_char,
+            *const libsqlite3_sys::sqlite3_api_routines,
+        ) -> std::ffi::c_int;
+        // SAFETY: `sqlite3_vec_init` is the extension's C entry point, which has exactly the
+        // `EntryPoint` signature SQLite calls auto extensions with; the `sqlite-vec` crate only
+        // declares it without arguments. Registration happens once, before any connection that
+        // relies on it is opened.
+        unsafe {
+            let entry_point = std::mem::transmute::<*const (), EntryPoint>(
+                sqlite_vec::sqlite3_vec_init as *const (),
+            );
+            libsqlite3_sys::sqlite3_auto_extension(Some(entry_point));
+        }
+    });
+}
+
 pub(crate) async fn connect(
     settings: &StorageSettings,
 ) -> Result<DatabaseConnection, StorageError> {
+    register_sqlite_vec();
     let mut options = ConnectOptions::new(&settings.database_url);
     options
         .max_connections(5)
@@ -263,6 +287,7 @@ async fn validate_backup(path: &Path) -> Result<(), OperatorStorageError> {
     if !path.is_file() {
         return Err(OperatorStorageError::InvalidBackup);
     }
+    register_sqlite_vec();
     let mut options = ConnectOptions::new(database_url_for_path(path));
     options
         .max_connections(1)
@@ -369,6 +394,7 @@ fn remove_sqlite_sidecars(database: &Path) -> io::Result<()> {
 pub(crate) async fn connect_with_options(
     options: SqliteConnectOptions,
 ) -> Result<SqlitePool, StorageError> {
+    register_sqlite_vec();
     let pool = SqlitePool::connect_with(options).await?;
     let db = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone());
     run_migrations(&db).await?;
@@ -486,6 +512,52 @@ mod tests {
             MIGRATIONS.len() as i64
         );
         db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sqlite_vec_is_available_and_reads_our_vectors() {
+        let directory = tempfile::tempdir().unwrap();
+        let pool = connect_with_options(
+            SqliteConnectOptions::new()
+                .filename(directory.path().join("assistant.db"))
+                .create_if_missing(true),
+        )
+        .await
+        .unwrap();
+        let version: String = sqlx::query_scalar("SELECT vec_version()")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(version.starts_with('v'), "{version}");
+        sqlx::query(
+            "CREATE VIRTUAL TABLE probe USING vec0(
+                user_id integer partition key,
+                at integer,
+                embedding float[3] distance_metric=cosine
+            )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        for (rowid, vector) in [(7_i64, [1.0_f32, 0.0, 0.0]), (9, [0.0, 1.0, 0.0])] {
+            sqlx::query("INSERT INTO probe (rowid, user_id, at, embedding) VALUES (?, 1, 5, ?)")
+                .bind(rowid)
+                .bind(crate::recall::vector::encode(&vector))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let nearest: Vec<(i64, f64)> = sqlx::query_as(
+            "SELECT rowid, distance FROM probe
+             WHERE embedding MATCH ? AND k = 2 AND user_id = 1 AND at >= 0 AND at < 10
+             ORDER BY distance",
+        )
+        .bind(crate::recall::vector::encode(&[0.9, 0.1, 0.0]))
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(nearest[0].0, 7);
+        assert!(nearest[0].1 < nearest[1].1);
     }
 
     #[tokio::test]

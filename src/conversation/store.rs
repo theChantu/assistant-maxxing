@@ -2027,7 +2027,7 @@ impl ConversationStore {
 
     /// The owner's messages within the filters that have a current vector from `meaning`'s
     /// model, with their similarity to it.
-    async fn similar_messages(
+    pub(crate) async fn similar_messages(
         &self,
         user_id: UserId,
         search: &super::search::HistorySearch,

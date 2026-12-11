@@ -28,11 +28,13 @@ pulldown-cmark = { version = "0.13.0", default-features = false }
 reqwest = { version = "0.13.3", default-features = false, features = ["form", "json", "rustls"] }
 ratatui = { version = "0.29.0", features = ["unstable-rendered-line-info"] }
 rpassword = "7.3.1"
+libsqlite3-sys = "0.37"
 keyring = { version = "3.6.3", features = ["windows-native", "apple-native", "sync-secret-service", "crypto-rust", "vendored"] }
 sea-orm = { version = "2.0.3", default-features = false, features = ["macros", "runtime-tokio", "sqlx-sqlite"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
 sha2 = "0.10.9"
+sqlite-vec = "0.1"
 sqlx = { version = "0.9.0", default-features = false, features = ["macros", "runtime-tokio", "sqlite-bundled"] }
 subtle = "2.6.1"
 syntect = { version = "5.2", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }

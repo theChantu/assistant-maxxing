@@ -5,6 +5,8 @@
 //! are to the query's, and the two rankings are fused. If the model never loads, search simply
 //! stays keyword-only. `evals/recall-suite.json` measures the gain (see the README).
 
+#[cfg(test)]
+mod benchmark;
 pub(crate) mod embedder;
 #[cfg(test)]
 mod evaluation;
