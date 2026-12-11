@@ -1,5 +1,6 @@
 //! How project command results are shown to the owner.
 
+use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 
 use crate::{
@@ -7,7 +8,10 @@ use crate::{
         presentation::*,
         window::{After, Window, WindowAction, WindowItem},
     },
-    project::{Project, ProjectDetails, ProjectHealth, ProjectReviewItem, ProjectStatus},
+    project::{
+        Project, ProjectDetails, ProjectHealth, ProjectReviewItem, ProjectStatus,
+        notes::{ProjectCatchUp, ProjectNote},
+    },
 };
 
 pub(crate) const MAX_PROJECT_OUTPUT_BYTES: usize = 8 * 1024;
@@ -19,11 +23,9 @@ pub(crate) fn projects(projects: &[Project]) -> String {
     let mut output = String::from("Projects:");
     for project in projects {
         let line = format!(
-            "\n{} | revision {} | {} | {}",
-            project.id,
-            project.revision,
+            "\n{} | {}",
+            safe_content(&project.name),
             project.status.as_str(),
-            safe_content(&project.name)
         );
         if output.len().saturating_add(line.len()) > MAX_PROJECT_OUTPUT_BYTES {
             return append_bounded_suffix(
@@ -39,75 +41,132 @@ pub(crate) fn projects(projects: &[Project]) -> String {
 
 pub(crate) fn project_resumed(
     resumed: &crate::application::ResumedProject,
-    timezone: chrono_tz::Tz,
+    timezone: Tz,
+    now: DateTime<Utc>,
 ) -> String {
     let project = &resumed.project;
     let opened = match resumed.last_active_at {
         Some(at) => format!(
-            "Resumed \"{}\" in its conversation last active {} ({}).",
+            "Resumed \"{}\" in its conversation last active {}.",
             safe_content(&project.name),
-            at.with_timezone(&timezone).format("%Y-%m-%d"),
-            resumed.conversation_id
+            short_time(at, timezone, now),
         ),
         None => format!(
-            "Started a conversation for \"{}\" ({}); it is attached to the project.",
+            "Started a conversation for \"{}\"; it is attached to the project.",
             safe_content(&project.name),
-            resumed.conversation_id
         ),
     };
-    format!(
-        "{opened}\nThis project's memories apply here.\nCatch up: /project catchup {}",
-        project.id
+    format!("{opened}\nThis project's memories apply here. Ask me where we left off to catch up.")
+}
+
+/// A day as the owner reads it, from a time.
+fn day(at: DateTime<Utc>, timezone: Tz, now: DateTime<Utc>) -> String {
+    short_date(
+        at.with_timezone(&timezone).date_naive(),
+        now.with_timezone(&timezone).date_naive(),
     )
 }
 
-/// One note line: its date, kind, status, quoted content, and where it came from.
-fn project_note_line(note: &crate::project::notes::ProjectNote) -> String {
+/// What a note is: its kind and status, when it was made, and by whom.
+fn note_meta(note: &ProjectNote, timezone: Tz, now: DateTime<Utc>) -> String {
     let source = if note.source_role == "user" {
         "you"
     } else {
         "assistant"
     };
-    let mut line = format!(
-        "{} | {} | {} | “{}”\n  {} said it: /history exchange {}",
-        note.created_at.format("%Y-%m-%d"),
+    format!(
+        "{} · {} · {} · {source}",
         note.kind.label(),
         note.status().as_str(),
-        safe_content(&note.content),
-        source,
-        note.source_message_id
-    );
+        day(note.created_at, timezone, now),
+    )
+}
+
+/// How a note settles another, or was settled by one.
+fn note_links(note: &ProjectNote, timezone: Tz, now: DateTime<Utc>) -> Vec<String> {
+    let mut links = Vec::new();
     if let Some(link) = &note.settles {
-        line.push_str(&format!(
-            "\n  {} note {}",
-            link.settlement.verb(),
-            link.note_id
-        ));
+        links.push(format!("{} an earlier note", link.settlement.verb()));
     }
     if let Some(link) = &note.settled_by {
-        line.push_str(&format!(
-            "\n  {} on {} by note {}",
-            link.settlement.as_str(),
-            link.at.format("%Y-%m-%d"),
-            link.note_id
+        links.push(format!(
+            "{} on {} by a later decision",
+            capitalized(link.settlement.as_str()),
+            day(link.at, timezone, now),
         ));
+    }
+    links
+}
+
+fn capitalized(word: &str) -> String {
+    let mut chars = word.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
+}
+
+/// One note line: its quoted content, what it is, and how it settles or was settled.
+fn project_note_line(note: &ProjectNote, timezone: Tz, now: DateTime<Utc>) -> String {
+    let mut line = format!(
+        "“{}” | {}",
+        safe_content(&note.content),
+        note_meta(note, timezone, now)
+    );
+    for link in note_links(note, timezone, now) {
+        line.push_str("\n  ");
+        line.push_str(&link);
     }
     line
 }
 
-pub(crate) fn project_notes(notes: &[crate::project::notes::ProjectNote]) -> String {
+pub(crate) fn project_notes(notes: &[ProjectNote], timezone: Tz, now: DateTime<Utc>) -> String {
     if notes.is_empty() {
-        return "No notes for this project yet.".to_owned();
+        return NO_NOTES.to_owned();
     }
     let mut output = format!("Project notes ({})", notes.len());
     for note in notes {
-        output.push_str(&format!("\n\n{} {}", note.id, project_note_line(note)));
+        output.push_str("\n\n");
+        output.push_str(&project_note_line(note, timezone, now));
     }
     truncate_utf8_bytes(output, MAX_PROJECT_OUTPUT_BYTES)
 }
 
+const NO_NOTES: &str = "No notes for this project yet.";
+
+/// A project's notes, from `/project notes`, each a click from where it was said.
+pub(crate) fn project_notes_window(
+    project: &Project,
+    notes: &[ProjectNote],
+    timezone: Tz,
+    now: DateTime<Utc>,
+) -> Window {
+    let mut window = Window::new(
+        format!("Notes: {}", one_line(&project.name)),
+        format!("/project notes {}", project.id),
+    )
+    .empty(NO_NOTES);
+    for note in notes {
+        let mut item =
+            WindowItem::new(one_line(&note.content)).meta(note_meta(note, timezone, now));
+        for link in note_links(note, timezone, now) {
+            item = item.detail(link);
+        }
+        item = item.action(WindowAction::new(
+            "Where it was said",
+            format!("/history exchange {}", note.source_message_id),
+            After::Close,
+        ));
+        window = window.item(item);
+    }
+    window
+}
+
 /// "Where did we leave off?": current decisions, open items, recent settlements, and todos.
-pub(crate) fn project_catch_up(catch_up: &crate::project::notes::ProjectCatchUp) -> String {
+pub(crate) fn project_catch_up(
+    catch_up: &ProjectCatchUp,
+    timezone: Tz,
+    now: DateTime<Utc>,
+) -> String {
     use crate::project::notes::Bounded;
 
     fn heading<T>(title: &str, list: &Bounded<T>) -> String {
@@ -123,7 +182,7 @@ pub(crate) fn project_catch_up(catch_up: &crate::project::notes::ProjectCatchUp)
         safe_content(&catch_up.project.name),
         catch_up.latest_exchange_at.map_or_else(
             || "none attached".to_owned(),
-            |at| at.format("%Y-%m-%d").to_string()
+            |at| short_time(at, timezone, now)
         )
     );
     for (title, notes) in [
@@ -134,51 +193,50 @@ pub(crate) fn project_catch_up(catch_up: &crate::project::notes::ProjectCatchUp)
         output.push_str(&heading(title, notes));
         for note in &notes.items {
             output.push_str("\n- ");
-            output.push_str(&project_note_line(note));
+            output.push_str(&project_note_line(note, timezone, now));
         }
     }
     output.push_str(&heading("Open todos", &catch_up.todos));
     for todo in &catch_up.todos.items {
         output.push_str(&format!(
-            "\n- {}{}{} ({})",
+            "\n- {}{}{}",
             safe_content(&todo.title),
             todo.priority
                 .map_or_else(String::new, |priority| format!(" | {}", priority.as_str())),
             todo.due_at.map_or_else(String::new, |due| format!(
                 " | due {}{}",
-                due.format("%Y-%m-%d"),
+                short_time(due, timezone, now),
                 if todo.overdue { ", overdue" } else { "" }
             )),
-            todo.id
         ));
     }
     truncate_utf8_bytes(output, MAX_PROJECT_OUTPUT_BYTES)
 }
 
-pub(crate) fn project(details: &ProjectDetails) -> String {
+pub(crate) fn project(details: &ProjectDetails, timezone: Tz, now: DateTime<Utc>) -> String {
     let project = &details.project;
-    let mut output = format!(
-        "Project {}\nRevision: {}\nStatus: {}\nCreated: {}\nUpdated: {}\nName:\n{}",
-        project.id,
+    let resources = &details.resources;
+    let attached = [
+        ("todo", "todos", resources.todo_ids.len()),
+        ("reminder", "reminders", resources.reminder_ids.len()),
+        ("memory", "memories", resources.memory_ids.len()),
+        ("routine", "routines", resources.routine_ids.len()),
+        (
+            "conversation",
+            "conversations",
+            resources.conversation_ids.len(),
+        ),
+    ]
+    .map(|(one, many, count)| format!("{count} {}", if count == 1 { one } else { many }))
+    .join(", ");
+    let output = format!(
+        "Revision: {}\nStatus: {}\nCreated: {}\nUpdated: {}\nAttached: {attached}\nName:\n{}",
         project.revision,
         project.status.as_str(),
-        project.created_at.to_rfc3339(),
-        project.updated_at.to_rfc3339(),
+        short_time(project.created_at, timezone, now),
+        short_time(project.updated_at, timezone, now),
         safe_content(&project.name),
     );
-    for (label, values) in [
-        ("Todos", &details.resources.todo_ids),
-        ("Reminders", &details.resources.reminder_ids),
-        ("Memories", &details.resources.memory_ids),
-        ("Routines", &details.resources.routine_ids),
-        ("Conversations", &details.resources.conversation_ids),
-    ] {
-        output.push_str(&format!("\n{label} ({}):", values.len()));
-        for value in values {
-            output.push_str("\n- ");
-            output.push_str(value);
-        }
-    }
     truncate_utf8_bytes(output, MAX_PROJECT_OUTPUT_BYTES)
 }
 
@@ -189,9 +247,8 @@ pub(crate) fn project_dashboard(items: &[ProjectHealth]) -> String {
     let mut output = String::from("Project dashboard:");
     for item in items {
         let line = format!(
-            "\n{} | rev {} | open {} | completed {} | overdue {} | reminders {} | memories {} | routines {} | routine attention {} | {}",
-            item.project.id,
-            item.project.revision,
+            "\n{} | open {} | completed {} | overdue {} | reminders {} | memories {} | routines {} | routine attention {}",
+            safe_content(&item.project.name),
             item.open_todos,
             item.completed_todos,
             item.overdue_todos,
@@ -199,7 +256,6 @@ pub(crate) fn project_dashboard(items: &[ProjectHealth]) -> String {
             item.memories,
             item.routines,
             item.attention_routines,
-            safe_content(&item.project.name),
         );
         if output.len().saturating_add(line.len()) > MAX_PROJECT_OUTPUT_BYTES {
             return append_bounded_suffix(
@@ -213,7 +269,11 @@ pub(crate) fn project_dashboard(items: &[ProjectHealth]) -> String {
     output
 }
 
-pub(crate) fn project_review(items: &[ProjectReviewItem], timezone: Tz) -> String {
+pub(crate) fn project_review(
+    items: &[ProjectReviewItem],
+    timezone: Tz,
+    now: DateTime<Utc>,
+) -> String {
     if items.is_empty() {
         return "No active projects to review.".to_owned();
     }
@@ -223,26 +283,23 @@ pub(crate) fn project_review(items: &[ProjectReviewItem], timezone: Tz) -> Strin
             || "none".to_owned(),
             |todo| {
                 format!(
-                    "{} | {} | {} | {}",
-                    todo.todo_id,
-                    todo.priority.as_str(),
-                    todo.due_at
-                        .map(|value| value.with_timezone(&timezone).to_rfc3339())
-                        .unwrap_or_else(|| "no due time".to_owned()),
+                    "{} | {} | {}",
                     today_preview(&todo.title),
+                    todo.priority.as_str(),
+                    todo.due_at.map_or_else(
+                        || "no due time".to_owned(),
+                        |due| format!("due {}", short_time(due, timezone, now))
+                    ),
                 )
             },
         );
         let line = format!(
-            "\n{} | {} | overdue {} | routine attention {} | latest activity {} | {}\n  Next action: {}",
-            item.health.project.id,
+            "\n{} | {} | overdue {} | routine attention {} | latest activity {}\n  Next action: {}",
+            today_preview(&item.health.project.name),
             item.status.as_str(),
             item.health.overdue_todos,
             item.health.attention_routines,
-            item.latest_activity_at
-                .with_timezone(&timezone)
-                .to_rfc3339(),
-            today_preview(&item.health.project.name),
+            short_time(item.latest_activity_at, timezone, now),
             next_action,
         );
         if output.len().saturating_add(line.len()) > MAX_PROJECT_OUTPUT_BYTES {
@@ -265,10 +322,7 @@ pub(crate) fn project_window(projects: &[Project], filter: &str) -> Window {
         .view("Archived", "/project archived")
         .view("All", "/project all");
     for project in projects {
-        let mut item = WindowItem::new(one_line(&project.name)).detail(format!(
-            "Project {} · revision {}",
-            project.id, project.revision
-        ));
+        let mut item = WindowItem::new(one_line(&project.name));
         if project.status != ProjectStatus::Active {
             item = item.meta(project.status.as_str());
         }
@@ -279,7 +333,11 @@ pub(crate) fn project_window(projects: &[Project], filter: &str) -> Window {
 }
 
 /// One project in full, from `/project show`.
-pub(crate) fn project_detail_window(details: &ProjectDetails) -> Window {
+pub(crate) fn project_detail_window(
+    details: &ProjectDetails,
+    timezone: Tz,
+    now: DateTime<Utc>,
+) -> Window {
     let project = &details.project;
     let actions = project_actions(project)
         .into_iter()
@@ -288,7 +346,7 @@ pub(crate) fn project_detail_window(details: &ProjectDetails) -> Window {
         one_line(&project.name),
         format!("/project show {}", project.id),
     )
-    .intro(self::project(details))
+    .intro(self::project(details, timezone, now))
     .actions(actions)
 }
 
@@ -301,7 +359,7 @@ fn project_actions(project: &Project) -> Vec<WindowAction> {
     vec![
         WindowAction::new("Resume", format!("/project resume {id}"), After::Close),
         details,
-        WindowAction::new("Notes", format!("/project notes {id}"), After::Close),
+        WindowAction::new("Notes", format!("/project notes {id}"), After::Open),
         WindowAction::new("Catch up", format!("/project catchup {id}"), After::Close),
         WindowAction::new(
             "Rename",
@@ -339,6 +397,7 @@ mod window_tests {
         };
         let window = project_window(std::slice::from_ref(&project), "active");
         crate::command::window::assert_commands_parse(&window);
+        crate::command::readable::assert_window_readable(&window);
         let item = &window.items[0];
         assert_eq!(item.label, "Move house");
         let archive = item.actions.last().unwrap();
@@ -356,5 +415,67 @@ mod window_tests {
         let window = project_window(&[archived], "archived");
         assert_eq!(window.items[0].meta.as_deref(), Some("archived"));
         assert_eq!(window.items[0].actions.len(), 1);
+    }
+
+    #[test]
+    fn notes_name_what_settles_them_and_link_to_where_they_were_said() {
+        use chrono::TimeZone;
+
+        use crate::project::notes::{NoteKind, NoteLink, Settlement};
+
+        let at = Utc.with_ymd_and_hms(2026, 12, 10, 18, 0, 0).unwrap();
+        let note = |id: &str, kind, settles, settled_by| ProjectNote {
+            id: id.to_owned(),
+            kind,
+            content: format!("Note {id}"),
+            source_conversation_id: "6f1c1c55-34a5-4c39-9a59-3a8f0a7c2b10".to_owned(),
+            source_message_id: "8d0b1e55-34a5-4c39-9a59-3a8f0a7c2b10".to_owned(),
+            source_role: "user".to_owned(),
+            created_at: at,
+            settles,
+            settled_by,
+        };
+        let link = |note_id: &str| NoteLink {
+            note_id: note_id.to_owned(),
+            settlement: Settlement::Resolved,
+            at,
+        };
+        let notes = [
+            note(
+                "question",
+                NoteKind::OpenQuestion,
+                None,
+                Some(link("answer")),
+            ),
+            note("answer", NoteKind::Decision, Some(link("question")), None),
+        ];
+        let new_york = chrono_tz::America::New_York;
+
+        let text = project_notes(&notes, new_york, at);
+        crate::command::readable::assert_readable(&text);
+        assert!(text.contains(
+            "“Note question” | open question · resolved · Dec 10 · you\n  Resolved on Dec 10 by a later decision"
+        ));
+        assert!(text.contains(
+            "“Note answer” | decision · current · Dec 10 · you\n  Resolves an earlier note"
+        ));
+
+        let project = Project {
+            id: ProjectId::new(),
+            user_id: UserId::from_i64(1),
+            revision: 1,
+            name: "Move house".into(),
+            status: ProjectStatus::Active,
+            created_at: at,
+            updated_at: at,
+            archived_at: None,
+        };
+        let window = project_notes_window(&project, &notes, new_york, at);
+        crate::command::window::assert_commands_parse(&window);
+        crate::command::readable::assert_window_readable(&window);
+        assert_eq!(
+            window.items[0].actions[0].command,
+            "/history exchange 8d0b1e55-34a5-4c39-9a59-3a8f0a7c2b10"
+        );
     }
 }

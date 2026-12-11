@@ -1520,7 +1520,6 @@ impl ApplicationServices {
                 .await?;
             return Ok(ResumedProject {
                 project,
-                conversation_id,
                 last_active_at: Some(active_at),
             });
         }
@@ -1543,7 +1542,6 @@ impl ApplicationServices {
         };
         Ok(ResumedProject {
             project,
-            conversation_id,
             last_active_at: None,
         })
     }
@@ -2003,10 +2001,9 @@ fn memory_supersede_idempotency_key(source: &SourceEvent, id: MemoryId) -> Strin
     )
 }
 
-/// A project the owner returned to, and the conversation they are now in.
+/// A project the owner returned to. Its conversation is now their active one.
 pub(crate) struct ResumedProject {
     pub(crate) project: crate::project::Project,
-    pub(crate) conversation_id: String,
     /// When the reopened conversation was last active; `None` for a new conversation.
     pub(crate) last_active_at: Option<DateTime<Utc>>,
 }

@@ -1772,7 +1772,8 @@ mod tests {
         assert!(started.mutation_performed);
         let text = started.display.render();
         assert!(text.starts_with("Started a conversation for \"Apartment search\""));
-        assert!(text.ends_with(&format!("/project catchup {}", project.id)));
+        crate::command::readable::assert_readable(&text);
+        assert!(text.ends_with("Ask me where we left off to catch up."));
         let attached = services
             .show_project(&user, project.id)
             .await
@@ -1788,7 +1789,7 @@ mod tests {
         assert!(
             resumed.starts_with("Resumed \"Apartment search\" in its conversation last active")
         );
-        assert!(resumed.contains(&attached[0]));
+        crate::command::readable::assert_readable(&resumed);
         assert_eq!(
             services
                 .show_project(&user, project.id)
@@ -1862,7 +1863,8 @@ mod tests {
         .display
         .render();
         assert!(shown.contains("Revision: 2"));
-        assert!(shown.contains(&todo_id));
+        crate::command::readable::assert_readable(&shown);
+        assert!(shown.contains("Attached: 1 todo, 0 reminders,"));
 
         let dashboard = execute(
             &services,

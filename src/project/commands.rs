@@ -219,8 +219,14 @@ pub(crate) async fn execute(
             Ok(CommandOutcome {
                 window: Some(crate::project::presentation::project_detail_window(
                     &details,
+                    user.timezone,
+                    context.now,
                 )),
-                ..display(crate::project::presentation::project(&details))
+                ..display(crate::project::presentation::project(
+                    &details,
+                    user.timezone,
+                    context.now,
+                ))
             })
         }
         ProjectCommand::Resume { id } => {
@@ -232,6 +238,7 @@ pub(crate) async fn execute(
                 Ok(resumed) => Ok(mutated(crate::project::presentation::project_resumed(
                     &resumed,
                     user.timezone,
+                    context.now,
                 ))),
                 Err(ResumeProjectError::Project(error)) => project_failure(error),
                 Err(ResumeProjectError::Conversation(ConversationError::NotFound)) => {
@@ -247,8 +254,24 @@ pub(crate) async fn execute(
             let Some(id) = id.and_then(|value| value.parse::<ProjectId>().ok()) else {
                 return Ok(validation("Usage: /project notes <project-id>"));
             };
+            let project = match services.show_project(user, id).await {
+                Ok(details) => details.project,
+                Err(error) => return project_failure(error),
+            };
             match services.project_notes(user, id).await {
-                Ok(notes) => Ok(display(crate::project::presentation::project_notes(&notes))),
+                Ok(notes) => Ok(CommandOutcome {
+                    window: Some(crate::project::presentation::project_notes_window(
+                        &project,
+                        &notes,
+                        user.timezone,
+                        context.now,
+                    )),
+                    ..display(crate::project::presentation::project_notes(
+                        &notes,
+                        user.timezone,
+                        context.now,
+                    ))
+                }),
                 Err(error) => project_failure(error),
             }
         }
@@ -259,6 +282,8 @@ pub(crate) async fn execute(
             match services.project_catch_up(user, id, context.now).await {
                 Ok(catch_up) => Ok(display(crate::project::presentation::project_catch_up(
                     &catch_up,
+                    user.timezone,
+                    context.now,
                 ))),
                 Err(error) => project_failure(error),
             }
@@ -324,6 +349,7 @@ pub(crate) async fn execute(
             Ok(display(crate::project::presentation::project_review(
                 &review,
                 user.timezone,
+                context.now,
             )))
         }
     }
@@ -371,13 +397,10 @@ pub(crate) fn project_mutation_outcome(
 ) -> CommandOutcome {
     match outcome {
         ProjectMutationOutcome::Applied(project) => mutated(format!(
-            "{message}: {} (revision {})",
-            project.id, project.revision
+            "{message}: {}",
+            crate::command::presentation::one_line(&project.name)
         )),
-        ProjectMutationOutcome::Replayed(receipt) => mutated(format!(
-            "Project request was previously handled: {} (revision {})",
-            receipt.project_id, receipt.resulting_revision
-        )),
+        ProjectMutationOutcome::Replayed(_) => mutated("This project request was already handled."),
         ProjectMutationOutcome::IdempotencyConflict => {
             conflict("This project request conflicts with an earlier request.")
         }
