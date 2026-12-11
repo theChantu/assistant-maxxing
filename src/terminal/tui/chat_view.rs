@@ -82,8 +82,8 @@ pub(super) struct ChatLayout {
     pub(super) transcript: u16,
     pub(super) approval: u16,
     pub(super) activity: u16,
-    pub(super) composer: u16,
     pub(super) popup: u16,
+    pub(super) composer: u16,
     pub(super) status: u16,
 }
 
@@ -256,6 +256,22 @@ mod tests {
         let tight = ChatLayout::measure(10, false, 3, 0, 12);
         assert_eq!((tight.approval, tight.transcript), (8, 0));
         assert_eq!((tight.composer, tight.status), (3, 1));
+    }
+
+    #[test]
+    fn command_suggestions_appear_above_the_composer() {
+        let mut state = conversation(2);
+        state.input = "/model d".to_owned();
+        let shown = rows(&draw_chat_for_test(&mut state, 80, 24));
+        let suggestion = shown
+            .iter()
+            .position(|row| row.contains("/model default"))
+            .expect("the suggestion is shown");
+        let composer = shown
+            .iter()
+            .rposition(|row| row.contains("/model d") && !row.contains("/model de"))
+            .expect("the composer is shown");
+        assert!(suggestion < composer, "suggestions sit above the composer");
     }
 
     #[test]

@@ -149,8 +149,8 @@ pub(super) fn draw_chat(frame: &mut ratatui::Frame<'_>, state: &mut WorkspaceSta
             Constraint::Length(layout.transcript),
             Constraint::Length(layout.approval),
             Constraint::Length(layout.activity),
-            Constraint::Length(layout.composer),
             Constraint::Length(layout.popup),
+            Constraint::Length(layout.composer),
             Constraint::Length(layout.status),
         ])
         .split(frame.area());
@@ -178,8 +178,9 @@ pub(super) fn draw_chat(frame: &mut ratatui::Frame<'_>, state: &mut WorkspaceSta
         );
         frame.render_widget(Paragraph::new(line), row);
     }
-    draw_composer(frame, areas[3], state, Line::default());
-    draw_popups(frame, areas[4], state, &mut hits);
+    // Suggestions sit just above the composer, where the eye already is.
+    draw_popups(frame, areas[3], state, &mut hits);
+    draw_composer(frame, areas[4], state, Line::default());
     let mut status = areas[5];
     if state.chat_scroll > 0
         && state.active_approval().is_none()
