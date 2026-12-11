@@ -339,7 +339,8 @@ mod tests {
         let task = tokio::spawn(async move { worker.run(shutdown_rx).await });
         tokio::time::sleep(Duration::from_millis(10)).await;
         shutdown_tx.send(true).unwrap();
-        tokio::time::timeout(Duration::from_millis(100), task)
+        // Well inside one poll interval, with room for a claim in flight on a busy test machine.
+        tokio::time::timeout(super::POLL_INTERVAL / 2, task)
             .await
             .expect("worker should stop promptly")
             .unwrap()
