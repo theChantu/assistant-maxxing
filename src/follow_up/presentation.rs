@@ -18,16 +18,15 @@ pub(crate) fn follow_ups(follow_ups: &[FollowUp], timezone: Tz) -> String {
         .iter()
         .map(|follow_up| {
             format!(
-                "{} | {} | {} | {}",
-                follow_up.id,
+                "{} | {} | {}",
                 crate::follow_up::tools::local_label(follow_up.check_in_at, timezone),
-                follow_up.topic,
+                one_line(&follow_up.topic),
                 follow_up.status.as_str()
             )
         })
         .collect::<Vec<_>>()
         .join("\n");
-    format!("{lines}\nCancel a scheduled one with /followup cancel <id>.")
+    format!("{lines}\nTo cancel a scheduled one, ask me, or open /followup in the workspace.")
 }
 
 /// Follow-ups to browse, from `/followup`.
@@ -86,6 +85,10 @@ mod tests {
             chrono_tz::UTC,
         );
         crate::command::window::assert_commands_parse(&window);
+        crate::command::readable::assert_window_readable(&window);
+        let text = follow_ups(&[follow_up(FollowUpStatus::Scheduled)], chrono_tz::UTC);
+        crate::command::readable::assert_readable(&text);
+        assert!(text.starts_with("Wed 5 Aug, 16:00 | The interview | scheduled"));
         assert_eq!(window.items[0].label, "The interview");
         assert_eq!(window.items[0].detail, ["Ask how it went"]);
         assert!(window.items[0].actions[0].confirm);

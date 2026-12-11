@@ -1,7 +1,5 @@
 //! Todo commands: create, list, inspect, update, and settle todos.
 
-use chrono::{DateTime, Utc};
-
 use crate::{
     command::{args::productivity_idempotency_key, prelude::*},
     todo::{
@@ -224,10 +222,14 @@ pub(crate) async fn execute(
                     let due_at = if value == "clear" {
                         None
                     } else {
-                        let Ok(value) = DateTime::parse_from_rfc3339(value) else {
-                            return Ok(validation("due_at must be an RFC3339 timestamp or clear."));
+                        let Some(due_at) =
+                            crate::command::readable::parse_typed_time(value, user.timezone)
+                        else {
+                            return Ok(validation(
+                                "Give the due time as 2026-08-20 09:00, or clear.",
+                            ));
                         };
-                        Some(value.with_timezone(&Utc))
+                        Some(due_at)
                     };
                     if due_at.is_none() {
                         patch.notification = NotificationUpdate::Disable;
@@ -325,7 +327,13 @@ pub(crate) fn todo_failure(error: TodoError) -> Result<CommandOutcome, CommandEr
 pub(crate) fn todo_mutation_outcome(outcome: TodoMutationOutcome, message: &str) -> CommandOutcome {
     match outcome {
         TodoMutationOutcome::Applied(todo) | TodoMutationOutcome::Replayed(todo) => {
-            mutated(format!("{message}: {}", todo.id))
+            mutated(format!(
+                "{message}: {}",
+                crate::command::presentation::truncate_chars(
+                    &crate::command::presentation::one_line(&todo.title),
+                    96
+                )
+            ))
         }
         TodoMutationOutcome::PreviouslyHandled(id) => {
             mutated(format!("Todo request was previously handled: {id}"))

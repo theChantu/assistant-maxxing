@@ -103,6 +103,7 @@ pub(crate) async fn execute(
                 ..display(crate::reminder::presentation::reminders(
                     &reminders,
                     user.timezone,
+                    context.now,
                 ))
             })
         }
@@ -163,9 +164,12 @@ pub(crate) async fn execute(
             Ok(match outcome {
                 SnoozeReminderOutcome::Snoozed(reminder)
                 | SnoozeReminderOutcome::Replayed(reminder) => mutated(format!(
-                    "Reminder snoozed until {}. New reminder: {}",
-                    reminder.due_at.with_timezone(&user.timezone).to_rfc3339(),
-                    reminder.id
+                    "Reminder snoozed until {}.",
+                    crate::command::readable::short_time(
+                        reminder.due_at,
+                        user.timezone,
+                        context.now
+                    )
                 )),
                 SnoozeReminderOutcome::Processing => {
                     conflict("That reminder is already being delivered and cannot be snoozed.")

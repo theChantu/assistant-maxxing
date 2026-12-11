@@ -30,6 +30,28 @@ pub(crate) fn short_date(date: NaiveDate, today: NaiveDate) -> String {
     }
 }
 
+/// How a time to type is written: "2026-08-20 09:00", in the owner's timezone.
+pub(crate) const TYPED_TIME: &str = "%Y-%m-%d %H:%M";
+
+/// `at` as the owner would type it back: see [`TYPED_TIME`].
+pub(crate) fn typed_time(at: DateTime<Utc>, timezone: Tz) -> String {
+    at.with_timezone(&timezone).format(TYPED_TIME).to_string()
+}
+
+/// A typed time: "2026-08-20 09:00" in the owner's timezone, or an RFC 3339 timestamp. A local
+/// time skipped by a clock change is rejected; one that happens twice means the first.
+pub(crate) fn parse_typed_time(value: &str, timezone: Tz) -> Option<DateTime<Utc>> {
+    use chrono::TimeZone;
+    if let Ok(at) = DateTime::parse_from_rfc3339(value) {
+        return Some(at.with_timezone(&Utc));
+    }
+    let local = chrono::NaiveDateTime::parse_from_str(value, TYPED_TIME).ok()?;
+    timezone
+        .from_local_datetime(&local)
+        .earliest()
+        .map(|at| at.with_timezone(&Utc))
+}
+
 /// Fails when `text` shows an id or a machine-format date, which people shouldn't have to read.
 #[cfg(test)]
 #[track_caller]
@@ -102,6 +124,18 @@ mod tests {
         );
         let today = now.date_naive();
         assert_eq!(short_date(today, today), "Dec 11");
+    }
+
+    #[test]
+    fn typed_times_read_back_in_the_owners_timezone() {
+        let new_york = chrono_tz::America::New_York;
+        let at = Utc.with_ymd_and_hms(2026, 8, 20, 13, 0, 0).unwrap();
+        assert_eq!(typed_time(at, new_york), "2026-08-20 09:00");
+        assert_eq!(parse_typed_time("2026-08-20 09:00", new_york), Some(at));
+        assert_eq!(parse_typed_time("2026-08-20T13:00:00Z", new_york), Some(at));
+        // 02:30 doesn't happen on the morning clocks spring forward.
+        assert_eq!(parse_typed_time("2026-03-08 02:30", new_york), None);
+        assert_eq!(parse_typed_time("tomorrow", new_york), None);
     }
 
     #[test]

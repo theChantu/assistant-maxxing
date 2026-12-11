@@ -1261,6 +1261,30 @@ mod tests {
         assert!(services.proactive_settings(&user).await.unwrap().enabled);
     }
 
+    /// The id of the todo `created` reports, looked up by its title.
+    async fn todo_id(
+        services: &ApplicationServices,
+        user: &User,
+        created: &crate::command::outcome::CommandOutcome,
+    ) -> String {
+        let rendered = created.display.render();
+        let title = rendered.strip_prefix("Todo created: ").unwrap();
+        services
+            .list_todos(
+                user,
+                crate::todo::TodoListFilter::default(),
+                100,
+                Utc::now(),
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|todo| todo.title == title)
+            .unwrap()
+            .id
+            .to_string()
+    }
+
     #[tokio::test]
     async fn executes_direct_todo_lifecycle_and_preserves_fixed_due_instants() {
         let (_directory, services, user, _, _) = test_services(true).await;
@@ -1274,12 +1298,7 @@ mod tests {
         .await
         .unwrap();
         assert!(created.mutation_performed);
-        let id = created
-            .display
-            .render()
-            .strip_prefix("Todo created: ")
-            .unwrap()
-            .to_owned();
+        let id = todo_id(&services, &user, &created).await;
 
         let due = execute(
             &services,
@@ -1342,7 +1361,7 @@ mod tests {
         .await
         .unwrap();
         let display = shown.display.render();
-        assert!(display.contains("Due: 2026-08-07T13:30:00+00:00"));
+        assert!(display.contains("Due: Aug 7 13:30"));
         assert!(display.contains("include migration details"));
         assert!(display.contains("Publish release notes"));
         assert!(display.contains("Notification: on"));
@@ -1666,7 +1685,8 @@ mod tests {
         .unwrap()
         .display
         .render();
-        assert!(listed.contains(&format!("{} | ", follow_up.id)));
+        crate::command::readable::assert_readable(&listed);
+        assert!(!listed.contains(&follow_up.id.to_string()));
         assert!(listed.contains(" | the job interview | scheduled"));
         let shown = execute(
             &services,
@@ -1818,12 +1838,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let todo_id = todo
-            .display
-            .render()
-            .strip_prefix("Todo created: ")
-            .unwrap()
-            .to_owned();
+        let todo_id = todo_id(&services, &user, &todo).await;
         let attached = execute(
             &services,
             Command::Project(crate::project::commands::ProjectCommand::Attach {

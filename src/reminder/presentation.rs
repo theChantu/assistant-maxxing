@@ -38,7 +38,7 @@ pub(crate) fn reminder_window(
     for reminder in reminders {
         let mut item = WindowItem::new(one_line(&reminder.content))
             .meta(short_time(reminder.due_at, timezone, now))
-            .detail(format!("{} · Reminder {}", status(reminder), reminder.id));
+            .detail(status(reminder));
         if reminder.status == ReminderStatus::Pending {
             let id = reminder.id;
             item = item
@@ -60,7 +60,7 @@ pub(crate) fn reminder_window(
     window
 }
 
-pub(crate) fn reminders(reminders: &[Reminder], timezone: Tz) -> String {
+pub(crate) fn reminders(reminders: &[Reminder], timezone: Tz, now: DateTime<Utc>) -> String {
     if reminders.is_empty() {
         return "No matching reminders.".to_owned();
     }
@@ -69,9 +69,8 @@ pub(crate) fn reminders(reminders: &[Reminder], timezone: Tz) -> String {
         .map(|reminder| {
             let status = status(reminder);
             format!(
-                "{} | {} | {} | {}",
-                reminder.id,
-                reminder.due_at.with_timezone(&timezone).to_rfc3339(),
+                "{} | {} | {}",
+                short_time(reminder.due_at, timezone, now),
                 status,
                 truncate_chars(&reminder.content, REMINDER_PREVIEW_CHARS)
             )
@@ -113,13 +112,16 @@ mod tests {
         let output = reminders(
             std::slice::from_ref(&reminder),
             chrono_tz::America::New_York,
+            due_at,
         );
-        assert!(output.contains("2026-08-05T12:00:00-04:00"));
+        crate::command::readable::assert_readable(&output);
+        assert!(output.starts_with("Aug 5 12:00 | "));
         assert!(output.contains("Call Mom"));
         assert_eq!(truncate_chars("🙂🙂🙂", 2), "🙂🙂...");
 
         let window = reminder_window(&[reminder], None, chrono_tz::America::New_York, due_at);
         crate::command::window::assert_commands_parse(&window);
+        crate::command::readable::assert_window_readable(&window);
         assert_eq!(window.source, "/reminder active");
         let item = &window.items[0];
         assert_eq!(item.meta.as_deref(), Some("Aug 5 12:00"));

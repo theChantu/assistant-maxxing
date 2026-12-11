@@ -23,13 +23,15 @@ pub(crate) fn todos(todos: &[Todo], timezone: Tz, now: DateTime<Utc>) -> String 
     let mut output = String::from("Todos:");
     for todo in todos {
         let title = todo.title.split_whitespace().collect::<Vec<_>>().join(" ");
+        let due = match todo.due_at {
+            Some(_) => format!("due {}", todo_due(todo, timezone, now)),
+            None => "no due date".to_owned(),
+        };
         let line = format!(
-            "\n{} | {} | {} | {} | {}",
-            todo.id,
+            "\n{} | {} | {} | {due}",
+            truncate_chars(&safe_content(&title), TODO_PREVIEW_CHARS),
             todo.status.as_str(),
             todo.priority.as_str(),
-            todo_due(todo, timezone, now),
-            truncate_chars(&safe_content(&title), TODO_PREVIEW_CHARS),
         );
         if output.len().saturating_add(line.len()) > MAX_TODO_LIST_BYTES {
             return append_bounded_suffix(
@@ -46,8 +48,7 @@ pub(crate) fn todos(todos: &[Todo], timezone: Tz, now: DateTime<Utc>) -> String 
 pub(crate) fn todo(details: &TodoDetails, timezone: Tz, now: DateTime<Utc>) -> String {
     let todo = &details.todo;
     let mut output = format!(
-        "Todo {}\nRevision: {}\nStatus: {}\nPriority: {}\nDue: {}\nNotification: {}\nCreated: {}\nUpdated: {}\nTitle:\n{}",
-        todo.id,
+        "Revision: {}\nStatus: {}\nPriority: {}\nDue: {}\nNotification: {}\nCreated: {}\nUpdated: {}\nTitle:\n{}",
         todo.revision,
         todo.status.as_str(),
         todo.priority.as_str(),
@@ -57,8 +58,8 @@ pub(crate) fn todo(details: &TodoDetails, timezone: Tz, now: DateTime<Utc>) -> S
         } else {
             "off"
         },
-        todo.created_at.with_timezone(&timezone).to_rfc3339(),
-        todo.updated_at.with_timezone(&timezone).to_rfc3339(),
+        short_time(todo.created_at, timezone, now),
+        short_time(todo.updated_at, timezone, now),
         safe_content(&todo.title),
     );
     if let Some(notes) = &todo.notes {
@@ -74,7 +75,7 @@ pub(crate) fn todo(details: &TodoDetails, timezone: Tz, now: DateTime<Utc>) -> S
             "\n{} -> {} at {}",
             from,
             change.to.as_str(),
-            change.changed_at.with_timezone(&timezone).to_rfc3339(),
+            short_time(change.changed_at, timezone, now),
         );
         if output.len().saturating_add(line.len()) > MAX_TODO_DETAILS_BYTES {
             output.push_str("\nAdditional history omitted.");
@@ -133,8 +134,7 @@ pub(crate) fn todo_window(
         if let Some(notes) = &todo.notes {
             item = item.detail(one_line(notes));
         }
-        item = item.detail(format!("Todo {}", todo.id));
-        item.actions = todo_actions(todo);
+        item.actions = todo_actions(todo, timezone);
         window = window.item(item);
     }
     window
@@ -147,7 +147,7 @@ pub(crate) fn todo_detail_window(
     now: DateTime<Utc>,
 ) -> Window {
     let todo = &details.todo;
-    let actions = todo_actions(todo)
+    let actions = todo_actions(todo, timezone)
         .into_iter()
         .filter(|action| action.label != "Details");
     Window::new(one_line(&todo.title), format!("/todo show {}", todo.id))
@@ -155,7 +155,7 @@ pub(crate) fn todo_detail_window(
         .actions(actions)
 }
 
-fn todo_actions(todo: &Todo) -> Vec<WindowAction> {
+fn todo_actions(todo: &Todo, timezone: Tz) -> Vec<WindowAction> {
     let id = &todo.id;
     let details = WindowAction::new("Details", format!("/todo show {id}"), After::Open);
     if todo.status != TodoStatus::Open {
@@ -174,8 +174,10 @@ fn todo_actions(todo: &Todo) -> Vec<WindowAction> {
         update(
             "Set due",
             "due_at",
-            "Due, as 2026-08-20T09:00:00Z, or clear",
-            todo.due_at.map(|at| at.to_rfc3339()).unwrap_or_default(),
+            "Due, as 2026-08-20 09:00, or clear",
+            todo.due_at
+                .map(|at| crate::command::readable::typed_time(at, timezone))
+                .unwrap_or_default(),
         ),
         update(
             "Set priority",
@@ -207,7 +209,7 @@ fn todo_due(todo: &Todo, timezone: Tz, now: DateTime<Utc>) -> String {
             } else {
                 ""
             };
-            format!("{}{marker}", due_at.with_timezone(&timezone).to_rfc3339())
+            format!("{}{marker}", short_time(due_at, timezone, now))
         }
         None => "none".to_owned(),
     }
@@ -262,12 +264,14 @@ mod tests {
             chrono_tz::America::New_York,
             now,
         );
-        assert!(list.contains("2026-08-20T07:00:00-04:00 (overdue)"));
+        crate::command::readable::assert_readable(&list);
+        assert!(list.contains("| open | high | due Aug 20 07:00 (overdue)"));
         assert!(list.contains("..."));
         assert!(list.len() < 8 * 1024);
         assert!(!list.contains('\u{1b}'));
 
         let detail = todo(&details, chrono_tz::America::New_York, now);
+        crate::command::readable::assert_readable(&detail);
         assert!(detail.contains("Notification: on"));
         assert!(detail.contains("created -> open"));
         assert!(!detail.contains(&reminder_id.to_string()));
@@ -281,6 +285,7 @@ mod tests {
             now,
         );
         crate::command::window::assert_commands_parse(&window);
+        crate::command::readable::assert_window_readable(&window);
         assert_eq!(window.source, "/todo open");
         assert_eq!(window.views[0], ("Open".into(), "/todo open".into()));
         let item = &window.items[0];
