@@ -335,8 +335,8 @@ pub(crate) fn todo_mutation_outcome(outcome: TodoMutationOutcome, message: &str)
                 )
             ))
         }
-        TodoMutationOutcome::PreviouslyHandled(id) => {
-            mutated(format!("Todo request was previously handled: {id}"))
+        TodoMutationOutcome::PreviouslyHandled(_) => {
+            mutated("This todo request was already handled.")
         }
         TodoMutationOutcome::IdempotencyConflict => {
             conflict("This todo request conflicts with an earlier request.")

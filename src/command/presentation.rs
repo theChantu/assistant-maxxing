@@ -381,7 +381,7 @@ fn groups(groups: &[UsageGroup]) -> String {
         .join(", ")
 }
 
-pub(crate) fn api_tokens(tokens: &[ApiTokenMetadata], now: DateTime<Utc>) -> String {
+pub(crate) fn api_tokens(tokens: &[ApiTokenMetadata], timezone: Tz, now: DateTime<Utc>) -> String {
     if tokens.is_empty() {
         return "No API tokens.".to_owned();
     }
@@ -391,11 +391,10 @@ pub(crate) fn api_tokens(tokens: &[ApiTokenMetadata], now: DateTime<Utc>) -> Str
         .map(|token| {
             let status = token_status(token, now);
             format!(
-                "{} | {} | {status} | created {} | expires {}",
-                token.id,
-                token.label,
-                token.created_at.format("%Y-%m-%d"),
-                token.expires_at.format("%Y-%m-%d")
+                "{} | {status} | created {} | expires {}",
+                one_line(&token.label),
+                short_time(token.created_at, timezone, now),
+                short_time(token.expires_at, timezone, now),
             )
         })
         .collect::<Vec<_>>()
@@ -435,9 +434,8 @@ pub(crate) fn api_token_window(
                 status.to_owned()
             })
             .detail(format!(
-                "Created {} · Token {}",
-                short_time(token.created_at, timezone, now),
-                token.id
+                "Created {}",
+                short_time(token.created_at, timezone, now)
             ));
         if status == "active" {
             item = item.action(
@@ -511,11 +509,14 @@ pub(crate) fn approvals(
         .collect()
 }
 
+/// Approval execution events, grouped by approval. The audit is content-free, so approvals are
+/// numbered in the order they first appear rather than named.
 pub(crate) fn approval_audit(
     events: &[ApprovalAuditEvent],
     window: &str,
     all_users: bool,
     timezone: Tz,
+    now: DateTime<Utc>,
 ) -> String {
     let scope = if all_users { "system" } else { "your account" };
     let mut output = format!("Approval events for {scope} ({window})");
@@ -523,34 +524,41 @@ pub(crate) fn approval_audit(
         output.push_str("\nNo approval events recorded.");
         return output;
     }
+    let mut approvals: Vec<(&str, Vec<&ApprovalAuditEvent>)> = Vec::new();
     for event in events {
-        let occurred_at = DateTime::from_timestamp(event.occurred_at_unix, 0).map_or_else(
-            || "unknown".to_owned(),
-            |value| value.with_timezone(&timezone).to_rfc3339(),
-        );
+        match approvals
+            .iter_mut()
+            .find(|(approval, _)| *approval == event.approval_id)
+        {
+            Some((_, grouped)) => grouped.push(event),
+            None => approvals.push((&event.approval_id, vec![event])),
+        }
+    }
+    for (number, (_, grouped)) in approvals.iter().enumerate() {
         let owner = if all_users {
-            format!(" owner={}", event.owner_id)
+            format!(" (owner {})", grouped[0].owner_id)
         } else {
             String::new()
         };
-        let attempt = event
-            .attempt_number
-            .map_or_else(String::new, |value| format!(" attempt={value}"));
-        let failure = event
-            .failure_kind
-            .as_deref()
-            .map_or_else(String::new, |value| {
-                format!(" failure={}", safe_metadata(value))
-            });
-        output.push_str(&format!(
-            "\n{occurred_at}{owner} approval={} run={} invocation={} event={} actor={}/{}{attempt}{failure}",
-            safe_metadata(&event.approval_id),
-            safe_metadata(&event.tool_run_id),
-            safe_metadata(&event.model_invocation_id),
-            safe_metadata(&event.event_type),
-            safe_metadata(&event.actor_transport),
-            safe_metadata(&event.actor_method),
-        ));
+        output.push_str(&format!("\n\nApproval {}{owner}", number + 1));
+        for event in grouped {
+            let attempt = event
+                .attempt_number
+                .map_or_else(String::new, |value| format!(" | attempt {value}"));
+            let failure = event
+                .failure_kind
+                .as_deref()
+                .map_or_else(String::new, |value| {
+                    format!(" | failure {}", safe_metadata(value))
+                });
+            output.push_str(&format!(
+                "\n- {} | {} | by {}/{}{attempt}{failure}",
+                short_unix_time(event.occurred_at_unix, timezone, now),
+                safe_metadata(&event.event_type),
+                safe_metadata(&event.actor_transport),
+                safe_metadata(&event.actor_method),
+            ));
+        }
     }
     output
 }
@@ -662,13 +670,17 @@ mod tests {
                     revoked_at: Some(now),
                 },
             ],
+            chrono_tz::UTC,
             now,
         );
 
-        assert!(output.contains("work laptop | active"));
+        crate::command::readable::assert_readable(&output);
+        assert!(
+            output.contains("work laptop | active | created Aug 5 12:00 | expires Nov 3 12:00")
+        );
         assert!(output.contains("old token | revoked"));
         assert!(!output.contains("amx_v1"));
-        assert_eq!(api_tokens(&[], now), "No API tokens.");
+        assert_eq!(api_tokens(&[], chrono_tz::UTC, now), "No API tokens.");
     }
 
     #[test]
@@ -693,31 +705,41 @@ mod tests {
     }
 
     #[test]
-    fn formats_content_free_approval_audit_metadata() {
+    fn approval_audit_groups_content_free_events_by_numbered_approval() {
+        let event = |approval_id: &str, event_type: &str, at: i64| ApprovalAuditEvent {
+            sequence: 7,
+            owner_id: 42,
+            approval_id: approval_id.into(),
+            tool_run_id: "6f1c1c55-34a5-4c39-9a59-3a8f0a7c2b10".into(),
+            model_invocation_id: "8d0b1e55-34a5-4c39-9a59-3a8f0a7c2b10".into(),
+            event_type: event_type.into(),
+            actor_transport: "system".into(),
+            actor_method: "executor\u{1b}".into(),
+            attempt_number: Some(1),
+            failure_kind: Some("rate_limited".into()),
+            occurred_at_unix: at,
+        };
+        let first = "a2915a85-2bb1-41bd-a705-10fdfc85b7d6";
+        let second = "b2915a85-2bb1-41bd-a705-10fdfc85b7d6";
+        let at = 1_786_000_000;
+        let now = DateTime::from_timestamp(at, 0).unwrap();
         let text = approval_audit(
-            &[ApprovalAuditEvent {
-                sequence: 7,
-                owner_id: 42,
-                approval_id: "approval-1".into(),
-                tool_run_id: "run-1".into(),
-                model_invocation_id: "invocation-1".into(),
-                event_type: "retry_scheduled".into(),
-                actor_transport: "system".into(),
-                actor_method: "executor\u{1b}".into(),
-                attempt_number: Some(1),
-                failure_kind: Some("rate_limited".into()),
-                occurred_at_unix: 1_786_000_000,
-            }],
+            &[
+                event(first, "retry_scheduled", at),
+                event(second, "executed", at),
+                event(first, "executed", at + 60),
+            ],
             "7d",
             true,
             chrono_tz::America::New_York,
+            now,
         );
 
-        assert!(text.contains("owner=42"));
-        assert!(text.contains("approval=approval-1"));
-        assert!(text.contains("event=retry_scheduled"));
-        assert!(text.contains("failure=rate_limited"));
-        assert!(!text.contains('\u{1b}'));
+        crate::command::readable::assert_readable(&text);
+        assert!(text.contains(
+            "\n\nApproval 1 (owner 42)\n- Aug 6 03:06 | retry_scheduled | by system/executor? | attempt 1 | failure rate_limited\n- Aug 6 03:07 | executed"
+        ));
+        assert!(text.contains("\n\nApproval 2 (owner 42)\n- Aug 6 03:06 | executed"));
     }
 
     #[test]

@@ -264,10 +264,14 @@ pub(crate) async fn execute(
                         source,
                         &label,
                         &list,
-                        &terms.join(" "),
-                        tools,
-                        page,
+                        crate::model::presentation::ModelFilter {
+                            query: &terms.join(" "),
+                            tools,
+                            page,
+                        },
                         &enabled,
+                        user.timezone,
+                        context.now,
                     ))
                 }
                 Err(error) => catalog_failure(error),
@@ -381,10 +385,14 @@ pub(crate) async fn execute(
                     &provider.name,
                     &provider.label(),
                     &list,
-                    "",
-                    false,
-                    1,
+                    crate::model::presentation::ModelFilter {
+                        query: "",
+                        tools: false,
+                        page: 1,
+                    },
                     &enabled,
+                    user.timezone,
+                    context.now,
                 );
                 let connected = "Connected to your ChatGPT plan. Choose a model below. Manage usage: https://chatgpt.com/settings/usage";
                 outcome.display.messages.insert(0, connected.into());

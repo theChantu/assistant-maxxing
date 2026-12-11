@@ -195,8 +195,13 @@ pub(crate) async fn execute(
                     window: Some(crate::skill::presentation::skill_detail_window(
                         &skill,
                         user.timezone,
+                        context.now,
                     )),
-                    ..display(crate::skill::presentation::skill(&skill, user.timezone))
+                    ..display(crate::skill::presentation::skill(
+                        &skill,
+                        user.timezone,
+                        context.now,
+                    ))
                 }),
                 Err(error) => skill_failure(error),
             }
@@ -219,6 +224,7 @@ pub(crate) async fn execute(
                             &name,
                             &revisions,
                             user.timezone,
+                            context.now,
                         ))
                     })
                 }

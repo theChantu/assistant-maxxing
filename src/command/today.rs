@@ -108,10 +108,14 @@ pub(crate) async fn execute(
                     };
                     Ok(mutated(format!(
                         "Scheduled Today delivery updated. Next delivery: {}.",
-                        delivery
-                            .next_run_at
-                            .map(|value| value.to_rfc3339())
-                            .unwrap_or_else(|| "needs attention".to_owned())
+                        delivery.next_run_at.map_or_else(
+                            || "needs attention".to_owned(),
+                            |at| crate::command::readable::short_time(
+                                at,
+                                user.timezone,
+                                context.now
+                            )
+                        )
                     )))
                 }
                 ["set", "weekly", weekdays, time] => {
@@ -132,10 +136,14 @@ pub(crate) async fn execute(
                     };
                     Ok(mutated(format!(
                         "Scheduled Today delivery updated. Next delivery: {}.",
-                        delivery
-                            .next_run_at
-                            .map(|value| value.to_rfc3339())
-                            .unwrap_or_else(|| "needs attention".to_owned())
+                        delivery.next_run_at.map_or_else(
+                            || "needs attention".to_owned(),
+                            |at| crate::command::readable::short_time(
+                                at,
+                                user.timezone,
+                                context.now
+                            )
+                        )
                     )))
                 }
                 ["pause"] => {

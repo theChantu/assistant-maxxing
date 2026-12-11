@@ -134,11 +134,12 @@ fn truncate(value: &str, length: usize) -> String {
 pub(crate) fn overview(
     settings: &BehaviorSettings,
     current: &CompanionSelf,
+    timezone: Tz,
     now: DateTime<Utc>,
 ) -> String {
     let low_energy = match settings.low_energy_until {
         Some(until) if settings.low_energy_active(now) => {
-            format!("on until {}", until.to_rfc3339())
+            format!("on until {}", short_time(until, timezone, now))
         }
         _ => "off".to_owned(),
     };
@@ -193,12 +194,16 @@ pub(crate) fn restored(restored: &CompanionSelf) -> String {
     )
 }
 
-pub(crate) fn revision(saved: &SelfRevision, timezone: Tz) -> String {
-    format!("{}\n{}", heading(saved, timezone), fields(&saved.fields))
+pub(crate) fn revision(saved: &SelfRevision, timezone: Tz, now: DateTime<Utc>) -> String {
+    format!(
+        "{}\n{}",
+        heading(saved, timezone, now),
+        fields(&saved.fields)
+    )
 }
 
 /// Newest first: who changed what, and when.
-pub(crate) fn history(revisions: &[SelfRevision], timezone: Tz) -> String {
+pub(crate) fn history(revisions: &[SelfRevision], timezone: Tz, now: DateTime<Utc>) -> String {
     if revisions.is_empty() {
         return "No changes yet. Try /companion name <name>.".to_owned();
     }
@@ -216,7 +221,7 @@ pub(crate) fn history(revisions: &[SelfRevision], timezone: Tz) -> String {
             } else {
                 format!("changed {}", changed.join(", "))
             };
-            format!("{} · {changed}", heading(saved, timezone))
+            format!("{} · {changed}", heading(saved, timezone, now))
         })
         .collect::<Vec<_>>();
     format!(
@@ -225,7 +230,7 @@ pub(crate) fn history(revisions: &[SelfRevision], timezone: Tz) -> String {
     )
 }
 
-fn heading(saved: &SelfRevision, timezone: Tz) -> String {
+fn heading(saved: &SelfRevision, timezone: Tz, now: DateTime<Utc>) -> String {
     let source = match saved.restored_from {
         Some(0) => "owner restored the empty self".to_owned(),
         Some(from) => format!("owner restored revision {from}"),
@@ -234,10 +239,7 @@ fn heading(saved: &SelfRevision, timezone: Tz) -> String {
     format!(
         "Revision {} · {} · {source}",
         saved.revision,
-        saved
-            .created_at
-            .with_timezone(&timezone)
-            .format("%Y-%m-%d %H:%M")
+        short_time(saved.created_at, timezone, now)
     )
 }
 
@@ -282,6 +284,7 @@ mod tests {
 
     #[test]
     fn history_names_who_changed_which_fields() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 9, 12, 30, 0).unwrap();
         let text = history(
             &[
                 saved(3, "Juno", Source::Owner, Some(1)),
@@ -289,17 +292,18 @@ mod tests {
                 saved(1, "Juno", Source::Owner, None),
             ],
             chrono_tz::UTC,
+            now,
         );
         let lines = text.lines().collect::<Vec<_>>();
         assert_eq!(
             lines[..3],
             [
-                "Revision 3 · 2026-12-09 12:30 · owner restored revision 1 · changed name",
-                "Revision 2 · 2026-12-09 12:30 · by companion · changed name, about you",
-                "Revision 1 · 2026-12-09 12:30 · by owner · changed name",
+                "Revision 3 · Dec 9 12:30 · owner restored revision 1 · changed name",
+                "Revision 2 · Dec 9 12:30 · by companion · changed name, about you",
+                "Revision 1 · Dec 9 12:30 · by owner · changed name",
             ]
         );
-        assert!(history(&[], chrono_tz::UTC).starts_with("No changes yet"));
+        assert!(history(&[], chrono_tz::UTC, now).starts_with("No changes yet"));
     }
 
     #[test]

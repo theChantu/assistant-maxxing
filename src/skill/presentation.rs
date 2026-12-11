@@ -1,5 +1,6 @@
 //! How skill command results are shown to the owner.
 
+use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 
 use crate::{
@@ -26,12 +27,12 @@ pub(crate) fn skills(skills: &[SkillSummary]) -> String {
     output
 }
 
-pub(crate) fn skill(skill: &Skill, timezone: Tz) -> String {
+pub(crate) fn skill(skill: &Skill, timezone: Tz, now: DateTime<Utc>) -> String {
     format!(
         "Skill {}\nRevision: {}\nUpdated: {}\nDescription: {}\nInstructions:\n{}",
         skill.name,
         skill.revision,
-        skill.updated_at.with_timezone(&timezone).to_rfc3339(),
+        short_time(skill.updated_at, timezone, now),
         safe_content(&skill.description),
         safe_content(&skill.instructions),
     )
@@ -55,7 +56,12 @@ pub(crate) fn skill_diff(old: &Skill, new: &Skill) -> String {
     text
 }
 
-pub(crate) fn skill_history(name: &str, revisions: &[SkillRevisionInfo], timezone: Tz) -> String {
+pub(crate) fn skill_history(
+    name: &str,
+    revisions: &[SkillRevisionInfo],
+    timezone: Tz,
+    now: DateTime<Utc>,
+) -> String {
     let mut output = format!("Skill {name} history (newest first):");
     for revision in revisions {
         let restored = revision
@@ -65,7 +71,7 @@ pub(crate) fn skill_history(name: &str, revisions: &[SkillRevisionInfo], timezon
         output.push_str(&format!(
             "\nrevision {} | {}{restored} | {}",
             revision.revision,
-            revision.created_at.with_timezone(&timezone).to_rfc3339(),
+            short_time(revision.created_at, timezone, now),
             safe_content(&revision.description)
         ));
     }
@@ -100,9 +106,9 @@ pub(crate) fn skill_window(skills: &[SkillSummary]) -> Window {
 }
 
 /// One skill in full, from `/skill show`.
-pub(crate) fn skill_detail_window(skill: &Skill, timezone: Tz) -> Window {
+pub(crate) fn skill_detail_window(skill: &Skill, timezone: Tz, now: DateTime<Utc>) -> Window {
     Window::new(skill.name.clone(), format!("/skill show {}", skill.name))
-        .intro(self::skill(skill, timezone))
+        .intro(self::skill(skill, timezone, now))
         .actions([
             run_skill(&skill.name),
             WindowAction::new(
@@ -195,9 +201,10 @@ mod window_tests {
             instructions: "Use a table.".into(),
             updated_at: at,
         };
-        let detail = skill_detail_window(&skill, chrono_tz::UTC);
+        let detail = skill_detail_window(&skill, chrono_tz::UTC, at);
         crate::command::window::assert_commands_parse(&detail);
-        assert!(detail.intro.unwrap().contains("Use a table."));
+        crate::command::readable::assert_window_readable(&detail);
+        assert!(detail.intro.unwrap().contains("Updated: Aug 5 16:00"));
 
         let revision = |revision| SkillRevisionInfo {
             revision,
@@ -205,6 +212,8 @@ mod window_tests {
             restored_from: None,
             created_at: at,
         };
+        let history_text = skill_history("compare", &[revision(3)], chrono_tz::UTC, at);
+        crate::command::readable::assert_readable(&history_text);
         let history =
             skill_history_window("compare", &[revision(3), revision(2)], chrono_tz::UTC, at);
         crate::command::window::assert_commands_parse(&history);

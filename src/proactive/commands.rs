@@ -211,7 +211,7 @@ pub(crate) async fn execute(
                         applied,
                         format!(
                             "Proactive check-ins snoozed until {}.",
-                            until.with_timezone(&user.timezone).to_rfc3339()
+                            crate::command::readable::short_time(until, user.timezone, context.now)
                         ),
                     ))
                 }

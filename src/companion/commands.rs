@@ -234,7 +234,12 @@ pub(crate) async fn execute(
                     user.timezone,
                     context.now,
                 )),
-                ..display(presentation::overview(&settings, &current, context.now))
+                ..display(presentation::overview(
+                    &settings,
+                    &current,
+                    user.timezone,
+                    context.now,
+                ))
             })
         }
         CompanionCommand::Show {
@@ -244,7 +249,11 @@ pub(crate) async fn execute(
                 return Ok(validation("Usage: /companion show [revision]"));
             };
             match services.companion_revision(user, u64::from(revision)).await {
-                Ok(saved) => Ok(display(presentation::revision(&saved, user.timezone))),
+                Ok(saved) => Ok(display(presentation::revision(
+                    &saved,
+                    user.timezone,
+                    context.now,
+                ))),
                 Err(error) => companion_failure(error),
             }
         }
@@ -275,7 +284,7 @@ pub(crate) async fn execute(
                     user.timezone,
                     context.now,
                 )),
-                ..display(presentation::history(&history, user.timezone))
+                ..display(presentation::history(&history, user.timezone, context.now))
             }),
             Err(error) => companion_failure(error),
         },
@@ -339,7 +348,7 @@ pub(crate) async fn execute(
             {
                 Ok(()) => Ok(mutated(format!(
                     "Low-energy mode enabled until {}.",
-                    until.with_timezone(&user.timezone).to_rfc3339()
+                    crate::command::readable::short_time(until, user.timezone, context.now)
                 ))),
                 Err(error) => behavior_failure(error),
             }

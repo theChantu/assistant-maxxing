@@ -141,6 +141,7 @@ pub(crate) async fn execute(
                 label,
                 all_users,
                 user.timezone,
+                context.now,
             )))
         }
         ApprovalCommand::Decide {

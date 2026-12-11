@@ -3507,7 +3507,8 @@ mod tests {
             ]
         );
         assert!(
-            crate::conversation::presentation::history_matches(&hits).contains("| user (related)")
+            crate::conversation::presentation::history_matches(&hits, chrono_tz::UTC, Utc::now())
+                .contains("| user (related)")
         );
 
         // Related messages pass the same date filters.

@@ -99,7 +99,11 @@ pub(crate) async fn execute(
                 display: PlainDisplay {
                     messages: vec![format!(
                         "One-time invitation (expires {}):",
-                        invite.expires_at.to_rfc3339()
+                        crate::command::readable::short_time(
+                            invite.expires_at,
+                            user.timezone,
+                            context.now
+                        )
                     )],
                     onboarding_link: Some(OnboardingLink {
                         token: invite.token,
@@ -132,8 +136,12 @@ pub(crate) async fn execute(
                 display: PlainDisplay {
                     messages: vec![format!(
                         "API token created: {} (expires {}). This secret is shown only once.",
-                        created.metadata.id,
-                        created.metadata.expires_at.to_rfc3339()
+                        crate::command::presentation::one_line(&created.metadata.label),
+                        crate::command::readable::short_time(
+                            created.metadata.expires_at,
+                            user.timezone,
+                            context.now
+                        )
                     )],
                     onboarding_link: None,
                     api_token: Some(PresentedApiToken {
@@ -157,6 +165,7 @@ pub(crate) async fn execute(
                 )),
                 ..display(crate::command::presentation::api_tokens(
                     &tokens,
+                    user.timezone,
                     context.now,
                 ))
             })

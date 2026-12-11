@@ -72,16 +72,25 @@ pub(crate) fn selectable_model(model: &crate::model::catalog::SelectableModel) -
     )
 }
 
+/// Which of a source's models to show: those matching `query`, only those with tools if asked,
+/// and which page of them.
+pub(crate) struct ModelFilter<'a> {
+    pub(crate) query: &'a str,
+    pub(crate) tools: bool,
+    pub(crate) page: usize,
+}
+
 /// One page of a source's models. `source` goes into the commands, `label` is what people read.
 pub(crate) fn discovered_models(
     source: &str,
     label: &str,
     list: &crate::model::discovery::BrowseResult,
-    query: &str,
-    tools: bool,
-    page: usize,
+    filter: ModelFilter<'_>,
     enabled: &SelectableModels,
+    timezone: chrono_tz::Tz,
+    now: DateTime<Utc>,
 ) -> crate::command::outcome::CommandOutcome {
+    let ModelFilter { query, tools, page } = filter;
     let query = query.to_lowercase();
     let matches: Vec<_> = list
         .models
@@ -98,9 +107,7 @@ pub(crate) fn discovered_models(
         })
         .collect();
     const PAGE_SIZE: usize = 6;
-    let date = DateTime::<Utc>::from_timestamp(list.fetched_at, 0)
-        .map(|d| d.to_rfc3339())
-        .unwrap_or_default();
+    let date = crate::command::readable::short_unix_time(list.fetched_at, timezone, now);
     let mut lines = vec![format!(
         "{label} · {} matches · page {page}/{} · fetched {date}",
         matches.len(),
@@ -360,7 +367,22 @@ mod tests {
             follows_default: true,
             selection_unavailable: false,
         };
-        let result = discovered_models("here", "here", &list, "FRIENDLY", true, 1, &enabled);
+        let filter = |query| ModelFilter {
+            query,
+            tools: true,
+            page: 1,
+        };
+        let now = Utc::now();
+        let result = discovered_models(
+            "here",
+            "here",
+            &list,
+            filter("FRIENDLY"),
+            &enabled,
+            chrono_tz::UTC,
+            now,
+        );
+        crate::command::readable::assert_readable(&result.display.render());
         assert!(result.display.render().contains("1 matches"));
         assert!(result.display.render().contains("Showing cached results"));
         let window = result.window.expect("browse results open a window");
@@ -382,7 +404,15 @@ mod tests {
             "the window lists models itself"
         );
 
-        let result = discovered_models("elsewhere", "elsewhere", &list, "chat", true, 1, &enabled);
+        let result = discovered_models(
+            "elsewhere",
+            "elsewhere",
+            &list,
+            filter("chat"),
+            &enabled,
+            chrono_tz::UTC,
+            now,
+        );
         let window = result.window.unwrap();
         assert_eq!(window.items[0].actions[0].command, "/model set already");
         assert!(

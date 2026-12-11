@@ -23,10 +23,7 @@ pub(crate) fn proactive(
             if until <= now {
                 "not snoozed".to_owned()
             } else {
-                format!(
-                    "snoozed until {}",
-                    until.with_timezone(&timezone).to_rfc3339()
-                )
+                format!("snoozed until {}", short_time(until, timezone, now))
             }
         },
     );

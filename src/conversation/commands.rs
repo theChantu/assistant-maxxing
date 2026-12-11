@@ -134,11 +134,11 @@ pub(crate) async fn execute(
     let user = context.user;
     match command {
         ConversationCommand::New => {
-            let id = services
+            services
                 .new_conversation(user, context.now)
                 .await
                 .map_err(conversation_error)?;
-            Ok(mutated(format!("Started a new conversation: {id}")))
+            Ok(mutated("Started a new conversation."))
         }
         ConversationCommand::Retry { message_id } => {
             let turn = services
@@ -164,8 +164,16 @@ pub(crate) async fn execute(
                 .await
                 .map_err(conversation_error)?;
             Ok(CommandOutcome {
-                window: Some(crate::conversation::presentation::history_window(&history)),
-                ..display(crate::conversation::presentation::history(&history))
+                window: Some(crate::conversation::presentation::history_window(
+                    &history,
+                    user.timezone,
+                    context.now,
+                )),
+                ..display(crate::conversation::presentation::history(
+                    &history,
+                    user.timezone,
+                    context.now,
+                ))
             })
         }
         ConversationCommand::Search { query } => {
@@ -181,9 +189,19 @@ pub(crate) async fn execute(
                 .search_history(user, &search)
                 .await
                 .map_err(conversation_error)?;
-            Ok(display(crate::conversation::presentation::history_matches(
-                &matches,
-            )))
+            Ok(CommandOutcome {
+                window: Some(crate::conversation::presentation::history_matches_window(
+                    query.trim(),
+                    &matches,
+                    user.timezone,
+                    context.now,
+                )),
+                ..display(crate::conversation::presentation::history_matches(
+                    &matches,
+                    user.timezone,
+                    context.now,
+                ))
+            })
         }
         ConversationCommand::Exchange { message_id } => {
             let Some(id) = message_id.filter(|id| valid_uuid(id)) else {
@@ -193,16 +211,25 @@ pub(crate) async fn execute(
                 .conversation_exchange(user, &id)
                 .await
                 .map_err(conversation_error)?;
-            Ok(display(crate::conversation::presentation::exchange(
-                &exchange,
-            )))
+            Ok(CommandOutcome {
+                window: Some(crate::conversation::presentation::exchange_window(
+                    &exchange,
+                    user.timezone,
+                    context.now,
+                )),
+                ..display(crate::conversation::presentation::exchange(
+                    &exchange,
+                    user.timezone,
+                    context.now,
+                ))
+            })
         }
         ConversationCommand::Open { conversation_id } => {
             let Some(id) = conversation_id.filter(|id| valid_uuid(id)) else {
                 return Ok(validation("/history open <conversation-id>"));
             };
             match services.activate_conversation(user, &id, context.now).await {
-                Ok(()) => Ok(mutated(format!("Resumed conversation: {id}"))),
+                Ok(()) => Ok(mutated("Resumed that conversation.")),
                 Err(ConversationError::NotFound) => Ok(not_found("Conversation not found.")),
                 Err(error) => Err(conversation_error(error)),
             }

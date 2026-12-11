@@ -348,12 +348,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(
-            created
-                .display
-                .render()
-                .starts_with("Started a new conversation: ")
-        );
+        assert_eq!(created.display.render(), "Started a new conversation.");
         assert!(created.approvals.is_empty());
         assert!(created.artifact.is_none());
 
@@ -853,7 +848,11 @@ mod tests {
 
         let mut low_energy_context = context(&user, "companion-low-energy");
         low_energy_context.now += TimeDelta::minutes(5);
-        let expected_until = low_energy_context.occurred_at + TimeDelta::hours(4);
+        let expected_until = crate::command::readable::short_time(
+            low_energy_context.occurred_at + TimeDelta::hours(4),
+            user.timezone,
+            low_energy_context.now,
+        );
         let low_energy = execute(
             &services,
             Command::Companion(crate::companion::commands::CompanionCommand::LowEnergy {
@@ -863,12 +862,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(
-            low_energy
-                .display
-                .render()
-                .contains(&expected_until.to_rfc3339())
-        );
+        assert!(low_energy.display.render().contains(&expected_until));
         assert!(
             services
                 .behavior_settings(&user)
@@ -961,7 +955,7 @@ mod tests {
             history
                 .display
                 .render()
-                .starts_with("Revision 3 · 2026-08-06 12:00 · owner restored revision 1"),
+                .starts_with("Revision 3 · Aug 6 12:00 · owner restored revision 1"),
             "{}",
             history.display.render()
         );
