@@ -1081,7 +1081,7 @@ mod tests {
 
     #[tokio::test]
     async fn lists_due_todos_before_undated_todos_with_owner_scoped_filters() {
-        let (pool, user_id) = test_database().await;
+        let (_directory, pool, user_id) = test_database().await;
         let other = add_user(&pool, "other-list").await;
         let store = TodoStore::new(pool);
         let mut overdue = CreateTodoRequest::new("Overdue");
@@ -1169,7 +1169,7 @@ mod tests {
 
     #[tokio::test]
     async fn creates_lists_and_reads_only_owner_todos_with_receipts() {
-        let (pool, owner) = test_database().await;
+        let (_directory, pool, owner) = test_database().await;
         let other = add_user(&pool, "other").await;
         let store = TodoStore::new(pool.clone());
         let mut request = CreateTodoRequest::new("  Call Mom  ");
@@ -1259,7 +1259,7 @@ mod tests {
 
     #[tokio::test]
     async fn enforces_revisions_after_receipt_replay_checks() {
-        let (pool, user_id) = test_database().await;
+        let (_directory, pool, user_id) = test_database().await;
         let store = TodoStore::new(pool.clone());
         let todo = applied(
             store
@@ -1356,7 +1356,7 @@ mod tests {
 
     #[tokio::test]
     async fn revision_aware_status_methods_reject_stale_state() {
-        let (pool, user_id) = test_database().await;
+        let (_directory, pool, user_id) = test_database().await;
         let store = TodoStore::new(pool);
         let todo = applied(
             store
@@ -1391,7 +1391,7 @@ mod tests {
 
     #[tokio::test]
     async fn records_complete_cancel_and_both_reopen_paths_append_only() {
-        let (pool, user_id) = test_database().await;
+        let (_directory, pool, user_id) = test_database().await;
         let store = TodoStore::new(pool.clone());
         let todo = applied(
             store
@@ -1501,7 +1501,7 @@ mod tests {
 
     #[tokio::test]
     async fn creates_replaces_and_cancels_due_notifications_transactionally() {
-        let (pool, user_id) = test_database().await;
+        let (_directory, pool, user_id) = test_database().await;
         let store = TodoStore::new(pool.clone());
         let reminder_store = ReminderStore::new(pool.clone());
         let due_at = now() + TimeDelta::hours(1);
@@ -1607,7 +1607,7 @@ mod tests {
 
     #[tokio::test]
     async fn generic_reminder_completion_removes_links_without_recreating_them() {
-        let (pool, user_id) = test_database().await;
+        let (_directory, pool, user_id) = test_database().await;
         let todo_store = TodoStore::new(pool.clone());
         let reminder_store = ReminderStore::new(pool.clone());
         let due_at = now() + TimeDelta::hours(1);
@@ -1720,7 +1720,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_notified_past_due_but_allows_silent_past_due() {
-        let (pool, user_id) = test_database().await;
+        let (_directory, pool, user_id) = test_database().await;
         let store = TodoStore::new(pool);
         let mut silent = CreateTodoRequest::new("Past but silent");
         silent.due_at = Some(now() - TimeDelta::seconds(1));
@@ -1741,7 +1741,7 @@ mod tests {
 
     #[tokio::test]
     async fn enables_and_disables_an_existing_todos_notification() {
-        let (pool, user_id) = test_database().await;
+        let (_directory, pool, user_id) = test_database().await;
         let store = TodoStore::new(pool.clone());
         let reminder_store = ReminderStore::new(pool.clone());
         let mut request = CreateTodoRequest::new("Enable later");
@@ -1803,7 +1803,7 @@ mod tests {
 
     #[tokio::test]
     async fn rolls_back_terminal_transition_while_notification_is_processing() {
-        let (pool, user_id) = test_database().await;
+        let (_directory, pool, user_id) = test_database().await;
         let store = TodoStore::new(pool.clone());
         let reminder_store = ReminderStore::new(pool.clone());
         let delivery_store = DeliveryStore::new(pool);
@@ -1850,7 +1850,7 @@ mod tests {
 
     #[tokio::test]
     async fn terminal_transition_cancels_a_notification_waiting_to_retry() {
-        let (pool, user_id) = test_database().await;
+        let (_directory, pool, user_id) = test_database().await;
         let store = TodoStore::new(pool.clone());
         let reminder_store = ReminderStore::new(pool.clone());
         let delivery_store = DeliveryStore::new(pool);
@@ -1903,7 +1903,7 @@ mod tests {
 
     #[tokio::test]
     async fn requires_explicit_notification_replacement_for_due_or_title_changes() {
-        let (pool, user_id) = test_database().await;
+        let (_directory, pool, user_id) = test_database().await;
         let store = TodoStore::new(pool);
         let mut request = CreateTodoRequest::new("Original");
         request.due_at = Some(now() + TimeDelta::hours(1));
@@ -1933,7 +1933,7 @@ mod tests {
 
     #[tokio::test]
     async fn schema_rejects_cross_owner_notification_links() {
-        let (pool, owner) = test_database().await;
+        let (_directory, pool, owner) = test_database().await;
         let other = add_user(&pool, "other").await;
         let store = TodoStore::new(pool.clone());
         let mut owner_request = CreateTodoRequest::new("Owner");
@@ -1967,7 +1967,7 @@ mod tests {
 
     #[tokio::test]
     async fn schema_rejects_invalid_notification_lifecycle_states() {
-        let (pool, user_id) = test_database().await;
+        let (_directory, pool, user_id) = test_database().await;
         let store = TodoStore::new(pool.clone());
         let delivery_store = DeliveryStore::new(pool.clone());
         let due_at = now() + TimeDelta::hours(1);
@@ -2040,9 +2040,9 @@ mod tests {
         }
     }
 
-    async fn test_database() -> (SqlitePool, UserId) {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.keep().join("assistant.db");
+    async fn test_database() -> (tempfile::TempDir, SqlitePool, UserId) {
+        let directory = crate::test_folders::tempdir().unwrap();
+        let path = directory.path().join("assistant.db");
         let pool = connect_with_options(
             SqliteConnectOptions::new()
                 .filename(path)
@@ -2052,7 +2052,7 @@ mod tests {
         .await
         .unwrap();
         let user_id = add_user(&pool, "owner").await;
-        (pool, user_id)
+        (directory, pool, user_id)
     }
 
     async fn add_user(pool: &SqlitePool, external_id: &str) -> UserId {

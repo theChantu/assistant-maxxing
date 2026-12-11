@@ -900,7 +900,7 @@ mod tests {
 
     #[tokio::test]
     async fn rolls_summaries_forward_in_owned_atomic_chunks_and_filters_context() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = crate::test_folders::tempdir().unwrap();
         let pool = connect_with_options(
             SqliteConnectOptions::new()
                 .filename(directory.path().join("assistant.db"))
@@ -1092,7 +1092,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_stale_claim_completion_and_bounds_retry_state() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = crate::test_folders::tempdir().unwrap();
         let pool = connect_with_options(
             SqliteConnectOptions::new()
                 .filename(directory.path().join("assistant.db"))
@@ -1163,7 +1163,7 @@ mod tests {
 
     #[tokio::test]
     async fn restart_recovery_requeues_a_stale_claim_without_resetting_attempts() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = crate::test_folders::tempdir().unwrap();
         let pool = connect_with_options(
             SqliteConnectOptions::new()
                 .filename(directory.path().join("assistant.db"))
@@ -1266,7 +1266,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let directory = tempfile::tempdir().unwrap();
+        let directory = crate::test_folders::tempdir().unwrap();
         let pool = connect_with_options(
             SqliteConnectOptions::new()
                 .filename(directory.path().join("assistant.db"))

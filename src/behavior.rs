@@ -239,7 +239,7 @@ mod tests {
 
     #[tokio::test]
     async fn profiles_and_temporary_low_energy_mode_are_owner_scoped() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = crate::test_folders::tempdir().unwrap();
         let pool = connect_with_options(
             SqliteConnectOptions::new()
                 .filename(directory.path().join("assistant.db"))

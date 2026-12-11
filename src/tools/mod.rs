@@ -615,7 +615,7 @@ mod tests {
 
     /// The tools a routine may use, by name, under `policy` and `scope`.
     async fn routine_tools(policy: &str, scope: &str) -> Vec<String> {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = crate::test_folders::tempdir().unwrap();
         let pool = crate::storage::connect_with_options(
             sqlx::sqlite::SqliteConnectOptions::new()
                 .filename(directory.path().join("assistant.db"))

@@ -789,7 +789,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let (gateway, user_id, _pool) =
+        let (_directory, gateway, user_id, _pool) =
             gateway(&server, ProviderKind::OpenAiCompatible, false).await;
 
         let response = gateway
@@ -824,7 +824,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let (gateway, user_id, _pool) =
+        let (_directory, gateway, user_id, _pool) =
             gateway(&server, ProviderKind::OpenAiCompatible, false).await;
         let pieces = std::sync::Mutex::new(Vec::new());
         let listener = |text: &str| pieces.lock().unwrap().push(text.to_owned());
@@ -854,7 +854,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let (gateway, user_id, _pool) =
+        let (_directory, gateway, user_id, _pool) =
             gateway(&server, ProviderKind::OpenAiCompatible, false).await;
         let listener = |_: &str| panic!("no pieces expected");
 
@@ -881,7 +881,7 @@ mod tests {
             ]))
             .mount(&server)
             .await;
-        let (gateway, user_id, _pool) =
+        let (_directory, gateway, user_id, _pool) =
             gateway(&server, ProviderKind::OpenAiCompatible, false).await;
 
         let error = gateway
@@ -917,7 +917,8 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let (gateway, user_id, _pool) = gateway(&server, ProviderKind::OpenRouter, true).await;
+        let (_directory, gateway, user_id, _pool) =
+            gateway(&server, ProviderKind::OpenRouter, true).await;
 
         gateway
             .complete(user_id, text_request())
@@ -959,7 +960,7 @@ mod tests {
             .expect(1)
             .mount(&alternate_server)
             .await;
-        let (gateway, admin_id, pool) =
+        let (_directory, gateway, admin_id, pool) =
             gateway(&default_server, ProviderKind::OpenAiCompatible, false).await;
         let prepared = gateway.prepare(admin_id).await.unwrap();
         let identities = IdentityStore::new(pool.clone());
@@ -1032,7 +1033,7 @@ mod tests {
     #[tokio::test]
     async fn rejects_unsupported_image_without_request() {
         let server = MockServer::start().await;
-        let (gateway, user_id, _pool) =
+        let (_directory, gateway, user_id, _pool) =
             gateway(&server, ProviderKind::OpenAiCompatible, false).await;
         let request = ModelRequest::text(vec![ModelMessage {
             role: MessageRole::User,
@@ -1076,7 +1077,7 @@ mod tests {
             })))
             .mount(&server)
             .await;
-        let (gateway, user_id, pool) =
+        let (_directory, gateway, user_id, pool) =
             gateway(&server, ProviderKind::OpenAiCompatible, false).await;
         sqlx::query("UPDATE model_profiles SET supports_tools = 1")
             .execute(&pool)
@@ -1109,7 +1110,7 @@ mod tests {
             })))
             .mount(&server)
             .await;
-        let (gateway, user_id, pool) =
+        let (_directory, gateway, user_id, pool) =
             gateway(&server, ProviderKind::OpenAiCompatible, false).await;
         sqlx::query("UPDATE model_profiles SET supports_vision = 1")
             .execute(&pool)
@@ -1149,7 +1150,7 @@ mod tests {
             .await;
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_for_lookup = Arc::clone(&calls);
-        let (mut gateway, user_id, _pool) =
+        let (_directory, mut gateway, user_id, _pool) =
             gateway(&server, ProviderKind::OpenAiCompatible, false).await;
         gateway.secret_lookup = Arc::new(move |_| {
             calls_for_lookup.fetch_add(1, Ordering::Relaxed);
@@ -1181,7 +1182,7 @@ mod tests {
             })))
             .mount(&server)
             .await;
-        let (gateway, user_id, _pool) =
+        let (_directory, gateway, user_id, _pool) =
             gateway(&server, ProviderKind::OpenAiCompatible, false).await;
 
         gateway
@@ -1198,7 +1199,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "60"))
             .mount(&server)
             .await;
-        let (limited, user_id, _pool) =
+        let (_directory, limited, user_id, _pool) =
             gateway(&server, ProviderKind::OpenAiCompatible, false).await;
         let started = std::time::Instant::now();
         let error = limited
@@ -1214,7 +1215,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "0"))
             .mount(&server)
             .await;
-        let (repeated, user_id, _pool) =
+        let (_directory, repeated, user_id, _pool) =
             gateway(&server, ProviderKind::OpenAiCompatible, false).await;
         let error = repeated
             .complete(user_id, text_request())
@@ -1242,9 +1243,14 @@ mod tests {
         server: &MockServer,
         kind: ProviderKind,
         with_key: bool,
-    ) -> (ModelGateway, crate::identity::UserId, sqlx::SqlitePool) {
-        let directory = tempfile::tempdir().expect("temp directory should be created");
-        let path = directory.keep().join("assistant.db");
+    ) -> (
+        tempfile::TempDir,
+        ModelGateway,
+        crate::identity::UserId,
+        sqlx::SqlitePool,
+    ) {
+        let directory = crate::test_folders::tempdir().expect("temp directory should be created");
+        let path = directory.path().join("assistant.db");
         let options = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true)
@@ -1278,7 +1284,7 @@ mod tests {
             (with_key && key == "LLM_API_KEY").then(|| "router-key".to_owned())
         });
 
-        (gateway, user.id, pool)
+        (directory, gateway, user.id, pool)
     }
 
     fn text_request() -> ModelRequest {

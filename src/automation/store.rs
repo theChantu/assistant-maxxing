@@ -3029,7 +3029,7 @@ mod tests {
 
     #[tokio::test]
     async fn today_delivery_is_singleton_hidden_and_materialized_once() {
-        let (pool, owner) = test_database_at(now()).await;
+        let (_directory, pool, owner) = test_database_at(now()).await;
         let other = add_user(&pool, "other", now()).await;
         let store = AutomationStore::new(pool.clone());
         let recurrence = RecurrenceRule::daily(NaiveTime::from_hms_opt(13, 0, 0).unwrap());
@@ -3102,7 +3102,7 @@ mod tests {
 
     #[tokio::test]
     async fn list_orders_next_runs_before_paused_and_filters_cancelled() {
-        let (pool, owner) = test_database_at(now()).await;
+        let (_directory, pool, owner) = test_database_at(now()).await;
         let store = AutomationStore::new(pool);
         let late = applied(
             store
@@ -3167,7 +3167,7 @@ mod tests {
 
     #[tokio::test]
     async fn create_is_idempotent_owner_scoped_and_revision_aware() {
-        let (pool, owner) = test_database_at(now()).await;
+        let (_directory, pool, owner) = test_database_at(now()).await;
         let other = add_user(&pool, "other", now()).await;
         let store = AutomationStore::new(pool.clone());
         let request = daily_request("owner", 13, 0);
@@ -3236,7 +3236,7 @@ mod tests {
 
     #[tokio::test]
     async fn routine_creation_persists_and_hashes_explicit_action_controls() {
-        let (pool, owner) = test_database_at(now()).await;
+        let (_directory, pool, owner) = test_database_at(now()).await;
         let store = AutomationStore::new(pool);
         let mut request = daily_request("owner", 13, 0);
         request.agent_model_alias = Some("companion".to_owned());
@@ -3293,7 +3293,7 @@ mod tests {
 
     #[tokio::test]
     async fn coalesces_downtime_into_one_deliverable_occurrence() {
-        let (pool, owner) = test_database_at(now()).await;
+        let (_directory, pool, owner) = test_database_at(now()).await;
         let store = AutomationStore::new(pool.clone());
         let automation = applied(
             store
@@ -3345,7 +3345,7 @@ mod tests {
     #[tokio::test]
     async fn pauses_for_dst_attention_and_requires_an_explicit_resolution() {
         let start = Utc.with_ymd_and_hms(2026, 10, 30, 12, 0, 0).unwrap();
-        let (pool, owner) = test_database_at(start).await;
+        let (_directory, pool, owner) = test_database_at(start).await;
         let store = AutomationStore::new(pool);
         let request = CreateAutomationRequest {
             content: "DST notification".to_owned(),
@@ -3413,7 +3413,7 @@ mod tests {
 
     #[tokio::test]
     async fn pausing_cancels_a_queued_occurrence_and_its_delivery() {
-        let (pool, owner) = test_database_at(now()).await;
+        let (_directory, pool, owner) = test_database_at(now()).await;
         let store = AutomationStore::new(pool.clone());
         let automation = applied(
             store
@@ -3449,7 +3449,7 @@ mod tests {
 
     #[tokio::test]
     async fn terminal_delivery_failure_pauses_the_automation() {
-        let (pool, owner) = test_database_at(now()).await;
+        let (_directory, pool, owner) = test_database_at(now()).await;
         let store = AutomationStore::new(pool.clone());
         let automation = applied(
             store
@@ -3501,7 +3501,7 @@ mod tests {
 
     #[tokio::test]
     async fn exhausted_stale_claim_pauses_and_cancels_sibling_occurrences() {
-        let (pool, owner) = test_database_at(now()).await;
+        let (_directory, pool, owner) = test_database_at(now()).await;
         let store = AutomationStore::new(pool.clone());
         let automation = applied(
             store
@@ -3559,7 +3559,7 @@ mod tests {
 
     #[tokio::test]
     async fn disabling_an_account_cancels_queued_automation_delivery() {
-        let (pool, admin) = test_database_at(now()).await;
+        let (_directory, pool, admin) = test_database_at(now()).await;
         let member = add_user(&pool, "member", now()).await;
         let store = AutomationStore::new(pool.clone());
         applied(
@@ -3594,7 +3594,7 @@ mod tests {
 
     #[tokio::test]
     async fn schema_rejects_invalid_local_times_and_calendar_dates() {
-        let (pool, owner) = test_database_at(now()).await;
+        let (_directory, pool, owner) = test_database_at(now()).await;
         for (local_time, local_date) in [("25:00:00", "2026-08-21"), ("09:00:00", "2026-02-31")] {
             let result = sqlx::query(
                 r#"
@@ -3622,7 +3622,7 @@ mod tests {
 
     #[tokio::test]
     async fn agent_routines_are_owner_scoped_claim_once_and_reconcile_delivery() {
-        let (pool, owner) = test_database_at(now()).await;
+        let (_directory, pool, owner) = test_database_at(now()).await;
         let other = add_user(&pool, "other-routine", now()).await;
         let store = AutomationStore::new(pool.clone());
         let mut request = daily_request("owner", 13, 0);
@@ -3737,7 +3737,7 @@ mod tests {
 
     #[tokio::test]
     async fn agent_routine_edits_are_owner_scoped_and_snapshotted_per_run() {
-        let (pool, owner) = test_database_at(now()).await;
+        let (_directory, pool, owner) = test_database_at(now()).await;
         let other = add_user(&pool, "other-policy", now()).await;
         let store = AutomationStore::new(pool.clone());
         let mut request = daily_request("owner", 13, 0);
@@ -3868,7 +3868,7 @@ mod tests {
 
     #[tokio::test]
     async fn schedule_edits_preserve_paused_state_and_cancelled_routines_are_immutable() {
-        let (pool, owner) = test_database_at(now()).await;
+        let (_directory, pool, owner) = test_database_at(now()).await;
         let store = AutomationStore::new(pool);
         let mut request = daily_request("owner", 13, 0);
         request.agent_model_alias = Some("companion".to_owned());
@@ -3940,7 +3940,7 @@ mod tests {
     #[tokio::test]
     async fn runs_copy_the_pinned_skill_revision_not_the_current_one() {
         use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
-        let (pool, owner) = test_database_at(now()).await;
+        let (_directory, pool, owner) = test_database_at(now()).await;
         let skills = crate::skill::store::SkillStore::new(pool.clone());
         for (expected, instructions) in [(0, "Compare rent."), (1, "Compare rent and fees.")] {
             let draft = crate::skill::SkillDraft::new(
@@ -4009,7 +4009,7 @@ mod tests {
 
     #[tokio::test]
     async fn manual_routine_runs_are_bounded_owner_scoped_and_schedule_neutral() {
-        let (pool, owner) = test_database_at(now()).await;
+        let (_directory, pool, owner) = test_database_at(now()).await;
         let other = add_user(&pool, "other-manual-run", now()).await;
         let store = AutomationStore::new(pool);
         let mut request = daily_request("owner", 13, 0);
@@ -4100,7 +4100,7 @@ mod tests {
 
     #[tokio::test]
     async fn agent_run_restart_recovery_is_bounded_and_rejects_stale_claims() {
-        let (pool, owner) = test_database_at(now()).await;
+        let (_directory, pool, owner) = test_database_at(now()).await;
         let store = AutomationStore::new(pool.clone());
         let mut request = daily_request("owner", 13, 0);
         request.agent_model_alias = Some("companion".to_owned());
@@ -4153,7 +4153,7 @@ mod tests {
 
     #[tokio::test]
     async fn agent_routine_limit_is_owner_scoped() {
-        let (pool, owner) = test_database_at(now()).await;
+        let (_directory, pool, owner) = test_database_at(now()).await;
         let store = AutomationStore::new(pool);
         for index in 0..super::MAX_ACTIVE_AGENT_ROUTINES {
             let mut request = daily_request("owner", 13, u32::try_from(index).unwrap());
@@ -4173,7 +4173,7 @@ mod tests {
 
     #[tokio::test]
     async fn agent_actions_require_owned_decisions_and_recover_unknown_outcomes() {
-        let (pool, owner) = test_database_at(now()).await;
+        let (_directory, pool, owner) = test_database_at(now()).await;
         let other = add_user(&pool, "other-actions", now()).await;
         let store = AutomationStore::new(pool.clone());
         let mut request = daily_request("owner", 13, 0);
@@ -4455,9 +4455,11 @@ mod tests {
         }
     }
 
-    async fn test_database_at(now: chrono::DateTime<Utc>) -> (SqlitePool, UserId) {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.keep().join("assistant.db");
+    async fn test_database_at(
+        now: chrono::DateTime<Utc>,
+    ) -> (tempfile::TempDir, SqlitePool, UserId) {
+        let directory = crate::test_folders::tempdir().unwrap();
+        let path = directory.path().join("assistant.db");
         let pool = connect_with_options(
             SqliteConnectOptions::new()
                 .filename(path)
@@ -4467,7 +4469,7 @@ mod tests {
         .await
         .unwrap();
         let user_id = add_user(&pool, "owner", now).await;
-        (pool, user_id)
+        (directory, pool, user_id)
     }
 
     async fn add_user(pool: &SqlitePool, external_id: &str, now: chrono::DateTime<Utc>) -> UserId {

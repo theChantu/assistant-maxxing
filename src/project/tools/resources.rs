@@ -358,7 +358,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_current_conversation_is_attached_by_its_real_id() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = crate::test_folders::tempdir().unwrap();
         let pool = connect_with_options(
             SqliteConnectOptions::new()
                 .filename(directory.path().join("assistant.db"))
@@ -424,7 +424,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_memory_card_says_attaching_limits_it_to_the_project() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = crate::test_folders::tempdir().unwrap();
         let pool = connect_with_options(
             SqliteConnectOptions::new()
                 .filename(directory.path().join("assistant.db"))
@@ -482,7 +482,7 @@ mod tests {
 
     #[tokio::test]
     async fn attach_and_detach_name_both_targets_and_bind_the_project_revision() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = crate::test_folders::tempdir().unwrap();
         let pool = connect_with_options(
             SqliteConnectOptions::new()
                 .filename(directory.path().join("assistant.db"))

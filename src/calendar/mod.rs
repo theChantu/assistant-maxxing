@@ -2021,7 +2021,7 @@ mod tests {
 
     #[tokio::test]
     async fn sources_are_owner_scoped_revisioned_idempotent_and_atomically_refreshed() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = crate::test_folders::tempdir().unwrap();
         let database_path = directory.path().join("assistant.db");
         let pool = connect_with_options(
             SqliteConnectOptions::new()

@@ -810,9 +810,9 @@ pub fn write_me(response: &MeResponse, writer: &mut dyn Write) -> Result<(), Cli
 mod tests {
     use std::fs;
 
+    use crate::test_folders::tempdir;
     use clap::Parser;
     use serde_json::json;
-    use tempfile::tempdir;
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
         matchers::{body_json, header, method, path},

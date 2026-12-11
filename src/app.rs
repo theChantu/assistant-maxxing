@@ -960,7 +960,7 @@ mod tests {
 
     #[tokio::test]
     async fn terminal_only_bootstrap_links_a_later_telegram_principal() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = crate::test_folders::tempdir().unwrap();
         let pool = crate::storage::connect_with_options(
             sqlx::sqlite::SqliteConnectOptions::new()
                 .filename(directory.path().join("assistant.db"))
@@ -1001,7 +1001,7 @@ mod tests {
 
     #[tokio::test]
     async fn background_model_startup_validation_is_local_exact_and_capability_checked() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = crate::test_folders::tempdir().unwrap();
         let pool = crate::storage::connect_with_options(
             sqlx::sqlite::SqliteConnectOptions::new()
                 .filename(directory.path().join("assistant.db"))

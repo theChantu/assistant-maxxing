@@ -900,7 +900,7 @@ mod tests {
 
     #[tokio::test]
     async fn bootstraps_and_resolves_admin() {
-        let store = test_store().await;
+        let (_directory, store) = test_store().await;
         let now = timestamp();
         let owner = principal("123456789");
 
@@ -932,7 +932,7 @@ mod tests {
 
     #[tokio::test]
     async fn redeems_single_use_invite() {
-        let store = test_store().await;
+        let (_directory, store) = test_store().await;
         let now = timestamp();
         let owner = principal("1");
         let admin = store
@@ -966,7 +966,7 @@ mod tests {
 
     #[tokio::test]
     async fn links_and_resolves_a_second_owned_transport() {
-        let store = test_store().await;
+        let (_directory, store) = test_store().await;
         let now = timestamp();
         let admin = store
             .bootstrap_admin(&principal("1"), chrono_tz::UTC, now)
@@ -1006,7 +1006,7 @@ mod tests {
 
     #[tokio::test]
     async fn execution_receipts_are_atomic_cross_class_and_secret_free() {
-        let store = test_store().await;
+        let (_directory, store) = test_store().await;
         let now = timestamp();
         let admin = store
             .bootstrap_admin(&principal("1"), chrono_tz::UTC, now)
@@ -1155,7 +1155,7 @@ mod tests {
 
     #[tokio::test]
     async fn execution_receipt_constraints_reject_invalid_hashes_identity_and_state() {
-        let store = test_store().await;
+        let (_directory, store) = test_store().await;
         let now = timestamp();
         let telegram_user = store
             .bootstrap_admin(&principal("1"), chrono_tz::UTC, now)
@@ -1226,7 +1226,7 @@ mod tests {
 
     #[tokio::test]
     async fn allows_only_one_concurrent_invite_redemption() {
-        let store = test_store().await;
+        let (_directory, store) = test_store().await;
         let now = timestamp();
         let admin = store
             .bootstrap_admin(&principal("1"), chrono_tz::UTC, now)
@@ -1257,7 +1257,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_expired_invite_and_non_admin_creator() {
-        let store = test_store().await;
+        let (_directory, store) = test_store().await;
         let now = timestamp();
         let admin = store
             .bootstrap_admin(&principal("1"), chrono_tz::UTC, now)
@@ -1296,7 +1296,7 @@ mod tests {
 
     #[tokio::test]
     async fn disables_member_but_not_self() {
-        let store = test_store().await;
+        let (_directory, store) = test_store().await;
         let now = timestamp();
         let owner = principal("1");
         let member_principal = principal("2");
@@ -1430,9 +1430,9 @@ mod tests {
         assert!(output.contains("[REDACTED]"));
     }
 
-    async fn test_store() -> IdentityStore {
-        let directory = tempfile::tempdir().expect("temp directory should be created");
-        let path = directory.keep().join("assistant.db");
+    async fn test_store() -> (tempfile::TempDir, IdentityStore) {
+        let directory = crate::test_folders::tempdir().expect("temp directory should be created");
+        let path = directory.path().join("assistant.db");
         let options = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true)
@@ -1441,7 +1441,7 @@ mod tests {
             .await
             .expect("database should connect");
 
-        IdentityStore::new(pool)
+        (directory, IdentityStore::new(pool))
     }
 
     fn timestamp() -> chrono::DateTime<Utc> {

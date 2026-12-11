@@ -513,7 +513,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_note_card_quotes_its_source_and_what_it_settles() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = crate::test_folders::tempdir().unwrap();
         let pool = connect_with_options(
             SqliteConnectOptions::new()
                 .filename(directory.path().join("assistant.db"))

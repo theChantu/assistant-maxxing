@@ -1227,7 +1227,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let (service, user_id) = service(&server).await;
+        let (_directory, service, user_id) = service(&server).await;
         service
             .behaviors
             .set_profile(
@@ -1279,7 +1279,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let (service, user_id) = service(&server).await;
+        let (_directory, service, user_id) = service(&server).await;
         let companions = crate::companion::store::CompanionStore::new(service.store.pool.clone());
         let service = service.with_self_section(Arc::new(crate::companion::section::SelfSection(
             companions.clone(),
@@ -1367,7 +1367,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let (service, user_id) = service(&server).await;
+        let (_directory, service, user_id) = service(&server).await;
 
         let first_service = service.clone();
         let first = tokio::spawn(async move {
@@ -1444,7 +1444,7 @@ mod tests {
             .expect(2)
             .mount(&server)
             .await;
-        let (service, user_id) = service(&server).await;
+        let (_directory, service, user_id) = service(&server).await;
         service
             .respond(
                 user_id,
@@ -1587,7 +1587,7 @@ mod tests {
             .expect(2)
             .mount(&server)
             .await;
-        let (service, user_id) = service(&server).await;
+        let (_directory, service, user_id) = service(&server).await;
         create_explicit_memory(
             &service.memories,
             user_id,
@@ -1648,7 +1648,8 @@ mod tests {
             tools: true,
             ..Default::default()
         };
-        let (service, user_id) = service_with_registry(&server, capabilities, registry).await;
+        let (_directory, service, user_id) =
+            service_with_registry(&server, capabilities, registry).await;
         let memory = create_explicit_memory(
             &service.memories,
             user_id,
@@ -1714,7 +1715,8 @@ mod tests {
             tools: true,
             ..Default::default()
         };
-        let (service, user_id) = service_with_registry(&server, capabilities, registry).await;
+        let (_directory, service, user_id) =
+            service_with_registry(&server, capabilities, registry).await;
         let memory = create_explicit_memory(
             &service.memories,
             user_id,
@@ -1770,7 +1772,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let (service, user_id) = service(&server).await;
+        let (_directory, service, user_id) = service(&server).await;
 
         let error = service
             .respond(
@@ -1814,7 +1816,7 @@ mod tests {
             })))
             .mount(&server)
             .await;
-        let (service, user_id) = service(&server).await;
+        let (_directory, service, user_id) = service(&server).await;
         let hello = origin("10", "Hello", chrono_tz::UTC, "original");
         service
             .respond(user_id, hello.clone(), "Hello", timestamp())
@@ -1931,7 +1933,7 @@ mod tests {
             tools: true,
             ..Default::default()
         };
-        let (service, user_id) = service_with_capabilities(&server, capabilities).await;
+        let (_directory, service, user_id) = service_with_capabilities(&server, capabilities).await;
 
         let response = service
             .respond(
@@ -1995,7 +1997,7 @@ mod tests {
             tools: true,
             ..Default::default()
         };
-        let (service, user_id) = service_with_capabilities(&server, capabilities).await;
+        let (_directory, service, user_id) = service_with_capabilities(&server, capabilities).await;
         let mut subscription = service.turn_events().subscribe(user_id, "watched");
 
         let response = service
@@ -2061,7 +2063,7 @@ mod tests {
             .mount(&server)
             .await;
         let registry = ToolRegistry::new(vec![Arc::new(LargeReadTool)]).unwrap();
-        let (service, user_id) = service_with_registry(
+        let (_directory, service, user_id) = service_with_registry(
             &server,
             crate::model::ModelCapabilities {
                 tools: true,
@@ -2168,7 +2170,8 @@ mod tests {
             tools: true,
             ..Default::default()
         };
-        let (service, user_id) = service_with_registry(&server, capabilities, registry).await;
+        let (_directory, service, user_id) =
+            service_with_registry(&server, capabilities, registry).await;
 
         let outcome = service
             .respond(
@@ -2360,7 +2363,8 @@ mod tests {
             tools: true,
             ..Default::default()
         };
-        let (service, user_id) = service_with_registry(&server, capabilities, registry).await;
+        let (_directory, service, user_id) =
+            service_with_registry(&server, capabilities, registry).await;
         service
             .respond(
                 user_id,
@@ -2461,7 +2465,8 @@ mod tests {
             tools: true,
             ..Default::default()
         };
-        let (service, user_id) = service_with_registry(&server, capabilities, registry).await;
+        let (_directory, service, user_id) =
+            service_with_registry(&server, capabilities, registry).await;
         service
             .respond(
                 user_id,
@@ -2519,7 +2524,8 @@ mod tests {
             tools: true,
             ..Default::default()
         };
-        let (service, user_id) = service_with_registry(&server, capabilities, registry).await;
+        let (_directory, service, user_id) =
+            service_with_registry(&server, capabilities, registry).await;
         service
             .respond(
                 user_id,
@@ -2625,7 +2631,8 @@ mod tests {
             parallel_tools: true,
             ..Default::default()
         };
-        let (service, user_id) = service_with_registry(&server, capabilities, registry).await;
+        let (_directory, service, user_id) =
+            service_with_registry(&server, capabilities, registry).await;
         let outcome = service
             .respond(
                 user_id,
@@ -2671,7 +2678,7 @@ mod tests {
             })
             .mount(&server)
             .await;
-        let (service, _, _, _, user_id) = service_with_application_tools(&server).await;
+        let (_directory, service, _, _, _, user_id) = service_with_application_tools(&server).await;
         let projects = crate::project::store::ProjectStore::new(service.store.pool.clone());
         let filter = crate::project::ProjectListFilter::Active;
         for (event, decision) in [
@@ -2752,7 +2759,7 @@ mod tests {
             })
             .mount(&server)
             .await;
-        let (service, _, _, _, owner) = service_with_application_tools(&server).await;
+        let (_directory, service, _, _, _, owner) = service_with_application_tools(&server).await;
 
         let text = "Keep this way of comparing listings";
         let TurnOutcome::AwaitingApproval(approvals) = service
@@ -2823,7 +2830,8 @@ mod tests {
             })
             .mount(&server)
             .await;
-        let (service, _, _, todos, owner) = service_with_application_tools(&server).await;
+        let (_directory, service, _, _, todos, owner) =
+            service_with_application_tools(&server).await;
         let mut todo = crate::todo::CreateTodoRequest::new("Sign the lease");
         todo.due_at = Some(timestamp());
         todos
@@ -2879,7 +2887,7 @@ mod tests {
             })
             .mount(&server)
             .await;
-        let (service, _, _, _, owner) = service_with_application_tools(&server).await;
+        let (_directory, service, _, _, _, owner) = service_with_application_tools(&server).await;
         let projects = crate::project::store::ProjectStore::new(service.store.pool.clone());
         for name in ["Apartment search", "Apartment repairs"] {
             projects
@@ -3007,7 +3015,7 @@ mod tests {
             })
             .mount(&server)
             .await;
-        let (service, _, _, _, owner) = service_with_application_tools(&server).await;
+        let (_directory, service, _, _, _, owner) = service_with_application_tools(&server).await;
         let routines = crate::tools::test_automation_service(&service.store.pool);
 
         let text = "Every Friday at 9, review my overdue todos";
@@ -3138,7 +3146,7 @@ mod tests {
             })
             .mount(&server)
             .await;
-        let (service, _, _, _, owner) = service_with_application_tools(&server).await;
+        let (_directory, service, _, _, _, owner) = service_with_application_tools(&server).await;
         crate::project::store::ProjectStore::new(service.store.pool.clone())
             .create(owner, "Apartment search", "project", timestamp())
             .await
@@ -3287,7 +3295,7 @@ mod tests {
             })
             .mount(&server)
             .await;
-        let (service, _, _, _, owner) = service_with_application_tools(&server).await;
+        let (_directory, service, _, _, _, owner) = service_with_application_tools(&server).await;
         let pool = service.store.pool.clone();
         let projects = ProjectStore::new(pool.clone());
         let memories = MemoryStore::new(pool.clone());
@@ -3533,7 +3541,7 @@ mod tests {
             })
             .mount(&server)
             .await;
-        let (service, _, _, _, owner) = service_with_application_tools(&server).await;
+        let (_directory, service, _, _, _, owner) = service_with_application_tools(&server).await;
         let moments = MomentStore::new(service.store.pool.clone());
         let hiked = chrono::NaiveDate::from_ymd_opt(2026, 7, 10).unwrap();
         let moment = NewMoment::new(
@@ -3577,7 +3585,7 @@ mod tests {
             })
             .mount(&server)
             .await;
-        let (service, _, _, _, owner) = service_with_application_tools(&server).await;
+        let (_directory, service, _, _, _, owner) = service_with_application_tools(&server).await;
         let TurnOutcome::AwaitingApproval(approvals) = service
             .respond(
                 owner,
@@ -3652,7 +3660,7 @@ mod tests {
             })
             .mount(&server)
             .await;
-        let (service, _, _, _, owner) = service_with_application_tools(&server).await;
+        let (_directory, service, _, _, _, owner) = service_with_application_tools(&server).await;
         let pool = service.store.pool.clone();
         let proactive = ProactiveStore::new(pool.clone());
         let follow_ups = FollowUpStore::new(pool.clone());
@@ -3838,7 +3846,8 @@ mod tests {
             }
             chat_text("Snoozed.")
         }).expect(3).mount(&server).await;
-        let (service, reminders, _, _, user_id) = service_with_application_tools(&server).await;
+        let (_directory, service, reminders, _, _, user_id) =
+            service_with_application_tools(&server).await;
         for content in ["dentist appointment", "buy milk"] {
             let reminder = crate::reminder::NewReminder::new(
                 user_id,
@@ -3921,7 +3930,8 @@ mod tests {
             .expect(2)
             .mount(&server)
             .await;
-        let (service, reminders, _, _, user_id) = service_with_application_tools(&server).await;
+        let (_directory, service, reminders, _, _, user_id) =
+            service_with_application_tools(&server).await;
         for content in ["Call dentist", "Visit dentist"] {
             reminders
                 .create_idempotent(
@@ -3976,7 +3986,8 @@ mod tests {
             .expect(2)
             .mount(&server)
             .await;
-        let (service, reminders, _, _, user_id) = service_with_application_tools(&server).await;
+        let (_directory, service, reminders, _, _, user_id) =
+            service_with_application_tools(&server).await;
 
         let outcome = service
             .respond(
@@ -4043,7 +4054,8 @@ mod tests {
             .expect(2)
             .mount(&server)
             .await;
-        let (service, _, _, todos, user_id) = service_with_application_tools(&server).await;
+        let (_directory, service, _, _, todos, user_id) =
+            service_with_application_tools(&server).await;
         todos
             .create(
                 user_id,
@@ -4121,7 +4133,8 @@ mod tests {
             .expect(4)
             .mount(&server)
             .await;
-        let (service, reminders, _, todos, user_id) = service_with_application_tools(&server).await;
+        let (_directory, service, reminders, _, todos, user_id) =
+            service_with_application_tools(&server).await;
         let content = "Create a todo to file taxes tomorrow";
 
         let rejected = service
@@ -4211,7 +4224,8 @@ mod tests {
     #[tokio::test]
     async fn approving_stale_todo_update_returns_revision_error_without_mutating_newer_todo() {
         let server = MockServer::start().await;
-        let (service, _, _, todos, user_id) = service_with_application_tools(&server).await;
+        let (_directory, service, _, _, todos, user_id) =
+            service_with_application_tools(&server).await;
         todos
             .create(
                 user_id,
@@ -4397,7 +4411,7 @@ mod tests {
             .expect(3)
             .mount(&server)
             .await;
-        let (service, _, _, _, user_id) = service_with_application_tools(&server).await;
+        let (_directory, service, _, _, _, user_id) = service_with_application_tools(&server).await;
         let content = "Start a garden project";
 
         let outcome = service
@@ -4437,7 +4451,7 @@ mod tests {
     #[tokio::test]
     async fn every_tool_group_has_tools_and_core_tools_fit_a_small_model() {
         let server = MockServer::start().await;
-        let (service, _, _, _, _) = service_with_application_tools(&server).await;
+        let (_directory, service, _, _, _, _) = service_with_application_tools(&server).await;
         let all = service.tools.definitions();
         let use_tools = all
             .iter()
@@ -4538,7 +4552,8 @@ mod tests {
             .expect(2)
             .mount(&server)
             .await;
-        let (service, _, memories, _, user_id) = service_with_application_tools(&server).await;
+        let (_directory, service, _, memories, _, user_id) =
+            service_with_application_tools(&server).await;
         let content = "Please remember that I prefer jasmine tea";
 
         let outcome = service
@@ -4658,7 +4673,8 @@ mod tests {
             .expect(2)
             .mount(&server)
             .await;
-        let (service, _, memories, _, user_id) = service_with_application_tools(&server).await;
+        let (_directory, service, _, memories, _, user_id) =
+            service_with_application_tools(&server).await;
         let outcome = service
             .respond(
                 user_id,
@@ -5078,14 +5094,24 @@ mod tests {
         }
     }
 
-    async fn service(server: &MockServer) -> (ConversationService, crate::identity::UserId) {
+    async fn service(
+        server: &MockServer,
+    ) -> (
+        tempfile::TempDir,
+        ConversationService,
+        crate::identity::UserId,
+    ) {
         service_with_capabilities(server, crate::model::ModelCapabilities::default()).await
     }
 
     async fn service_with_capabilities(
         server: &MockServer,
         capabilities: crate::model::ModelCapabilities,
-    ) -> (ConversationService, crate::identity::UserId) {
+    ) -> (
+        tempfile::TempDir,
+        ConversationService,
+        crate::identity::UserId,
+    ) {
         service_with_registry(server, capabilities, ToolRegistry::standard().unwrap()).await
     }
 
@@ -5093,9 +5119,13 @@ mod tests {
         server: &MockServer,
         capabilities: crate::model::ModelCapabilities,
         registry: ToolRegistry,
-    ) -> (ConversationService, crate::identity::UserId) {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.keep().join("assistant.db");
+    ) -> (
+        tempfile::TempDir,
+        ConversationService,
+        crate::identity::UserId,
+    ) {
+        let directory = crate::test_folders::tempdir().unwrap();
+        let path = directory.path().join("assistant.db");
         let options = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true)
@@ -5123,6 +5153,7 @@ mod tests {
             .unwrap();
         let assistant = Assistant::new(ModelGateway::new(catalog));
         (
+            directory,
             ConversationService::new(
                 ConversationStore::new(pool.clone()),
                 MemoryStore::new(pool.clone()),
@@ -5139,14 +5170,15 @@ mod tests {
     async fn service_with_application_tools(
         server: &MockServer,
     ) -> (
+        tempfile::TempDir,
         ConversationService,
         ReminderStore,
         MemoryStore,
         TodoService,
         crate::identity::UserId,
     ) {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.keep().join("assistant.db");
+        let directory = crate::test_folders::tempdir().unwrap();
+        let path = directory.path().join("assistant.db");
         let options = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true)
@@ -5183,6 +5215,7 @@ mod tests {
         let skills = crate::skill::store::SkillStore::new(pool.clone());
         let assistant = Assistant::new(ModelGateway::new(catalog));
         (
+            directory,
             ConversationService::new(
                 ConversationStore::new(pool.clone()),
                 memories.clone(),

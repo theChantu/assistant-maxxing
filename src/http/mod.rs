@@ -2470,7 +2470,7 @@ mod tests {
 
     async fn fixture(linked_telegram: bool) -> Fixture {
         let model_server = MockServer::start().await;
-        let directory = tempfile::tempdir().unwrap();
+        let directory = crate::test_folders::tempdir().unwrap();
         let options = SqliteConnectOptions::new()
             .filename(directory.path().join("assistant.db"))
             .create_if_missing(true)

@@ -745,6 +745,8 @@ mod tests {
     }
 
     struct Fixture {
+        /// Holds the database's folder, so it is deleted when the test ends.
+        _directory: tempfile::TempDir,
         pool: SqlitePool,
         service: AutomationService,
         models: ModelCatalogStore,
@@ -753,10 +755,10 @@ mod tests {
     }
 
     async fn fixture() -> Fixture {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = crate::test_folders::tempdir().unwrap();
         let pool = connect_with_options(
             SqliteConnectOptions::new()
-                .filename(directory.keep().join("assistant.db"))
+                .filename(directory.path().join("assistant.db"))
                 .create_if_missing(true)
                 .foreign_keys(true),
         )
@@ -797,6 +799,7 @@ mod tests {
             DeliveryOperationLocks::default(),
         );
         Fixture {
+            _directory: directory,
             pool,
             service,
             models,

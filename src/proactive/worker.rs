@@ -530,7 +530,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let directory = tempfile::tempdir().unwrap();
+        let directory = crate::test_folders::tempdir().unwrap();
         let pool = connect_with_options(
             SqliteConnectOptions::new()
                 .filename(directory.path().join("assistant.db"))

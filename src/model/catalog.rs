@@ -1475,7 +1475,7 @@ mod tests {
     }
 
     async fn empty_catalog() -> (tempfile::TempDir, ModelCatalogStore, crate::identity::User) {
-        let directory = tempfile::tempdir().expect("temp directory should be created");
+        let directory = crate::test_folders::tempdir().expect("temp directory should be created");
         let options = SqliteConnectOptions::new()
             .filename(directory.path().join("assistant.db"))
             .create_if_missing(true)
@@ -1810,7 +1810,7 @@ mod tests {
         crate::identity::User,
         crate::identity::User,
     ) {
-        let directory = tempfile::tempdir().expect("temp directory should be created");
+        let directory = crate::test_folders::tempdir().expect("temp directory should be created");
         let options = SqliteConnectOptions::new()
             .filename(directory.path().join("assistant.db"))
             .create_if_missing(true)

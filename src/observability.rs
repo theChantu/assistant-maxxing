@@ -396,7 +396,7 @@ mod tests {
 
     #[tokio::test]
     async fn reports_bounded_owner_scoped_usage_and_cross_user_reliability() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = crate::test_folders::tempdir().unwrap();
         let pool = connect_with_options(
             SqliteConnectOptions::new()
                 .filename(directory.path().join("assistant.db"))
@@ -563,7 +563,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_unknown_requesters_and_non_admin_system_scope() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = crate::test_folders::tempdir().unwrap();
         let pool = connect_with_options(
             SqliteConnectOptions::new()
                 .filename(directory.path().join("assistant.db"))

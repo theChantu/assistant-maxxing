@@ -1294,7 +1294,7 @@ mod tests {
     }
 
     async fn test_database() -> (TempDir, SqliteConnectOptions, SqlitePool, UserId) {
-        let directory = tempfile::tempdir().expect("temp directory should be created");
+        let directory = crate::test_folders::tempdir().expect("temp directory should be created");
         let path = directory.path().join("assistant.db");
         let options = SqliteConnectOptions::new()
             .filename(path)

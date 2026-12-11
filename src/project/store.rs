@@ -1352,7 +1352,7 @@ mod tests {
     }
 
     async fn test_database() -> (tempfile::TempDir, SqlitePool, UserId) {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = crate::test_folders::tempdir().unwrap();
         let path = directory.path().join("assistant.db");
         let pool = connect_with_options(
             SqliteConnectOptions::new()

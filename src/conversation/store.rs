@@ -4192,7 +4192,7 @@ mod tests {
 
     #[tokio::test]
     async fn persists_conversations_across_reconnect() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = crate::test_folders::tempdir().unwrap();
         let path = directory.path().join("assistant.db");
         let options = SqliteConnectOptions::new()
             .filename(&path)
@@ -4390,7 +4390,7 @@ mod tests {
         crate::identity::User,
         crate::identity::User,
     ) {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = crate::test_folders::tempdir().unwrap();
         let options = SqliteConnectOptions::new()
             .filename(directory.path().join("assistant.db"))
             .create_if_missing(true)

@@ -78,7 +78,7 @@ mod tests {
 
     #[tokio::test]
     async fn returns_the_owners_today_view_and_takes_no_arguments() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = crate::test_folders::tempdir().unwrap();
         let pool = connect_with_options(
             SqliteConnectOptions::new()
                 .filename(directory.path().join("assistant.db"))

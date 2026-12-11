@@ -117,7 +117,7 @@ fn median(mut samples: Vec<Duration>) -> Duration {
 #[tokio::test]
 #[ignore = "builds 200,000 synthetic messages"]
 async fn history_search() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = crate::test_folders::tempdir().unwrap();
     let pool = connect_with_options(
         SqliteConnectOptions::new()
             .filename(directory.path().join("assistant.db"))

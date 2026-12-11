@@ -40,6 +40,8 @@ mod skill;
 mod storage;
 mod telegram;
 mod terminal;
+#[cfg(test)]
+mod test_folders;
 mod today;
 mod todo;
 mod tools;

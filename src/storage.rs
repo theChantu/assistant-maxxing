@@ -487,7 +487,7 @@ mod tests {
 
     #[tokio::test]
     async fn production_connector_opens_and_migrates_sqlite() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = crate::test_folders::tempdir().unwrap();
         let path = directory
             .path()
             .join("assistant.db")
@@ -516,7 +516,7 @@ mod tests {
 
     #[tokio::test]
     async fn sqlite_vec_is_available_and_reads_our_vectors() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = crate::test_folders::tempdir().unwrap();
         let pool = connect_with_options(
             SqliteConnectOptions::new()
                 .filename(directory.path().join("assistant.db"))
@@ -562,7 +562,7 @@ mod tests {
 
     #[tokio::test]
     async fn migrations_are_tracked_and_idempotent() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = crate::test_folders::tempdir().unwrap();
         let options = SqliteConnectOptions::new()
             .filename(directory.path().join("assistant.db"))
             .create_if_missing(true)
@@ -590,7 +590,7 @@ mod tests {
 
     #[tokio::test]
     async fn action_notification_migration_preserves_delivery_state() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = crate::test_folders::tempdir().unwrap();
         // The later migrations create vec0 tables.
         super::register_sqlite_vec();
         let pool = SqlitePool::connect_with(
@@ -704,7 +704,7 @@ mod tests {
 
     #[tokio::test]
     async fn operator_backup_and_restore_replace_the_database_atomically() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = crate::test_folders::tempdir().unwrap();
         let database = directory.path().join("assistant.db");
         let backup = directory.path().join("assistant-backup.db");
         let settings = StorageSettings {
@@ -743,7 +743,7 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_operator_backup_does_not_replace_the_database() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = crate::test_folders::tempdir().unwrap();
         let database = directory.path().join("assistant.db");
         let backup = directory.path().join("invalid.db");
         std::fs::write(&backup, b"not sqlite").unwrap();

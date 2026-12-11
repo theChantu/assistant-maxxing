@@ -328,7 +328,7 @@ mod tests {
             keyword.status(UserId::from_i64(1)).await.unwrap(),
             RecallStatus::KeywordOnly
         );
-        let directory = tempfile::tempdir().unwrap();
+        let directory = crate::test_folders::tempdir().unwrap();
         let pool = crate::storage::connect_with_options(
             sqlx::sqlite::SqliteConnectOptions::new()
                 .filename(directory.path().join("assistant.db"))

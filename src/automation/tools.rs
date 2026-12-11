@@ -906,7 +906,7 @@ mod tests {
 
     #[tokio::test]
     async fn autonomous_view_exposes_reads_and_prepares_writes_without_execution() {
-        let (registry, user_id, _) = registry().await;
+        let (_directory, registry, user_id, _) = registry().await;
         let names = registry
             .autonomous_definitions(RoutineActionPolicy::InternalWrite, RoutineActionScope::ALL)
             .into_iter()
@@ -1040,7 +1040,7 @@ mod tests {
 
     #[tokio::test]
     async fn creates_lists_and_pauses_with_revision_approval() {
-        let (registry, user_id, _) = registry().await;
+        let (_directory, registry, user_id, _) = registry().await;
         let create = registry
             .prepare(
                 ToolCall {
@@ -1136,7 +1136,7 @@ mod tests {
 
     #[tokio::test]
     async fn reports_dst_and_timezone_errors_without_approval() {
-        let (registry, user_id, _) = registry().await;
+        let (_directory, registry, user_id, _) = registry().await;
         let after_first_occurrence = Utc.with_ymd_and_hms(2026, 10, 31, 12, 0, 0).unwrap();
         let ambiguous = registry
             .prepare(
@@ -1192,7 +1192,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_nonexistent_time_choices_before_approval() {
-        let (registry, user_id, pool) = registry().await;
+        let (_directory, registry, user_id, pool) = registry().await;
         let store = AutomationStore::new(pool);
         let before = Utc.with_ymd_and_hms(2026, 3, 7, 6, 0, 0).unwrap();
         let request = crate::automation::CreateAutomationRequest {
@@ -1246,7 +1246,7 @@ mod tests {
 
     #[tokio::test]
     async fn publishes_resolution_only_for_resume() {
-        let (registry, _, _) = registry().await;
+        let (_directory, registry, _, _) = registry().await;
         let definitions = registry.definitions();
         for name in ["pause_automation", "cancel_automation"] {
             let definition = definitions.iter().find(|value| value.name == name).unwrap();
@@ -1268,9 +1268,9 @@ mod tests {
         assert!(resume.parameters["properties"].get("resolution").is_some());
     }
 
-    async fn registry() -> (ToolRegistry, UserId, SqlitePool) {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.keep().join("assistant.db");
+    async fn registry() -> (tempfile::TempDir, ToolRegistry, UserId, SqlitePool) {
+        let directory = crate::test_folders::tempdir().unwrap();
+        let path = directory.path().join("assistant.db");
         let pool = connect_with_options(
             SqliteConnectOptions::new()
                 .filename(path)
@@ -1293,7 +1293,7 @@ mod tests {
         );
         let registry =
             ToolRegistry::from_features(&crate::app_context::AppContext::for_tests(&pool)).unwrap();
-        (registry, user.id, pool)
+        (directory, registry, user.id, pool)
     }
 
     fn request_context(user_id: UserId, now: chrono::DateTime<Utc>) -> ToolRequestContext {

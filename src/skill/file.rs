@@ -270,7 +270,7 @@ mod tests {
 
     #[tokio::test]
     async fn local_files_need_owner_access_and_an_absolute_path() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = crate::test_folders::tempdir().unwrap();
         let path = directory.path().join("SKILL.md");
         std::fs::write(&path, "---\nname: a\ndescription: b\n---\nc").unwrap();
         let source = path.to_str().unwrap();

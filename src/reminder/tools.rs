@@ -807,7 +807,7 @@ mod tests {
 
     #[tokio::test]
     async fn schedules_lists_and_cancels_idempotently() {
-        let (registry, user_id) = registry().await;
+        let (_directory, registry, user_id) = registry().await;
         let schedule = registry
             .prepare(
                 ToolCall {
@@ -880,7 +880,7 @@ mod tests {
 
     #[tokio::test]
     async fn returns_semantic_time_errors_without_approval() {
-        let (registry, user_id) = registry().await;
+        let (_directory, registry, user_id) = registry().await;
         let prepared = registry
             .prepare(
                 ToolCall {
@@ -912,9 +912,9 @@ mod tests {
         assert_eq!(result["error"]["code"], "ambiguous_local_time");
     }
 
-    async fn registry() -> (ToolRegistry, UserId) {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.keep().join("assistant.db");
+    async fn registry() -> (tempfile::TempDir, ToolRegistry, UserId) {
+        let directory = crate::test_folders::tempdir().unwrap();
+        let path = directory.path().join("assistant.db");
         let options = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true)
@@ -929,6 +929,7 @@ mod tests {
             .await
             .unwrap();
         (
+            directory,
             ToolRegistry::from_features(&crate::app_context::AppContext::for_tests(&pool)).unwrap(),
             user.id,
         )
