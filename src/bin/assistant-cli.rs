@@ -71,16 +71,8 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 .idempotency_key
                 .unwrap_or_else(|| Uuid::new_v4().to_string());
             let response = client.restore_user_data(archive, &key).await?;
-            writeln!(
-                output,
-                "Restored {} conversations, {} memories, {} reminders, {} todos, and {} automations.",
-                response.conversations,
-                response.memories,
-                response.reminders,
-                response.todos,
-                response.automations
-            )
-            .map_err(|_| CliError::unexpected("failed to write command output"))
+            writeln!(output, "{}", response.describe())
+                .map_err(|_| CliError::unexpected("failed to write command output"))
         }
         CliCommand::AccountDelete(args) => {
             debug_assert!(args.confirm_delete_my_account);

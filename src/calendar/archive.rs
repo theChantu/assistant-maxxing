@@ -191,3 +191,52 @@ pub(crate) async fn restore<C: ConnectionTrait>(
     }
     Ok(())
 }
+
+/// Calendar sources in the archive.
+pub(crate) struct Section;
+
+impl crate::user_data::section::ArchiveSection for Section {
+    type Record = ArchivedCalendarSource;
+    const NAME: &'static str = "calendar_sources";
+    const TABLE: &'static str = TABLE;
+
+    fn export<'a>(
+        &'a self,
+        transaction: &'a sea_orm::DatabaseTransaction,
+        user_id: i64,
+    ) -> crate::user_data::section::SectionFuture<'a, Vec<ArchivedCalendarSource>> {
+        Box::pin(export(transaction, user_id))
+    }
+
+    fn validate(
+        &self,
+        sources: &[ArchivedCalendarSource],
+        _: &crate::user_data::section::ArchiveCheck,
+    ) -> Result<(), UserDataError> {
+        let mut seen = std::collections::HashSet::new();
+        for record in sources {
+            record.validate()?;
+            if !seen.insert(record.archive_id.as_str()) {
+                return Err(UserDataError::InvalidArchive("duplicate calendar source"));
+            }
+        }
+        let active = sources
+            .iter()
+            .filter(|source| source.status == "active")
+            .count();
+        if active > crate::calendar::MAX_CALENDAR_SOURCES as usize {
+            return Err(UserDataError::InvalidArchive("calendar source count"));
+        }
+        Ok(())
+    }
+
+    fn restore<'a>(
+        &'a self,
+        transaction: &'a sea_orm::DatabaseTransaction,
+        user_id: i64,
+        sources: &'a [ArchivedCalendarSource],
+        _: &'a mut crate::user_data::section::RestoreIds,
+    ) -> crate::user_data::section::SectionFuture<'a, ()> {
+        Box::pin(async move { restore(transaction, user_id, sources).await })
+    }
+}

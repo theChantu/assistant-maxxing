@@ -260,3 +260,81 @@ pub(crate) async fn restore<C: ConnectionTrait>(
     }
     Ok(memory_map)
 }
+
+/// Memories in the archive, which may cite the message they came from.
+pub(crate) struct Section;
+
+impl crate::user_data::section::ArchiveSection for Section {
+    type Record = ArchivedMemory;
+    const NAME: &'static str = "memories";
+    const TABLE: &'static str = TABLE;
+
+    fn export<'a>(
+        &'a self,
+        transaction: &'a sea_orm::DatabaseTransaction,
+        user_id: i64,
+    ) -> crate::user_data::section::SectionFuture<'a, Vec<ArchivedMemory>> {
+        Box::pin(export(transaction, user_id))
+    }
+
+    fn validate(
+        &self,
+        memories: &[ArchivedMemory],
+        archive: &crate::user_data::section::ArchiveCheck,
+    ) -> Result<(), UserDataError> {
+        let mut seen = std::collections::HashSet::new();
+        for record in memories {
+            record.validate()?;
+            if !seen.insert(record.archive_id.as_str()) {
+                return Err(UserDataError::InvalidArchive("duplicate memory"));
+            }
+        }
+        let conversations = archive.records::<crate::conversation::archive::Section>()?;
+        let message_conversations =
+            crate::conversation::archive::message_conversations(&conversations);
+        let conversation_ids = conversations
+            .iter()
+            .map(|conversation| conversation.archive_id.as_str())
+            .collect::<std::collections::HashSet<_>>();
+        for memory in memories {
+            if let (Some(conversation_id), Some(message_id)) = (
+                memory.source_conversation_id.as_deref(),
+                memory.source_message_id.as_deref(),
+            ) && (!conversation_ids.contains(conversation_id)
+                || message_conversations.get(message_id).map(String::as_str)
+                    != Some(conversation_id))
+            {
+                return Err(UserDataError::InvalidArchive("memory source"));
+            }
+            if memory
+                .superseded_by_memory_id
+                .as_deref()
+                .is_some_and(|id| !seen.contains(id))
+            {
+                return Err(UserDataError::InvalidArchive("memory supersession"));
+            }
+        }
+        Ok(())
+    }
+
+    fn restore<'a>(
+        &'a self,
+        transaction: &'a sea_orm::DatabaseTransaction,
+        user_id: i64,
+        memories: &'a [ArchivedMemory],
+        ids: &'a mut crate::user_data::section::RestoreIds,
+    ) -> crate::user_data::section::SectionFuture<'a, ()> {
+        Box::pin(async move {
+            let map = restore(
+                transaction,
+                user_id,
+                memories,
+                ids.map(crate::conversation::archive::Section::NAME),
+                ids.map(crate::conversation::archive::MESSAGES),
+            )
+            .await?;
+            ids.record(Self::NAME, map);
+            Ok(())
+        })
+    }
+}

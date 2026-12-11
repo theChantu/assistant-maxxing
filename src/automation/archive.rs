@@ -368,3 +368,57 @@ pub(crate) async fn restore<C: ConnectionTrait>(
     }
     Ok(automation_map)
 }
+
+/// Routines and the Today delivery in the archive.
+pub(crate) struct Section;
+
+impl crate::user_data::section::ArchiveSection for Section {
+    type Record = ArchivedAutomation;
+    const NAME: &'static str = "automations";
+    const TABLE: &'static str = TABLE;
+
+    fn export<'a>(
+        &'a self,
+        transaction: &'a sea_orm::DatabaseTransaction,
+        user_id: i64,
+    ) -> crate::user_data::section::SectionFuture<'a, Vec<ArchivedAutomation>> {
+        Box::pin(export(transaction, user_id))
+    }
+
+    fn validate(
+        &self,
+        automations: &[ArchivedAutomation],
+        _: &crate::user_data::section::ArchiveCheck,
+    ) -> Result<(), UserDataError> {
+        let mut seen = std::collections::HashSet::new();
+        for record in automations {
+            record.validate()?;
+            if !seen.insert(record.archive_id.as_str()) {
+                return Err(UserDataError::InvalidArchive("duplicate automation"));
+            }
+        }
+        if automations
+            .iter()
+            .filter(|automation| automation.kind == "today")
+            .count()
+            > 1
+        {
+            return Err(UserDataError::InvalidArchive("today delivery count"));
+        }
+        Ok(())
+    }
+
+    fn restore<'a>(
+        &'a self,
+        transaction: &'a sea_orm::DatabaseTransaction,
+        user_id: i64,
+        automations: &'a [ArchivedAutomation],
+        ids: &'a mut crate::user_data::section::RestoreIds,
+    ) -> crate::user_data::section::SectionFuture<'a, ()> {
+        Box::pin(async move {
+            let map = restore(transaction, user_id, automations, &ids.delivery_targets).await?;
+            ids.record(Self::NAME, map);
+            Ok(())
+        })
+    }
+}

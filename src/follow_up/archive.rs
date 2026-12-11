@@ -125,3 +125,55 @@ pub(crate) async fn restore<C: ConnectionTrait>(
     }
     Ok(())
 }
+
+/// Follow-ups in the archive.
+pub(crate) struct Section;
+
+impl crate::user_data::section::ArchiveSection for Section {
+    type Record = ArchivedFollowUp;
+    const NAME: &'static str = "follow_ups";
+    const TABLE: &'static str = TABLE;
+
+    fn export<'a>(
+        &'a self,
+        transaction: &'a sea_orm::DatabaseTransaction,
+        user_id: i64,
+    ) -> crate::user_data::section::SectionFuture<'a, Vec<ArchivedFollowUp>> {
+        Box::pin(export(transaction, user_id))
+    }
+
+    fn validate(
+        &self,
+        follow_ups: &[ArchivedFollowUp],
+        _: &crate::user_data::section::ArchiveCheck,
+    ) -> Result<(), UserDataError> {
+        let mut seen = std::collections::HashSet::new();
+        for record in follow_ups {
+            record.validate()?;
+            if !seen.insert(record.archive_id.as_str()) {
+                return Err(UserDataError::InvalidArchive("duplicate follow-up"));
+            }
+        }
+        if follow_ups
+            .iter()
+            .filter(|follow_up| follow_up.status == "scheduled")
+            .count()
+            > MAX_SCHEDULED_FOLLOW_UPS
+        {
+            return Err(UserDataError::InvalidArchive("scheduled follow-ups"));
+        }
+        Ok(())
+    }
+
+    fn restore<'a>(
+        &'a self,
+        transaction: &'a sea_orm::DatabaseTransaction,
+        user_id: i64,
+        follow_ups: &'a [ArchivedFollowUp],
+        ids: &'a mut crate::user_data::section::RestoreIds,
+    ) -> crate::user_data::section::SectionFuture<'a, ()> {
+        Box::pin(
+            async move { restore(transaction, user_id, follow_ups, &ids.archive_instance).await },
+        )
+    }
+}

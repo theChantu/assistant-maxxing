@@ -55,8 +55,6 @@ BEGIN
     SELECT RAISE(ABORT, 'skill revisions are immutable');
 END;
 
-ALTER TABLE user_data_restore_receipts
-    ADD COLUMN skill_count INTEGER NOT NULL DEFAULT 0 CHECK (skill_count >= 0);
 
 -- A routine may pin one skill revision. Pins are by name and revision rather than ID,
 -- so they survive export and restore, which recreates the same revision numbers.

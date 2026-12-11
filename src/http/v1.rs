@@ -73,14 +73,48 @@ impl fmt::Debug for GameReflectionAdviceResponse {
 pub struct UserDataRestoreResponse {
     pub api_version: String,
     pub request_id: String,
-    pub conversations: usize,
-    pub memories: usize,
-    pub reminders: usize,
-    pub todos: usize,
-    pub automations: usize,
-    pub projects: usize,
-    pub skills: usize,
-    pub calendar_sources: usize,
+    /// How many records each archive section restored, in restore order.
+    pub counts: Vec<RestoredSection>,
+}
+
+/// One of something named in the plural: "memories" becomes "memory", "todos" becomes "todo".
+fn singular(plural: &str) -> String {
+    if let Some(stem) = plural.strip_suffix("ies") {
+        format!("{stem}y")
+    } else {
+        plural.strip_suffix('s').unwrap_or(plural).to_owned()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RestoredSection {
+    pub section: String,
+    pub count: usize,
+}
+
+impl UserDataRestoreResponse {
+    /// One line for people: the sections that held anything, e.g. "Restored 2 conversations and
+    /// 3 todos."
+    pub fn describe(&self) -> String {
+        let parts = self
+            .counts
+            .iter()
+            .filter(|restored| restored.count > 0)
+            .map(|restored| {
+                let name = restored.section.replace('_', " ");
+                let name = match restored.count {
+                    1 => singular(&name),
+                    _ => name,
+                };
+                format!("{} {name}", restored.count)
+            })
+            .collect::<Vec<_>>();
+        match parts.as_slice() {
+            [] => "Restored an empty archive.".to_owned(),
+            [only] => format!("Restored {only}."),
+            [rest @ .., last] => format!("Restored {} and {last}.", rest.join(", ")),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

@@ -126,6 +126,41 @@ pub(crate) async fn restore<C: ConnectionTrait>(
     Ok(())
 }
 
+/// The companion's self: every revision of its name, traits and notes.
+pub(crate) struct Section;
+
+impl crate::user_data::section::ArchiveSection for Section {
+    type Record = ArchivedSelfRevision;
+    const NAME: &'static str = "companion";
+    const TABLE: &'static str = TABLE;
+
+    fn export<'a>(
+        &'a self,
+        transaction: &'a sea_orm::DatabaseTransaction,
+        user_id: i64,
+    ) -> crate::user_data::section::SectionFuture<'a, Vec<ArchivedSelfRevision>> {
+        Box::pin(export(transaction, user_id))
+    }
+
+    fn validate(
+        &self,
+        revisions: &[ArchivedSelfRevision],
+        _: &crate::user_data::section::ArchiveCheck,
+    ) -> Result<(), UserDataError> {
+        validate(revisions)
+    }
+
+    fn restore<'a>(
+        &'a self,
+        transaction: &'a sea_orm::DatabaseTransaction,
+        user_id: i64,
+        revisions: &'a [ArchivedSelfRevision],
+        _: &'a mut crate::user_data::section::RestoreIds,
+    ) -> crate::user_data::section::SectionFuture<'a, ()> {
+        Box::pin(async move { restore(transaction, user_id, revisions).await })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

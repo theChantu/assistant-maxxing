@@ -246,3 +246,71 @@ pub(crate) async fn restore<C: ConnectionTrait>(
     }
     Ok(todo_map)
 }
+
+/// Todos in the archive, whose due-date notification is one of the archived reminders.
+pub(crate) struct Section;
+
+impl crate::user_data::section::ArchiveSection for Section {
+    type Record = ArchivedTodo;
+    const NAME: &'static str = "todos";
+    const TABLE: &'static str = TABLE;
+
+    fn export<'a>(
+        &'a self,
+        transaction: &'a sea_orm::DatabaseTransaction,
+        user_id: i64,
+    ) -> crate::user_data::section::SectionFuture<'a, Vec<ArchivedTodo>> {
+        Box::pin(export(transaction, user_id))
+    }
+
+    fn validate(
+        &self,
+        todos: &[ArchivedTodo],
+        archive: &crate::user_data::section::ArchiveCheck,
+    ) -> Result<(), UserDataError> {
+        let reminders = archive.records::<crate::reminder::archive::Section>()?;
+        let reminders_by_id = reminders
+            .iter()
+            .map(|reminder| (reminder.archive_id.as_str(), reminder))
+            .collect::<HashMap<_, _>>();
+        let mut seen = std::collections::HashSet::new();
+        for todo in todos {
+            todo.validate()?;
+            if !seen.insert(todo.archive_id.as_str()) {
+                return Err(UserDataError::InvalidArchive("todo relationship"));
+            }
+            if let Some(reminder_id) = todo.notification_reminder_id.as_deref() {
+                let reminder = reminders_by_id
+                    .get(reminder_id)
+                    .ok_or(UserDataError::InvalidArchive("todo relationship"))?;
+                if todo.status != "open"
+                    || todo.due_at_unix != Some(reminder.due_at_unix)
+                    || reminder.status != "pending"
+                {
+                    return Err(UserDataError::InvalidArchive("todo notification"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn restore<'a>(
+        &'a self,
+        transaction: &'a sea_orm::DatabaseTransaction,
+        user_id: i64,
+        todos: &'a [ArchivedTodo],
+        ids: &'a mut crate::user_data::section::RestoreIds,
+    ) -> crate::user_data::section::SectionFuture<'a, ()> {
+        Box::pin(async move {
+            let map = restore(
+                transaction,
+                user_id,
+                todos,
+                ids.map(crate::reminder::archive::Section::NAME),
+            )
+            .await?;
+            ids.record(Self::NAME, map);
+            Ok(())
+        })
+    }
+}

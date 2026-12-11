@@ -304,14 +304,11 @@ async fn restore_user_data(
         Ok(summary) => axum::Json(UserDataRestoreResponse {
             api_version: API_VERSION.to_owned(),
             request_id,
-            conversations: summary.conversations,
-            memories: summary.memories,
-            reminders: summary.reminders,
-            todos: summary.todos,
-            automations: summary.automations,
-            projects: summary.projects,
-            skills: summary.skills,
-            calendar_sources: summary.calendar_sources,
+            counts: summary
+                .counts
+                .into_iter()
+                .map(|(section, count)| crate::http::v1::RestoredSection { section, count })
+                .collect(),
         })
         .into_response(),
         Err(error) => ApiError::from_user_data(error)
@@ -2305,7 +2302,7 @@ mod tests {
             .await
             .unwrap();
         let mut archive: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(archive["schema"], "assistant-maxxing.user-data.v7");
+        assert_eq!(archive["schema"], "assistant-maxxing.user-data.v8");
 
         let restore = |value: &Value| {
             Request::put("/api/v1/user-data")
@@ -2318,7 +2315,7 @@ mod tests {
         let response = fixture.router().oneshot(restore(&archive)).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let restored: UserDataRestoreResponse = json_from_response(response).await;
-        assert_eq!(restored.conversations, 0);
+        assert!(restored.counts.iter().all(|restored| restored.count == 0));
 
         let response = fixture.router().oneshot(restore(&archive)).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);

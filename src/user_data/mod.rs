@@ -1,7 +1,11 @@
-//! Portable user data archives: the envelope, the export and restore transactions, settings,
-//! and the checks that span features. Each feature's `archive` module owns its own records.
+//! Portable user data archives: the envelope, the export and restore transactions, and settings.
+//! Each feature's `archive` module owns its records, their checks and how they are restored, as
+//! an archive section; `sections` lists them.
 
-use std::{collections::HashMap, fmt};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fmt,
+};
 
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
@@ -17,21 +21,15 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::{
-    automation::archive::ArchivedAutomation,
-    calendar::archive::ArchivedCalendarSource,
-    companion::archive::ArchivedSelfRevision,
-    conversation::archive::ArchivedConversation,
-    follow_up::archive::{ArchivedFollowUp, MAX_SCHEDULED_FOLLOW_UPS},
-    identity::UserId,
-    memory::archive::ArchivedMemory,
-    project::archive::ArchivedProject,
-    reminder::archive::ArchivedReminder,
-    skill::archive::ArchivedSkill,
-    todo::archive::ArchivedTodo,
-};
+use crate::identity::UserId;
 
-pub(crate) const ARCHIVE_SCHEMA: &str = "assistant-maxxing.user-data.v7";
+pub(crate) mod section;
+mod sections;
+
+use section::{ArchiveCheck, RestoreIds};
+use sections::SECTIONS;
+
+pub(crate) const ARCHIVE_SCHEMA: &str = "assistant-maxxing.user-data.v8";
 pub(crate) const MAX_ARCHIVE_BYTES: usize = 10 * 1024 * 1024;
 pub(crate) const MAX_RECORDS_PER_SECTION: usize = 10_000;
 
@@ -81,36 +79,18 @@ impl UserDataStore {
         .await?
         .ok_or(UserDataError::NotFound)?;
 
-        let conversations = crate::conversation::archive::export(&transaction, user_id).await?;
-        let memories = crate::memory::archive::export(&transaction, user_id).await?;
-        let reminders = crate::reminder::archive::export(&transaction, user_id).await?;
-        let follow_ups = crate::follow_up::archive::export(&transaction, user_id).await?;
-        let todos = crate::todo::archive::export(&transaction, user_id).await?;
-        let automations = crate::automation::archive::export(&transaction, user_id).await?;
-        let projects = crate::project::archive::export(&transaction, user_id).await?;
-        let calendar_sources = crate::calendar::archive::export(&transaction, user_id).await?;
-        let skills = crate::skill::archive::export(&transaction, user_id).await?;
-        let companion = crate::companion::archive::export(&transaction, user_id).await?;
-        let moments = crate::moment::archive::export(&transaction, user_id).await?;
-        let moods = crate::mood::archive::export(&transaction, user_id).await?;
+        let mut sections = BTreeMap::new();
+        for section in SECTIONS {
+            let records = section.export(&transaction, user_id).await?;
+            sections.insert(section.name().to_owned(), records);
+        }
         transaction.commit().await?;
 
         let archive = UserDataArchive {
             schema: ARCHIVE_SCHEMA.to_owned(),
             exported_at_unix: now.timestamp(),
             settings: ArchivedSettings::from(settings),
-            conversations,
-            memories,
-            reminders,
-            follow_ups,
-            todos,
-            automations,
-            projects,
-            skills,
-            calendar_sources,
-            companion,
-            moments,
-            moods,
+            sections,
         };
         let encoded = serde_json::to_vec(&archive)
             .map_err(|_| UserDataError::InvalidArchive("serialization"))?;
@@ -152,9 +132,7 @@ impl UserDataStore {
         if let Some(receipt) = RestoreReceiptRow::find_by_statement(Statement::from_sql_and_values(
             DbBackend::Sqlite,
             r#"
-                SELECT archive_sha256, conversation_count, memory_count, reminder_count,
-                    todo_count, automation_count, project_count, skill_count,
-                    calendar_source_count
+                SELECT archive_sha256, counts_json
                 FROM user_data_restore_receipts
                 WHERE user_id = ? AND idempotency_key_sha256 = ?
                 "#,
@@ -228,122 +206,36 @@ impl UserDataStore {
             ))
             .await?;
 
-        let archive_instance = Uuid::new_v4().to_string();
-        let (conversation_map, message_map) = crate::conversation::archive::restore(
-            &transaction,
-            user_id_value,
-            archive,
-            &archive_instance,
-            timezone,
-        )
-        .await?;
-        let memory_map = crate::memory::archive::restore(
-            &transaction,
-            user_id_value,
-            &archive.memories,
-            &conversation_map,
-            &message_map,
-        )
-        .await?;
-        let reminder_map = crate::reminder::archive::restore(
-            &transaction,
-            user_id_value,
-            &archive.reminders,
-            &delivery_targets,
-            &archive_instance,
-        )
-        .await?;
-        crate::follow_up::archive::restore(
-            &transaction,
-            user_id_value,
-            &archive.follow_ups,
-            &archive_instance,
-        )
-        .await?;
-        crate::moment::archive::restore(
-            &transaction,
-            user_id_value,
-            &archive.moments,
-            &archive_instance,
-        )
-        .await?;
-        crate::mood::archive::restore(
-            &transaction,
-            user_id_value,
-            &archive.moods,
-            &archive_instance,
-        )
-        .await?;
-        let todo_map = crate::todo::archive::restore(
-            &transaction,
-            user_id_value,
-            &archive.todos,
-            &reminder_map,
-        )
-        .await?;
-        let automation_map = crate::automation::archive::restore(
-            &transaction,
-            user_id_value,
-            &archive.automations,
-            &delivery_targets,
-        )
-        .await?;
-        crate::project::archive::restore(
-            &transaction,
-            user_id_value,
-            &archive.projects,
-            &todo_map,
-            &reminder_map,
-            &memory_map,
-            &automation_map,
-            &conversation_map,
-            &message_map,
-        )
-        .await?;
-        crate::skill::archive::restore(&transaction, user_id_value, &archive.skills).await?;
-        crate::companion::archive::restore(&transaction, user_id_value, &archive.companion).await?;
-        crate::calendar::archive::restore(&transaction, user_id_value, &archive.calendar_sources)
-            .await?;
+        let mut ids = RestoreIds::new(delivery_targets, Uuid::new_v4().to_string(), timezone);
+        for section in SECTIONS {
+            section
+                .restore(&transaction, user_id_value, &archive.sections, &mut ids)
+                .await?;
+        }
         restore_proactive(
             &transaction,
             user_id_value,
             &archive.settings,
-            &delivery_targets,
+            &ids.delivery_targets,
             now,
         )
         .await?;
-        let summary = RestoreSummary {
-            conversations: archive.conversations.len(),
-            memories: archive.memories.len(),
-            reminders: archive.reminders.len(),
-            todos: archive.todos.len(),
-            automations: archive.automations.len(),
-            projects: archive.projects.len(),
-            skills: archive.skills.len(),
-            calendar_sources: archive.calendar_sources.len(),
-        };
+        let summary = archive.summary();
+        let counts_json = serde_json::to_string(&summary.counts)
+            .map_err(|_| UserDataError::InvalidArchive("restore receipt"))?;
         transaction
             .execute_raw(Statement::from_sql_and_values(
                 DbBackend::Sqlite,
                 r#"
             INSERT INTO user_data_restore_receipts (
-                user_id, idempotency_key_sha256, archive_sha256, conversation_count,
-                memory_count, reminder_count, todo_count, automation_count, project_count,
-                skill_count, calendar_source_count, restored_at_unix
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                user_id, idempotency_key_sha256, archive_sha256, counts_json, restored_at_unix
+            ) VALUES (?, ?, ?, ?, ?)
             "#,
                 [
                     user_id_value.into(),
                     idempotency_key_sha256.into(),
                     archive_sha256.into(),
-                    count_value(summary.conversations)?,
-                    count_value(summary.memories)?,
-                    count_value(summary.reminders)?,
-                    count_value(summary.todos)?,
-                    count_value(summary.automations)?,
-                    count_value(summary.projects)?,
-                    count_value(summary.skills)?,
-                    count_value(summary.calendar_sources)?,
+                    counts_json.into(),
                     now.timestamp().into(),
                 ],
             ))
@@ -359,19 +251,8 @@ pub(crate) struct UserDataArchive {
     pub(crate) schema: String,
     pub(crate) exported_at_unix: i64,
     pub(crate) settings: ArchivedSettings,
-    pub(crate) conversations: Vec<ArchivedConversation>,
-    pub(crate) memories: Vec<ArchivedMemory>,
-    pub(crate) reminders: Vec<ArchivedReminder>,
-    pub(crate) follow_ups: Vec<ArchivedFollowUp>,
-    pub(crate) todos: Vec<ArchivedTodo>,
-    pub(crate) automations: Vec<ArchivedAutomation>,
-    pub(crate) projects: Vec<ArchivedProject>,
-    pub(crate) skills: Vec<ArchivedSkill>,
-    pub(crate) calendar_sources: Vec<ArchivedCalendarSource>,
-    /// Every revision of the companion's self, oldest first.
-    pub(crate) companion: Vec<ArchivedSelfRevision>,
-    pub(crate) moments: Vec<crate::moment::archive::ArchivedMoment>,
-    pub(crate) moods: Vec<crate::mood::archive::ArchivedMoodEntry>,
+    /// Each feature's records, under its section's name.
+    pub(crate) sections: BTreeMap<String, serde_json::Value>,
 }
 
 impl fmt::Debug for UserDataArchive {
@@ -380,18 +261,7 @@ impl fmt::Debug for UserDataArchive {
             .debug_struct("UserDataArchive")
             .field("schema", &self.schema)
             .field("exported_at_unix", &self.exported_at_unix)
-            .field("conversation_count", &self.conversations.len())
-            .field("memory_count", &self.memories.len())
-            .field("reminder_count", &self.reminders.len())
-            .field("follow_up_count", &self.follow_ups.len())
-            .field("todo_count", &self.todos.len())
-            .field("automation_count", &self.automations.len())
-            .field("project_count", &self.projects.len())
-            .field("skill_count", &self.skills.len())
-            .field("calendar_source_count", &self.calendar_sources.len())
-            .field("companion_revision_count", &self.companion.len())
-            .field("moment_count", &self.moments.len())
-            .field("mood_count", &self.moods.len())
+            .field("counts", &self.summary().counts)
             .finish()
     }
 }
@@ -400,43 +270,6 @@ impl UserDataArchive {
     fn validate(&self) -> Result<(), UserDataError> {
         if self.schema != ARCHIVE_SCHEMA {
             return Err(UserDataError::UnsupportedSchema);
-        }
-        for count in [
-            self.conversations.len(),
-            self.memories.len(),
-            self.reminders.len(),
-            self.follow_ups.len(),
-            self.todos.len(),
-            self.automations.len(),
-            self.projects.len(),
-            self.calendar_sources.len(),
-            self.companion.len(),
-            self.moments.len(),
-            self.moods.len(),
-        ] {
-            if count > MAX_RECORDS_PER_SECTION {
-                return Err(UserDataError::ArchiveTooLarge);
-            }
-        }
-        if u64::try_from(self.skills.len()).unwrap_or(u64::MAX) > crate::skill::MAX_SKILLS_PER_USER
-        {
-            return Err(UserDataError::ArchiveTooLarge);
-        }
-        crate::companion::archive::validate(&self.companion)?;
-        let mut skill_names = std::collections::HashSet::new();
-        for skill in &self.skills {
-            skill.validate()?;
-            if !skill_names.insert(skill.name.as_str()) {
-                return Err(UserDataError::InvalidArchive("duplicate skill"));
-            }
-        }
-        let active = self
-            .conversations
-            .iter()
-            .filter(|conversation| conversation.status == "active")
-            .count();
-        if active > 1 {
-            return Err(UserDataError::InvalidArchive("active conversations"));
         }
         if !matches!(
             self.settings.companion_profile.as_str(),
@@ -454,190 +287,70 @@ impl UserDataArchive {
         {
             return Err(UserDataError::InvalidArchive("settings"));
         }
-        let mut conversation_ids = std::collections::HashSet::new();
-        let mut message_ids = std::collections::HashSet::new();
-        let mut message_conversations = HashMap::new();
-        for conversation in &self.conversations {
-            conversation.validate()?;
-            if !conversation_ids.insert(conversation.archive_id.as_str()) {
-                return Err(UserDataError::InvalidArchive("duplicate conversation"));
-            }
-            for message in &conversation.messages {
-                if !message_ids.insert(message.archive_id.as_str()) {
-                    return Err(UserDataError::InvalidArchive("duplicate message"));
-                }
-                message_conversations.insert(
-                    message.archive_id.as_str(),
-                    conversation.archive_id.as_str(),
-                );
-            }
-        }
-        let mut memory_ids = std::collections::HashSet::new();
-        for memory in &self.memories {
-            memory.validate()?;
-            if !memory_ids.insert(memory.archive_id.as_str()) {
-                return Err(UserDataError::InvalidArchive("duplicate memory"));
-            }
-            if let (Some(conversation_id), Some(message_id)) = (
-                memory.source_conversation_id.as_deref(),
-                memory.source_message_id.as_deref(),
-            ) && (!conversation_ids.contains(conversation_id)
-                || message_conversations.get(message_id).copied() != Some(conversation_id))
-            {
-                return Err(UserDataError::InvalidArchive("memory source"));
-            }
-        }
-        for memory in &self.memories {
-            if memory
-                .superseded_by_memory_id
-                .as_deref()
-                .is_some_and(|id| !memory_ids.contains(id))
-            {
-                return Err(UserDataError::InvalidArchive("memory supersession"));
-            }
-        }
-        let mut moment_ids = std::collections::HashSet::new();
-        for moment in &self.moments {
-            moment.validate()?;
-            if !moment_ids.insert(moment.archive_id.as_str()) {
-                return Err(UserDataError::InvalidArchive("duplicate moment"));
-            }
-        }
-        if self.moments.len() > crate::moment::MAX_MOMENTS {
-            return Err(UserDataError::InvalidArchive("moments"));
-        }
-        let mut mood_ids = std::collections::HashSet::new();
-        for entry in &self.moods {
-            entry.validate()?;
-            if !mood_ids.insert(entry.archive_id.as_str()) {
-                return Err(UserDataError::InvalidArchive("duplicate mood entry"));
-            }
-        }
-        let mut follow_up_ids = std::collections::HashSet::new();
-        for follow_up in &self.follow_ups {
-            follow_up.validate()?;
-            if !follow_up_ids.insert(follow_up.archive_id.as_str()) {
-                return Err(UserDataError::InvalidArchive("duplicate follow-up"));
-            }
-        }
         if self
-            .follow_ups
-            .iter()
-            .filter(|follow_up| follow_up.status == "scheduled")
-            .count()
-            > MAX_SCHEDULED_FOLLOW_UPS
+            .sections
+            .keys()
+            .any(|name| !SECTIONS.iter().any(|section| section.name() == name))
         {
-            return Err(UserDataError::InvalidArchive("scheduled follow-ups"));
+            return Err(UserDataError::InvalidArchive("unknown section"));
         }
-        let mut reminder_ids = std::collections::HashSet::new();
-        let mut reminders_by_id = HashMap::new();
-        for reminder in &self.reminders {
-            reminder.validate()?;
-            if !reminder_ids.insert(reminder.archive_id.as_str()) {
-                return Err(UserDataError::InvalidArchive("duplicate reminder"));
-            }
-            reminders_by_id.insert(reminder.archive_id.as_str(), reminder);
-        }
-        let mut todo_ids = std::collections::HashSet::new();
-        for todo in &self.todos {
-            todo.validate()?;
-            if !todo_ids.insert(todo.archive_id.as_str())
-                || todo
-                    .notification_reminder_id
-                    .as_deref()
-                    .is_some_and(|id| !reminder_ids.contains(id))
-            {
-                return Err(UserDataError::InvalidArchive("todo relationship"));
-            }
-            if let Some(reminder_id) = todo.notification_reminder_id.as_deref() {
-                let reminder = reminders_by_id
-                    .get(reminder_id)
-                    .expect("validated reminder relationship exists");
-                if todo.status != "open"
-                    || todo.due_at_unix != Some(reminder.due_at_unix)
-                    || reminder.status != "pending"
-                {
-                    return Err(UserDataError::InvalidArchive("todo notification"));
-                }
-            }
-        }
-        let mut automation_ids = std::collections::HashSet::new();
-        let mut today_delivery_count = 0;
-        for automation in &self.automations {
-            automation.validate()?;
-            if automation.kind == "today" {
-                today_delivery_count += 1;
-            }
-            if !automation_ids.insert(automation.archive_id.as_str()) {
-                return Err(UserDataError::InvalidArchive("duplicate automation"));
-            }
-        }
-        if today_delivery_count > 1 {
-            return Err(UserDataError::InvalidArchive("today delivery count"));
-        }
-        let routine_ids = self
-            .automations
-            .iter()
-            .filter(|automation| automation.kind == "routine")
-            .map(|automation| automation.archive_id.as_str())
-            .collect::<std::collections::HashSet<_>>();
-        let mut project_ids = std::collections::HashSet::new();
-        let mut attached_todos = std::collections::HashSet::new();
-        let mut attached_reminders = std::collections::HashSet::new();
-        let mut attached_memories = std::collections::HashSet::new();
-        let mut attached_routines = std::collections::HashSet::new();
-        let mut attached_conversations = std::collections::HashSet::new();
-        for project in &self.projects {
-            project.validate()?;
-            project.validate_notes(&message_ids)?;
-            if !project_ids.insert(project.archive_id.as_str())
-                || !project
-                    .todo_ids
-                    .iter()
-                    .all(|id| todo_ids.contains(id.as_str()) && attached_todos.insert(id.as_str()))
-                || !project.reminder_ids.iter().all(|id| {
-                    reminder_ids.contains(id.as_str()) && attached_reminders.insert(id.as_str())
-                })
-                || !project.memory_ids.iter().all(|id| {
-                    memory_ids.contains(id.as_str()) && attached_memories.insert(id.as_str())
-                })
-                || !project.routine_ids.iter().all(|id| {
-                    routine_ids.contains(id.as_str()) && attached_routines.insert(id.as_str())
-                })
-                || !project.conversation_ids.iter().all(|id| {
-                    conversation_ids.contains(id.as_str())
-                        && attached_conversations.insert(id.as_str())
-                })
-            {
-                return Err(UserDataError::InvalidArchive("project relationship"));
-            }
-        }
-        let mut calendar_source_ids = std::collections::HashSet::new();
-        let mut active_calendar_sources = 0;
-        for source in &self.calendar_sources {
-            source.validate()?;
-            active_calendar_sources += usize::from(source.status == "active");
-            if !calendar_source_ids.insert(source.archive_id.as_str()) {
-                return Err(UserDataError::InvalidArchive("duplicate calendar source"));
-            }
-        }
-        if active_calendar_sources > crate::calendar::MAX_CALENDAR_SOURCES as usize {
-            return Err(UserDataError::InvalidArchive("calendar source count"));
+        let check = ArchiveCheck::new(&self.sections);
+        for section in SECTIONS {
+            section.validate(&check)?;
         }
         Ok(())
+    }
+
+    /// How many records each section holds, in restore order.
+    fn summary(&self) -> RestoreSummary {
+        RestoreSummary {
+            counts: SECTIONS
+                .iter()
+                .map(|section| {
+                    let count = self
+                        .sections
+                        .get(section.name())
+                        .and_then(serde_json::Value::as_array)
+                        .map_or(0, Vec::len);
+                    (section.name().to_owned(), count)
+                })
+                .collect(),
+        }
+    }
+
+    /// The records of section `S`.
+    #[cfg(test)]
+    pub(crate) fn records<S: section::ArchiveSection>(&self) -> Vec<S::Record> {
+        ArchiveCheck::new(&self.sections)
+            .records::<S>()
+            .expect("the section parses")
+    }
+
+    /// Replaces the records of section `S`.
+    #[cfg(test)]
+    pub(crate) fn set_records<S: section::ArchiveSection>(&mut self, records: Vec<S::Record>) {
+        self.sections.insert(
+            S::NAME.to_owned(),
+            serde_json::to_value(records).expect("records serialize"),
+        );
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RestoreSummary {
-    pub(crate) conversations: usize,
-    pub(crate) memories: usize,
-    pub(crate) reminders: usize,
-    pub(crate) todos: usize,
-    pub(crate) automations: usize,
-    pub(crate) projects: usize,
-    pub(crate) skills: usize,
-    pub(crate) calendar_sources: usize,
+    /// Each section's name and how many records it restored, in restore order.
+    pub(crate) counts: Vec<(String, usize)>,
+}
+
+impl RestoreSummary {
+    /// How many records the section called `name` restored.
+    #[cfg(test)]
+    pub(crate) fn count(&self, name: &str) -> usize {
+        self.counts
+            .iter()
+            .find(|(section, _)| section == name)
+            .map_or(0, |(_, count)| *count)
+    }
 }
 
 #[derive(Debug, Error)]
@@ -669,12 +382,6 @@ pub(crate) fn ensure_bounded<T>(rows: &[T]) -> Result<(), UserDataError> {
     } else {
         Ok(())
     }
-}
-
-fn count_value(value: usize) -> Result<sea_orm::Value, UserDataError> {
-    i64::try_from(value)
-        .map(Into::into)
-        .map_err(|_| UserDataError::ArchiveTooLarge)
 }
 
 pub(crate) fn hash_hex(bytes: &[u8]) -> String {
@@ -775,38 +482,16 @@ struct ScalarI64 {
 #[derive(FromQueryResult)]
 struct RestoreReceiptRow {
     archive_sha256: String,
-    conversation_count: i64,
-    memory_count: i64,
-    reminder_count: i64,
-    todo_count: i64,
-    automation_count: i64,
-    project_count: i64,
-    skill_count: i64,
-    calendar_source_count: i64,
+    counts_json: String,
 }
 
 impl TryFrom<RestoreReceiptRow> for RestoreSummary {
     type Error = UserDataError;
 
     fn try_from(row: RestoreReceiptRow) -> Result<Self, Self::Error> {
-        Ok(Self {
-            conversations: usize::try_from(row.conversation_count)
-                .map_err(|_| UserDataError::InvalidArchive("restore receipt"))?,
-            memories: usize::try_from(row.memory_count)
-                .map_err(|_| UserDataError::InvalidArchive("restore receipt"))?,
-            reminders: usize::try_from(row.reminder_count)
-                .map_err(|_| UserDataError::InvalidArchive("restore receipt"))?,
-            todos: usize::try_from(row.todo_count)
-                .map_err(|_| UserDataError::InvalidArchive("restore receipt"))?,
-            automations: usize::try_from(row.automation_count)
-                .map_err(|_| UserDataError::InvalidArchive("restore receipt"))?,
-            projects: usize::try_from(row.project_count)
-                .map_err(|_| UserDataError::InvalidArchive("restore receipt"))?,
-            skills: usize::try_from(row.skill_count)
-                .map_err(|_| UserDataError::InvalidArchive("restore receipt"))?,
-            calendar_sources: usize::try_from(row.calendar_source_count)
-                .map_err(|_| UserDataError::InvalidArchive("restore receipt"))?,
-        })
+        let counts = serde_json::from_str(&row.counts_json)
+            .map_err(|_| UserDataError::InvalidArchive("restore receipt"))?;
+        Ok(Self { counts })
     }
 }
 
@@ -832,20 +517,7 @@ async fn clear_portable_state<C: ConnectionTrait>(
     connection: &C,
     user_id: i64,
 ) -> Result<(), UserDataError> {
-    for table in [
-        crate::companion::archive::TABLE,
-        crate::moment::archive::TABLE,
-        crate::mood::archive::TABLE,
-        crate::skill::archive::TABLE,
-        crate::calendar::archive::TABLE,
-        crate::project::archive::TABLE,
-        crate::automation::archive::TABLE,
-        crate::todo::archive::TABLE,
-        crate::reminder::archive::TABLE,
-        crate::follow_up::archive::TABLE,
-        crate::conversation::archive::TABLE,
-        crate::memory::archive::TABLE,
-    ] {
+    for table in SECTIONS.iter().rev().map(|section| section.table()) {
         connection
             .execute_raw(Statement::from_sql_and_values(
                 DbBackend::Sqlite,
@@ -953,27 +625,30 @@ mod tests {
             .await
             .expect("restored data should export");
 
-        assert_eq!(summary.conversations, 1);
-        assert_eq!(summary.memories, 1);
-        assert_eq!(summary.reminders, 1);
-        assert_eq!(summary.todos, 1);
-        assert_eq!(summary.automations, 1);
-        assert_eq!(summary.projects, 1);
-        assert_eq!(summary.calendar_sources, 1);
-        assert_eq!(exported.conversations.len(), 1);
-        assert_eq!(exported.conversations[0].messages.len(), 2);
-        assert_eq!(
-            exported.conversations[0].messages[0].content,
-            "private question"
-        );
-        assert_eq!(
-            exported.conversations[0].messages[1].content,
-            "private answer"
-        );
-        assert_eq!(exported.memories[0].content, "private memory");
-        assert_eq!(exported.reminders[0].content, "private reminder");
-        let follow_ups = exported
-            .follow_ups
+        let conversations = exported.records::<crate::conversation::archive::Section>();
+        let memories = exported.records::<crate::memory::archive::Section>();
+        let reminders = exported.records::<crate::reminder::archive::Section>();
+        let follow_ups = exported.records::<crate::follow_up::archive::Section>();
+        let todos = exported.records::<crate::todo::archive::Section>();
+        let automations = exported.records::<crate::automation::archive::Section>();
+        let projects = exported.records::<crate::project::archive::Section>();
+        let skills = exported.records::<crate::skill::archive::Section>();
+        let companion = exported.records::<crate::companion::archive::Section>();
+        let calendar_sources = exported.records::<crate::calendar::archive::Section>();
+        assert_eq!(summary.count("conversations"), 1);
+        assert_eq!(summary.count("memories"), 1);
+        assert_eq!(summary.count("reminders"), 1);
+        assert_eq!(summary.count("todos"), 1);
+        assert_eq!(summary.count("automations"), 1);
+        assert_eq!(summary.count("projects"), 1);
+        assert_eq!(summary.count("calendar_sources"), 1);
+        assert_eq!(conversations.len(), 1);
+        assert_eq!(conversations[0].messages.len(), 2);
+        assert_eq!(conversations[0].messages[0].content, "private question");
+        assert_eq!(conversations[0].messages[1].content, "private answer");
+        assert_eq!(memories[0].content, "private memory");
+        assert_eq!(reminders[0].content, "private reminder");
+        let follow_ups = follow_ups
             .iter()
             .map(|follow_up| (follow_up.topic.as_str(), follow_up.status.as_str()))
             .collect::<Vec<_>>();
@@ -984,32 +659,32 @@ mod tests {
                 ("private exam", "cancelled")
             ]
         );
-        assert_eq!(exported.todos[0].title, "private todo");
-        assert_eq!(exported.automations[0].content, "private automation");
-        assert_eq!(exported.automations[0].kind, "routine");
-        assert_eq!(exported.projects.len(), 1);
-        assert_eq!(exported.projects[0].name, "private project");
-        assert_eq!(exported.projects[0].todo_ids.len(), 1);
-        assert_eq!(exported.projects[0].reminder_ids.len(), 1);
-        assert_eq!(exported.projects[0].memory_ids.len(), 1);
+        assert_eq!(todos[0].title, "private todo");
+        assert_eq!(automations[0].content, "private automation");
+        assert_eq!(automations[0].kind, "routine");
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].name, "private project");
+        assert_eq!(projects[0].todo_ids.len(), 1);
+        assert_eq!(projects[0].reminder_ids.len(), 1);
+        assert_eq!(projects[0].memory_ids.len(), 1);
         // The restored memory is still limited to its project.
         let restored_memory = crate::memory::store::MemoryStore::from_connection(store.db.clone())
-            .show(user.id, exported.projects[0].memory_ids[0].parse().unwrap())
+            .show(user.id, projects[0].memory_ids[0].parse().unwrap())
             .await
             .unwrap();
         assert_eq!(
             restored_memory.project.map(|project| project.name),
             Some("private project".to_owned())
         );
-        assert_eq!(exported.projects[0].routine_ids.len(), 1);
+        assert_eq!(projects[0].routine_ids.len(), 1);
         assert_eq!(
-            exported.projects[0].conversation_ids,
-            [exported.conversations[0].archive_id.clone()]
+            projects[0].conversation_ids,
+            [conversations[0].archive_id.clone()]
         );
         // Notes keep their source messages and the link from the decision to the suggestion.
-        let notes = &exported.projects[0].notes;
+        let notes = &projects[0].notes;
         assert_eq!(notes.len(), 2);
-        let messages = &exported.conversations[0].messages;
+        let messages = &conversations[0].messages;
         assert_eq!(notes[0].kind, "suggestion");
         assert_eq!(notes[0].source_message_id, messages[1].archive_id);
         assert_eq!(notes[1].source_message_id, messages[0].archive_id);
@@ -1018,10 +693,10 @@ mod tests {
             Some(&notes[0].archive_id)
         );
         assert_eq!(notes[1].settlement.as_deref(), Some("rejected"));
-        assert_eq!(exported.calendar_sources.len(), 1);
-        assert_eq!(exported.calendar_sources[0].name, "private calendar");
-        assert_eq!(summary.skills, 1);
-        let skill = &exported.skills[0];
+        assert_eq!(calendar_sources.len(), 1);
+        assert_eq!(calendar_sources[0].name, "private calendar");
+        assert_eq!(summary.count("skills"), 1);
+        let skill = &skills[0];
         let history: Vec<_> = skill
             .revisions
             .iter()
@@ -1036,8 +711,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            exported
-                .companion
+            companion
                 .iter()
                 .map(|r| (r.revision, r.source, r.restored_from))
                 .collect::<Vec<_>>(),
@@ -1064,21 +738,21 @@ mod tests {
             (3, "Compare rent.")
         );
         assert_eq!(
-            exported.automations[0].agent_model_alias.as_deref(),
+            automations[0].agent_model_alias.as_deref(),
             Some("companion")
         );
         assert_eq!(
-            exported.automations[0].agent_action_policy.as_deref(),
+            automations[0].agent_action_policy.as_deref(),
             Some("external_write")
         );
         assert_eq!(
-            exported.automations[0].agent_action_scope.as_deref(),
+            automations[0].agent_action_scope.as_deref(),
             Some("todos,reminders")
         );
         assert_eq!(
             (
-                exported.automations[0].agent_skill_name.as_deref(),
-                exported.automations[0].agent_skill_revision
+                automations[0].agent_skill_name.as_deref(),
+                automations[0].agent_skill_revision
             ),
             (Some("compare-listing"), Some(3))
         );
@@ -1089,14 +763,18 @@ mod tests {
         let (_directory, store, user) = test_store().await;
         let now = timestamp();
         let mut archive = populated_archive(&store, user.id, now).await;
-        let automation = &mut archive.automations[0];
+        let mut automations = archive.records::<crate::automation::archive::Section>();
+        let automation = &mut automations[0];
         automation.kind = "today".to_owned();
         automation.agent_model_alias = None;
         automation.agent_action_policy = None;
         automation.agent_action_scope = None;
         automation.agent_skill_name = None;
         automation.agent_skill_revision = None;
-        archive.projects[0].routine_ids.clear();
+        archive.set_records::<crate::automation::archive::Section>(automations);
+        let mut projects = archive.records::<crate::project::archive::Section>();
+        projects[0].routine_ids.clear();
+        archive.set_records::<crate::project::archive::Section>(projects);
 
         store
             .restore(user.id, &archive, "today-restore", now)
@@ -1104,8 +782,9 @@ mod tests {
             .expect("today delivery should restore");
         let exported = store.export(user.id, now).await.unwrap();
 
-        assert_eq!(exported.automations.len(), 1);
-        assert_eq!(exported.automations[0].kind, "today");
+        let automations = exported.records::<crate::automation::archive::Section>();
+        assert_eq!(automations.len(), 1);
+        assert_eq!(automations[0].kind, "today");
     }
 
     #[tokio::test]
@@ -1115,7 +794,9 @@ mod tests {
         let archive = populated_archive(&store, user.id, now).await;
         let rejected = |edit: fn(&mut Vec<ArchivedProjectNote>)| {
             let mut archive = archive.clone();
-            edit(&mut archive.projects[0].notes);
+            let mut projects = archive.records::<crate::project::archive::Section>();
+            edit(&mut projects[0].notes);
+            archive.set_records::<crate::project::archive::Section>(projects);
             archive
         };
         for (label, broken) in [
@@ -1143,17 +824,42 @@ mod tests {
         }
 
         // Notes from the same second are exported with the settled note first.
+        let notes = &archive.records::<crate::project::archive::Section>()[0].notes;
         let ordered = settled_before_settling(vec![
             ArchivedProjectNote {
                 settles_note_id: Some("a".to_owned()),
-                ..archive.projects[0].notes[1].clone()
+                ..notes[1].clone()
             },
             ArchivedProjectNote {
                 archive_id: "a".to_owned(),
-                ..archive.projects[0].notes[0].clone()
+                ..notes[0].clone()
             },
         ]);
         assert_eq!(ordered[0].archive_id, "a");
+    }
+
+    #[tokio::test]
+    async fn an_archive_must_hold_exactly_the_known_sections() {
+        let (_directory, store, user) = test_store().await;
+        let now = timestamp();
+        let archive = store.export(user.id, now).await.unwrap();
+
+        let mut unknown = archive.clone();
+        unknown
+            .sections
+            .insert("gadgets".to_owned(), serde_json::json!([]));
+        let mut missing = archive;
+        missing.sections.remove("todos");
+
+        for (broken, key) in [(unknown, "unknown"), (missing, "missing")] {
+            assert!(
+                matches!(
+                    store.restore(user.id, &broken, key, now).await,
+                    Err(UserDataError::InvalidArchive(_))
+                ),
+                "{key} section"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1172,14 +878,16 @@ mod tests {
             .await
             .unwrap();
         let second = store.export(user.id, now).await.unwrap();
-        assert_eq!(replay.conversations, 1);
+        assert_eq!(replay.count("conversations"), 1);
         assert_eq!(
-            first.conversations[0].archive_id,
-            second.conversations[0].archive_id
+            first.records::<crate::conversation::archive::Section>()[0].archive_id,
+            second.records::<crate::conversation::archive::Section>()[0].archive_id
         );
 
         let mut changed = archive;
-        changed.todos[0].title = "different todo".to_owned();
+        let mut todos = changed.records::<crate::todo::archive::Section>();
+        todos[0].title = "different todo".to_owned();
+        changed.set_records::<crate::todo::archive::Section>(todos);
         let error = store
             .restore(user.id, &changed, "retry-key", now)
             .await
@@ -1199,7 +907,8 @@ mod tests {
         let mut before = store.export(user.id, now).await.unwrap();
 
         let mut invalid = archive;
-        invalid.memories.push(ArchivedMemory {
+        let mut memories = invalid.records::<crate::memory::archive::Section>();
+        memories.push(ArchivedMemory {
             archive_id: Uuid::new_v4().to_string(),
             current_origin: "explicit".to_owned(),
             created_origin: "explicit".to_owned(),
@@ -1216,6 +925,7 @@ mod tests {
             source_conversation_id: None,
             source_message_id: None,
         });
+        invalid.set_records::<crate::memory::archive::Section>(memories);
         let error = store
             .restore(user.id, &invalid, "invalid", now)
             .await
@@ -1386,10 +1096,19 @@ mod tests {
     ) -> super::UserDataArchive {
         let mut archive = store.export(user_id, now).await.unwrap();
         archive.schema = ARCHIVE_SCHEMA.to_owned();
+        let mut conversations = archive.records::<crate::conversation::archive::Section>();
+        let mut memories = archive.records::<crate::memory::archive::Section>();
+        let mut reminders = archive.records::<crate::reminder::archive::Section>();
+        let mut follow_ups = archive.records::<crate::follow_up::archive::Section>();
+        let mut todos = archive.records::<crate::todo::archive::Section>();
+        let mut automations = archive.records::<crate::automation::archive::Section>();
+        let mut projects = archive.records::<crate::project::archive::Section>();
+        let mut skills = archive.records::<crate::skill::archive::Section>();
+        let mut calendar_sources = archive.records::<crate::calendar::archive::Section>();
         let conversation_id = Uuid::new_v4().to_string();
         let user_message_id = Uuid::new_v4().to_string();
         let assistant_message_id = Uuid::new_v4().to_string();
-        archive.conversations.push(ArchivedConversation {
+        conversations.push(ArchivedConversation {
             archive_id: conversation_id.clone(),
             status: "active".to_owned(),
             created_at_unix: now.timestamp(),
@@ -1423,7 +1142,7 @@ mod tests {
             ],
         });
         let memory_id = Uuid::new_v4().to_string();
-        archive.memories.push(ArchivedMemory {
+        memories.push(ArchivedMemory {
             archive_id: memory_id.clone(),
             current_origin: "explicit".to_owned(),
             created_origin: "explicit".to_owned(),
@@ -1441,7 +1160,7 @@ mod tests {
             source_message_id: None,
         });
         let reminder_id = Uuid::new_v4().to_string();
-        archive.reminders.push(ArchivedReminder {
+        reminders.push(ArchivedReminder {
             archive_id: reminder_id.clone(),
             delivery_transport: "telegram".to_owned(),
             content: "private reminder".to_owned(),
@@ -1452,7 +1171,7 @@ mod tests {
             failed_at_unix: None,
             cancelled_at_unix: None,
         });
-        archive.follow_ups.push(super::ArchivedFollowUp {
+        follow_ups.push(crate::follow_up::archive::ArchivedFollowUp {
             archive_id: Uuid::new_v4().to_string(),
             topic: "private interview".to_owned(),
             note: "private note".to_owned(),
@@ -1461,7 +1180,7 @@ mod tests {
             created_at_unix: now.timestamp(),
             settled_at_unix: None,
         });
-        archive.follow_ups.push(super::ArchivedFollowUp {
+        follow_ups.push(crate::follow_up::archive::ArchivedFollowUp {
             archive_id: Uuid::new_v4().to_string(),
             topic: "private exam".to_owned(),
             note: "private note".to_owned(),
@@ -1471,7 +1190,7 @@ mod tests {
             settled_at_unix: Some(now.timestamp() + 1),
         });
         let todo_id = Uuid::new_v4().to_string();
-        archive.todos.push(ArchivedTodo {
+        todos.push(ArchivedTodo {
             archive_id: todo_id.clone(),
             title: "private todo".to_owned(),
             notes: Some("private notes".to_owned()),
@@ -1488,7 +1207,7 @@ mod tests {
             notification_reminder_id: None,
         });
         let routine_id = Uuid::new_v4().to_string();
-        archive.automations.push(ArchivedAutomation {
+        automations.push(ArchivedAutomation {
             archive_id: routine_id.clone(),
             kind: "routine".to_owned(),
             revision: 1,
@@ -1514,7 +1233,7 @@ mod tests {
             agent_skill_revision: Some(3),
         });
         let suggestion_id = Uuid::new_v4().to_string();
-        archive.projects.push(ArchivedProject {
+        projects.push(ArchivedProject {
             archive_id: Uuid::new_v4().to_string(),
             revision: 5,
             name: "private project".to_owned(),
@@ -1548,7 +1267,7 @@ mod tests {
                 },
             ],
         });
-        archive.skills.push(ArchivedSkill {
+        skills.push(ArchivedSkill {
             name: "compare-listing".to_owned(),
             created_at_unix: now.timestamp(),
             updated_at_unix: now.timestamp(),
@@ -1569,7 +1288,7 @@ mod tests {
             )
             .collect(),
         });
-        archive.companion = [
+        let companion = [
             (1, Some("Juno"), crate::companion::Source::Owner, None),
             (2, Some("Vega"), crate::companion::Source::Companion, None),
             (3, Some("Juno"), crate::companion::Source::Owner, Some(1)),
@@ -1589,7 +1308,7 @@ mod tests {
             }
         })
         .collect();
-        archive.calendar_sources.push(ArchivedCalendarSource {
+        calendar_sources.push(ArchivedCalendarSource {
             archive_id: Uuid::new_v4().to_string(),
             revision: 2,
             name: "private calendar".to_owned(),
@@ -1605,6 +1324,16 @@ mod tests {
             removed_at_unix: None,
             sync_cadence: Some("hourly".to_owned()),
         });
+        archive.set_records::<crate::conversation::archive::Section>(conversations);
+        archive.set_records::<crate::memory::archive::Section>(memories);
+        archive.set_records::<crate::reminder::archive::Section>(reminders);
+        archive.set_records::<crate::follow_up::archive::Section>(follow_ups);
+        archive.set_records::<crate::todo::archive::Section>(todos);
+        archive.set_records::<crate::automation::archive::Section>(automations);
+        archive.set_records::<crate::project::archive::Section>(projects);
+        archive.set_records::<crate::skill::archive::Section>(skills);
+        archive.set_records::<crate::companion::archive::Section>(companion);
+        archive.set_records::<crate::calendar::archive::Section>(calendar_sources);
         archive
     }
 

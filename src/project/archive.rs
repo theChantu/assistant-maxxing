@@ -461,3 +461,103 @@ pub(crate) fn settled_before_settling(
     }
     ordered
 }
+
+/// Projects in the archive, with what is attached to them and their notes.
+pub(crate) struct Section;
+
+impl crate::user_data::section::ArchiveSection for Section {
+    type Record = ArchivedProject;
+    const NAME: &'static str = "projects";
+    const TABLE: &'static str = TABLE;
+
+    fn export<'a>(
+        &'a self,
+        transaction: &'a sea_orm::DatabaseTransaction,
+        user_id: i64,
+    ) -> crate::user_data::section::SectionFuture<'a, Vec<ArchivedProject>> {
+        Box::pin(export(transaction, user_id))
+    }
+
+    fn validate(
+        &self,
+        projects: &[ArchivedProject],
+        archive: &crate::user_data::section::ArchiveCheck,
+    ) -> Result<(), UserDataError> {
+        fn archive_ids<T>(records: &[T], id: impl Fn(&T) -> &str) -> HashSet<String> {
+            records.iter().map(|record| id(record).to_owned()).collect()
+        }
+        let conversations = archive.records::<crate::conversation::archive::Section>()?;
+        let message_ids = conversations
+            .iter()
+            .flat_map(|conversation| &conversation.messages)
+            .map(|message| message.archive_id.as_str())
+            .collect::<HashSet<_>>();
+        let conversation_ids = archive_ids(&conversations, |c| &c.archive_id);
+        let todo_ids = archive_ids(&archive.records::<crate::todo::archive::Section>()?, |t| {
+            &t.archive_id
+        });
+        let reminder_ids = archive_ids(
+            &archive.records::<crate::reminder::archive::Section>()?,
+            |r| &r.archive_id,
+        );
+        let memory_ids = archive_ids(
+            &archive.records::<crate::memory::archive::Section>()?,
+            |m| &m.archive_id,
+        );
+        let routine_ids = archive
+            .records::<crate::automation::archive::Section>()?
+            .into_iter()
+            .filter(|automation| automation.kind == "routine")
+            .map(|automation| automation.archive_id)
+            .collect::<HashSet<_>>();
+        let mut project_ids = HashSet::new();
+        let mut attached: [HashSet<&str>; 5] = Default::default();
+        for project in projects {
+            project.validate()?;
+            project.validate_notes(&message_ids)?;
+            let resources = [
+                (&project.todo_ids, &todo_ids),
+                (&project.reminder_ids, &reminder_ids),
+                (&project.memory_ids, &memory_ids),
+                (&project.routine_ids, &routine_ids),
+                (&project.conversation_ids, &conversation_ids),
+            ];
+            let attachable =
+                resources
+                    .iter()
+                    .zip(attached.iter_mut())
+                    .all(|((wanted, known), taken)| {
+                        wanted
+                            .iter()
+                            .all(|id| known.contains(id) && taken.insert(id.as_str()))
+                    });
+            if !project_ids.insert(project.archive_id.as_str()) || !attachable {
+                return Err(UserDataError::InvalidArchive("project relationship"));
+            }
+        }
+        Ok(())
+    }
+
+    fn restore<'a>(
+        &'a self,
+        transaction: &'a sea_orm::DatabaseTransaction,
+        user_id: i64,
+        projects: &'a [ArchivedProject],
+        ids: &'a mut crate::user_data::section::RestoreIds,
+    ) -> crate::user_data::section::SectionFuture<'a, ()> {
+        Box::pin(async move {
+            restore(
+                transaction,
+                user_id,
+                projects,
+                ids.map(crate::todo::archive::Section::NAME),
+                ids.map(crate::reminder::archive::Section::NAME),
+                ids.map(crate::memory::archive::Section::NAME),
+                ids.map(crate::automation::archive::Section::NAME),
+                ids.map(crate::conversation::archive::Section::NAME),
+                ids.map(crate::conversation::archive::MESSAGES),
+            )
+            .await
+        })
+    }
+}

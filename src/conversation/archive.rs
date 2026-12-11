@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::user_data::{
-    MAX_RECORDS_PER_SECTION, UserDataArchive, UserDataError, ensure_bounded, hash_hex, limit_value,
+    MAX_RECORDS_PER_SECTION, UserDataError, ensure_bounded, hash_hex, limit_value,
+    section::{ArchiveCheck, ArchiveSection, RestoreIds, SectionFuture},
     valid_text,
 };
 
@@ -263,13 +264,13 @@ impl From<SummaryRow> for ArchivedSummary {
 pub(crate) async fn restore<C: ConnectionTrait>(
     connection: &C,
     user_id: i64,
-    archive: &UserDataArchive,
+    conversations: &[ArchivedConversation],
     archive_instance: &str,
     timezone: Tz,
 ) -> Result<(HashMap<String, String>, HashMap<String, String>), UserDataError> {
     let mut conversation_map: HashMap<String, String> = HashMap::new();
     let mut message_map: HashMap<String, String> = HashMap::new();
-    for conversation in &archive.conversations {
+    for conversation in conversations {
         let conversation_id = Uuid::new_v4().to_string();
         connection.execute_raw(Statement::from_sql_and_values(
             DbBackend::Sqlite,
@@ -412,4 +413,89 @@ pub(crate) async fn restore<C: ConnectionTrait>(
         }
     }
     Ok((conversation_map, message_map))
+}
+
+/// What the restore maps message ids under, for the sections that cite messages.
+pub(crate) const MESSAGES: &str = "messages";
+
+/// Conversations and their messages in the archive.
+pub(crate) struct Section;
+
+impl ArchiveSection for Section {
+    type Record = ArchivedConversation;
+    const NAME: &'static str = "conversations";
+    const TABLE: &'static str = TABLE;
+
+    fn export<'a>(
+        &'a self,
+        transaction: &'a sea_orm::DatabaseTransaction,
+        user_id: i64,
+    ) -> SectionFuture<'a, Vec<ArchivedConversation>> {
+        Box::pin(export(transaction, user_id))
+    }
+
+    fn validate(
+        &self,
+        conversations: &[ArchivedConversation],
+        _: &ArchiveCheck,
+    ) -> Result<(), UserDataError> {
+        let mut conversation_ids = std::collections::HashSet::new();
+        let mut message_ids = std::collections::HashSet::new();
+        for conversation in conversations {
+            conversation.validate()?;
+            if !conversation_ids.insert(conversation.archive_id.as_str()) {
+                return Err(UserDataError::InvalidArchive("duplicate conversation"));
+            }
+            for message in &conversation.messages {
+                if !message_ids.insert(message.archive_id.as_str()) {
+                    return Err(UserDataError::InvalidArchive("duplicate message"));
+                }
+            }
+        }
+        let active = conversations
+            .iter()
+            .filter(|conversation| conversation.status == "active")
+            .count();
+        if active > 1 {
+            return Err(UserDataError::InvalidArchive("active conversations"));
+        }
+        Ok(())
+    }
+
+    fn restore<'a>(
+        &'a self,
+        transaction: &'a sea_orm::DatabaseTransaction,
+        user_id: i64,
+        conversations: &'a [ArchivedConversation],
+        ids: &'a mut RestoreIds,
+    ) -> SectionFuture<'a, ()> {
+        Box::pin(async move {
+            let (conversation_map, message_map) = restore(
+                transaction,
+                user_id,
+                conversations,
+                &ids.archive_instance,
+                ids.timezone,
+            )
+            .await?;
+            ids.record(Self::NAME, conversation_map);
+            ids.record(MESSAGES, message_map);
+            Ok(())
+        })
+    }
+}
+
+/// Each archived message's conversation, for sections that cite a message in its conversation.
+pub(crate) fn message_conversations(
+    conversations: &[ArchivedConversation],
+) -> HashMap<String, String> {
+    conversations
+        .iter()
+        .flat_map(|conversation| {
+            conversation
+                .messages
+                .iter()
+                .map(|message| (message.archive_id.clone(), conversation.archive_id.clone()))
+        })
+        .collect()
 }

@@ -175,3 +175,56 @@ pub(crate) async fn restore<C: ConnectionTrait>(
     }
     Ok(reminder_map)
 }
+
+/// Reminders in the archive.
+pub(crate) struct Section;
+
+impl crate::user_data::section::ArchiveSection for Section {
+    type Record = ArchivedReminder;
+    const NAME: &'static str = "reminders";
+    const TABLE: &'static str = TABLE;
+
+    fn export<'a>(
+        &'a self,
+        transaction: &'a sea_orm::DatabaseTransaction,
+        user_id: i64,
+    ) -> crate::user_data::section::SectionFuture<'a, Vec<ArchivedReminder>> {
+        Box::pin(export(transaction, user_id))
+    }
+
+    fn validate(
+        &self,
+        reminders: &[ArchivedReminder],
+        _: &crate::user_data::section::ArchiveCheck,
+    ) -> Result<(), UserDataError> {
+        let mut seen = std::collections::HashSet::new();
+        for record in reminders {
+            record.validate()?;
+            if !seen.insert(record.archive_id.as_str()) {
+                return Err(UserDataError::InvalidArchive("duplicate reminder"));
+            }
+        }
+        Ok(())
+    }
+
+    fn restore<'a>(
+        &'a self,
+        transaction: &'a sea_orm::DatabaseTransaction,
+        user_id: i64,
+        reminders: &'a [ArchivedReminder],
+        ids: &'a mut crate::user_data::section::RestoreIds,
+    ) -> crate::user_data::section::SectionFuture<'a, ()> {
+        Box::pin(async move {
+            let map = restore(
+                transaction,
+                user_id,
+                reminders,
+                &ids.delivery_targets,
+                &ids.archive_instance,
+            )
+            .await?;
+            ids.record(Self::NAME, map);
+            Ok(())
+        })
+    }
+}

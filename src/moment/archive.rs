@@ -107,6 +107,51 @@ pub(crate) async fn restore<C: ConnectionTrait>(
     Ok(())
 }
 
+/// Shared moments in the archive.
+pub(crate) struct Section;
+
+impl crate::user_data::section::ArchiveSection for Section {
+    type Record = ArchivedMoment;
+    const NAME: &'static str = "moments";
+    const TABLE: &'static str = TABLE;
+
+    fn export<'a>(
+        &'a self,
+        transaction: &'a sea_orm::DatabaseTransaction,
+        user_id: i64,
+    ) -> crate::user_data::section::SectionFuture<'a, Vec<ArchivedMoment>> {
+        Box::pin(export(transaction, user_id))
+    }
+
+    fn validate(
+        &self,
+        moments: &[ArchivedMoment],
+        _: &crate::user_data::section::ArchiveCheck,
+    ) -> Result<(), UserDataError> {
+        let mut seen = std::collections::HashSet::new();
+        for record in moments {
+            record.validate()?;
+            if !seen.insert(record.archive_id.as_str()) {
+                return Err(UserDataError::InvalidArchive("duplicate moment"));
+            }
+        }
+        if moments.len() > crate::moment::MAX_MOMENTS {
+            return Err(UserDataError::InvalidArchive("moments"));
+        }
+        Ok(())
+    }
+
+    fn restore<'a>(
+        &'a self,
+        transaction: &'a sea_orm::DatabaseTransaction,
+        user_id: i64,
+        moments: &'a [ArchivedMoment],
+        ids: &'a mut crate::user_data::section::RestoreIds,
+    ) -> crate::user_data::section::SectionFuture<'a, ()> {
+        Box::pin(async move { restore(transaction, user_id, moments, &ids.archive_instance).await })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use sea_orm::SqlxSqliteConnector;

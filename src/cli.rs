@@ -855,7 +855,7 @@ mod tests {
     #[tokio::test]
     async fn calls_user_data_and_account_lifecycle_endpoints() {
         let server = MockServer::start().await;
-        let archive = json!({"schema": "assistant-maxxing.user-data.v7"});
+        let archive = json!({"schema": "assistant-maxxing.user-data.v8"});
         Mock::given(method("GET"))
             .and(path("/api/v1/user-data"))
             .and(header("authorization", "Bearer test-token"))
@@ -869,14 +869,12 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "api_version": "v1",
                 "request_id": "request-1",
-                "conversations": 1,
-                "memories": 2,
-                "reminders": 3,
-                "todos": 4,
-                "automations": 5,
-                "projects": 6,
-                "skills": 8,
-                "calendar_sources": 7
+                "counts": [
+                    {"section": "conversations", "count": 1},
+                    {"section": "memories", "count": 0},
+                    {"section": "todos", "count": 4},
+                    {"section": "calendar_sources", "count": 2}
+                ]
             })))
             .mount(&server)
             .await;
@@ -893,7 +891,10 @@ mod tests {
             .restore_user_data(exported, "restore-1")
             .await
             .unwrap();
-        assert_eq!(restored.todos, 4);
+        assert_eq!(
+            restored.describe(),
+            "Restored 1 conversation, 4 todos and 2 calendar sources."
+        );
         client.delete_account().await.unwrap();
     }
 
@@ -1171,7 +1172,7 @@ mod tests {
     fn user_data_archive_writes_atomically_and_refuses_overwrite() {
         let directory = tempdir().unwrap();
         let path = directory.path().join("archive.json");
-        let archive = br#"{"schema":"assistant-maxxing.user-data.v7"}"#;
+        let archive = br#"{"schema":"assistant-maxxing.user-data.v8"}"#;
 
         write_user_data_archive(archive, &path, false).unwrap();
         assert_eq!(read_user_data_archive(&path).unwrap(), archive);

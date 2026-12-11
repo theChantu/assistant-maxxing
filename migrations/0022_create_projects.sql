@@ -107,5 +107,3 @@ BEGIN
     SELECT RAISE(ABORT, 'project mutation receipt is immutable');
 END;
 
-ALTER TABLE user_data_restore_receipts
-    ADD COLUMN project_count INTEGER NOT NULL DEFAULT 0 CHECK (project_count >= 0);

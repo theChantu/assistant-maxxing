@@ -111,6 +111,48 @@ pub(crate) async fn restore<C: ConnectionTrait>(
     Ok(())
 }
 
+/// Mood entries in the archive.
+pub(crate) struct Section;
+
+impl crate::user_data::section::ArchiveSection for Section {
+    type Record = ArchivedMoodEntry;
+    const NAME: &'static str = "moods";
+    const TABLE: &'static str = TABLE;
+
+    fn export<'a>(
+        &'a self,
+        transaction: &'a sea_orm::DatabaseTransaction,
+        user_id: i64,
+    ) -> crate::user_data::section::SectionFuture<'a, Vec<ArchivedMoodEntry>> {
+        Box::pin(export(transaction, user_id))
+    }
+
+    fn validate(
+        &self,
+        entries: &[ArchivedMoodEntry],
+        _: &crate::user_data::section::ArchiveCheck,
+    ) -> Result<(), UserDataError> {
+        let mut seen = std::collections::HashSet::new();
+        for record in entries {
+            record.validate()?;
+            if !seen.insert(record.archive_id.as_str()) {
+                return Err(UserDataError::InvalidArchive("duplicate mood entry"));
+            }
+        }
+        Ok(())
+    }
+
+    fn restore<'a>(
+        &'a self,
+        transaction: &'a sea_orm::DatabaseTransaction,
+        user_id: i64,
+        entries: &'a [ArchivedMoodEntry],
+        ids: &'a mut crate::user_data::section::RestoreIds,
+    ) -> crate::user_data::section::SectionFuture<'a, ()> {
+        Box::pin(async move { restore(transaction, user_id, entries, &ids.archive_instance).await })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use sea_orm::SqlxSqliteConnector;

@@ -194,6 +194,51 @@ pub(crate) async fn restore<C: ConnectionTrait>(
     Ok(())
 }
 
+/// Skills and their revisions in the archive.
+pub(crate) struct Section;
+
+impl crate::user_data::section::ArchiveSection for Section {
+    type Record = ArchivedSkill;
+    const NAME: &'static str = "skills";
+    const TABLE: &'static str = TABLE;
+
+    fn export<'a>(
+        &'a self,
+        transaction: &'a sea_orm::DatabaseTransaction,
+        user_id: i64,
+    ) -> crate::user_data::section::SectionFuture<'a, Vec<ArchivedSkill>> {
+        Box::pin(export(transaction, user_id))
+    }
+
+    fn validate(
+        &self,
+        skills: &[ArchivedSkill],
+        _: &crate::user_data::section::ArchiveCheck,
+    ) -> Result<(), UserDataError> {
+        if u64::try_from(skills.len()).unwrap_or(u64::MAX) > crate::skill::MAX_SKILLS_PER_USER {
+            return Err(UserDataError::ArchiveTooLarge);
+        }
+        let mut names = std::collections::HashSet::new();
+        for skill in skills {
+            skill.validate()?;
+            if !names.insert(skill.name.as_str()) {
+                return Err(UserDataError::InvalidArchive("duplicate skill"));
+            }
+        }
+        Ok(())
+    }
+
+    fn restore<'a>(
+        &'a self,
+        transaction: &'a sea_orm::DatabaseTransaction,
+        user_id: i64,
+        skills: &'a [ArchivedSkill],
+        _: &'a mut crate::user_data::section::RestoreIds,
+    ) -> crate::user_data::section::SectionFuture<'a, ()> {
+        Box::pin(async move { restore(transaction, user_id, skills).await })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{ArchivedSkill, ArchivedSkillRevision};

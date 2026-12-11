@@ -8,11 +8,8 @@ CREATE TABLE user_data_restore_receipts (
         length(archive_sha256) = 64
         AND archive_sha256 NOT GLOB '*[^0-9a-f]*'
     ),
-    conversation_count INTEGER NOT NULL CHECK (conversation_count >= 0),
-    memory_count INTEGER NOT NULL CHECK (memory_count >= 0),
-    reminder_count INTEGER NOT NULL CHECK (reminder_count >= 0),
-    todo_count INTEGER NOT NULL CHECK (todo_count >= 0),
-    automation_count INTEGER NOT NULL CHECK (automation_count >= 0),
+    -- Each archive section's name and how many records it restored, as a JSON array of pairs.
+    counts_json TEXT NOT NULL CHECK (json_valid(counts_json)),
     restored_at_unix INTEGER NOT NULL,
     PRIMARY KEY (user_id, idempotency_key_sha256)
 ) STRICT;

@@ -81,5 +81,3 @@ BEGIN
     SELECT RAISE(ABORT, 'calendar mutation receipt is immutable');
 END;
 
-ALTER TABLE user_data_restore_receipts
-    ADD COLUMN calendar_source_count INTEGER NOT NULL DEFAULT 0 CHECK (calendar_source_count >= 0);
