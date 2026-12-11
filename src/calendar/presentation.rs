@@ -14,64 +14,59 @@ use crate::{
 
 pub(crate) fn calendar_source_added(source: &CalendarSource) -> String {
     format!(
-        "Calendar source added: {} | revision {} | {} | {}\nRefresh with /calendar refresh {} {}",
-        source.id,
-        source.revision,
-        source.kind.as_str(),
+        "Calendar added: {} ({}). Open /calendar to refresh it or set how often it syncs.",
         today_preview(&source.name),
-        source.id,
-        source.revision,
+        source.kind.as_str(),
     )
 }
 
 pub(crate) fn calendar_source_refreshed(source: &CalendarSource) -> String {
     format!(
-        "Calendar refreshed: {} | revision {} | {} events | {}",
-        source.id,
-        source.revision,
-        source.event_count,
+        "Calendar refreshed: {} | {} events",
         today_preview(&source.name),
+        source.event_count,
     )
 }
 
-pub(crate) fn calendar_sync_updated(source: &CalendarSource) -> String {
+pub(crate) fn calendar_sync_updated(
+    source: &CalendarSource,
+    timezone: Tz,
+    now: DateTime<Utc>,
+) -> String {
     format!(
-        "Calendar refresh schedule updated: {} | revision {} | {} | next {}",
-        source.id,
-        source.revision,
+        "Calendar sync updated: {} | {} | next {}",
+        today_preview(&source.name),
         source
             .sync_cadence
             .map(|cadence| cadence.as_str())
             .unwrap_or("off"),
         source
             .next_refresh_at
-            .map(|value| value.to_rfc3339())
-            .unwrap_or_else(|| "none".to_owned()),
+            .map_or_else(|| "none".to_owned(), |at| short_time(at, timezone, now)),
     )
 }
 
-pub(crate) fn calendar_sources(sources: &[CalendarSource], now: DateTime<Utc>) -> String {
+pub(crate) fn calendar_sources(
+    sources: &[CalendarSource],
+    timezone: Tz,
+    now: DateTime<Utc>,
+) -> String {
     if sources.is_empty() {
         return "No active calendar sources.".to_owned();
     }
+    let time = |at: Option<DateTime<Utc>>, none: &str| {
+        at.map_or_else(|| none.to_owned(), |at| short_time(at, timezone, now))
+    };
     let mut output = String::from("Calendar sources:");
     for source in sources {
         let line = format!(
-            "\n{} | rev {} | {} | events {} | refreshed {} | sync {} | next {} | {}",
-            source.id,
-            source.revision,
+            "\n{} | {} | events {} | refreshed {} | sync {} | next {}",
+            today_preview(&source.name),
             source.kind.as_str(),
             source.event_count,
-            source
-                .refreshed_at
-                .map(|value| value.to_rfc3339())
-                .unwrap_or_else(|| "never".to_owned()),
+            time(source.refreshed_at, "never"),
             source.effective_sync_status(now).as_str(),
-            source
-                .next_refresh_at
-                .map(|value| value.to_rfc3339())
-                .unwrap_or_else(|| "none".to_owned()),
-            today_preview(&source.name),
+            time(source.next_refresh_at, "none"),
         );
         if output.len().saturating_add(line.len()) > MAX_PROJECT_OUTPUT_BYTES {
             return append_bounded_suffix(
@@ -107,14 +102,26 @@ pub(crate) fn calendar_agenda(
             output.push_str(&line);
         }
     }
+    let time = |at: DateTime<Utc>| short_time(at, timezone, now);
+    let clock = |at: DateTime<Utc>| at.with_timezone(&timezone).format("%H:%M").to_string();
+    let title = |id: uuid::Uuid| {
+        agenda
+            .events
+            .iter()
+            .find(|event| event.id == id)
+            .map_or_else(
+                || "an event".to_owned(),
+                |event| today_preview(&event.title),
+            )
+    };
     output.push_str(&format!("\n\nConflicts: {}", agenda.conflicts.len()));
     for conflict in &agenda.conflicts {
         output.push_str(&format!(
             "\n{} overlaps {} | {} to {}",
-            conflict.first_event_id,
-            conflict.second_event_id,
-            conflict.starts_at.with_timezone(&timezone).to_rfc3339(),
-            conflict.ends_at.with_timezone(&timezone).to_rfc3339(),
+            title(conflict.first_event_id),
+            title(conflict.second_event_id),
+            time(conflict.starts_at),
+            clock(conflict.ends_at),
         ));
     }
     output.push_str(&format!(
@@ -124,15 +131,13 @@ pub(crate) fn calendar_agenda(
     for attention in &agenda.sync_attention {
         let next = attention
             .next_refresh_at
-            .map(|value| value.with_timezone(&timezone).to_rfc3339())
-            .unwrap_or_else(|| "none".to_owned());
+            .map_or_else(|| "none".to_owned(), time);
         output.push_str(&format!(
-            "\n{} | {} | attempt {} | next {} | {}",
-            attention.source_id,
+            "\n{} | {} | attempt {} | next {}",
+            today_preview(&attention.source_name),
             attention.status.as_str(),
             attention.attempt,
             next,
-            today_preview(&attention.source_name),
         ));
     }
     output.push_str("\n\nFree windows (08:00–18:00, minimum 30 minutes):");
@@ -142,8 +147,8 @@ pub(crate) fn calendar_agenda(
         for window in &agenda.free_windows {
             output.push_str(&format!(
                 "\n{} to {}",
-                window.starts_at.with_timezone(&timezone).to_rfc3339(),
-                window.ends_at.with_timezone(&timezone).to_rfc3339(),
+                time(window.starts_at),
+                clock(window.ends_at),
             ));
         }
     }
@@ -183,9 +188,9 @@ mod tests {
             next,
         );
 
+        crate::command::readable::assert_readable(&output);
         assert!(output.contains("Calendar sync attention: 1"));
-        assert!(output.contains("retry_wait | attempt 2"));
-        assert!(output.contains("Work"));
+        assert!(output.contains("\nWork | retry_wait | attempt 2 | next Oct 1 13:00"));
     }
 }
 
@@ -213,34 +218,33 @@ pub(crate) fn calendar_window(
             item = item.detail(format!("Last sync failed: {}", one_line(error)));
         }
         window = window.item(
-            item.detail(format!("Calendar {id} · revision {revision}"))
-                .action(WindowAction::new(
-                    "Refresh now",
-                    format!("/calendar refresh {id} {revision}"),
+            item.action(WindowAction::new(
+                "Refresh now",
+                format!("/calendar refresh {id} {revision}"),
+                After::Refresh,
+            ))
+            .action(
+                WindowAction::new(
+                    "Set sync",
+                    format!("/calendar sync {id} {revision} "),
                     After::Refresh,
-                ))
-                .action(
-                    WindowAction::new(
-                        "Set sync",
-                        format!("/calendar sync {id} {revision} "),
-                        After::Refresh,
-                    )
-                    .asking(
-                        "Sync off, hourly, 6h or daily",
-                        source.sync_cadence.map_or("off", |cadence| match cadence {
-                            crate::calendar::CalendarSyncCadence::SixHourly => "6h",
-                            other => other.as_str(),
-                        }),
-                    ),
                 )
-                .action(
-                    WindowAction::new(
-                        "Remove",
-                        format!("/calendar remove {id} {revision} confirm"),
-                        After::Refresh,
-                    )
-                    .confirmed(),
+                .asking(
+                    "Sync off, hourly, 6h or daily",
+                    source.sync_cadence.map_or("off", |cadence| match cadence {
+                        crate::calendar::CalendarSyncCadence::SixHourly => "6h",
+                        other => other.as_str(),
+                    }),
                 ),
+            )
+            .action(
+                WindowAction::new(
+                    "Remove",
+                    format!("/calendar remove {id} {revision} confirm"),
+                    After::Refresh,
+                )
+                .confirmed(),
+            ),
         );
     }
     window
@@ -274,6 +278,11 @@ mod window_tests {
         };
         let window = calendar_window(std::slice::from_ref(&source), chrono_tz::UTC, now);
         crate::command::window::assert_commands_parse(&window);
+        crate::command::readable::assert_window_readable(&window);
+        let text = calendar_sources(std::slice::from_ref(&source), chrono_tz::UTC, now);
+        crate::command::readable::assert_readable(&text);
+        assert!(text.contains("\nWork | https | events 12 | refreshed never"));
+        crate::command::readable::assert_readable(&calendar_source_added(&source));
         let item = &window.items[0];
         assert!(item.meta.as_deref().unwrap().starts_with("12 events"));
         assert_eq!(

@@ -131,6 +131,7 @@ pub(crate) async fn execute(
                 )),
                 ..display(crate::calendar::presentation::calendar_sources(
                     &sources,
+                    user.timezone,
                     context.now,
                 ))
             })
@@ -182,7 +183,11 @@ pub(crate) async fn execute(
                 Err(error) => return calendar_failure(error),
             };
             Ok(mutated(
-                crate::calendar::presentation::calendar_sync_updated(&source),
+                crate::calendar::presentation::calendar_sync_updated(
+                    &source,
+                    user.timezone,
+                    context.now,
+                ),
             ))
         }
         CalendarCommand::Remove { arguments } => {
@@ -202,7 +207,10 @@ pub(crate) async fn execute(
                 Ok(source) => source,
                 Err(error) => return calendar_failure(error),
             };
-            Ok(mutated(format!("Calendar removed: {}", source.id)))
+            Ok(mutated(format!(
+                "Calendar removed: {}",
+                crate::command::presentation::today_preview(&source.name)
+            )))
         }
         CalendarCommand::Agenda { days } => {
             let days = match days.as_deref().unwrap_or("7").parse::<u32>() {
