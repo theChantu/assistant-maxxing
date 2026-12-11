@@ -57,11 +57,12 @@ impl AppContext {
     pub(crate) fn new(db: DatabaseConnection, web: Option<WebService>) -> Self {
         let delivery_locks = DeliveryOperationLocks::default();
         let automation_store = AutomationStore::from_connection(db.clone());
+        let recall = Recall::default();
         Self {
             behaviors: BehaviorStore::from_connection(db.clone()),
             model_catalog: ModelCatalogStore::from_connection(db.clone()),
             conversations: ConversationStore::from_connection(db.clone()),
-            memories: MemoryStore::from_connection(db.clone()),
+            memories: MemoryStore::from_connection(db.clone()).with_recall(recall.clone()),
             reminders: ReminderStore::from_connection(db.clone()),
             todos: TodoService::with_operation_locks(
                 TodoStore::from_connection(db.clone()),
@@ -77,7 +78,7 @@ impl AppContext {
             moments: MomentStore::from_connection(db.clone()),
             moods: MoodStore::from_connection(db.clone()),
             calendars: CalendarService::from_connection(db.clone()),
-            recall: Recall::default(),
+            recall,
             embeddings: EmbeddingStore::from_connection(db.clone()),
             web,
             delivery_locks,

@@ -27,6 +27,7 @@ use crate::{
     },
     identity::UserId,
     project::ProjectId,
+    recall::{Recall, fuse, vector},
 };
 
 use super::{
@@ -61,18 +62,26 @@ const MEMORY_SELECT: &str = r#"
 #[derive(Clone, Debug)]
 pub(crate) struct MemoryStore {
     db: DatabaseConnection,
+    recall: Recall,
 }
 
 impl MemoryStore {
     pub(crate) fn from_connection(db: DatabaseConnection) -> Self {
-        Self { db }
+        Self {
+            db,
+            recall: Recall::default(),
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn new(pool: SqlitePool) -> Self {
-        Self {
-            db: SqlxSqliteConnector::from_sqlx_sqlite_pool(pool),
-        }
+        Self::from_connection(SqlxSqliteConnector::from_sqlx_sqlite_pool(pool))
+    }
+
+    /// Recalls memories by meaning as well as words once `recall`'s model has loaded.
+    pub(crate) fn with_recall(mut self, recall: Recall) -> Self {
+        self.recall = recall;
+        self
     }
 
     async fn begin_immediate(&self) -> Result<sea_orm::DatabaseTransaction, MemoryError> {
@@ -735,6 +744,9 @@ impl MemoryStore {
     /// eligible; memories of other projects never are. Memories whose words match `query` come
     /// first; remaining slots go to the project's other memories, most recently updated first, so
     /// a project's standing preferences apply even when the message shares no words with them.
+    ///
+    /// Once the embedding model has loaded, memories close to `query` in meaning are fused with
+    /// the word matches, so a paraphrase finds a memory that shares no words with it.
     pub(crate) async fn search_context(
         &self,
         user_id: UserId,
@@ -750,39 +762,62 @@ impl MemoryStore {
             return Err(MemoryError::InvalidContextLimit);
         }
         let fts_query = safe_fts_query(query);
-        if fts_query.is_empty() && project.is_none() {
+        let semantic = match self.recall.embedder() {
+            Some(embedder) => self
+                .recall
+                .embed_query(query)
+                .await
+                .map(|vector| (embedder, vector)),
+            None => None,
+        };
+        if fts_query.is_empty() && project.is_none() && semantic.is_none() {
             require_active_user_orm(&self.db, user_id).await?;
             return Ok(Vec::new());
         }
+        // With meaning to fuse in, take every keyword candidate so fusion can reorder them.
+        let keyword_limit = if semantic.is_some() {
+            MAX_CONTEXT_MEMORIES
+        } else {
+            limit
+        };
+        let keyword = self
+            .keyword_context(user_id, &fts_query, project, keyword_limit, now)
+            .await?;
+        let rows = match semantic {
+            None => keyword.into_iter().map(|row| row.context).collect(),
+            Some((embedder, vector)) => {
+                let similar = self
+                    .similar_context(user_id, project, embedder.model_id(), &vector, now)
+                    .await?;
+                fuse_context(keyword, similar, limit)
+            }
+        };
+        if rows.is_empty() {
+            require_active_user_orm(&self.db, user_id).await?;
+        }
+        rows.into_iter().map(ContextMemory::try_from).collect()
+    }
+
+    /// Word matches (best bm25 first), then the project's standing memories.
+    async fn keyword_context(
+        &self,
+        user_id: UserId,
+        fts_query: &str,
+        project: Option<ProjectId>,
+        limit: usize,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<CandidateRow>, MemoryError> {
         // Without searchable words, only the project's standing memories can apply.
         let match_filter = if fts_query.is_empty() {
             "0"
         } else {
             "memories_fts MATCH ?3"
         };
-        let rows = ContextRow::find_by_statement(Statement::from_sql_and_values(
-            DbBackend::Sqlite,
-            format!(
-                r#"WITH eligible AS (
-                   SELECT memories.rowid AS memory_rowid, memories.id, memories.content,
-                          memories.normalized_content_sha256,
-                          memories.current_origin AS origin, memories.category,
-                          memories.confidence_millis, memories.updated_at_unix,
-                          pm.project_id AS scope_project_id
-                   FROM memories
-                   JOIN users ON users.id = memories.user_id AND users.status = 'active'
-                   JOIN user_settings ON user_settings.user_id = memories.user_id
-                   LEFT JOIN project_memories pm
-                       ON pm.memory_id = memories.id AND pm.user_id = memories.user_id
-                   LEFT JOIN projects p ON p.id = pm.project_id AND p.user_id = pm.user_id
-                   WHERE memories.user_id = ?1
-                       AND memories.lifecycle_status = 'active'
-                       AND (memories.expires_at_unix IS NULL OR memories.expires_at_unix > ?2)
-                       AND (memories.current_origin = 'explicit'
-                           OR user_settings.memory_inference_enabled = 1)
-                       AND (pm.project_id IS NULL
-                           OR (pm.project_id = ?4 AND p.status = 'active'))
-               ), matched AS (
+        Ok(
+            CandidateRow::find_by_statement(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                format!(
+                    r#"WITH {ELIGIBLE_CONTEXT_MEMORIES}, matched AS (
                    SELECT eligible.*, bm25(memories_fts) AS search_rank, 'matched' AS reason
                    FROM memories_fts
                    JOIN eligible ON eligible.memory_rowid = memories_fts.rowid
@@ -803,29 +838,66 @@ impl MemoryStore {
                    ) AS content_choice
                    FROM candidates
                )
-               SELECT id, content, origin, category, scope_project_id, reason
+               SELECT id, content, origin, category, scope_project_id, reason,
+                      normalized_content_sha256
                FROM preferred WHERE content_choice = 1
                ORDER BY CASE reason WHEN 'matched' THEN 0 ELSE 1 END, search_rank,
                         CASE origin WHEN 'explicit' THEN 0 ELSE 1 END,
                         confidence_millis DESC, updated_at_unix DESC, id
                LIMIT ?5"#
+                ),
+                [
+                    user_id.as_i64().into(),
+                    now.timestamp().into(),
+                    fts_query.into(),
+                    project.map(|id| id.to_string()).into(),
+                    i64::try_from(limit)
+                        .map_err(|_| MemoryError::InvalidContextLimit)?
+                        .into(),
+                ],
+            ))
+            .all(&self.db)
+            .await?,
+        )
+    }
+
+    /// Every eligible memory with a current vector from `model`, with its similarity to
+    /// `query`.
+    async fn similar_context(
+        &self,
+        user_id: UserId,
+        project: Option<ProjectId>,
+        model: &str,
+        query: &[f32],
+        now: DateTime<Utc>,
+    ) -> Result<Vec<(CandidateRow, f32)>, MemoryError> {
+        let rows = SimilarRow::find_by_statement(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            format!(
+                r#"WITH {ELIGIBLE_CONTEXT_MEMORIES}
+               SELECT eligible.id, eligible.content, eligible.origin, eligible.category,
+                      eligible.scope_project_id, 'matched' AS reason,
+                      eligible.normalized_content_sha256, e.vector
+               FROM eligible
+               JOIN memory_embeddings e ON e.memory_id = eligible.id
+               WHERE e.model = ?3 AND e.source_updated_at_unix = eligible.updated_at_unix"#
             ),
             [
                 user_id.as_i64().into(),
                 now.timestamp().into(),
-                fts_query.into(),
+                model.into(),
                 project.map(|id| id.to_string()).into(),
-                i64::try_from(limit)
-                    .map_err(|_| MemoryError::InvalidContextLimit)?
-                    .into(),
             ],
         ))
         .all(&self.db)
         .await?;
-        if rows.is_empty() {
-            require_active_user_orm(&self.db, user_id).await?;
-        }
-        rows.into_iter().map(ContextMemory::try_from).collect()
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| {
+                let similarity = vector::similarity(query, &vector::decode(&row.vector)?)?;
+                Some((row.candidate, similarity))
+            })
+            .collect())
     }
 
     pub(crate) async fn pin_invocation_memories(
@@ -2016,7 +2088,31 @@ impl From<MemoryRecord> for ExportedMemory {
     }
 }
 
-#[derive(FromQueryResult)]
+/// Eligible memories for one turn, as `WITH eligible AS (...)`: the owner's (`?1`) active,
+/// unexpired (`?2`) memories, inferred ones only while inference is on, and project memories
+/// only of the active project (`?4`).
+const ELIGIBLE_CONTEXT_MEMORIES: &str = r#"eligible AS (
+    SELECT memories.rowid AS memory_rowid, memories.id, memories.content,
+           memories.normalized_content_sha256,
+           memories.current_origin AS origin, memories.category,
+           memories.confidence_millis, memories.updated_at_unix,
+           pm.project_id AS scope_project_id
+    FROM memories
+    JOIN users ON users.id = memories.user_id AND users.status = 'active'
+    JOIN user_settings ON user_settings.user_id = memories.user_id
+    LEFT JOIN project_memories pm
+        ON pm.memory_id = memories.id AND pm.user_id = memories.user_id
+    LEFT JOIN projects p ON p.id = pm.project_id AND p.user_id = pm.user_id
+    WHERE memories.user_id = ?1
+        AND memories.lifecycle_status = 'active'
+        AND (memories.expires_at_unix IS NULL OR memories.expires_at_unix > ?2)
+        AND (memories.current_origin = 'explicit'
+            OR user_settings.memory_inference_enabled = 1)
+        AND (pm.project_id IS NULL
+            OR (pm.project_id = ?4 AND p.status = 'active'))
+)"#;
+
+#[derive(Clone, FromQueryResult)]
 struct ContextRow {
     id: String,
     content: String,
@@ -2024,6 +2120,61 @@ struct ContextRow {
     category: String,
     scope_project_id: Option<String>,
     reason: String,
+}
+
+/// A context memory with what tells duplicates apart.
+#[derive(Clone, FromQueryResult)]
+struct CandidateRow {
+    #[sea_orm(nested)]
+    context: ContextRow,
+    normalized_content_sha256: String,
+}
+
+#[derive(FromQueryResult)]
+struct SimilarRow {
+    #[sea_orm(nested)]
+    candidate: CandidateRow,
+    vector: Vec<u8>,
+}
+
+/// Word matches fused with meaning matches, one memory per distinct content, then the
+/// project's standing memories in the slots left, at most `limit` in all.
+fn fuse_context(
+    keyword: Vec<CandidateRow>,
+    similar: Vec<(CandidateRow, f32)>,
+    limit: usize,
+) -> Vec<ContextRow> {
+    let (matched, standing): (Vec<CandidateRow>, Vec<CandidateRow>) = keyword
+        .into_iter()
+        .partition(|row| row.context.reason == "matched");
+    let keyword_ids: Vec<String> = matched.iter().map(|row| row.context.id.clone()).collect();
+    let similar_ids: Vec<(String, f32)> = similar
+        .iter()
+        .map(|(row, similarity)| (row.context.id.clone(), *similarity))
+        .collect();
+    let mut rows: std::collections::HashMap<String, CandidateRow> = similar
+        .into_iter()
+        .map(|(row, _)| (row.context.id.clone(), row))
+        .collect();
+    // A word match keeps the row its query chose.
+    rows.extend(matched.into_iter().map(|row| (row.context.id.clone(), row)));
+
+    let mut seen_contents = HashSet::new();
+    let mut fused: Vec<CandidateRow> = fuse::fuse(&keyword_ids, &similar_ids, fuse::MIN_SIMILARITY)
+        .into_iter()
+        .filter_map(|id| rows.remove(&id))
+        .filter(|row| seen_contents.insert(row.normalized_content_sha256.clone()))
+        .collect();
+    let fused_ids: HashSet<String> = fused.iter().map(|row| row.context.id.clone()).collect();
+    fused.extend(standing.into_iter().filter(|row| {
+        !fused_ids.contains(&row.context.id)
+            && seen_contents.insert(row.normalized_content_sha256.clone())
+    }));
+    fused
+        .into_iter()
+        .take(limit)
+        .map(|row| row.context)
+        .collect()
 }
 
 impl TryFrom<ContextRow> for ContextMemory {
@@ -2325,6 +2476,67 @@ mod tests {
     };
 
     use super::*;
+
+    /// Memories saved, indexed with the fake embedder, and searchable by meaning.
+    async fn semantic_store(pool: &SqlitePool, user_id: UserId, contents: &[&str]) -> MemoryStore {
+        use crate::recall::{embedder::FakeEmbedder, store::EmbeddingStore, worker::IndexWorker};
+        let recall = Recall::with_embedder(FakeEmbedder::new());
+        let store = MemoryStore::new(pool.clone()).with_recall(recall.clone());
+        for content in contents {
+            created(
+                store
+                    .create_explicit(
+                        user_id,
+                        content,
+                        MemoryCategory::Fact,
+                        crate::memory::MemoryScope::General,
+                        content,
+                        None,
+                        now(),
+                    )
+                    .await
+                    .unwrap(),
+            );
+        }
+        let worker = IndexWorker::new(EmbeddingStore::new(pool.clone()), recall.clone());
+        while worker.index_once(recall.embedder().unwrap()).await.unwrap() > 0 {}
+        store
+    }
+
+    #[tokio::test]
+    async fn context_finds_a_paraphrase_that_shares_no_words() {
+        let (_directory, _options, pool, user_id) = test_database().await;
+        let keyword_only = MemoryStore::new(pool.clone());
+        let store = semantic_store(
+            &pool,
+            user_id,
+            &["Has flight anxiety", "Likes jazz records"],
+        )
+        .await;
+        let query = "nervous about flying";
+        assert!(
+            keyword_only
+                .search_context(user_id, query, None, 5, now())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let found = store
+            .search_context(user_id, query, None, 5, now())
+            .await
+            .unwrap();
+        let contents: Vec<&str> = found.iter().map(|memory| memory.content.as_str()).collect();
+        assert_eq!(contents, vec!["Has flight anxiety"]);
+        assert_eq!(found[0].reason, MemoryReason::Matched);
+
+        // Word matches still come back, and unrelated memories stay out.
+        let jazz = store
+            .search_context(user_id, "any jazz tonight?", None, 5, now())
+            .await
+            .unwrap();
+        let contents: Vec<&str> = jazz.iter().map(|memory| memory.content.as_str()).collect();
+        assert_eq!(contents, vec!["Likes jazz records"]);
+    }
 
     #[tokio::test]
     async fn receipts_reserve_dedupe_keys_and_remember_forgotten_requests() {

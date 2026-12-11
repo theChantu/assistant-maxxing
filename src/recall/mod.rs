@@ -58,6 +58,20 @@ pub(crate) struct Recall {
     embedder: Arc<OnceLock<Arc<dyn Embedder>>>,
 }
 
+impl std::fmt::Debug for Recall {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Recall")
+            .field(
+                "model",
+                &self
+                    .embedder()
+                    .map(|embedder| embedder.model_id().to_owned()),
+            )
+            .finish()
+    }
+}
+
 impl Recall {
     /// The loaded model, or `None` while search is keyword-only.
     pub(crate) fn embedder(&self) -> Option<Arc<dyn Embedder>> {

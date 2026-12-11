@@ -382,7 +382,8 @@ impl MemoryScope {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum MemoryReason {
-    /// Its words matched the owner's message.
+    /// Its words matched the owner's message, or (once the embedding model has loaded) its
+    /// meaning did.
     Matched,
     /// It is a standing preference of the conversation's project.
     Project,
