@@ -21,6 +21,9 @@ use tokio::{sync::watch, time::sleep};
 use tracing::{info, warn};
 
 use embedder::{Embedder, LocalEmbedder};
+use store::{EmbeddingStore, IndexProgress};
+
+use crate::identity::UserId;
 
 /// How search finds items.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +92,70 @@ impl Recall {
                 None
             }
         }
+    }
+}
+
+/// What `/settings` says about recall.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecallStatus {
+    /// `RECALL=keyword`.
+    KeywordOnly,
+    /// Hybrid was chosen but the model has not loaded (yet).
+    Loading,
+    Ready(IndexProgress),
+}
+
+impl RecallStatus {
+    pub(crate) fn describe(self) -> String {
+        match self {
+            Self::KeywordOnly => {
+                "Recall: by words only. Set RECALL=hybrid to also search by meaning.".to_owned()
+            }
+            Self::Loading => "Recall: by words only while the embedding model loads.".to_owned(),
+            Self::Ready(progress) => format!(
+                "Recall: by meaning and words ({} of {} indexed).",
+                progress.indexed, progress.total
+            ),
+        }
+    }
+}
+
+/// Everything needed to report [`RecallStatus`].
+#[derive(Clone)]
+pub(crate) struct RecallReporter {
+    mode: RecallMode,
+    recall: Recall,
+    store: Option<EmbeddingStore>,
+}
+
+impl Default for RecallReporter {
+    fn default() -> Self {
+        Self {
+            mode: RecallMode::Keyword,
+            recall: Recall::default(),
+            store: None,
+        }
+    }
+}
+
+impl RecallReporter {
+    pub(crate) fn new(mode: RecallMode, recall: Recall, store: EmbeddingStore) -> Self {
+        Self {
+            mode,
+            recall,
+            store: Some(store),
+        }
+    }
+
+    pub(crate) async fn status(&self, user_id: UserId) -> Result<RecallStatus, sea_orm::DbErr> {
+        if self.mode == RecallMode::Keyword {
+            return Ok(RecallStatus::KeywordOnly);
+        }
+        let (Some(embedder), Some(store)) = (self.recall.embedder(), &self.store) else {
+            return Ok(RecallStatus::Loading);
+        };
+        let progress = store.progress(user_id, embedder.model_id()).await?;
+        Ok(RecallStatus::Ready(progress))
     }
 }
 
@@ -169,6 +236,57 @@ mod tests {
         stop.send(true).unwrap();
         task.await.unwrap();
         assert!(recall.embedder().is_none());
+    }
+
+    #[test]
+    fn the_status_says_how_search_works() {
+        assert!(
+            RecallStatus::KeywordOnly
+                .describe()
+                .contains("RECALL=hybrid")
+        );
+        assert!(RecallStatus::Loading.describe().contains("loads"));
+        let ready = RecallStatus::Ready(IndexProgress {
+            indexed: 412,
+            total: 430,
+        });
+        assert_eq!(
+            ready.describe(),
+            "Recall: by meaning and words (412 of 430 indexed)."
+        );
+    }
+
+    #[tokio::test]
+    async fn the_reporter_follows_the_mode_and_the_model() {
+        let keyword = RecallReporter::default();
+        assert_eq!(
+            keyword.status(UserId::from_i64(1)).await.unwrap(),
+            RecallStatus::KeywordOnly
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let pool = crate::storage::connect_with_options(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(directory.path().join("assistant.db"))
+                .create_if_missing(true)
+                .foreign_keys(true),
+        )
+        .await
+        .unwrap();
+        let recall = Recall::default();
+        let reporter = RecallReporter::new(
+            RecallMode::Hybrid,
+            recall.clone(),
+            EmbeddingStore::new(pool),
+        );
+        assert_eq!(
+            reporter.status(UserId::from_i64(1)).await.unwrap(),
+            RecallStatus::Loading
+        );
+        recall.set(Arc::new(FakeEmbedder::new()));
+        assert_eq!(
+            reporter.status(UserId::from_i64(1)).await.unwrap(),
+            RecallStatus::Ready(IndexProgress::default())
+        );
     }
 
     #[test]

@@ -205,7 +205,12 @@ impl App {
                 ctx.skills.clone(),
                 ctx.calendars.clone(),
             ),
-        );
+        )
+        .with_recall(crate::recall::RecallReporter::new(
+            config.recall.mode,
+            ctx.recall.clone(),
+            ctx.embeddings.clone(),
+        ));
         let telegram_bot = config.telegram.map(|telegram| {
             TelegramBot::new(
                 telegram.bot_token,

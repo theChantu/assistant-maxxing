@@ -86,7 +86,13 @@ pub(crate) async fn execute(
 ) -> Result<CommandOutcome, CommandError> {
     let user = context.user;
     match command {
-        SettingsCommand::Overview => Ok(overview(user.is_admin())),
+        SettingsCommand::Overview => {
+            let recall = services
+                .recall_status(user)
+                .await
+                .map_err(CommandError::internal)?;
+            Ok(overview(user.is_admin(), &recall.describe()))
+        }
         SettingsCommand::Timezone { value } => {
             let Some(value) = value else {
                 let current = format!("Your timezone is {}.", user.timezone.name());
@@ -170,9 +176,10 @@ const SETTINGS: [(&str, &str, &str); 8] = [
     ("API tokens", "Access for scripts and other apps", "/token"),
 ];
 
-fn overview(admin: bool) -> CommandOutcome {
-    let mut window = Window::new("Settings", "/settings");
-    let mut text = String::from("Settings:");
+/// The settings, after a line saying how search finds things.
+fn overview(admin: bool, recall: &str) -> CommandOutcome {
+    let mut window = Window::new("Settings", "/settings").intro(recall);
+    let mut text = format!("{recall}\nSettings:");
     let admin_rows = admin.then_some(("System status", "Reliability across all users", "/status"));
     for (label, about, command) in SETTINGS.into_iter().chain(admin_rows) {
         text.push_str(&format!("\n{command} — {about}"));
@@ -234,7 +241,14 @@ mod tests {
 
     #[test]
     fn the_settings_window_opens_each_setting_and_status_only_for_admins() {
-        let owner = overview(false).window.unwrap();
+        let outcome = overview(false, "Recall: by words only.");
+        assert!(
+            outcome
+                .display
+                .render()
+                .starts_with("Recall: by words only.\nSettings:")
+        );
+        let owner = outcome.window.unwrap();
         crate::command::window::assert_commands_parse(&owner);
         assert_eq!(owner.items.len(), SETTINGS.len());
         assert!(
@@ -243,7 +257,7 @@ mod tests {
                 .iter()
                 .all(|item| item.actions[0].after == After::Open)
         );
-        let admin = overview(true).window.unwrap();
+        let admin = overview(true, "Recall").window.unwrap();
         assert_eq!(admin.items.last().unwrap().actions[0].command, "/status");
 
         let usage = usage_window("Usage (7d)", "7d", false);

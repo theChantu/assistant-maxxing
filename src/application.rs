@@ -92,6 +92,7 @@ pub(crate) struct ApplicationServices {
     calendars: CalendarService,
     user_data: UserDataStore,
     game_sessions: GameSessionStore,
+    recall: crate::recall::RecallReporter,
 }
 
 pub(crate) struct ApplicationMemory {
@@ -208,7 +209,22 @@ impl ApplicationServices {
             calendars: productivity.calendars,
             user_data: users.user_data,
             game_sessions: GameSessionStore::default(),
+            recall: crate::recall::RecallReporter::default(),
         }
+    }
+
+    /// Reports how search finds things, for `/settings`.
+    pub(crate) fn with_recall(mut self, recall: crate::recall::RecallReporter) -> Self {
+        self.recall = recall;
+        self
+    }
+
+    /// How search finds the owner's memories, moments and messages right now.
+    pub(crate) async fn recall_status(
+        &self,
+        user: &User,
+    ) -> Result<crate::recall::RecallStatus, sea_orm::DbErr> {
+        self.recall.status(user.id).await
     }
 
     #[allow(
