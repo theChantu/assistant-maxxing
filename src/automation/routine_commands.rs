@@ -347,8 +347,12 @@ pub(crate) async fn execute(
             Ok(CommandOutcome {
                 window: Some(crate::automation::presentation::routine_detail_window(
                     &routine,
+                    context.now,
                 )),
-                ..display(crate::automation::presentation::agent_routine(&routine))
+                ..display(crate::automation::presentation::agent_routine(
+                    &routine,
+                    context.now,
+                ))
             })
         }
         RoutineCommand::Run { id } => {
@@ -371,7 +375,19 @@ pub(crate) async fn execute(
                 Ok(runs) => runs,
                 Err(error) => return automation_failure(error),
             };
-            Ok(display(crate::automation::presentation::agent_runs(&runs)))
+            Ok(CommandOutcome {
+                window: Some(crate::automation::presentation::agent_runs_window(
+                    &id.to_string(),
+                    &runs,
+                    user.timezone,
+                    context.now,
+                )),
+                ..display(crate::automation::presentation::agent_runs(
+                    &runs,
+                    user.timezone,
+                    context.now,
+                ))
+            })
         }
         RoutineCommand::ShowRun { id } => {
             let Some(id) = id.filter(|value| Uuid::parse_str(value).is_ok()) else {
@@ -381,7 +397,11 @@ pub(crate) async fn execute(
                 Ok(run) => run,
                 Err(error) => return automation_failure(error),
             };
-            Ok(display(crate::automation::presentation::agent_run(&run)))
+            Ok(display(crate::automation::presentation::agent_run(
+                &run,
+                user.timezone,
+                context.now,
+            )))
         }
         RoutineCommand::Dashboard => {
             let dashboard = match services.agent_routine_dashboard(user, context.now).await {
@@ -389,7 +409,11 @@ pub(crate) async fn execute(
                 Err(error) => return automation_failure(error),
             };
             Ok(display(
-                crate::automation::presentation::agent_routine_dashboard(&dashboard),
+                crate::automation::presentation::agent_routine_dashboard(
+                    &dashboard,
+                    user.timezone,
+                    context.now,
+                ),
             ))
         }
         RoutineCommand::SetGoal { arguments } => {
@@ -643,6 +667,7 @@ pub(crate) async fn execute(
                 ..display(crate::automation::presentation::agent_actions(
                     &actions,
                     user.timezone,
+                    context.now,
                 ))
             })
         }

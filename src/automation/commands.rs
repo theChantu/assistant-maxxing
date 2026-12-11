@@ -138,7 +138,8 @@ pub(crate) async fn execute(
             Ok(automation_mutation_outcome(outcome, "Automation created"))
         }
         AutomationCommand::List { filter } => {
-            let filter = match filter.as_deref().unwrap_or("active") {
+            let filter_name = filter.as_deref().unwrap_or("active");
+            let filter = match filter_name {
                 "active" => AutomationListFilter::Active,
                 "all" => AutomationListFilter::All,
                 _ => return Ok(validation("Usage: /automation [active|all]")),
@@ -150,9 +151,17 @@ pub(crate) async fn execute(
                 Ok(automations) => automations,
                 Err(error) => return automation_failure(error),
             };
-            Ok(display(crate::automation::presentation::automations(
-                &automations,
-            )))
+            Ok(CommandOutcome {
+                window: Some(crate::automation::presentation::automation_window(
+                    &automations,
+                    filter_name,
+                    context.now,
+                )),
+                ..display(crate::automation::presentation::automations(
+                    &automations,
+                    context.now,
+                ))
+            })
         }
         AutomationCommand::Show { id } => {
             let Some(id) = id.and_then(|value| value.parse::<AutomationId>().ok()) else {
@@ -164,6 +173,7 @@ pub(crate) async fn execute(
             };
             Ok(display(crate::automation::presentation::automation(
                 &automation,
+                context.now,
             )))
         }
         AutomationCommand::Pause { id } => {
@@ -305,11 +315,15 @@ pub(crate) fn automation_mutation_outcome(
 ) -> CommandOutcome {
     match outcome {
         AutomationMutationOutcome::Applied(automation)
-        | AutomationMutationOutcome::Replayed(automation) => {
-            mutated(format!("{message}: {}", automation.id))
-        }
-        AutomationMutationOutcome::PreviouslyHandled(id) => {
-            mutated(format!("Automation request was previously handled: {id}"))
+        | AutomationMutationOutcome::Replayed(automation) => mutated(format!(
+            "{message}: {}",
+            crate::command::presentation::truncate_chars(
+                &crate::command::presentation::one_line(&automation.content),
+                96
+            )
+        )),
+        AutomationMutationOutcome::PreviouslyHandled(_) => {
+            mutated("This automation request was already handled.")
         }
         AutomationMutationOutcome::IdempotencyConflict => {
             conflict("This automation request conflicts with an earlier request.")

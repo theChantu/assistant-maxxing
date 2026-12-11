@@ -1,5 +1,6 @@
 //! How automation command results are shown to the owner.
 
+use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 
 use crate::{
@@ -16,7 +17,32 @@ use crate::{
 
 const AUTOMATION_PREVIEW_CHARS: usize = 96;
 
-pub(crate) fn automations(automations: &[Automation]) -> String {
+/// When an automation next runs, in its own timezone.
+fn next_run(automation: &Automation, now: DateTime<Utc>, none: &str) -> String {
+    automation.next_run_at.map_or_else(
+        || none.to_owned(),
+        |at| short_time(at, automation.timezone, now),
+    )
+}
+
+/// Why an automation needs attention, and on which day, for a line of its own.
+fn attention(automation: &Automation, now: DateTime<Utc>) -> Option<String> {
+    (automation.status == AutomationStatus::NeedsAttention).then(|| {
+        format!(
+            "Attention: {} on {}.",
+            automation
+                .attention_reason
+                .map(|reason| reason.as_str())
+                .unwrap_or("unknown"),
+            automation.attention_local_date.map_or_else(
+                || "an unknown date".to_owned(),
+                |date| short_date(date, now.with_timezone(&automation.timezone).date_naive())
+            )
+        )
+    })
+}
+
+pub(crate) fn automations(automations: &[Automation], now: DateTime<Utc>) -> String {
     if automations.is_empty() {
         return "No matching automations.".to_owned();
     }
@@ -24,54 +50,88 @@ pub(crate) fn automations(automations: &[Automation]) -> String {
         .iter()
         .map(|automation| {
             format!(
-                "{} | r{} | {} | {} | {} | {}",
-                automation.id,
-                automation.revision,
+                "{} | {} | {} | next {}",
+                truncate_chars(&one_line(&automation.content), AUTOMATION_PREVIEW_CHARS),
                 automation.status.as_str(),
                 recurrence(automation),
-                automation
-                    .next_run_at
-                    .map(|value| value.to_rfc3339())
-                    .unwrap_or_else(|| "no next run".to_owned()),
-                safe_metadata(&truncate_chars(
-                    &automation.content,
-                    AUTOMATION_PREVIEW_CHARS,
-                ))
+                next_run(automation, now, "none"),
             )
         })
         .collect::<Vec<_>>()
         .join("\n")
 }
 
-pub(crate) fn automation(automation: &Automation) -> String {
-    let attention = if automation.status == AutomationStatus::NeedsAttention {
-        format!(
-            "\nAttention: {} on {}. Resume with earlier, later, or skip.",
-            automation
-                .attention_reason
-                .map(|reason| reason.as_str())
-                .unwrap_or("unknown"),
-            automation
-                .attention_local_date
-                .map(|date| date.to_string())
-                .unwrap_or_else(|| "unknown date".to_owned())
-        )
-    } else {
-        String::new()
-    };
+pub(crate) fn automation(automation: &Automation, now: DateTime<Utc>) -> String {
+    let attention = attention(automation, now).map_or_else(String::new, |attention| {
+        format!("\n{attention} Resume it earlier or later, or skip that run.")
+    });
     format!(
-        "{}\nRevision: {}\nStatus: {}\nSchedule: {}\nNext run: {}\nText: {}{}",
-        automation.id,
+        "Revision: {}\nStatus: {}\nSchedule: {}\nNext run: {}\nText: {}{}",
         automation.revision,
         automation.status.as_str(),
         recurrence(automation),
-        automation
-            .next_run_at
-            .map(|value| value.to_rfc3339())
-            .unwrap_or_else(|| "none".to_owned()),
+        next_run(automation, now, "none"),
         safe_content(&automation.content),
         attention
     )
+}
+
+/// Recurring notifications to pause, resume or cancel, from `/automation [active|all]`.
+pub(crate) fn automation_window(
+    automations: &[Automation],
+    filter: &str,
+    now: DateTime<Utc>,
+) -> Window {
+    let mut window = Window::new("Automations", format!("/automation {filter}"))
+        .empty("No automations here. Ask in the chat for a recurring notification.")
+        .view("Active", "/automation active")
+        .view("All", "/automation all");
+    for automation in automations {
+        let mut meta = recurrence(automation);
+        if automation.status != AutomationStatus::Active {
+            meta = format!("{meta} · {}", automation.status.as_str());
+        }
+        let mut item = WindowItem::new(one_line(&automation.content))
+            .meta(meta)
+            .detail(format!("Next {}", next_run(automation, now, "run: none")));
+        if let Some(attention) = attention(automation, now) {
+            item = item.detail(attention);
+        }
+        item.actions = automation_actions(automation);
+        window = window.item(item);
+    }
+    window
+}
+
+fn automation_actions(automation: &Automation) -> Vec<WindowAction> {
+    let id = &automation.id;
+    let resume = |label: &str, choice: &str| {
+        WindowAction::new(
+            label,
+            format!("/automation resume {id}{choice}"),
+            After::Refresh,
+        )
+    };
+    let cancel = WindowAction::new(
+        "Cancel",
+        format!("/automation cancel {id} confirm"),
+        After::Refresh,
+    )
+    .confirmed();
+    match automation.status {
+        AutomationStatus::Cancelled => Vec::new(),
+        AutomationStatus::Active => vec![
+            WindowAction::new("Pause", format!("/automation pause {id}"), After::Refresh),
+            cancel,
+        ],
+        AutomationStatus::Paused => vec![resume("Resume", ""), cancel],
+        AutomationStatus::NeedsAttention => vec![
+            resume("Run earlier", " earlier"),
+            resume("Run later", " later"),
+            resume("Skip that run", " skip"),
+            cancel,
+        ],
+    }
 }
 
 pub(crate) fn agent_routines(routines: &[AgentRoutine]) -> String {
@@ -82,8 +142,8 @@ pub(crate) fn agent_routines(routines: &[AgentRoutine]) -> String {
     for routine in routines {
         let automation = &routine.automation;
         output.push_str(&format!(
-            "\n{} | {} | {} | model {} | actions {} | tools {} | last run {} | {}",
-            automation.id,
+            "\n{} | {} | {} | model {} | actions {} | tools {} | last run {}",
+            truncate_chars(&safe_content(&automation.content), 120),
             automation.status.as_str(),
             recurrence(automation),
             routine.model_alias,
@@ -93,20 +153,20 @@ pub(crate) fn agent_routines(routines: &[AgentRoutine]) -> String {
                 .latest_run
                 .as_ref()
                 .map_or("never", |run| run.status.as_str()),
-            truncate_chars(&safe_content(&automation.content), 120)
         ));
     }
     output
 }
 
-pub(crate) fn agent_routine(routine: &AgentRoutine) -> String {
+pub(crate) fn agent_routine(routine: &AgentRoutine, now: DateTime<Utc>) -> String {
+    let timezone = routine.automation.timezone;
     let latest_run = routine.latest_run.as_ref().map_or_else(
         || "Last run: never".to_owned(),
         |run| {
             format!(
                 "Last run: {} | scheduled {} | attempts {} | model requests {} | tools {}{}",
                 run.status,
-                run.scheduled_for.to_rfc3339(),
+                short_time(run.scheduled_for, timezone, now),
                 run.attempt_count,
                 run.model_request_count,
                 run.tool_call_count,
@@ -126,22 +186,29 @@ pub(crate) fn agent_routine(routine: &AgentRoutine) -> String {
         routine.action_policy.as_str(),
         routine.action_scope.as_str(),
         latest_run,
-        automation(&routine.automation)
+        automation(&routine.automation, now)
     )
 }
 
-pub(crate) fn agent_runs(runs: &[AgentRunActivity]) -> String {
+/// A run at a glance: how it started, how it stands, and when it was due.
+fn run_summary(run: &AgentRunActivity, timezone: Tz, now: DateTime<Utc>) -> String {
+    format!(
+        "{} run | {} | scheduled {}",
+        run.trigger.as_str(),
+        run.status,
+        short_time(run.scheduled_for, timezone, now),
+    )
+}
+
+pub(crate) fn agent_runs(runs: &[AgentRunActivity], timezone: Tz, now: DateTime<Utc>) -> String {
     if runs.is_empty() {
-        return "No routine runs.".to_owned();
+        return NO_RUNS.to_owned();
     }
     let mut output = format!("Routine runs ({})", runs.len());
     for run in runs {
         output.push_str(&format!(
-            "\n{} | {} | {} | scheduled {} | attempts {} | proposals {} | delivery {}",
-            run.id,
-            run.trigger.as_str(),
-            run.status,
-            run.scheduled_for.to_rfc3339(),
+            "\n{} | attempts {} | proposals {} | delivery {}",
+            run_summary(run, timezone, now),
             run.attempt_count,
             run.proposal_count,
             run.delivery_status.as_deref().unwrap_or("not_queued")
@@ -150,23 +217,67 @@ pub(crate) fn agent_runs(runs: &[AgentRunActivity]) -> String {
     output
 }
 
-pub(crate) fn agent_run(detail: &AgentRunActivityDetail) -> String {
+const NO_RUNS: &str = "No routine runs.";
+
+/// A routine's recent runs, from `/routine runs`, each a click from its details.
+pub(crate) fn agent_runs_window(
+    routine_id: &str,
+    runs: &[AgentRunActivity],
+    timezone: Tz,
+    now: DateTime<Utc>,
+) -> Window {
+    let mut window =
+        Window::new("Routine runs", format!("/routine runs {routine_id}")).empty(NO_RUNS);
+    for run in runs {
+        let mut item = WindowItem::new(format!("{} run", capitalized(run.trigger.as_str())))
+            .meta(format!(
+                "{} · {}",
+                run.status,
+                short_time(run.scheduled_for, timezone, now)
+            ))
+            .detail(format!(
+                "Attempts {} · proposals {} · delivery {}",
+                run.attempt_count,
+                run.proposal_count,
+                run.delivery_status.as_deref().unwrap_or("not_queued")
+            ));
+        if let Some(failure) = &run.failure_kind {
+            item = item.detail(format!("Failure: {failure}"));
+        }
+        window = window.item(item.action(WindowAction::new(
+            "Details",
+            format!("/routine runs show {}", run.id),
+            After::Close,
+        )));
+    }
+    window
+}
+
+fn capitalized(word: &str) -> String {
+    let mut chars = word.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
+}
+
+pub(crate) fn agent_run(
+    detail: &AgentRunActivityDetail,
+    timezone: Tz,
+    now: DateTime<Utc>,
+) -> String {
     let run = &detail.run;
+    let time = |at: Option<DateTime<Utc>>, none: &str| {
+        at.map_or_else(|| none.to_owned(), |at| short_time(at, timezone, now))
+    };
     let mut output = format!(
-        "Routine run\nID: {}\nRoutine: {}\nTrigger: {}\nStatus: {}\nScheduled: {}\nCreated: {}\nTerminal: {}\nAttempts: {}\nNext retry: {}\nModel requests: {}\nTool calls: {}\nProposals: {}\nDelivery: {}\nFailure: {}",
-        run.id,
-        run.automation_id,
+        "Routine run\nTrigger: {}\nStatus: {}\nScheduled: {}\nCreated: {}\nFinished: {}\nAttempts: {}\nNext retry: {}\nModel requests: {}\nTool calls: {}\nProposals: {}\nDelivery: {}\nFailure: {}",
         run.trigger.as_str(),
         run.status,
-        run.scheduled_for.to_rfc3339(),
-        run.created_at.to_rfc3339(),
-        run.terminal_at
-            .map(|value| value.to_rfc3339())
-            .unwrap_or_else(|| "none".to_owned()),
+        short_time(run.scheduled_for, timezone, now),
+        short_time(run.created_at, timezone, now),
+        time(run.terminal_at, "not yet"),
         run.attempt_count,
-        run.next_retry_at
-            .map(|value| value.to_rfc3339())
-            .unwrap_or_else(|| "none".to_owned()),
+        time(run.next_retry_at, "none"),
         run.model_request_count,
         run.tool_call_count,
         run.proposal_count,
@@ -177,8 +288,7 @@ pub(crate) fn agent_run(detail: &AgentRunActivityDetail) -> String {
         output.push_str("\nActions:");
         for action in &detail.actions {
             output.push_str(&format!(
-                "\n{} | {} | {} | {} | attempts {} | failure {}",
-                action.id,
+                "\n{} | {} | {} | attempts {} | failure {}",
                 action.tool_name,
                 action.risk,
                 action.status,
@@ -190,7 +300,11 @@ pub(crate) fn agent_run(detail: &AgentRunActivityDetail) -> String {
     output
 }
 
-pub(crate) fn agent_routine_dashboard(items: &[AgentRoutineDashboardItem]) -> String {
+pub(crate) fn agent_routine_dashboard(
+    items: &[AgentRoutineDashboardItem],
+    timezone: Tz,
+    now: DateTime<Utc>,
+) -> String {
     if items.is_empty() {
         return "No active routines.".to_owned();
     }
@@ -216,22 +330,20 @@ pub(crate) fn agent_routine_dashboard(items: &[AgentRoutineDashboardItem]) -> St
     for item in items {
         output.push_str(&format!(
             "\n\n{} | {} | {}\nNext: {}\nLatest: {} | recent: {} delivered, {} failed, {} total | pending actions: {}",
-            item.routine_id,
+            truncate_chars(&one_line(&item.goal), AUTOMATION_PREVIEW_CHARS),
             item.health.as_str(),
             item.routine_status.as_str(),
             item.next_run_at
-                .map(|value| value.to_rfc3339())
-                .unwrap_or_else(|| "none".to_owned()),
+                .map_or_else(|| "none".to_owned(), |at| short_time(at, timezone, now)),
             match (
-                item.latest_run_id.as_deref(),
                 item.latest_run_status.as_deref(),
                 item.latest_run_trigger,
                 item.latest_run_at,
             ) {
-                (Some(id), Some(status), Some(trigger), Some(created_at)) => format!(
-                    "{id} | {} | {status} | {}",
+                (Some(status), Some(trigger), Some(created_at)) => format!(
+                    "{} | {status} | {}",
                     trigger.as_str(),
-                    created_at.to_rfc3339()
+                    short_time(created_at, timezone, now)
                 ),
                 _ => "none".to_owned(),
             },
@@ -244,7 +356,11 @@ pub(crate) fn agent_routine_dashboard(items: &[AgentRoutineDashboardItem]) -> St
     output
 }
 
-pub(crate) fn agent_actions(actions: &[AgentActionSummary], timezone: Tz) -> String {
+pub(crate) fn agent_actions(
+    actions: &[AgentActionSummary],
+    timezone: Tz,
+    now: DateTime<Utc>,
+) -> String {
     if actions.is_empty() {
         return "No matching routine actions.".to_owned();
     }
@@ -252,11 +368,11 @@ pub(crate) fn agent_actions(actions: &[AgentActionSummary], timezone: Tz) -> Str
     for action in actions {
         output.push_str(&format!(
             "\n{} | {} | {} | {} | expires {}",
-            action.id,
+            truncate_chars(&one_line(&action.summary), AUTOMATION_PREVIEW_CHARS),
             action.status,
             action.risk,
             action.tool_name,
-            action.expires_at.with_timezone(&timezone).to_rfc3339()
+            short_time(action.expires_at, timezone, now)
         ));
     }
     output
@@ -265,11 +381,10 @@ pub(crate) fn agent_actions(actions: &[AgentActionSummary], timezone: Tz) -> Str
 pub(crate) fn agent_action(
     action: &AgentActionSummary,
     timezone: Tz,
-    now: chrono::DateTime<chrono::Utc>,
+    now: DateTime<Utc>,
 ) -> String {
     format!(
-        "Routine action\nID: {}\nStatus: {}\nTool: {}\nRisk: {}\nAttempts: {}\nCreated: {}\nExpires: {}\nFailure: {}\n\n{}",
-        action.id,
+        "Routine action\nStatus: {}\nTool: {}\nRisk: {}\nAttempts: {}\nCreated: {}\nExpires: {}\nFailure: {}\n\n{}",
         action.status,
         action.tool_name,
         action.risk,
@@ -319,7 +434,7 @@ pub(crate) fn routine_window(routines: &[AgentRoutine], filter: &str) -> Window 
 }
 
 /// One routine in full, from `/routine show`.
-pub(crate) fn routine_detail_window(routine: &AgentRoutine) -> Window {
+pub(crate) fn routine_detail_window(routine: &AgentRoutine, now: DateTime<Utc>) -> Window {
     let automation = &routine.automation;
     let actions = routine_actions(
         &automation.id.to_string(),
@@ -332,13 +447,13 @@ pub(crate) fn routine_detail_window(routine: &AgentRoutine) -> Window {
         truncate_chars(&one_line(&automation.content), 48),
         format!("/routine show {}", automation.id),
     )
-    .intro(agent_routine(routine))
+    .intro(agent_routine(routine, now))
     .actions(actions)
 }
 
 fn routine_actions(id: &str, status: AutomationStatus, goal: &str) -> Vec<WindowAction> {
     let details = WindowAction::new("Details", format!("/routine show {id}"), After::Open);
-    let runs = WindowAction::new("Recent runs", format!("/routine runs {id}"), After::Close);
+    let runs = WindowAction::new("Recent runs", format!("/routine runs {id}"), After::Open);
     let cancel = WindowAction::new(
         "Cancel",
         format!("/routine cancel {id} confirm"),
@@ -380,7 +495,7 @@ pub(crate) fn routine_action_window(
     actions: &[AgentActionSummary],
     filter: &str,
     timezone: Tz,
-    now: chrono::DateTime<chrono::Utc>,
+    now: DateTime<Utc>,
 ) -> Window {
     let mut window = Window::new("Routine actions", format!("/routine actions {filter}"))
         .empty("No routine actions are waiting.")
@@ -450,33 +565,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn formats_content_free_routine_health_dashboard() {
+    fn the_routine_dashboard_names_routines_by_their_goal() {
         let now = Utc
             .with_ymd_and_hms(2026, 9, 25, 12, 0, 0)
             .single()
             .unwrap();
-        let output = agent_routine_dashboard(&[AgentRoutineDashboardItem {
-            routine_id: "routine-id".to_owned(),
-            goal: "Check the news".to_owned(),
-            routine_status: AutomationStatus::Active,
-            health: AgentRoutineHealth::Healthy,
-            next_run_at: Some(now),
-            latest_run_id: Some("run-id".to_owned()),
-            latest_run_status: Some("delivered".to_owned()),
-            latest_run_trigger: Some(AgentRunTrigger::Scheduled),
-            latest_run_at: Some(now),
-            recent_run_count: 4,
-            recent_delivered_count: 3,
-            recent_failed_count: 1,
-            pending_action_count: 2,
-        }]);
+        let output = agent_routine_dashboard(
+            &[AgentRoutineDashboardItem {
+                routine_id: "routine-id".to_owned(),
+                goal: "Check the news".to_owned(),
+                routine_status: AutomationStatus::Active,
+                health: AgentRoutineHealth::Healthy,
+                next_run_at: Some(now),
+                latest_run_id: Some("run-id".to_owned()),
+                latest_run_status: Some("delivered".to_owned()),
+                latest_run_trigger: Some(AgentRunTrigger::Scheduled),
+                latest_run_at: Some(now),
+                recent_run_count: 4,
+                recent_delivered_count: 3,
+                recent_failed_count: 1,
+                pending_action_count: 2,
+            }],
+            chrono_tz::UTC,
+            now,
+        );
 
+        crate::command::readable::assert_readable(&output);
         assert!(output.contains("1 healthy | 0 running | 0 attention | 2 pending actions"));
-        assert!(output.contains("routine-id | healthy | active"));
+        assert!(output.contains("Check the news | healthy | active\nNext: Sep 25 12:00"));
+        assert!(output.contains("Latest: scheduled | delivered | Sep 25 12:00"));
         assert!(output.contains("3 delivered, 1 failed, 4 total"));
-        assert!(!output.contains("goal"));
-        assert!(!output.contains("arguments"));
-        assert_eq!(agent_routine_dashboard(&[]), "No active routines.");
+        assert!(!output.contains("routine-id") && !output.contains("run-id"));
+        assert_eq!(
+            agent_routine_dashboard(&[], chrono_tz::UTC, now),
+            "No active routines."
+        );
     }
 
     #[test]
@@ -537,7 +660,85 @@ mod tests {
             now,
         );
         crate::command::window::assert_commands_parse(&window);
+        crate::command::readable::assert_window_readable(&window);
         assert_eq!(window.items[0].actions[0].label, "Approve");
         assert_eq!(window.items[1].actions.len(), 1);
+    }
+
+    #[test]
+    fn automations_and_runs_open_windows_that_act_without_showing_ids() {
+        use crate::automation::{AttentionReason, AutomationId, RecurrenceRule};
+
+        let now = Utc.with_ymd_and_hms(2026, 9, 25, 12, 0, 0).unwrap();
+        let made = |status| Automation {
+            id: AutomationId::new(),
+            user_id: crate::identity::UserId::from_i64(1),
+            revision: 2,
+            content: "Water the\nplants".into(),
+            delivery_target: crate::transport::test_delivery_target("1"),
+            timezone: chrono_tz::UTC,
+            recurrence: RecurrenceRule::daily(chrono::NaiveTime::from_hms_opt(8, 0, 0).unwrap()),
+            status,
+            next_local_date: None,
+            next_run_at: Some(now),
+            attention_local_date: Some(now.date_naive()),
+            attention_reason: Some(AttentionReason::Nonexistent),
+            created_at: now,
+            updated_at: now,
+        };
+        let listed = [
+            made(AutomationStatus::Active),
+            made(AutomationStatus::NeedsAttention),
+        ];
+        let text = automations(&listed, now);
+        crate::command::readable::assert_readable(&text);
+        assert!(
+            text.starts_with("Water the plants | active | daily at 08:00 UTC | next Sep 25 12:00")
+        );
+        crate::command::readable::assert_readable(&automation(&listed[1], now));
+
+        let window = automation_window(&listed, "active", now);
+        crate::command::window::assert_commands_parse(&window);
+        crate::command::readable::assert_window_readable(&window);
+        assert_eq!(window.items[0].actions[0].label, "Pause");
+        let attention = &window.items[1];
+        assert!(
+            attention
+                .detail
+                .iter()
+                .any(|line| line.starts_with("Attention: "))
+        );
+        assert!(attention.actions[2].command.ends_with(" skip"));
+
+        let run = AgentRunActivity {
+            id: uuid::Uuid::nil().to_string(),
+            automation_id: uuid::Uuid::nil().to_string(),
+            trigger: AgentRunTrigger::Manual,
+            status: "delivered".into(),
+            scheduled_for: now,
+            created_at: now,
+            terminal_at: None,
+            attempt_count: 1,
+            next_retry_at: None,
+            failure_kind: None,
+            model_request_count: 2,
+            tool_call_count: 1,
+            proposal_count: 0,
+            delivery_status: Some("delivered".into()),
+        };
+        let text = agent_runs(std::slice::from_ref(&run), chrono_tz::UTC, now);
+        crate::command::readable::assert_readable(&text);
+        assert!(text.contains("manual run | delivered | scheduled Sep 25 12:00"));
+        let window = agent_runs_window("routine", std::slice::from_ref(&run), chrono_tz::UTC, now);
+        crate::command::window::assert_commands_parse(&window);
+        crate::command::readable::assert_window_readable(&window);
+        assert_eq!(window.items[0].label, "Manual run");
+        let detail = AgentRunActivityDetail {
+            run,
+            actions: Vec::new(),
+        };
+        let text = agent_run(&detail, chrono_tz::UTC, now);
+        crate::command::readable::assert_readable(&text);
+        assert!(text.contains("Finished: not yet"));
     }
 }
