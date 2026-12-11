@@ -1,11 +1,13 @@
 //! Finding memories, moments and messages by meaning as well as by words.
 //!
-//! Search starts out keyword-only. When `RECALL=hybrid`, a local embedding model loads in the
+//! Search starts out keyword-only. Unless `RECALL=keyword`, a local embedding model loads in the
 //! background; once it is ready, each search also ranks items by how close their stored vectors
 //! are to the query's, and the two rankings are fused. If the model never loads, search simply
-//! stays keyword-only.
+//! stays keyword-only. `evals/recall-suite.json` measures the gain (see the README).
 
 pub(crate) mod embedder;
+#[cfg(test)]
+mod evaluation;
 pub(crate) mod fuse;
 pub(crate) mod store;
 pub(crate) mod vector;
@@ -53,9 +55,20 @@ pub(crate) struct RecallSettings {
 
 /// The embedding model, once loaded. Cheap to clone; every clone sees the model as soon as any
 /// loader sets it.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct Recall {
     embedder: Arc<OnceLock<Arc<dyn Embedder>>>,
+    /// The similarity a hit found only by meaning needs; see [`fuse::MIN_SIMILARITY`].
+    min_similarity: f32,
+}
+
+impl Default for Recall {
+    fn default() -> Self {
+        Self {
+            embedder: Arc::default(),
+            min_similarity: fuse::MIN_SIMILARITY,
+        }
+    }
 }
 
 impl std::fmt::Debug for Recall {
@@ -90,14 +103,26 @@ impl Recall {
         recall
     }
 
+    /// The same model with another similarity floor, for measuring recall.
+    #[cfg(test)]
+    pub(crate) fn with_min_similarity(mut self, min_similarity: f32) -> Self {
+        self.min_similarity = min_similarity;
+        self
+    }
+
     /// The query's vector, or `None` when there is no model or embedding fails, in which case
     /// the caller searches by keyword alone.
     pub(crate) async fn query_vector(&self, query: &str) -> Option<QueryVector> {
         let embedder = self.embedder()?;
         let model = embedder.model_id().to_owned();
+        let min_similarity = self.min_similarity;
         let query = query.to_owned();
         match tokio::task::spawn_blocking(move || embedder.embed_query(&query)).await {
-            Ok(Ok(vector)) => Some(QueryVector { model, vector }),
+            Ok(Ok(vector)) => Some(QueryVector {
+                model,
+                vector,
+                min_similarity,
+            }),
             Ok(Err(error)) => {
                 warn!(%error, "query embedding failed; searching by keyword");
                 None
@@ -116,6 +141,8 @@ impl Recall {
 pub(crate) struct QueryVector {
     pub(crate) model: String,
     pub(crate) vector: Vec<f32>,
+    /// The similarity a hit found only by meaning needs to count.
+    pub(crate) min_similarity: f32,
 }
 
 impl QueryVector {
@@ -139,9 +166,7 @@ pub(crate) enum RecallStatus {
 impl RecallStatus {
     pub(crate) fn describe(self) -> String {
         match self {
-            Self::KeywordOnly => {
-                "Recall: by words only. Set RECALL=hybrid to also search by meaning.".to_owned()
-            }
+            Self::KeywordOnly => "Recall: by words only (RECALL=keyword).".to_owned(),
             Self::Loading => "Recall: by words only while the embedding model loads.".to_owned(),
             Self::Ready(progress) => format!(
                 "Recall: by meaning and words ({} of {} indexed).",
@@ -281,7 +306,7 @@ mod tests {
         assert!(
             RecallStatus::KeywordOnly
                 .describe()
-                .contains("RECALL=hybrid")
+                .contains("RECALL=keyword")
         );
         assert!(RecallStatus::Loading.describe().contains("loads"));
         let ready = RecallStatus::Ready(IndexProgress {

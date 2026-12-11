@@ -46,6 +46,10 @@ to the user's conversational model, and check-ins cannot be enabled when it is a
 UTC-day quotas default to 50 searches and 100 fetches and may be changed with
 `WEB_SEARCH_DAILY_LIMIT` and `WEB_FETCH_DAILY_LIMIT`.
 
+`RECALL` chooses how memories, moments and history are found: `hybrid` (the default) adds search
+by meaning with a local embedding model, and `keyword` keeps to words. `EMBEDDING_CACHE_DIR` is
+where the model is downloaded (default `.fastembed_cache`). See [Recall](#recall).
+
 ## Terminal Workspace
 
 The main binary opens the chat in your terminal by default:
@@ -484,6 +488,38 @@ companion's notes, or toggle low-energy mode. With ChatGPT sign-in, each request
 carries a `prompt_cache_key` so newer models match the cache reliably. The key is a hash of the
 conversation (or, for check-ins, the owner), so it reveals nothing about you. Other providers don't
 get the key, because some OpenAI-compatible servers reject fields they don't know.
+
+### Recall
+
+Memories, moments and history are found by their words (SQLite FTS5, or the literal phrase for
+history) and, with `RECALL=hybrid` (the default), by meaning. The meaning comes from
+`bge-small-en-v1.5`, a small embedding model that runs on your CPU through ONNX Runtime. Its
+weights (about 130 MB) are downloaded once into `EMBEDDING_CACHE_DIR`; after that, nothing you
+write leaves the machine to be searched.
+
+- A background worker embeds new and edited memories, moments and your and the companion's
+  messages within seconds, memories first. Tool results are never embedded.
+- Each search fuses the word ranking with the meaning ranking. A result found only by meaning
+  needs a cosine similarity of at least 0.6, so unrelated memories stay out of the context.
+- History search lists messages containing the phrase first, then messages related in meaning,
+  marked "(related)".
+- Vectors are derived data: they are deleted with their memory, moment or message (and a memory's
+  when it stops being active), are not exported, and are rebuilt after a restore.
+- Until the model has loaded, or if it can't load, search is by words only. `/settings` says which.
+
+`evals/recall-suite.json` holds 20 memories, 10 moments, 10 messages and 54 questions:
+paraphrases that share no words with the answer, plain keyword questions, and questions with no
+answer. `cargo test --lib recall_evaluation -- --ignored --nocapture` measures them (the top 5
+results per question):
+
+| Search | Paraphrases found | Keyword questions found | No-answer questions left quiet |
+|---|---|---|---|
+| Words only | 4 of 29 (MRR 0.14) | 14 of 14 | 7 of 11 (12 wrong results) |
+| Words and meaning | 25 of 29 (MRR 0.76) | 14 of 14 | 7 of 11 (13 wrong results) |
+
+The no-answer misses come from word matches ("binary search works" finds "Works as a nurse").
+BGE's suggested query instruction found fewer paraphrases (21 of 29), so queries are embedded as
+written.
 
 ## Today
 

@@ -3,7 +3,9 @@
 use std::{collections::HashMap, hash::Hash};
 
 /// The cosine similarity a hit found only by meaning needs to count. Below it, unrelated items
-/// would slip into the context of every turn.
+/// would slip into the context of every turn. On the recall evaluation, 0.6 found 25 of 29
+/// paraphrases with one more false hit than keyword search; 0.55 doubled the extra hits and 0.65
+/// found only 21.
 pub(crate) const MIN_SIMILARITY: f32 = 0.6;
 
 /// The usual reciprocal-rank-fusion constant: it keeps one list's top hit from drowning the other.

@@ -2017,8 +2017,7 @@ impl ConversationStore {
             .await?
             .into_iter()
             .filter(|(hit, similarity)| {
-                *similarity >= crate::recall::fuse::MIN_SIMILARITY
-                    && !found.contains(&hit.message_id)
+                *similarity >= meaning.min_similarity && !found.contains(&hit.message_id)
             })
             .collect();
         related.sort_by(|left, right| right.1.total_cmp(&left.1));

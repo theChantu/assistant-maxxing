@@ -625,6 +625,12 @@ tool to read mood back. Covered by tests against a scripted model; not yet check
 
 ### Phase 23: Smarter Recall
 
+**Status: implemented.** `bge-small-en-v1.5` runs locally through ONNX Runtime; a background
+worker embeds memories, moments and messages, and each search fuses FTS5 or phrase matches with
+matches by meaning above a similarity floor of 0.6. On `evals/recall-suite.json` it found 25 of 29
+paraphrases against 4 by keyword, with no keyword regression and one more wrong result on
+no-answer questions, so `RECALL=hybrid` is the default.
+
 - Add local embeddings alongside FTS5 for memories, moments, and conversation search. Measure the
   recall gain on a fixed set of evaluation questions before making it the default.
 - **Acceptance:** paraphrased questions find the right memory where keyword search misses it, with

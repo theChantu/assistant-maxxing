@@ -15,9 +15,6 @@ pub(crate) const MAX_INPUT_CHARS: usize = 2_000;
 /// to the owner.
 const INTRA_THREADS: usize = 2;
 
-/// BGE's instruction for short queries looking for longer passages.
-const BGE_QUERY_PREFIX: &str = "Represent this sentence for searching relevant passages: ";
-
 #[derive(Debug, Error)]
 #[error("embedding failed: {0}")]
 pub(crate) struct EmbedError(String);
@@ -54,10 +51,19 @@ impl LocalEmbedder {
                 .with_show_download_progress(false),
         )
         .map_err(|error| EmbedError(error.to_string()))?;
+        // BGE suggests an instruction before short queries, but on the recall evaluation it
+        // found fewer paraphrases (21 of 29 against 25), so queries are embedded as they are.
         Ok(Self {
             model: Mutex::new(model),
-            query_prefix: BGE_QUERY_PREFIX,
+            query_prefix: "",
         })
+    }
+
+    /// The same model with an instruction before each query, for measuring recall.
+    #[cfg(test)]
+    pub(crate) fn with_query_prefix(mut self, query_prefix: &'static str) -> Self {
+        self.query_prefix = query_prefix;
+        self
     }
 
     fn embed(&self, texts: Vec<String>) -> Result<Vec<Vec<f32>>, EmbedError> {

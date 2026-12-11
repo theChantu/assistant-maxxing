@@ -254,7 +254,7 @@ pub(crate) async fn recall<C: ConnectionTrait>(
         .map(|(row, _)| (row.id.clone(), row))
         .chain(keyword.into_iter().map(|row| (row.id.clone(), row)))
         .collect();
-    fuse::fuse(&keyword_ids, &similar_ids, fuse::MIN_SIMILARITY)
+    fuse::fuse(&keyword_ids, &similar_ids, meaning.min_similarity)
         .into_iter()
         .filter_map(|id| rows.remove(&id))
         .take(usize::try_from(limit).unwrap_or(usize::MAX))

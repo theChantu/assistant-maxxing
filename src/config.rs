@@ -472,12 +472,12 @@ fn optional_local_ui_bind_address(
     Ok(address)
 }
 
-/// `RECALL` is `keyword` (the default) or `hybrid`; `EMBEDDING_CACHE_DIR` holds the model.
+/// `RECALL` is `hybrid` (the default) or `keyword`; `EMBEDDING_CACHE_DIR` holds the model.
 fn recall_settings(
     lookup: &mut impl FnMut(&str) -> Option<String>,
 ) -> Result<RecallSettings, ConfigError> {
     let mode = match optional_value(lookup, ConfigKey::Recall) {
-        None => RecallMode::Keyword,
+        None => RecallMode::Hybrid,
         Some(value) => RecallMode::parse(&value).ok_or(ConfigError::Invalid(ConfigKey::Recall))?,
     };
     let cache_dir = optional_value(lookup, ConfigKey::EmbeddingCacheDir)
@@ -724,24 +724,24 @@ mod tests {
     }
 
     #[test]
-    fn recall_is_keyword_only_unless_hybrid_is_chosen() {
+    fn recall_is_hybrid_unless_keyword_is_chosen() {
         let load = |extra: &[(&'static str, &'static str)]| {
             let mut values = HashMap::from([("TIMEZONE", "UTC")]);
             values.extend(extra.iter().copied());
             Config::from_lookup(|key| values.get(key).map(|value| value.to_string()))
         };
         let defaults = load(&[]).unwrap().recall;
-        assert_eq!(defaults.mode, RecallMode::Keyword);
+        assert_eq!(defaults.mode, RecallMode::Hybrid);
         assert_eq!(
             defaults.cache_dir,
             std::path::PathBuf::from(".fastembed_cache")
         );
 
-        let hybrid = load(&[("RECALL", "hybrid"), ("EMBEDDING_CACHE_DIR", "models")])
+        let keyword = load(&[("RECALL", "keyword"), ("EMBEDDING_CACHE_DIR", "models")])
             .unwrap()
             .recall;
-        assert_eq!(hybrid.mode, RecallMode::Hybrid);
-        assert_eq!(hybrid.cache_dir, std::path::PathBuf::from("models"));
+        assert_eq!(keyword.mode, RecallMode::Keyword);
+        assert_eq!(keyword.cache_dir, std::path::PathBuf::from("models"));
 
         assert_eq!(
             load(&[("RECALL", "semantic")]).unwrap_err(),

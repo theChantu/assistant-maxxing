@@ -782,7 +782,7 @@ impl MemoryStore {
                 let similar = self
                     .similar_context(user_id, project, &meaning, now)
                     .await?;
-                fuse_context(keyword, similar, limit)
+                fuse_context(keyword, similar, meaning.min_similarity, limit)
             }
         };
         if rows.is_empty() {
@@ -2134,6 +2134,7 @@ struct SimilarRow {
 fn fuse_context(
     keyword: Vec<CandidateRow>,
     similar: Vec<(CandidateRow, f32)>,
+    min_similarity: f32,
     limit: usize,
 ) -> Vec<ContextRow> {
     let (matched, standing): (Vec<CandidateRow>, Vec<CandidateRow>) = keyword
@@ -2152,7 +2153,7 @@ fn fuse_context(
     rows.extend(matched.into_iter().map(|row| (row.context.id.clone(), row)));
 
     let mut seen_contents = HashSet::new();
-    let mut fused: Vec<CandidateRow> = fuse::fuse(&keyword_ids, &similar_ids, fuse::MIN_SIMILARITY)
+    let mut fused: Vec<CandidateRow> = fuse::fuse(&keyword_ids, &similar_ids, min_similarity)
         .into_iter()
         .filter_map(|id| rows.remove(&id))
         .filter(|row| seen_contents.insert(row.normalized_content_sha256.clone()))
