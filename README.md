@@ -74,6 +74,11 @@ highlighted text to the clipboard and the status line says "Copied". The selecti
 area where the drag started, and a click or key clears it. Pasted text goes into the input at once,
 with its line breaks, even on Windows, where a paste arrives as separate keypresses.
 
+Everything you read names things and shows times as "Dec 11 15:36" in your timezone; it never shows
+an internal id or a machine timestamp. Ids travel beside the text instead: in window rows, buttons
+and approvals, which act on them for you, and in what the companion's tools read. Commands still
+accept an id when one is typed, which is how windows and buttons run them.
+
 | Key | In the chat |
 | --- | --- |
 | `Enter` | Send |
@@ -567,8 +572,8 @@ history. Completed and cancelled todos may both be reopened.
   lists and filters todos; the defaults are `open any any`.
 - `/todo show <todo-id>` shows details and status history.
 - `/todo update <todo-id> <title|notes|priority|due_at|notification> <value>` updates one field.
-  Notes and due times accept `clear`; due times otherwise require RFC3339; notifications accept
-  `on` or `off`.
+  Notes and due times accept `clear`; a due time is otherwise `2026-08-20 09:00` in your
+  timezone, or RFC 3339; notifications accept `on` or `off`.
 - `/todo complete <todo-id>` completes an open todo.
 - `/todo reopen <todo-id>` reopens a completed or cancelled todo.
 - `/todo cancel <todo-id> confirm` cancels an open todo.
@@ -1028,8 +1033,12 @@ todos and status history, recurring automations, projects with their resource me
 the companion's self with its revision history, and read-only calendar source configuration. It intentionally excludes identities, API credentials,
 idempotency receipts, worker claims, delivery attempts, and observability telemetry.
 
+The archive holds each feature's records under its section name, such as `todos` or
+`memories`; each feature's `archive` module defines its section, and `user_data/sections.rs` lists
+them in restore order.
+
 `data-restore` validates the complete archive before atomically replacing the authenticated user's
-portable state. It remaps internal IDs and delivery addresses to identities owned by the destination
+portable state, and reports how many records it restored in each section. It remaps internal IDs and delivery addresses to identities owned by the destination
 account. An `Idempotency-Key` makes an exact retry a no-op and rejects reuse with different archive
 data. The HTTP equivalents are `GET /api/v1/user-data` and `PUT /api/v1/user-data`.
 
