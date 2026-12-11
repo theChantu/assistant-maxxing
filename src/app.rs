@@ -84,6 +84,7 @@ pub struct App {
     proactive_worker: Option<ProactiveWorker>,
     calendar_sync_worker: CalendarSyncWorker,
     recall: (crate::recall::Recall, crate::recall::RecallSettings),
+    index_worker: crate::recall::worker::IndexWorker,
     local_control_server: LocalControlServer,
     local_control_client: LocalControlClient,
     shutdown_request_tx: mpsc::Sender<()>,
@@ -257,6 +258,10 @@ impl App {
             proactive_worker,
             calendar_sync_worker,
             recall: (ctx.recall.clone(), config.recall),
+            index_worker: crate::recall::worker::IndexWorker::new(
+                ctx.embeddings.clone(),
+                ctx.recall.clone(),
+            ),
             local_control_server,
             local_control_client,
             shutdown_request_tx,
@@ -287,6 +292,7 @@ impl App {
             proactive_worker,
             calendar_sync_worker,
             recall: (recall, recall_settings),
+            index_worker,
             local_control_server,
             local_control_client,
             shutdown_request_tx,
@@ -369,6 +375,12 @@ impl App {
         tasks.spawn(async move {
             crate::recall::load(recall, recall_settings, recall_shutdown).await;
             (Component::Recall, Ok(()))
+        });
+
+        let index_shutdown = shutdown_rx.clone();
+        tasks.spawn(async move {
+            index_worker.run(index_shutdown).await;
+            (Component::RecallIndex, Ok(()))
         });
 
         let delivery_shutdown = shutdown_rx.clone();
@@ -606,6 +618,7 @@ enum Component {
     Proactive,
     CalendarSync,
     Recall,
+    RecallIndex,
     LocalControl,
 }
 
@@ -623,6 +636,7 @@ impl fmt::Display for Component {
             Self::Proactive => formatter.write_str("proactive check-in worker"),
             Self::CalendarSync => formatter.write_str("calendar refresh worker"),
             Self::Recall => formatter.write_str("embedding model loader"),
+            Self::RecallIndex => formatter.write_str("embedding index worker"),
             Self::LocalControl => formatter.write_str("local UI control server"),
         }
     }

@@ -7,7 +7,9 @@
 
 pub(crate) mod embedder;
 pub(crate) mod fuse;
+pub(crate) mod store;
 pub(crate) mod vector;
+pub(crate) mod worker;
 
 use std::{
     path::PathBuf,

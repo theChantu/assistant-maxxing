@@ -163,6 +163,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0036_create_mood_entries",
         include_str!("../migrations/0036_create_mood_entries.sql"),
     ),
+    (
+        "0037_create_embeddings",
+        include_str!("../migrations/0037_create_embeddings.sql"),
+    ),
 ];
 
 pub(crate) async fn connect(
