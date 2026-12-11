@@ -190,16 +190,17 @@ pub(crate) async fn execute(
             };
             Ok(match outcome {
                 CreateMemoryOutcome::Created(memory) => {
-                    mutated(format!("Memory created: {}", memory.id))
+                    mutated(format!("Remembered: {}", quoted(&memory)))
                 }
-                CreateMemoryOutcome::Promoted(memory) => {
-                    mutated(format!("Memory promoted to explicit: {}", memory.id))
-                }
+                CreateMemoryOutcome::Promoted(memory) => mutated(format!(
+                    "Remembered, and no longer just inferred: {}",
+                    quoted(&memory)
+                )),
                 CreateMemoryOutcome::Existing(memory) => {
-                    mutated(format!("Memory already exists: {}", memory.id))
+                    mutated(format!("Already remembered: {}", quoted(&memory)))
                 }
                 CreateMemoryOutcome::Reactivated(memory) => {
-                    mutated(format!("Memory reactivated: {}", memory.id))
+                    mutated(format!("Remembered again: {}", quoted(&memory)))
                 }
                 CreateMemoryOutcome::PreviouslyHandled => mutated(
                     "This remember request was previously handled; its memory is no longer present.",
@@ -233,6 +234,7 @@ pub(crate) async fn execute(
                 )),
                 ..display(crate::memory::presentation::memories(
                     &memories,
+                    user.timezone,
                     context.now,
                 ))
             })
@@ -248,9 +250,14 @@ pub(crate) async fn execute(
             Ok(CommandOutcome {
                 window: Some(crate::memory::presentation::memory_detail_window(
                     &memory,
+                    user.timezone,
                     context.now,
                 )),
-                ..display(crate::memory::presentation::memory(&memory, context.now))
+                ..display(crate::memory::presentation::memory(
+                    &memory,
+                    user.timezone,
+                    context.now,
+                ))
             })
         }
         MemoryCommand::Edit { arguments } => {
@@ -274,11 +281,11 @@ pub(crate) async fn execute(
             };
             Ok(match outcome {
                 EditMemoryOutcome::Updated(memory) => {
-                    mutated(format!("Memory updated: {}", memory.id))
+                    mutated(format!("Memory updated: {}", quoted(&memory)))
                 }
                 EditMemoryOutcome::Promoted(memory) => mutated(format!(
-                    "Memory updated and promoted to explicit: {}",
-                    memory.id
+                    "Memory updated, and no longer just inferred: {}",
+                    quoted(&memory)
                 )),
                 EditMemoryOutcome::NotFound => not_found("Memory not found."),
                 EditMemoryOutcome::ContentConflict => {
@@ -306,16 +313,12 @@ pub(crate) async fn execute(
                 Err(error) => return memory_failure(error),
             };
             Ok(match outcome {
-                SupersedeMemoryOutcome::Superseded {
-                    replaced_id,
-                    replacement,
-                } => mutated(format!(
-                    "Memory {replaced_id} superseded by {}.",
-                    replacement.id
-                )),
-                SupersedeMemoryOutcome::AlreadySuperseded(replacement) => conflict(format!(
-                    "That memory is already superseded by {replacement}."
-                )),
+                SupersedeMemoryOutcome::Superseded { replacement, .. } => {
+                    mutated(format!("Memory replaced with: {}", quoted(&replacement)))
+                }
+                SupersedeMemoryOutcome::AlreadySuperseded(_) => {
+                    conflict("That memory has already been replaced.")
+                }
                 SupersedeMemoryOutcome::NotFound => not_found("Memory not found."),
                 SupersedeMemoryOutcome::ContentConflict => {
                     conflict("The replacement must differ from the superseded memory.")
@@ -355,17 +358,34 @@ pub(crate) async fn execute(
             {
                 Ok(true) => Ok(mutated(expires_at.map_or_else(
                     || "Memory expiration cleared.".to_owned(),
-                    |expires_at| format!("Memory will expire at {}.", expires_at.to_rfc3339()),
+                    |expires_at| {
+                        format!(
+                            "Memory will expire {}.",
+                            crate::command::readable::short_time(
+                                expires_at,
+                                user.timezone,
+                                context.now
+                            )
+                        )
+                    },
                 ))),
                 Ok(false) => Ok(not_found("Memory not found.")),
                 Err(error) => memory_failure(error),
             }
         }
         MemoryCommand::Explain => match services.answer_memories(user, context.now).await {
-            Ok(answer) => Ok(display(crate::memory::presentation::answer_memories(
-                answer.as_ref(),
-                user.timezone,
-            ))),
+            Ok(answer) => Ok(CommandOutcome {
+                window: Some(crate::memory::presentation::answer_memories_window(
+                    answer.as_ref(),
+                    user.timezone,
+                    context.now,
+                )),
+                ..display(crate::memory::presentation::answer_memories(
+                    answer.as_ref(),
+                    user.timezone,
+                    context.now,
+                ))
+            }),
             Err(error) => memory_failure(error),
         },
         MemoryCommand::Undo { arguments } => {
@@ -378,7 +398,7 @@ pub(crate) async fn execute(
             };
             match services.undo_correction(user, id, context.now).await {
                 Ok(undone) => Ok(mutated(crate::memory::presentation::undone_correction(
-                    id, &undone,
+                    &undone,
                 ))),
                 Err(error) => memory_failure(error),
             }
@@ -518,4 +538,12 @@ pub(crate) fn inference_status(enabled: bool) -> &'static str {
     } else {
         "Automatic inferred memory retrieval and extraction is off. Existing inferred memories are retained."
     }
+}
+
+/// A memory's content on one line, short enough to confirm what was saved.
+fn quoted(memory: &crate::memory::MemoryRecord) -> String {
+    crate::command::presentation::truncate_chars(
+        &crate::command::presentation::one_line(&memory.content),
+        96,
+    )
 }

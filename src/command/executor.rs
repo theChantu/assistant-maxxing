@@ -386,7 +386,12 @@ mod tests {
         .await
         .unwrap();
         assert!(sensitive.mutation_performed);
-        assert!(sensitive.display.render().starts_with("Memory created: "));
+        assert!(
+            sensitive
+                .display
+                .render()
+                .starts_with("Remembered: I am Sikh")
+        );
 
         let created = execute(
             &services,
@@ -398,12 +403,16 @@ mod tests {
         .await
         .unwrap();
         assert!(created.mutation_performed);
-        let id = created
-            .display
-            .render()
-            .strip_prefix("Memory created: ")
+        assert_eq!(created.display.render(), "Remembered: Prefers jasmine tea");
+        let id = services
+            .list_memories(&user, crate::memory::MemoryFilter::All, 10)
+            .await
             .unwrap()
-            .to_owned();
+            .into_iter()
+            .find(|memory| memory.content == "Prefers jasmine tea")
+            .unwrap()
+            .id
+            .to_string();
 
         let listed = execute(
             &services,
@@ -412,8 +421,13 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(listed.display.render().contains(&id));
-        assert!(listed.display.render().contains("explicit | other"));
+        crate::command::readable::assert_readable(&listed.display.render());
+        assert!(
+            listed
+                .display
+                .render()
+                .contains("Prefers jasmine tea | active | explicit | other")
+        );
 
         let edited = execute(
             &services,
@@ -444,6 +458,7 @@ mod tests {
 
         let mut expiration_context = context(&user, "expire");
         expiration_context.now += TimeDelta::hours(1);
+        let expiration_context_now = expiration_context.now;
         let expected_expiration = expiration_context.occurred_at + TimeDelta::days(30);
         let expiration = execute(
             &services,
@@ -458,7 +473,11 @@ mod tests {
             expiration
                 .display
                 .render()
-                .contains(&expected_expiration.to_rfc3339())
+                .contains(&crate::command::readable::short_time(
+                    expected_expiration,
+                    user.timezone,
+                    expiration_context_now,
+                ))
         );
         let expiring = execute(
             &services,
@@ -481,7 +500,10 @@ mod tests {
         .await
         .unwrap();
         assert!(superseded.mutation_performed);
-        assert!(superseded.display.render().contains("superseded by"));
+        assert_eq!(
+            superseded.display.render(),
+            "Memory replaced with: Prefers coffee"
+        );
         let archived = execute(
             &services,
             Command::Memory(crate::memory::commands::MemoryCommand::Show {
@@ -492,7 +514,12 @@ mod tests {
         .await
         .unwrap();
         assert!(archived.display.render().contains("State: superseded"));
-        assert!(archived.display.render().contains("Superseded by: "));
+        assert!(
+            archived
+                .display
+                .render()
+                .contains("Replaced by a newer memory")
+        );
 
         let inference = execute(
             &services,
@@ -543,11 +570,9 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(
-            promoted
-                .display
-                .render()
-                .starts_with("Memory promoted to explicit: ")
+        assert_eq!(
+            promoted.display.render(),
+            "Remembered, and no longer just inferred: Prefers green tea"
         );
 
         let exported = execute(

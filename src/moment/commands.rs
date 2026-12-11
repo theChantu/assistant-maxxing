@@ -128,7 +128,7 @@ pub(crate) async fn execute(
                 window: Some(presentation::moment_window(
                     "Moments", "/moment", &moments, today,
                 )),
-                ..display(presentation::moments(&moments, EMPTY))
+                ..display(presentation::moments(&moments, EMPTY, today))
             })
         }
         MomentCommand::Search { query } => {
@@ -150,7 +150,7 @@ pub(crate) async fn execute(
                     &moments,
                     today,
                 )),
-                ..display(presentation::moments(&moments, "No moments match."))
+                ..display(presentation::moments(&moments, "No moments match.", today))
             })
         }
         MomentCommand::Add { text } => {
@@ -168,7 +168,10 @@ pub(crate) async fn execute(
             };
             match store.add(&request).await {
                 Ok(AddMomentOutcome::Created(moment) | AddMomentOutcome::Existing(moment)) => {
-                    Ok(mutated(format!("Remembered, on {}.", moment.happened_on)))
+                    Ok(mutated(format!(
+                        "Remembered, on {}.",
+                        crate::command::readable::short_date(moment.happened_on, today)
+                    )))
                 }
                 Ok(AddMomentOutcome::IdempotencyConflict) => {
                     Ok(conflict("This request conflicts with an earlier one."))
@@ -182,8 +185,8 @@ pub(crate) async fn execute(
             };
             match store.find(user.id, id).await.map_err(moment_error)? {
                 Some(moment) => Ok(CommandOutcome {
-                    window: Some(presentation::moment_detail_window(&moment)),
-                    ..display(presentation::moment(&moment))
+                    window: Some(presentation::moment_detail_window(&moment, today)),
+                    ..display(presentation::moment(&moment, today))
                 }),
                 None => Ok(not_found("Moment not found.")),
             }
@@ -209,7 +212,10 @@ pub(crate) async fn execute(
                 return Ok(validation("Usage: /moment date <id> <YYYY-MM-DD>"));
             };
             match store.edit(user.id, id, None, Some(date), context.now).await {
-                Ok(moment) => Ok(mutated(format!("Moved to {}.", moment.happened_on))),
+                Ok(moment) => Ok(mutated(format!(
+                    "Moved to {}.",
+                    crate::command::readable::short_date(moment.happened_on, today)
+                ))),
                 Err(error) => moment_failure(error),
             }
         }

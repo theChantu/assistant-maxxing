@@ -1,6 +1,7 @@
 //! How memory command results are shown to the owner.
 
 use chrono::{DateTime, Utc};
+use chrono_tz::Tz;
 
 use crate::{
     command::{
@@ -14,7 +15,7 @@ const MEMORY_PREVIEW_CHARS: usize = 96;
 
 const MAX_MEMORY_LIST_BYTES: usize = 8 * 1024;
 
-pub(crate) fn memories(memories: &[MemoryRecord], now: DateTime<Utc>) -> String {
+pub(crate) fn memories(memories: &[MemoryRecord], timezone: Tz, now: DateTime<Utc>) -> String {
     if memories.is_empty() {
         return "No matching memories.".to_owned();
     }
@@ -33,13 +34,12 @@ pub(crate) fn memories(memories: &[MemoryRecord], now: DateTime<Utc>) -> String 
             )
         });
         let line = format!(
-            "\n{} | {} | {} | {}{scope} | updated {} | {}",
-            memory.id,
+            "\n{} | {} | {} | {}{scope} | updated {}",
+            truncate_chars(&preview, MEMORY_PREVIEW_CHARS),
             memory.state_at(now).as_str(),
             memory.current_origin.as_str(),
             memory.category.as_str(),
-            memory.updated_at.to_rfc3339(),
-            truncate_chars(&preview, MEMORY_PREVIEW_CHARS)
+            short_time(memory.updated_at, timezone, now),
         );
         if output.len().saturating_add(line.len()) > MAX_MEMORY_LIST_BYTES {
             output.push_str("\nAdditional memories omitted.");
@@ -80,9 +80,8 @@ pub(crate) fn memory_window(
             item = item.detail(format!("Expires {}", short_time(expires_at, timezone, now)));
         }
         item = item.detail(format!(
-            "Updated {} · Memory {}",
-            short_time(memory.updated_at, timezone, now),
-            memory.id
+            "Updated {}",
+            short_time(memory.updated_at, timezone, now)
         ));
         item.actions = memory_actions(memory);
         window = window.item(item);
@@ -91,7 +90,11 @@ pub(crate) fn memory_window(
 }
 
 /// One memory in full, from `/memory show`, with what can be done to it.
-pub(crate) fn memory_detail_window(record: &MemoryRecord, now: DateTime<Utc>) -> Window {
+pub(crate) fn memory_detail_window(
+    record: &MemoryRecord,
+    timezone: Tz,
+    now: DateTime<Utc>,
+) -> Window {
     let actions = memory_actions(record)
         .into_iter()
         .filter(|action| action.label != "Details");
@@ -99,7 +102,7 @@ pub(crate) fn memory_detail_window(record: &MemoryRecord, now: DateTime<Utc>) ->
         truncate_chars(&one_line(&record.content), 48),
         format!("/memory show {}", record.id),
     )
-    .intro(memory(record, now))
+    .intro(memory(record, timezone, now))
     .actions(actions)
 }
 
@@ -124,75 +127,103 @@ fn memory_actions(memory: &MemoryRecord) -> Vec<WindowAction> {
     ]
 }
 
-/// Why each memory was given to the model for the latest answer.
+/// Why each memory was given to the model for the latest answer, from `/memory why`.
 pub(crate) fn answer_memories(
     answer: Option<&crate::memory::AnswerMemories>,
-    timezone: chrono_tz::Tz,
+    timezone: Tz,
+    now: DateTime<Utc>,
 ) -> String {
-    use crate::memory::{MemoryReason, MemoryState};
-
     let Some(answer) = answer else {
-        return "Nothing has been answered in this conversation yet.".to_owned();
+        return NOTHING_ANSWERED.to_owned();
     };
-    let answered = answer
-        .answered_at
-        .with_timezone(&timezone)
-        .format("%Y-%m-%d %H:%M");
+    let answered = short_time(answer.answered_at, timezone, now);
     if answer.memories.is_empty() {
         return format!("No memories were used for the answer of {answered}.");
     }
     let mut output = format!("Memories used for the answer of {answered}:");
     for memory in &answer.memories {
-        let why = match (memory.reason, &memory.project) {
-            (MemoryReason::Project, Some(project)) => format!(
-                "standing preference of project \"{}\"",
-                safe_content(&project.name)
-            ),
-            (MemoryReason::Project, None) => "standing preference of a project".to_owned(),
-            (MemoryReason::Matched, Some(project)) => format!(
-                "matched your message; limited to project \"{}\"",
-                safe_content(&project.name)
-            ),
-            (MemoryReason::Matched, None) => "matched your message; general".to_owned(),
-        };
-        let since = match memory.state {
-            MemoryState::Active => "",
-            MemoryState::Superseded => " (since replaced)",
-            MemoryState::Expired => " (since expired)",
-        };
-        let preview = memory
-            .content
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
         output.push_str(&format!(
-            "\n- {} | {why}{since} | remembered {} | {}",
-            memory.id,
-            memory
-                .created_at
-                .with_timezone(&timezone)
-                .format("%Y-%m-%d"),
-            truncate_chars(&safe_content(&preview), MEMORY_PREVIEW_CHARS)
+            "\n- {} | {} | remembered {}",
+            truncate_chars(&one_line(&memory.content), MEMORY_PREVIEW_CHARS),
+            applied_why(memory),
+            short_time(memory.created_at, timezone, now),
         ));
     }
-    output.push_str("\nInspect one with /memory show <id>; undo a mistaken correction with /memory undo <id> confirm.");
+    output.push_str(
+        "\nOpen /memory why in the workspace to inspect one or undo a mistaken correction.",
+    );
     truncate_utf8_bytes(output, MAX_MEMORY_LIST_BYTES)
 }
 
-pub(crate) fn undone_correction(
-    id: crate::memory::MemoryId,
-    undone: &crate::memory::UndoneCorrection,
-) -> String {
-    match undone.restored.as_slice() {
-        [] => format!("Deleted memory {id}. It replaced no earlier memory."),
-        restored => format!(
-            "Deleted memory {id}. These memories apply again: {}",
-            restored
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
+/// [`answer_memories`] as a window, with each memory's details and undo a click away.
+pub(crate) fn answer_memories_window(
+    answer: Option<&crate::memory::AnswerMemories>,
+    timezone: Tz,
+    now: DateTime<Utc>,
+) -> Window {
+    let mut window =
+        Window::new("Memories behind the last answer", "/memory why").empty(NOTHING_ANSWERED);
+    let Some(answer) = answer else {
+        return window;
+    };
+    window = window.intro(format!(
+        "The answer of {} used these memories.",
+        short_time(answer.answered_at, timezone, now)
+    ));
+    for memory in &answer.memories {
+        let id = &memory.id;
+        let mut item = WindowItem::new(one_line(&memory.content))
+            .meta(applied_why(memory))
+            .detail(format!(
+                "Remembered {}",
+                short_time(memory.created_at, timezone, now)
+            ));
+        item.actions = vec![
+            WindowAction::new("Details", format!("/memory show {id}"), After::Open),
+            WindowAction::new(
+                "Undo correction",
+                format!("/memory undo {id} confirm"),
+                After::Refresh,
+            )
+            .confirmed(),
+        ];
+        window = window.item(item);
+    }
+    window
+}
+
+const NOTHING_ANSWERED: &str = "Nothing has been answered in this conversation yet.";
+
+/// Why a memory was given to the model, and whether it still holds.
+fn applied_why(memory: &crate::memory::AppliedMemory) -> String {
+    use crate::memory::{MemoryReason, MemoryState};
+
+    let why = match (memory.reason, &memory.project) {
+        (MemoryReason::Project, Some(project)) => format!(
+            "standing preference of project \"{}\"",
+            safe_content(&project.name)
         ),
+        (MemoryReason::Project, None) => "standing preference of a project".to_owned(),
+        (MemoryReason::Matched, Some(project)) => format!(
+            "matched your message; limited to project \"{}\"",
+            safe_content(&project.name)
+        ),
+        (MemoryReason::Matched, None) => "matched your message; general".to_owned(),
+    };
+    let since = match memory.state {
+        MemoryState::Active => "",
+        MemoryState::Superseded => " (since replaced)",
+        MemoryState::Expired => " (since expired)",
+    };
+    format!("{why}{since}")
+}
+
+/// What undoing a correction did.
+pub(crate) fn undone_correction(undone: &crate::memory::UndoneCorrection) -> String {
+    match undone.restored.len() {
+        0 => "Deleted that memory. It replaced no earlier memory.".to_owned(),
+        1 => "Deleted that memory. The memory it replaced applies again.".to_owned(),
+        count => format!("Deleted that memory. The {count} memories it replaced apply again."),
     }
 }
 
@@ -201,21 +232,18 @@ fn memory_applies(memory: &MemoryRecord) -> String {
     match &memory.project {
         None => "Applies: everywhere".to_owned(),
         Some(project) if project.active => format!(
-            "Applies: only in project \"{}\" ({})",
-            safe_content(&project.name),
-            project.id
+            "Applies: only in project \"{}\"",
+            safe_content(&project.name)
         ),
         Some(project) => format!(
-            "Applies: nowhere while project \"{}\" ({}) is archived",
-            safe_content(&project.name),
-            project.id
+            "Applies: nowhere while project \"{}\" is archived",
+            safe_content(&project.name)
         ),
     }
 }
 
-pub(crate) fn memory(memory: &MemoryRecord, now: DateTime<Utc>) -> String {
+pub(crate) fn memory(memory: &MemoryRecord, timezone: Tz, now: DateTime<Utc>) -> String {
     let mut fields = vec![
-        format!("Memory {}", memory.id),
         format!("Current origin: {}", memory.current_origin.as_str()),
         format!("Created origin: {}", memory.created_origin.as_str()),
         format!("Category: {}", memory.category.as_str()),
@@ -248,18 +276,26 @@ pub(crate) fn memory(memory: &MemoryRecord, now: DateTime<Utc>) -> String {
             fields.push(format!("Extractor version: {}", safe_metadata(version)));
         }
     }
-    if let Some(source) = &memory.source {
-        fields.push(format!("Source conversation: {}", source.conversation_id));
-        fields.push(format!("Source message: {}", source.message_id));
+    if memory.source.is_some() {
+        fields.push("Source: learned from a conversation".to_owned());
     }
-    if let Some(replacement) = memory.superseded_by {
-        fields.push(format!("Superseded by: {replacement}"));
+    if memory.superseded_by.is_some() {
+        fields.push("Replaced by a newer memory".to_owned());
     }
     if let Some(expires_at) = memory.expires_at {
-        fields.push(format!("Expires: {}", expires_at.to_rfc3339()));
+        fields.push(format!(
+            "Expires: {}",
+            short_time(expires_at, timezone, now)
+        ));
     }
-    fields.push(format!("Created: {}", memory.created_at.to_rfc3339()));
-    fields.push(format!("Updated: {}", memory.updated_at.to_rfc3339()));
+    fields.push(format!(
+        "Created: {}",
+        short_time(memory.created_at, timezone, now)
+    ));
+    fields.push(format!(
+        "Updated: {}",
+        short_time(memory.updated_at, timezone, now)
+    ));
     fields.push(format!("Content:\n{}", safe_content(&memory.content)));
     fields.join("\n")
 }
@@ -300,21 +336,20 @@ mod tests {
             project: None,
         };
 
-        let list = memories(std::slice::from_ref(&record), now);
-        assert!(
-            list.contains("550e8400-e29b-41d4-a716-446655440000 | active | inferred | preference")
-        );
-        assert!(list.contains("updated 2026-08-16T12:00:00+00:00"));
+        let list = memories(std::slice::from_ref(&record), chrono_tz::UTC, now);
+        crate::command::readable::assert_readable(&list);
+        assert!(list.contains("... | active | inferred | preference | updated Aug 16 12:00"));
         assert!(list.contains("..."));
         assert!(list.len() < 8 * 1024);
         assert!(!list.contains('\u{1b}'));
 
-        let detail = memory(&record, now);
+        let detail = memory(&record, chrono_tz::UTC, now);
+        crate::command::readable::assert_readable(&detail);
         assert!(detail.contains(&"🙂".repeat(120)));
         assert!(!detail.contains('\u{1b}'));
         assert!(detail.contains("Confidence: 0.875"));
-        assert!(detail.contains("Source conversation: conversation-1"));
-        assert!(detail.contains("Source message: message-1"));
+        assert!(detail.contains("Source: learned from a conversation"));
+        assert!(!detail.contains("conversation-1"));
         assert!(detail.contains("Extractor version: v1?unsafe"));
 
         let window = memory_window(
@@ -331,8 +366,11 @@ mod tests {
         let forget = item.actions.last().unwrap();
         assert!(forget.confirm && forget.command.ends_with(" confirm"));
 
-        let detail = memory_detail_window(&record, now);
+        crate::command::readable::assert_window_readable(&window);
+
+        let detail = memory_detail_window(&record, chrono_tz::UTC, now);
         crate::command::window::assert_commands_parse(&detail);
+        crate::command::readable::assert_window_readable(&detail);
         assert!(detail.intro.unwrap().contains("Confidence: 0.875"));
         assert!(detail.items.iter().all(|item| item.label != "Details"));
     }
@@ -375,27 +413,34 @@ mod tests {
                 },
             ],
         };
+        let london = chrono_tz::Europe::London;
         assert_eq!(
-            answer_memories(Some(&answer), chrono_tz::Europe::London),
-            format!(
-                "Memories used for the answer of 2026-08-16 13:30:\n\
-                 - {balcony} | matched your message; general (since replaced) | remembered 2026-08-16 | Prefers a balcony\n\
-                 - {parking} | standing preference of project \"Apartment search\" | remembered 2026-08-16 | Parking matters\n\
-                 Inspect one with /memory show <id>; undo a mistaken correction with /memory undo <id> confirm."
-            )
+            answer_memories(Some(&answer), london, at),
+            "Memories used for the answer of Aug 16 13:30:\n\
+             - Prefers a balcony | matched your message; general (since replaced) | remembered Aug 16 13:30\n\
+             - Parking matters | standing preference of project \"Apartment search\" | remembered Aug 16 13:30\n\
+             Open /memory why in the workspace to inspect one or undo a mistaken correction."
         );
         assert_eq!(
-            answer_memories(None, chrono_tz::UTC),
+            answer_memories(None, chrono_tz::UTC, at),
             "Nothing has been answered in this conversation yet."
         );
+
+        let window = answer_memories_window(Some(&answer), london, at);
+        crate::command::window::assert_commands_parse(&window);
+        crate::command::readable::assert_window_readable(&window);
+        assert_eq!(window.items[1].label, "Parking matters");
         assert_eq!(
-            undone_correction(
-                parking,
-                &UndoneCorrection {
-                    restored: vec![balcony]
-                }
-            ),
-            format!("Deleted memory {parking}. These memories apply again: {balcony}")
+            window.items[1].actions[1].command,
+            format!("/memory undo {parking} confirm")
+        );
+        assert!(window.items[1].actions[1].confirm);
+
+        assert_eq!(
+            undone_correction(&UndoneCorrection {
+                restored: vec![balcony]
+            }),
+            "Deleted that memory. The memory it replaced applies again."
         );
     }
 }

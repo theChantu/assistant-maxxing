@@ -100,7 +100,12 @@ pub(crate) async fn execute(
                     user.timezone,
                     context.now,
                 )),
-                ..display(presentation::entries(&entries, days, user.timezone))
+                ..display(presentation::entries(
+                    &entries,
+                    days,
+                    user.timezone,
+                    context.now,
+                ))
             })
         }
         MoodCommand::Mood { arguments } => {
@@ -126,9 +131,8 @@ pub(crate) async fn execute(
             match store.log(&request).await {
                 Ok(LogMoodOutcome::Created(entry) | LogMoodOutcome::Existing(entry)) => {
                     Ok(mutated(format!(
-                        "Logged: {}. Only you see it. Undo with /mood forget {} confirm",
-                        level.as_str(),
-                        entry.id
+                        "Logged: {}. Only you see it. Open /mood to look back or forget it.",
+                        entry.level.as_str()
                     )))
                 }
                 Ok(LogMoodOutcome::IdempotencyConflict) => {

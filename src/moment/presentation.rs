@@ -9,27 +9,25 @@ use crate::command::{
 
 use super::Moment;
 
-pub(crate) fn moments(moments: &[Moment], empty: &str) -> String {
+pub(crate) fn moments(moments: &[Moment], empty: &str, today: NaiveDate) -> String {
     if moments.is_empty() {
         return empty.to_owned();
     }
     let mut output = String::from("Moments:");
     for moment in moments {
         output.push_str(&format!(
-            "\n{} | {} | {}",
-            moment.happened_on,
+            "\n{} | {}",
+            short_date(moment.happened_on, today),
             one_line(&moment.text),
-            moment.id
         ));
     }
     output
 }
 
-pub(crate) fn moment(moment: &Moment) -> String {
+pub(crate) fn moment(moment: &Moment, today: NaiveDate) -> String {
     format!(
-        "Moment {}\nDate: {}\nSaved by: {}\n{}",
-        moment.id,
-        moment.happened_on,
+        "Date: {}\nSaved by: {}\n{}",
+        short_date(moment.happened_on, today),
         moment.source.as_str(),
         one_line(&moment.text)
     )
@@ -55,9 +53,9 @@ pub(crate) fn moment_window(
 }
 
 /// One moment, from `/moment show`.
-pub(crate) fn moment_detail_window(moment: &Moment) -> Window {
+pub(crate) fn moment_detail_window(moment: &Moment, today: NaiveDate) -> Window {
     Window::new("Moment", format!("/moment show {}", moment.id))
-        .intro(self::moment(moment))
+        .intro(self::moment(moment, today))
         .actions(moment_actions(moment))
 }
 
@@ -98,6 +96,7 @@ mod tests {
         let today = date("2026-12-10");
         let window = moment_window("Moments", "/moment", std::slice::from_ref(&moment), today);
         crate::command::window::assert_commands_parse(&window);
+        crate::command::readable::assert_window_readable(&window);
         let item = &window.items[0];
         assert_eq!(item.meta.as_deref(), Some("Nov 15"));
         assert_eq!(item.actions[0].input.as_ref().unwrap().initial, moment.text);
@@ -108,9 +107,13 @@ mod tests {
         assert!(item.actions[2].confirm && item.actions[2].command.ends_with(" confirm"));
         assert_eq!(short_date(date("2025-11-15"), today), "Nov 15 2025");
 
-        let detail = moment_detail_window(&moment);
+        let detail = moment_detail_window(&moment, today);
         crate::command::window::assert_commands_parse(&detail);
-        assert!(detail.intro.unwrap().contains("Date: 2026-11-15"));
-        assert!(moments(&[], "None.").starts_with("None."));
+        crate::command::readable::assert_window_readable(&detail);
+        assert!(detail.intro.unwrap().starts_with("Date: Nov 15\n"));
+        let list = moments(std::slice::from_ref(&moment), "None.", today);
+        crate::command::readable::assert_readable(&list);
+        assert_eq!(list, "Moments:\nNov 15 | Hiked Mount Tam with Sam");
+        assert!(moments(&[], "None.", today).starts_with("None."));
     }
 }

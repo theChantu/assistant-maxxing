@@ -1414,20 +1414,19 @@ mod tests {
         let created = fixture
             .telegram_execute("/remember Prefers jasmine tea", "telegram-remember")
             .await;
-        let id = created
-            .display
-            .render()
-            .strip_prefix("Memory created: ")
-            .unwrap()
-            .to_owned();
+        let id = fixture.memory_id(&created).await;
 
         let listed = fixture
             .execute("http-memory-list", json!({"input": "/memory explicit"}))
             .await;
         assert_eq!(listed.status(), StatusCode::OK);
         let listed: ExecuteResponse = json_from_response(listed).await;
-        assert!(listed.outcome.contains(&id));
-        assert!(listed.outcome.contains("explicit | other"));
+        assert!(!listed.outcome.contains(&id));
+        assert!(
+            listed
+                .outcome
+                .contains("Prefers jasmine tea | active | explicit | other")
+        );
 
         let shown = fixture
             .execute(
@@ -1745,21 +1744,11 @@ mod tests {
         let first = fixture
             .telegram_execute("/remember Duplicate content", "duplicate-one")
             .await;
-        let first_id = first
-            .display
-            .render()
-            .strip_prefix("Memory created: ")
-            .unwrap()
-            .to_owned();
+        let first_id = fixture.memory_id(&first).await;
         let second = fixture
             .telegram_execute("/remember Different content", "duplicate-two")
             .await;
-        let second_id = second
-            .display
-            .render()
-            .strip_prefix("Memory created: ")
-            .unwrap()
-            .to_owned();
+        let second_id = fixture.memory_id(&second).await;
         let conflict = fixture
             .execute(
                 "memory-conflict",
@@ -2406,6 +2395,18 @@ mod tests {
                         .body(Body::from(serde_json::to_vec(&body).unwrap()))
                         .unwrap(),
                 )
+                .await
+                .unwrap()
+        }
+
+        /// The id of the memory `remembered` reports, looked up by its content.
+        async fn memory_id(&self, remembered: &CommandOutcome) -> String {
+            let rendered = remembered.display.render();
+            let content = rendered.strip_prefix("Remembered: ").unwrap();
+            sqlx::query_scalar("SELECT id FROM memories WHERE user_id = ? AND content = ?")
+                .bind(self.user_id)
+                .bind(content)
+                .fetch_one(&self.pool)
                 .await
                 .unwrap()
         }

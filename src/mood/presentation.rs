@@ -43,17 +43,18 @@ fn label(entry: &MoodEntry) -> String {
     }
 }
 
-pub(crate) fn entries(entries: &[MoodEntry], days: i64, timezone: Tz) -> String {
+pub(crate) fn entries(
+    entries: &[MoodEntry],
+    days: i64,
+    timezone: Tz,
+    now: DateTime<Utc>,
+) -> String {
     let mut output = summary(entries, days);
     for entry in entries {
         output.push_str(&format!(
-            "\n{} | {} | {}",
-            entry
-                .logged_at
-                .with_timezone(&timezone)
-                .format("%Y-%m-%d %H:%M"),
+            "\n{} | {}",
+            short_time(entry.logged_at, timezone, now),
             label(entry),
-            entry.id
         ));
     }
     output
@@ -120,6 +121,10 @@ mod tests {
         }
     }
 
+    fn entries_text(logged: &[MoodEntry]) -> String {
+        super::entries(logged, 7, chrono_tz::UTC, now())
+    }
+
     #[test]
     fn the_window_summarises_plainly_and_forgets_with_confirmation() {
         let entries = [
@@ -128,6 +133,10 @@ mod tests {
         ];
         let window = mood_window(&entries, "7d", 7, chrono_tz::UTC, now());
         crate::command::window::assert_commands_parse(&window);
+        crate::command::readable::assert_window_readable(&window);
+        let text = entries_text(&entries);
+        crate::command::readable::assert_readable(&text);
+        assert!(text.ends_with("| Good"));
         assert!(
             window
                 .intro

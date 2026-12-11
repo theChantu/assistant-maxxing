@@ -39,6 +39,21 @@ pub(crate) fn assert_readable(text: &str) {
     }
 }
 
+/// [`assert_readable`] for everything a window shows; its commands may carry ids.
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn assert_window_readable(window: &super::window::Window) {
+    let mut shown = vec![window.title.as_str(), window.empty.as_str()];
+    shown.extend(window.intro.as_deref());
+    for item in &window.items {
+        shown.push(&item.label);
+        shown.extend(item.meta.as_deref());
+        shown.extend(item.detail.iter().map(String::as_str));
+        shown.extend(item.actions.iter().map(|action| action.label.as_str()));
+    }
+    assert_readable(&shown.join("\n"));
+}
+
 /// The first UUID or ISO 8601 date in `text`.
 #[cfg(test)]
 fn unreadable(text: &str) -> Option<&str> {
