@@ -85,13 +85,18 @@ pub(crate) fn calendar_sources(sources: &[CalendarSource], now: DateTime<Utc>) -
     output
 }
 
-pub(crate) fn calendar_agenda(agenda: &CalendarAgenda, timezone: Tz, days: u32) -> String {
+pub(crate) fn calendar_agenda(
+    agenda: &CalendarAgenda,
+    timezone: Tz,
+    days: u32,
+    now: DateTime<Utc>,
+) -> String {
     let mut output = format!("Calendar agenda — next {days} day(s):");
     if agenda.events.is_empty() {
         output.push_str("\nNo events.");
     } else {
         for event in &agenda.events {
-            let line = format!("\n{}", calendar_event_line(event, timezone));
+            let line = format!("\n{}", calendar_event_line(event, timezone, now));
             if output.len().saturating_add(line.len()) > MAX_PROJECT_OUTPUT_BYTES {
                 return append_bounded_suffix(
                     output,
@@ -175,6 +180,7 @@ mod tests {
             },
             chrono_tz::UTC,
             7,
+            next,
         );
 
         assert!(output.contains("Calendar sync attention: 1"));

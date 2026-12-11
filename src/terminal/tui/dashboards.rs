@@ -120,13 +120,28 @@ pub(super) fn format_today_item(item: &TodayControlItem) -> String {
         summary.push_str("...");
     }
     format!(
-        "[{}] {} | {} | {}\n  {}",
-        item.kind,
-        item.id,
+        "[{}] {} | {}\n  {}",
+        item.kind.replace('_', " "),
         item.status,
-        item.when.as_deref().unwrap_or("no time"),
+        item.when
+            .as_deref()
+            .map_or_else(|| "no time".to_owned(), when),
         summary
     )
+}
+
+/// A time the control API sent, already in the owner's timezone, as the workspace shows times:
+/// "Dec 11 15:36", with the year when it isn't this year. Anything unparseable is shown as is.
+pub(super) fn when(value: &str) -> String {
+    use chrono::Datelike;
+    let Ok(at) = chrono::DateTime::parse_from_rfc3339(value) else {
+        return value.to_owned();
+    };
+    if at.year() == chrono::Utc::now().with_timezone(at.offset()).year() {
+        at.format("%b %-d %H:%M").to_string()
+    } else {
+        at.format("%b %-d %Y %H:%M").to_string()
+    }
 }
 
 pub(super) fn format_routines(state: &WorkspaceState) -> Dashboard {
@@ -150,7 +165,14 @@ pub(super) fn format_routines(state: &WorkspaceState) -> Dashboard {
                 state
                     .routine_runs
                     .iter()
-                    .map(format_routine_run)
+                    .map(|run| {
+                        let goal = state
+                            .routines
+                            .iter()
+                            .find(|routine| routine.routine_id == run.routine_id)
+                            .map(|routine| routine.goal.as_str());
+                        format_routine_run(run, goal)
+                    })
                     .collect::<Vec<_>>()
                     .join("\n\n")
             ),
@@ -164,10 +186,12 @@ pub(super) fn format_routines(state: &WorkspaceState) -> Dashboard {
 pub(super) fn format_routine_dashboard_item(item: &RoutineDashboardControlItem) -> String {
     format!(
         "{} | {} | {}\nNext: {} | Latest: {}\nRecent: {} delivered, {} failed, {} total | Pending actions: {}",
-        item.routine_id,
+        one_line_goal(&item.goal),
         item.health,
         item.routine_status,
-        item.next_run_at.as_deref().unwrap_or("none"),
+        item.next_run_at
+            .as_deref()
+            .map_or_else(|| "none".to_owned(), when),
         item.latest_run_status.as_deref().unwrap_or("none"),
         item.recent_delivered_count,
         item.recent_failed_count,
@@ -176,18 +200,33 @@ pub(super) fn format_routine_dashboard_item(item: &RoutineDashboardControlItem) 
     )
 }
 
-pub(super) fn format_routine_run(run: &RoutineRunControlItem) -> String {
+/// A routine's goal on one line, short enough to lead a row.
+fn one_line_goal(goal: &str) -> String {
+    let line = goal.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = line.chars();
+    let mut short = chars.by_ref().take(80).collect::<String>();
+    if chars.next().is_some() {
+        short.push_str("...");
+    }
+    short
+}
+
+/// One run, under the goal of the routine it belongs to (`routine` when it isn't listed).
+pub(super) fn format_routine_run(run: &RoutineRunControlItem, routine: Option<&str>) -> String {
     format!(
-        "{} | {} | {}\nRoutine: {} | Scheduled: {} | Created: {} | Terminal: {}\nAttempts: {} | Next retry: {} | Model requests: {} | Tool calls: {} | Proposals: {}\nDelivery: {} | Failure: {}",
-        run.id,
+        "{} | {} | {}\nScheduled: {} | Created: {} | Finished: {}\nAttempts: {} | Next retry: {} | Model requests: {} | Tool calls: {} | Proposals: {}\nDelivery: {} | Failure: {}",
+        routine.map_or_else(|| "A routine".to_owned(), one_line_goal),
         run.trigger,
         run.status,
-        run.routine_id,
-        run.scheduled_for,
-        run.created_at,
-        run.terminal_at.as_deref().unwrap_or("none"),
+        when(&run.scheduled_for),
+        when(&run.created_at),
+        run.terminal_at
+            .as_deref()
+            .map_or_else(|| "not yet".to_owned(), when),
         run.attempt_count,
-        run.next_retry_at.as_deref().unwrap_or("none"),
+        run.next_retry_at
+            .as_deref()
+            .map_or_else(|| "none".to_owned(), when),
         run.model_request_count,
         run.tool_call_count,
         run.proposal_count,
@@ -198,7 +237,7 @@ pub(super) fn format_routine_run(run: &RoutineRunControlItem) -> String {
 
 pub(super) fn format_inbox_item(item: &InboxControlItem) -> String {
     let marker = if item.unread { "NEW" } else { "READ" };
-    format!("[{marker}] {}\n{}", item.created_at, item.content)
+    format!("[{marker}] {}\n{}", when(&item.created_at), item.content)
 }
 
 pub(super) fn format_actions(state: &WorkspaceState) -> Dashboard {
@@ -221,14 +260,13 @@ pub(super) fn format_actions(state: &WorkspaceState) -> Dashboard {
 
 pub(super) fn format_action(action: &RoutineActionControlItem) -> String {
     format!(
-        "{} | {} | {}\nTool: {} | Attempts: {} | Created: {} | Expires: {}\n{}",
-        action.id,
+        "{}\n{} | {} | Tool: {} | Attempts: {} | Created: {} | Expires: {}",
+        action.summary,
         action.status,
         action.risk,
         action.tool_name,
         action.attempt_count,
-        action.created_at,
-        action.expires_at,
-        action.summary
+        when(&action.created_at),
+        when(&action.expires_at),
     )
 }

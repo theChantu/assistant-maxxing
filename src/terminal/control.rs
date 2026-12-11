@@ -444,7 +444,7 @@ async fn inbox(State(state): State<ControlState>) -> Json<InboxControlResponse> 
                     id: item.id.to_string(),
                     content: item.content,
                     unread: item.unread,
-                    created_at: item.created_at.to_rfc3339(),
+                    created_at: item.created_at.with_timezone(&user.timezone).to_rfc3339(),
                 })
                 .collect(),
         }),
@@ -481,8 +481,8 @@ async fn routine_actions(State(state): State<ControlState>) -> Json<RoutineActio
                     summary: action.summary,
                     status: action.status,
                     attempt_count: action.attempt_count,
-                    expires_at: action.expires_at.to_rfc3339(),
-                    created_at: action.created_at.to_rfc3339(),
+                    expires_at: action.expires_at.with_timezone(&user.timezone).to_rfc3339(),
+                    created_at: action.created_at.with_timezone(&user.timezone).to_rfc3339(),
                 })
                 .collect(),
         }),
@@ -527,9 +527,12 @@ async fn routine_dashboard(
                 .into_iter()
                 .map(|routine| RoutineDashboardControlItem {
                     routine_id: routine.routine_id,
+                    goal: routine.goal,
                     routine_status: routine.routine_status.as_str().to_owned(),
                     health: routine.health.as_str().to_owned(),
-                    next_run_at: routine.next_run_at.map(|value| value.to_rfc3339()),
+                    next_run_at: routine
+                        .next_run_at
+                        .map(|value| value.with_timezone(&user.timezone).to_rfc3339()),
                     latest_run_status: routine.latest_run_status,
                     recent_run_count: routine.recent_run_count,
                     recent_delivered_count: routine.recent_delivered_count,
@@ -544,11 +547,15 @@ async fn routine_dashboard(
                     routine_id: run.automation_id,
                     trigger: run.trigger.as_str().to_owned(),
                     status: run.status,
-                    scheduled_for: run.scheduled_for.to_rfc3339(),
-                    created_at: run.created_at.to_rfc3339(),
-                    terminal_at: run.terminal_at.map(|value| value.to_rfc3339()),
+                    scheduled_for: run.scheduled_for.with_timezone(&user.timezone).to_rfc3339(),
+                    created_at: run.created_at.with_timezone(&user.timezone).to_rfc3339(),
+                    terminal_at: run
+                        .terminal_at
+                        .map(|value| value.with_timezone(&user.timezone).to_rfc3339()),
                     attempt_count: run.attempt_count,
-                    next_retry_at: run.next_retry_at.map(|value| value.to_rfc3339()),
+                    next_retry_at: run
+                        .next_retry_at
+                        .map(|value| value.with_timezone(&user.timezone).to_rfc3339()),
                     failure_kind: run.failure_kind,
                     model_request_count: run.model_request_count,
                     tool_call_count: run.tool_call_count,
@@ -829,7 +836,8 @@ async fn today(State(state): State<ControlState>) -> Json<TodayControlResponse> 
             delivery.status.as_str()
         }
     });
-    let delivery_summary = presentation::today_delivery_settings(delivery.as_ref());
+    let delivery_summary =
+        presentation::today_delivery_settings(delivery.as_ref(), user.timezone, Utc::now());
     let snapshot = match state.services.today(&user, Utc::now()).await {
         Ok(snapshot) => snapshot,
         Err(_) => {
@@ -874,7 +882,7 @@ async fn today(State(state): State<ControlState>) -> Json<TodayControlResponse> 
                 section: "NEEDS ATTENTION".to_owned(),
                 id: routine.routine_id,
                 status: routine.health.as_str().to_owned(),
-                summary: "Routine health needs attention.".to_owned(),
+                summary: format!("Routine needs attention: {}", routine.goal),
                 when: routine
                     .next_run_at
                     .map(|value| value.with_timezone(&snapshot.timezone).to_rfc3339()),
@@ -1655,6 +1663,8 @@ pub(crate) struct TodayControlItem {
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct RoutineDashboardControlItem {
     pub(crate) routine_id: String,
+    /// What the routine is for, as the owner wrote it.
+    pub(crate) goal: String,
     pub(crate) routine_status: String,
     pub(crate) health: String,
     pub(crate) next_run_at: Option<String>,
@@ -1852,9 +1862,10 @@ mod tests {
     }
 
     #[test]
-    fn routine_dashboard_control_items_are_content_free() {
+    fn routine_dashboard_control_items_carry_no_run_output() {
         let item = RoutineDashboardControlItem {
             routine_id: "routine-id".to_owned(),
+            goal: "Check the news".to_owned(),
             routine_status: "active".to_owned(),
             health: "healthy".to_owned(),
             next_run_at: Some("2026-09-26T12:00:00Z".to_owned()),
@@ -1867,7 +1878,6 @@ mod tests {
 
         let value = serde_json::to_value(item).unwrap();
 
-        assert!(value.get("goal").is_none());
         assert!(value.get("model_output").is_none());
         assert!(value.get("arguments").is_none());
         assert!(value.get("result").is_none());
@@ -1899,7 +1909,7 @@ mod tests {
             local_date: "2026-09-27".to_owned(),
             timezone: "UTC".to_owned(),
             delivery_status: "active".to_owned(),
-            delivery_summary: "Scheduled Today delivery: active\nSchedule: daily at 08:00 UTC\nNext delivery: 2026-09-28T08:00:00+00:00".to_owned(),
+            delivery_summary: "Scheduled Today delivery: active\nSchedule: daily at 08:00 UTC\nNext delivery: Sep 28 08:00".to_owned(),
             items: Vec::new(),
         };
 

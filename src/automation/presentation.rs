@@ -457,6 +457,7 @@ mod tests {
             .unwrap();
         let output = agent_routine_dashboard(&[AgentRoutineDashboardItem {
             routine_id: "routine-id".to_owned(),
+            goal: "Check the news".to_owned(),
             routine_status: AutomationStatus::Active,
             health: AgentRoutineHealth::Healthy,
             next_run_at: Some(now),

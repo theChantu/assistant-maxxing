@@ -613,6 +613,7 @@ impl AutomationStore {
                 .map_err(|_| AutomationError::InvalidStoredValue("routine pending action count"))?;
             dashboard.push(AgentRoutineDashboardItem {
                 routine_id,
+                goal: routine.automation.content.clone(),
                 routine_status: routine.automation.status,
                 health: agent_routine_health(
                     routine.automation.status,

@@ -737,7 +737,7 @@ fn today_selection_survives_refresh_and_bounds_single_line_content() {
         dashboard
             .selected_text()
             .unwrap()
-            .starts_with("[approval] second")
+            .starts_with("[approval] pending | no time\n  ?second ")
     );
     let text = dashboard.text();
     assert!(text.contains("Scheduled Today delivery: active"));
@@ -823,10 +823,11 @@ fn action_review_preserves_selection_and_formats_safe_metadata() {
         dashboard
             .selected_text()
             .unwrap()
-            .starts_with("second | running | internal_write")
+            .starts_with("Review the quarterly plan\nrunning | internal_write")
     );
     let text = dashboard.text();
-    assert!(text.contains("Review the quarterly plan"));
+    assert!(text.contains("Created: Sep 24 2025 12:00 | Expires: Sep 25 2025 12:00"));
+    assert!(!text.contains("second"));
     assert!(!text.contains("arguments"));
 }
 
@@ -845,8 +846,8 @@ fn action_shortcuts_emit_only_shared_pending_decision_commands() {
 }
 
 #[test]
-fn routine_runs_format_only_status_metadata() {
-    let text = format_routine_run(&RoutineRunControlItem {
+fn routine_runs_show_their_routine_and_status_but_no_output() {
+    let run = RoutineRunControlItem {
         id: "run-id".to_owned(),
         routine_id: "routine-id".to_owned(),
         trigger: "manual".to_owned(),
@@ -861,11 +862,14 @@ fn routine_runs_format_only_status_metadata() {
         tool_call_count: 1,
         proposal_count: 1,
         delivery_status: Some("pending".to_owned()),
-    });
+    };
+    let text = format_routine_run(&run, Some("Check the news"));
 
-    assert!(text.contains("run-id | manual | queued"));
+    assert!(text.starts_with("Check the news | manual | queued"));
+    assert!(text.contains("Finished: not yet"));
     assert!(text.contains("Model requests: 2 | Tool calls: 1 | Proposals: 1"));
-    assert!(!text.contains("goal"));
+    assert!(!text.contains("run-id"));
+    assert!(format_routine_run(&run, None).starts_with("A routine | manual"));
     assert!(!text.contains("arguments"));
     assert!(!text.contains("result"));
 }
@@ -874,7 +878,8 @@ fn routine_runs_format_only_status_metadata() {
 fn routine_dashboard_formats_health_without_content() {
     let text = format_routine_dashboard_item(&routine("routine-id", "active"));
 
-    assert!(text.starts_with("routine-id | healthy | active"));
+    assert!(text.starts_with("Check the news | healthy | active"));
+    assert!(!text.contains("routine-id"));
     assert!(text.contains("3 delivered, 1 failed, 4 total"));
     assert!(!text.contains("goal"));
     assert!(!text.contains("output"));
@@ -882,6 +887,10 @@ fn routine_dashboard_formats_health_without_content() {
 
 #[test]
 fn routine_selection_survives_refresh_and_formats_the_selected_item() {
+    let routine = |id: &str, status: &str| RoutineDashboardControlItem {
+        goal: format!("Goal {id}"),
+        ..routine(id, status)
+    };
     let mut state = WorkspaceState::default();
     state.tab = Tab::Routines;
     state.replace_routines(vec![
@@ -899,7 +908,7 @@ fn routine_selection_survives_refresh_and_formats_the_selected_item() {
         format_routines(&state)
             .selected_text()
             .unwrap()
-            .starts_with("second | healthy | paused")
+            .starts_with("Goal second | healthy | paused")
     );
 }
 
@@ -933,6 +942,7 @@ fn routine_shortcuts_use_shared_commands_and_require_explicit_dst_resolution() {
 fn routine(id: &str, status: &str) -> RoutineDashboardControlItem {
     RoutineDashboardControlItem {
         routine_id: id.to_owned(),
+        goal: "Check the news".to_owned(),
         routine_status: status.to_owned(),
         health: "healthy".to_owned(),
         next_run_at: Some("2026-09-26T12:00:00Z".to_owned()),
@@ -950,7 +960,7 @@ fn today_item(kind: &str, id: &str) -> TodayControlItem {
         section: "NEEDS ATTENTION".to_owned(),
         id: id.to_owned(),
         status: "pending".to_owned(),
-        summary: format!("\u{1b}{} unsafe\nline", "x".repeat(140)),
+        summary: format!("\u{1b}{id} {} unsafe\nline", "x".repeat(140)),
         when: None,
     }
 }
@@ -963,8 +973,8 @@ fn action(id: &str, status: &str) -> RoutineActionControlItem {
         summary: "Review the quarterly plan".to_owned(),
         status: status.to_owned(),
         attempt_count: 0,
-        expires_at: "2026-09-25T12:00:00Z".to_owned(),
-        created_at: "2026-09-24T12:00:00Z".to_owned(),
+        expires_at: "2025-09-25T12:00:00Z".to_owned(),
+        created_at: "2025-09-24T12:00:00Z".to_owned(),
     }
 }
 

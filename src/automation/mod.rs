@@ -507,6 +507,8 @@ impl AgentRoutineHealth {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AgentRoutineDashboardItem {
     pub(crate) routine_id: String,
+    /// What the routine is for, as the owner wrote it.
+    pub(crate) goal: String,
     pub(crate) routine_status: AutomationStatus,
     pub(crate) health: AgentRoutineHealth,
     pub(crate) next_run_at: Option<DateTime<Utc>>,

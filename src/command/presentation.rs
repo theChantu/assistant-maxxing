@@ -26,7 +26,28 @@ const TODAY_PREVIEW_CHARS: usize = 120;
 
 const DELIVERY_CONTENT_BYTES: usize = 4_096;
 
-pub(crate) fn today(snapshot: &TodaySnapshot, now: DateTime<Utc>) -> String {
+/// Who reads the Today text. The owner sees what things are and when; the model also needs each
+/// item's id to act on it through its tools.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reader {
+    Owner,
+    Model,
+}
+
+impl Reader {
+    /// `line`, led by `id` when the model is reading.
+    fn line(self, id: impl std::fmt::Display, line: String) -> String {
+        match self {
+            Self::Owner => line,
+            Self::Model => format!("{id} | {line}"),
+        }
+    }
+}
+
+pub(crate) fn today(snapshot: &TodaySnapshot, reader: Reader, now: DateTime<Utc>) -> String {
+    let timezone = snapshot.timezone;
+    let time = |at: DateTime<Utc>| short_time(at, timezone, now);
+    let clock = |at: DateTime<Utc>| at.with_timezone(&timezone).format("%H:%M").to_string();
     let attention = snapshot
         .attention
         .iter()
@@ -34,49 +55,55 @@ pub(crate) fn today(snapshot: &TodaySnapshot, now: DateTime<Utc>) -> String {
             TodayAttention::Approval(approval) => format!(
                 "Approval: {} | expires {}",
                 today_preview(&approval.summary),
-                expiry(approval.expires_at_unix, snapshot.timezone, now),
+                short_unix_time(approval.expires_at_unix, timezone, now),
             ),
-            TodayAttention::RoutineAction(action) => format!(
-                "Routine action {} | {} | {} | {}",
-                action.id,
-                action.risk,
-                action.tool_name,
-                today_preview(&action.summary),
+            TodayAttention::RoutineAction(action) => reader.line(
+                &action.id,
+                format!(
+                    "Routine action: {} | {} | {}",
+                    today_preview(&action.summary),
+                    action.tool_name,
+                    action.risk,
+                ),
             ),
-            TodayAttention::Routine(routine) => format!(
-                "Routine {} | {}",
-                routine.routine_id,
-                routine.health.as_str(),
+            TodayAttention::Routine(routine) => reader.line(
+                &routine.routine_id,
+                format!(
+                    "Routine: {} | {}",
+                    today_preview(&routine.goal),
+                    routine.health.as_str()
+                ),
             ),
         })
         .collect::<Vec<_>>();
-    let overdue = snapshot
-        .overdue
-        .iter()
-        .map(|todo| today_todo(todo, snapshot.timezone))
-        .collect::<Vec<_>>();
-    let due_today = snapshot
-        .due_today
-        .iter()
-        .map(|todo| today_todo(todo, snapshot.timezone))
-        .collect::<Vec<_>>();
-    let focus = snapshot
-        .focus
-        .iter()
-        .map(|todo| today_todo(todo, snapshot.timezone))
-        .collect::<Vec<_>>();
+    let todo_line = |todo: &Todo| {
+        let due = todo.due_at.map_or_else(
+            || "no due date".to_owned(),
+            |due| format!("due {}", time(due)),
+        );
+        reader.line(
+            todo.id,
+            format!(
+                "{} | {} | {due}",
+                today_preview(&todo.title),
+                todo.priority.as_str()
+            ),
+        )
+    };
+    let overdue = snapshot.overdue.iter().map(todo_line).collect::<Vec<_>>();
+    let due_today = snapshot.due_today.iter().map(todo_line).collect::<Vec<_>>();
+    let focus = snapshot.focus.iter().map(todo_line).collect::<Vec<_>>();
     let reminders = snapshot
         .reminders
         .iter()
         .map(|reminder| {
-            format!(
-                "{} | {} | {}",
+            reader.line(
                 reminder.id,
-                reminder
-                    .due_at
-                    .with_timezone(&snapshot.timezone)
-                    .to_rfc3339(),
-                today_preview(&reminder.content)
+                format!(
+                    "{} | {}",
+                    time(reminder.due_at),
+                    today_preview(&reminder.content)
+                ),
             )
         })
         .collect::<Vec<_>>();
@@ -84,14 +111,13 @@ pub(crate) fn today(snapshot: &TodaySnapshot, now: DateTime<Utc>) -> String {
         .completed
         .iter()
         .map(|completed| {
-            format!(
-                "{} | {} | {}",
+            reader.line(
                 completed.todo.id,
-                completed
-                    .completed_at
-                    .with_timezone(&snapshot.timezone)
-                    .format("%H:%M"),
-                today_preview(&completed.todo.title)
+                format!(
+                    "{} | {}",
+                    clock(completed.completed_at),
+                    today_preview(&completed.todo.title)
+                ),
             )
         })
         .collect::<Vec<_>>();
@@ -101,16 +127,23 @@ pub(crate) fn today(snapshot: &TodaySnapshot, now: DateTime<Utc>) -> String {
         .map(|item| {
             let next_action = item.next_action.as_ref().map_or_else(
                 || "no next action".to_owned(),
-                |todo| format!("next {} | {}", todo.todo_id, today_preview(&todo.title)),
+                |todo| match reader {
+                    Reader::Owner => format!("next: {}", today_preview(&todo.title)),
+                    Reader::Model => {
+                        format!("next {} | {}", todo.todo_id, today_preview(&todo.title))
+                    }
+                },
             );
-            format!(
-                "{} | {} | overdue {} | routine attention {} | {} | {}",
+            reader.line(
                 item.health.project.id,
-                item.status.as_str(),
-                item.health.overdue_todos,
-                item.health.attention_routines,
-                next_action,
-                today_preview(&item.health.project.name),
+                format!(
+                    "{} | {} | overdue {} | routine attention {} | {}",
+                    today_preview(&item.health.project.name),
+                    item.status.as_str(),
+                    item.health.overdue_todos,
+                    item.health.attention_routines,
+                    next_action,
+                ),
             )
         })
         .collect::<Vec<_>>();
@@ -118,8 +151,19 @@ pub(crate) fn today(snapshot: &TodaySnapshot, now: DateTime<Utc>) -> String {
         .calendar
         .events
         .iter()
-        .map(|event| calendar_event_line(event, snapshot.timezone))
+        .map(|event| reader.line(event.id, calendar_event_line(event, timezone, now)))
         .collect::<Vec<_>>();
+    let event_title = |id: uuid::Uuid| {
+        snapshot
+            .calendar
+            .events
+            .iter()
+            .find(|event| event.id == id)
+            .map_or_else(
+                || "an event".to_owned(),
+                |event| today_preview(&event.title),
+            )
+    };
     let calendar_conflicts = snapshot
         .calendar
         .conflicts
@@ -127,16 +171,10 @@ pub(crate) fn today(snapshot: &TodaySnapshot, now: DateTime<Utc>) -> String {
         .map(|conflict| {
             format!(
                 "{} overlaps {} | {}–{}",
-                conflict.first_event_id,
-                conflict.second_event_id,
-                conflict
-                    .starts_at
-                    .with_timezone(&snapshot.timezone)
-                    .format("%H:%M"),
-                conflict
-                    .ends_at
-                    .with_timezone(&snapshot.timezone)
-                    .format("%H:%M"),
+                event_title(conflict.first_event_id),
+                event_title(conflict.second_event_id),
+                clock(conflict.starts_at),
+                clock(conflict.ends_at),
             )
         })
         .collect::<Vec<_>>();
@@ -145,20 +183,22 @@ pub(crate) fn today(snapshot: &TodaySnapshot, now: DateTime<Utc>) -> String {
         .sync_attention
         .iter()
         .map(|attention| {
-            format!(
-                "{} | {} | attempt {} | {}",
+            reader.line(
                 attention.source_id,
-                attention.status.as_str(),
-                attention.attempt,
-                today_preview(&attention.source_name),
+                format!(
+                    "{} | {} | attempt {}",
+                    today_preview(&attention.source_name),
+                    attention.status.as_str(),
+                    attention.attempt,
+                ),
             )
         })
         .collect::<Vec<_>>();
 
     let mut output = format!(
         "Today — {} ({})",
-        snapshot.local_date,
-        snapshot.timezone.name()
+        snapshot.local_date.format("%A, %b %-d"),
+        timezone.name()
     );
     push_today_section(
         &mut output,
@@ -209,10 +249,14 @@ pub(crate) fn today(snapshot: &TodaySnapshot, now: DateTime<Utc>) -> String {
 }
 
 pub(crate) fn today_delivery(snapshot: &TodaySnapshot, now: DateTime<Utc>) -> String {
-    truncate_utf8_bytes(today(snapshot, now), DELIVERY_CONTENT_BYTES)
+    truncate_utf8_bytes(today(snapshot, Reader::Owner, now), DELIVERY_CONTENT_BYTES)
 }
 
-pub(crate) fn today_delivery_settings(delivery: Option<&Automation>) -> String {
+pub(crate) fn today_delivery_settings(
+    delivery: Option<&Automation>,
+    timezone: Tz,
+    now: DateTime<Utc>,
+) -> String {
     let Some(delivery) = delivery else {
         return "Scheduled Today delivery: off".to_owned();
     };
@@ -225,7 +269,7 @@ pub(crate) fn today_delivery_settings(delivery: Option<&Automation>) -> String {
                 .unwrap_or("unknown"),
             delivery
                 .attention_local_date
-                .map(|date| date.to_string())
+                .map(|date| short_date(date, now.with_timezone(&timezone).date_naive()))
                 .unwrap_or_else(|| "unknown date".to_owned()),
         )
     } else {
@@ -241,21 +285,9 @@ pub(crate) fn today_delivery_settings(delivery: Option<&Automation>) -> String {
         crate::automation::presentation::recurrence(delivery),
         delivery
             .next_run_at
-            .map(|value| value.to_rfc3339())
+            .map(|at| short_time(at, timezone, now))
             .unwrap_or_else(|| "none".to_owned()),
         attention,
-    )
-}
-
-fn today_todo(todo: &Todo, timezone: Tz) -> String {
-    format!(
-        "{} | {} | {} | {}",
-        todo.id,
-        todo.priority.as_str(),
-        todo.due_at
-            .map(|due| due.with_timezone(&timezone).to_rfc3339())
-            .unwrap_or_else(|| "no due date".to_owned()),
-        today_preview(&todo.title)
     )
 }
 
@@ -422,22 +454,30 @@ pub(crate) fn api_token_window(
     window
 }
 
-pub(crate) fn calendar_event_line(event: &CalendarEvent, timezone: Tz) -> String {
+/// One calendar event: when, which calendar, and what.
+pub(crate) fn calendar_event_line(
+    event: &CalendarEvent,
+    timezone: Tz,
+    now: DateTime<Utc>,
+) -> String {
+    let starts = event.starts_at.with_timezone(&timezone);
     let when = if event.all_day {
         format!(
             "{} all day",
-            event.starts_at.with_timezone(&timezone).date_naive()
+            short_date(
+                starts.date_naive(),
+                now.with_timezone(&timezone).date_naive()
+            )
         )
     } else {
         format!(
             "{} to {}",
-            event.starts_at.with_timezone(&timezone).to_rfc3339(),
-            event.ends_at.with_timezone(&timezone).to_rfc3339(),
+            short_time(event.starts_at, timezone, now),
+            event.ends_at.with_timezone(&timezone).format("%H:%M"),
         )
     };
     format!(
-        "{} | {} | {} | {}",
-        event.id,
+        "{} | {} | {}",
         when,
         today_preview(&event.source_name),
         today_preview(&event.title),
@@ -457,7 +497,7 @@ pub(crate) fn approvals(
             let detail = if approval.status == "pending_decision" {
                 format!(
                     "Expires {}",
-                    expiry(approval.expires_at_unix, timezone, now)
+                    short_unix_time(approval.expires_at_unix, timezone, now)
                 )
             } else {
                 format!("Execution: {}", approval.status)
@@ -521,23 +561,7 @@ pub(crate) fn one_line(value: &str) -> String {
     truncate_chars(&safe_content(&joined), 120)
 }
 
-/// When an approval stops waiting for a decision, read at a glance.
-fn expiry(expires_at_unix: i64, timezone: Tz, now: DateTime<Utc>) -> String {
-    DateTime::from_timestamp(expires_at_unix, 0)
-        .map_or_else(|| "unknown".to_owned(), |at| short_time(at, timezone, now))
-}
-
-/// A time as the owner reads it at a glance: "Aug 20 07:00", with the year when it isn't this
-/// year.
-pub(crate) fn short_time(at: DateTime<Utc>, timezone: Tz, now: DateTime<Utc>) -> String {
-    use chrono::Datelike;
-    let local = at.with_timezone(&timezone);
-    if local.year() == now.with_timezone(&timezone).year() {
-        local.format("%b %-d %H:%M").to_string()
-    } else {
-        local.format("%b %-d %Y %H:%M").to_string()
-    }
-}
+pub(crate) use super::readable::{short_date, short_time, short_unix_time};
 
 pub(crate) fn truncate_chars(value: &str, max_chars: usize) -> String {
     let mut chars = value.chars();
@@ -745,6 +769,7 @@ mod tests {
         }];
         let routines = [AgentRoutineDashboardItem {
             routine_id: "routine-id".to_owned(),
+            goal: "Check the news".to_owned(),
             routine_status: AutomationStatus::Active,
             health: AgentRoutineHealth::Degraded,
             next_run_at: None,
@@ -757,40 +782,44 @@ mod tests {
             recent_failed_count: 1,
             pending_action_count: 0,
         }];
-        let output = today(
-            &TodaySnapshot::build(
-                TodaySources {
-                    todos: vec![base, overdue],
-                    completed: vec![CompletedTodo {
-                        todo: completed_todo,
-                        completed_at: now,
-                    }],
-                    reminders: vec![reminder],
-                    approvals: approvals.into(),
-                    routine_actions: Vec::new(),
-                    routines: routines.into(),
-                    projects: Vec::new(),
-                    calendar: crate::calendar::CalendarAgenda {
-                        events: Vec::new(),
-                        conflicts: Vec::new(),
-                        free_windows: Vec::new(),
-                        sync_attention: Vec::new(),
-                    },
+        let snapshot = TodaySnapshot::build(
+            TodaySources {
+                todos: vec![base, overdue],
+                completed: vec![CompletedTodo {
+                    todo: completed_todo,
+                    completed_at: now,
+                }],
+                reminders: vec![reminder],
+                approvals: approvals.into(),
+                routine_actions: Vec::new(),
+                routines: routines.into(),
+                projects: Vec::new(),
+                calendar: crate::calendar::CalendarAgenda {
+                    events: Vec::new(),
+                    conflicts: Vec::new(),
+                    free_windows: Vec::new(),
+                    sync_attention: Vec::new(),
                 },
-                chrono_tz::America::New_York,
-                now,
-            ),
+            },
+            chrono_tz::America::New_York,
             now,
         );
+        let output = today(&snapshot, Reader::Owner, now);
 
-        assert!(output.starts_with("Today — 2026-08-20 (America/New_York)"));
+        crate::command::readable::assert_readable(&output);
+        assert!(output.starts_with("Today — Thursday, Aug 20 (America/New_York)"));
         assert!(output.contains("Approval: Send update | expires Aug 20 "));
         assert!(!output.contains("approval-id"));
-        assert!(output.contains("Routine routine-id | degraded"));
+        assert!(output.contains("Routine: Check the news | degraded"));
+        assert!(!output.contains("routine-id"));
         assert!(output.contains("OVERDUE\n- "));
         assert!(output.contains("DUE TODAY\n- "));
         assert!(output.contains("Call the dentist"));
         assert!(output.contains("Shipped feature"));
+
+        // The model reads the same items with the ids it needs to act on them.
+        let for_model = today(&snapshot, Reader::Model, now);
+        assert!(for_model.contains("routine-id | Routine: Check the news | degraded"));
     }
 
     #[test]

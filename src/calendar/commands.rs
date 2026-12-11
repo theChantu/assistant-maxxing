@@ -217,6 +217,7 @@ pub(crate) async fn execute(
                 &agenda,
                 user.timezone,
                 days,
+                context.now,
             )))
         }
     }

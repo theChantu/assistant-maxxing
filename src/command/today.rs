@@ -70,6 +70,7 @@ pub(crate) async fn execute(
             };
             Ok(display(crate::command::presentation::today(
                 &snapshot,
+                crate::command::presentation::Reader::Owner,
                 context.now,
             )))
         }
@@ -82,7 +83,11 @@ pub(crate) async fn execute(
                         Err(error) => return automation_failure(error),
                     };
                     Ok(display(
-                        crate::command::presentation::today_delivery_settings(delivery.as_ref()),
+                        crate::command::presentation::today_delivery_settings(
+                            delivery.as_ref(),
+                            user.timezone,
+                            context.now,
+                        ),
                     ))
                 }
                 ["set", "daily", time] => {

@@ -8,6 +8,7 @@ pub(crate) mod outcome;
 pub(crate) mod parser;
 pub(crate) mod prelude;
 pub(crate) mod presentation;
+pub(crate) mod readable;
 pub(crate) mod settings;
 pub(crate) mod today;
 pub(crate) mod window;

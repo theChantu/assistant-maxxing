@@ -296,7 +296,7 @@ pub(super) fn start_today_operation(
             return;
         }
     };
-    state.today_notice = Some(format!("Working on {} {}...", item.kind, item.id));
+    state.today_notice = Some(format!("Working on {}...", item.summary));
     state.start_command(
         client,
         command,
