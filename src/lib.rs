@@ -28,6 +28,11 @@ mod proactive;
 mod project;
 #[allow(
     dead_code,
+    reason = "the index worker and the searches use it in the next steps"
+)]
+mod recall;
+#[allow(
+    dead_code,
     reason = "reminder creation is staged for the natural-language scheduling milestone"
 )]
 mod reminder;

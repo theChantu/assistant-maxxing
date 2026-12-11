@@ -18,6 +18,7 @@ use crate::{
     mood::store::MoodStore,
     proactive::store::ProactiveStore,
     project::store::ProjectStore,
+    recall::Recall,
     reminder::store::ReminderStore,
     skill::store::SkillStore,
     today::TodayLoader,
@@ -45,6 +46,8 @@ pub(crate) struct AppContext {
     pub(crate) moments: MomentStore,
     pub(crate) moods: MoodStore,
     pub(crate) calendars: CalendarService,
+    /// The embedding model once it has loaded; search is keyword-only until then.
+    pub(crate) recall: Recall,
     /// Present only when web search is configured.
     pub(crate) web: Option<WebService>,
 }
@@ -73,6 +76,7 @@ impl AppContext {
             moments: MomentStore::from_connection(db.clone()),
             moods: MoodStore::from_connection(db.clone()),
             calendars: CalendarService::from_connection(db.clone()),
+            recall: Recall::default(),
             web,
             delivery_locks,
         }

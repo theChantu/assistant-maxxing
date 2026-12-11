@@ -4,7 +4,10 @@ use chrono_tz::Tz;
 use reqwest::Url;
 use thiserror::Error;
 
-use crate::model::{ModelCapabilities, ProviderKind};
+use crate::{
+    model::{ModelCapabilities, ProviderKind},
+    recall::{RecallMode, RecallSettings},
+};
 
 const TELEGRAM_USER_ID_MAX: u64 = (1_u64 << 40) - 1;
 
@@ -20,6 +23,7 @@ pub struct Config {
     pub(crate) http: HttpSettings,
     pub(crate) local_ui: LocalUiSettings,
     pub(crate) web: Option<WebSettings>,
+    pub(crate) recall: RecallSettings,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -115,6 +119,7 @@ impl Config {
                 bind_address: optional_local_ui_bind_address(&mut lookup)?,
             },
             web: optional_web_settings(&mut lookup)?,
+            recall: recall_settings(&mut lookup)?,
         })
     }
 
@@ -141,6 +146,7 @@ impl fmt::Debug for Config {
             .field("http", &self.http)
             .field("local_ui", &self.local_ui)
             .field("web", &self.web)
+            .field("recall", &self.recall)
             .finish()
     }
 }
@@ -238,6 +244,8 @@ pub enum ConfigKey {
     TavilyApiKey,
     WebSearchDailyLimit,
     WebFetchDailyLimit,
+    Recall,
+    EmbeddingCacheDir,
 }
 
 impl ConfigKey {
@@ -262,6 +270,8 @@ impl ConfigKey {
             Self::TavilyApiKey => "TAVILY_API_KEY",
             Self::WebSearchDailyLimit => "WEB_SEARCH_DAILY_LIMIT",
             Self::WebFetchDailyLimit => "WEB_FETCH_DAILY_LIMIT",
+            Self::Recall => "RECALL",
+            Self::EmbeddingCacheDir => "EMBEDDING_CACHE_DIR",
         }
     }
 }
@@ -462,6 +472,20 @@ fn optional_local_ui_bind_address(
     Ok(address)
 }
 
+/// `RECALL` is `keyword` (the default) or `hybrid`; `EMBEDDING_CACHE_DIR` holds the model.
+fn recall_settings(
+    lookup: &mut impl FnMut(&str) -> Option<String>,
+) -> Result<RecallSettings, ConfigError> {
+    let mode = match optional_value(lookup, ConfigKey::Recall) {
+        None => RecallMode::Keyword,
+        Some(value) => RecallMode::parse(&value).ok_or(ConfigError::Invalid(ConfigKey::Recall))?,
+    };
+    let cache_dir = optional_value(lookup, ConfigKey::EmbeddingCacheDir)
+        .unwrap_or_else(|| ".fastembed_cache".to_owned())
+        .into();
+    Ok(RecallSettings { mode, cache_dir })
+}
+
 fn optional_web_settings(
     lookup: &mut impl FnMut(&str) -> Option<String>,
 ) -> Result<Option<WebSettings>, ConfigError> {
@@ -509,6 +533,7 @@ mod tests {
     use std::collections::HashMap;
 
     use crate::model::ProviderKind;
+    use crate::recall::RecallMode;
 
     use super::{Config, ConfigError, ConfigKey};
 
@@ -696,6 +721,32 @@ mod tests {
             .unwrap();
         assert_eq!(web.search_daily_limit, 7);
         assert_eq!(web.fetch_daily_limit, 11);
+    }
+
+    #[test]
+    fn recall_is_keyword_only_unless_hybrid_is_chosen() {
+        let load = |extra: &[(&'static str, &'static str)]| {
+            let mut values = HashMap::from([("TIMEZONE", "UTC")]);
+            values.extend(extra.iter().copied());
+            Config::from_lookup(|key| values.get(key).map(|value| value.to_string()))
+        };
+        let defaults = load(&[]).unwrap().recall;
+        assert_eq!(defaults.mode, RecallMode::Keyword);
+        assert_eq!(
+            defaults.cache_dir,
+            std::path::PathBuf::from(".fastembed_cache")
+        );
+
+        let hybrid = load(&[("RECALL", "hybrid"), ("EMBEDDING_CACHE_DIR", "models")])
+            .unwrap()
+            .recall;
+        assert_eq!(hybrid.mode, RecallMode::Hybrid);
+        assert_eq!(hybrid.cache_dir, std::path::PathBuf::from("models"));
+
+        assert_eq!(
+            load(&[("RECALL", "semantic")]).unwrap_err(),
+            ConfigError::Invalid(ConfigKey::Recall)
+        );
     }
 
     #[test]

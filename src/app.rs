@@ -83,6 +83,7 @@ pub struct App {
     summary_worker: Option<SummaryWorker>,
     proactive_worker: Option<ProactiveWorker>,
     calendar_sync_worker: CalendarSyncWorker,
+    recall: (crate::recall::Recall, crate::recall::RecallSettings),
     local_control_server: LocalControlServer,
     local_control_client: LocalControlClient,
     shutdown_request_tx: mpsc::Sender<()>,
@@ -255,6 +256,7 @@ impl App {
             summary_worker,
             proactive_worker,
             calendar_sync_worker,
+            recall: (ctx.recall.clone(), config.recall),
             local_control_server,
             local_control_client,
             shutdown_request_tx,
@@ -284,6 +286,7 @@ impl App {
             summary_worker,
             proactive_worker,
             calendar_sync_worker,
+            recall: (recall, recall_settings),
             local_control_server,
             local_control_client,
             shutdown_request_tx,
@@ -360,6 +363,12 @@ impl App {
                     .await
                     .map_err(AppError::from),
             )
+        });
+
+        let recall_shutdown = shutdown_rx.clone();
+        tasks.spawn(async move {
+            crate::recall::load(recall, recall_settings, recall_shutdown).await;
+            (Component::Recall, Ok(()))
         });
 
         let delivery_shutdown = shutdown_rx.clone();
@@ -596,6 +605,7 @@ enum Component {
     Summary,
     Proactive,
     CalendarSync,
+    Recall,
     LocalControl,
 }
 
@@ -612,6 +622,7 @@ impl fmt::Display for Component {
             Self::Summary => formatter.write_str("conversation summary worker"),
             Self::Proactive => formatter.write_str("proactive check-in worker"),
             Self::CalendarSync => formatter.write_str("calendar refresh worker"),
+            Self::Recall => formatter.write_str("embedding model loader"),
             Self::LocalControl => formatter.write_str("local UI control server"),
         }
     }

@@ -19,6 +19,7 @@ chrono-tz = "0.10.4"
 clap = { version = "4.5.47", features = ["derive"] }
 crossterm = { version = "0.28.1", features = ["event-stream"] }
 dotenvy = "0.15.7"
+fastembed = { version = "7", default-features = false, features = ["hf-hub-rustls-tls", "ort-download-binaries-rustls-tls", "onnx", "fancy-regex"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = "0.3.4"
 jsonwebtoken = { version = "10", default-features = false, features = ["aws_lc_rs"] }

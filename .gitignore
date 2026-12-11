@@ -4,3 +4,4 @@ AGENTS.md
 .env
 /*.db
 /*.db-*
+/.fastembed_cache
