@@ -416,7 +416,10 @@ impl ConversationStore {
             query = query
                 .filter(message_entity::Column::Sequence.gt(i64::from(summary.through_sequence)));
         }
-        let rows = query.limit(41).all(&transaction).await?;
+        let rows = query
+            .limit(super::context::MAX_HISTORY_MESSAGES as u64 + 1)
+            .all(&transaction)
+            .await?;
         if rows.is_empty() {
             return Err(ConversationError::NotFound);
         }
@@ -1929,7 +1932,10 @@ impl ConversationStore {
                     message_entity::Column::Sequence.gt(i64::from(summary.through_sequence)),
                 );
             }
-            let rows = query.limit(41).all(&transaction).await?;
+            let rows = query
+                .limit(super::context::MAX_HISTORY_MESSAGES as u64 + 1)
+                .all(&transaction)
+                .await?;
             (summary, rows)
         } else {
             (None, Vec::new())
@@ -2485,6 +2491,11 @@ struct SummaryTargetRow {
 }
 
 #[derive(FromQueryResult)]
+struct UnsummarizedRow {
+    unsummarized: i64,
+}
+
+#[derive(FromQueryResult)]
 struct ApprovalSummaryRow {
     id: String,
     approval_summary: String,
@@ -2943,6 +2954,44 @@ async fn enqueue_summary_job_orm<C: ConnectionTrait>(
     output_message_id: &str,
     now_unix: i64,
 ) -> Result<(), ConversationError> {
+    let unsummarized = UnsummarizedRow::find_by_statement(Statement::from_sql_and_values(
+        DbBackend::Sqlite,
+        r#"
+        SELECT COUNT(*) AS unsummarized FROM messages
+        WHERE user_id = ? AND conversation_id = ?
+            AND sequence <= (
+                SELECT sequence FROM messages
+                WHERE id = ? AND user_id = ? AND conversation_id = ?
+            )
+            AND sequence > MAX(
+                COALESCE((
+                    SELECT through_sequence FROM conversation_summaries
+                    WHERE conversation_id = ? AND user_id = ?
+                ), 0),
+                COALESCE((
+                    SELECT requested_through_sequence FROM conversation_summary_jobs
+                    WHERE conversation_id = ? AND user_id = ?
+                ), 0)
+            )
+        "#,
+        [
+            user_id.into(),
+            conversation_id.into(),
+            output_message_id.into(),
+            user_id.into(),
+            conversation_id.into(),
+            conversation_id.into(),
+            user_id.into(),
+            conversation_id.into(),
+            user_id.into(),
+        ],
+    ))
+    .one(connection)
+    .await?
+    .map_or(0, |row| row.unsummarized);
+    if unsummarized <= i64::from(super::summary::SUMMARY_HIGH_WATER_MESSAGES) {
+        return Ok(());
+    }
     let target = SummaryTargetRow::find_by_statement(Statement::from_sql_and_values(
         DbBackend::Sqlite,
         r#"

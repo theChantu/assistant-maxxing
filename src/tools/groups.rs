@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Value, json};
 
 use super::{Tool, ToolContext, ToolError, ToolFuture, ToolRisk};
-use crate::model::types::{MessageRole, ModelMessage, ToolDefinition};
+use crate::model::types::{ModelMessage, ToolDefinition};
 
 pub(crate) const USE_TOOLS: &str = "use_tools";
 
@@ -75,13 +75,12 @@ impl ToolGroup {
     }
 }
 
-/// Groups the model loaded with `use_tools` since the owner's latest message.
+/// Groups the model loaded with `use_tools` anywhere in the messages sent, so a group stays
+/// offered for as long as the turn that loaded it is in the history. Dropping it on the next turn
+/// would change the tool list, which comes first in the prompt, and miss the provider's prompt
+/// cache for everything after it.
 pub(crate) fn requested_groups(messages: &[ModelMessage]) -> BTreeSet<ToolGroup> {
-    let turn_start = messages
-        .iter()
-        .rposition(|message| message.role == MessageRole::User)
-        .map_or(0, |index| index + 1);
-    messages[turn_start..]
+    messages
         .iter()
         .flat_map(|message| &message.tool_calls)
         .filter(|call| call.name == USE_TOOLS)
@@ -233,7 +232,7 @@ mod tests {
     }
 
     #[test]
-    fn loaded_groups_last_only_until_the_owners_next_message() {
+    fn loaded_groups_stay_offered_while_the_loading_turn_is_in_the_history() {
         let user = ModelMessage::text(MessageRole::User, "hi");
         let loaded = vec![user.clone(), load(json!(["calendar", "nonsense"]))];
         assert_eq!(
@@ -241,8 +240,15 @@ mod tests {
             [ToolGroup::Calendar]
         );
 
-        let next_turn = [loaded, vec![user]].concat();
-        assert!(requested_groups(&next_turn).is_empty());
+        let next_turn = [loaded, vec![user.clone()]].concat();
+        assert_eq!(
+            requested_groups(&next_turn).into_iter().collect::<Vec<_>>(),
+            [ToolGroup::Calendar]
+        );
+        assert!(
+            requested_groups(&[user]).is_empty(),
+            "gone once summarised away"
+        );
     }
 
     #[test]

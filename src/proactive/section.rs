@@ -13,6 +13,10 @@ impl ContextSection for RecentCheckIns {
             Ok(prompt(&recent))
         })
     }
+
+    fn volatile(&self) -> bool {
+        true
+    }
 }
 
 fn prompt(check_ins: &[RecentCheckIn]) -> Option<String> {

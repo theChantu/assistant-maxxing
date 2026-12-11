@@ -27,22 +27,56 @@ pub(crate) trait ContextSection: Send + Sync {
     /// The section's text for this turn, or `None` to add nothing. Owner data must be passed as
     /// JSON data, never as instructions.
     fn render<'a>(&'a self, turn: &'a TurnInfo<'a>) -> SectionFuture<'a>;
+
+    /// Whether the section changes from turn to turn on its own, such as a list of recent events.
+    /// Such sections go after the history instead of in the system prompt, so a change doesn't
+    /// invalidate the cached prompt prefix.
+    fn volatile(&self) -> bool {
+        false
+    }
 }
 
-/// The persona prompt followed by every non-empty section, in order, separated by blank lines.
+/// The system prompt, and the context that changes between turns, for one turn.
+pub(crate) struct ComposedPrompt {
+    pub(crate) system: String,
+    pub(crate) current_context: Option<String>,
+}
+
+impl ComposedPrompt {
+    /// A prompt with nothing that changes between turns.
+    #[cfg(test)]
+    pub(crate) fn system_only(system: impl Into<String>) -> Self {
+        Self {
+            system: system.into(),
+            current_context: None,
+        }
+    }
+}
+
+/// The persona prompt followed by every non-empty stable section, and the non-empty volatile
+/// sections apart, each in order and separated by blank lines.
 pub(crate) async fn compose(
     base: String,
     sections: &[std::sync::Arc<dyn ContextSection>],
     turn: &TurnInfo<'_>,
-) -> Result<String, ConversationError> {
-    let mut prompt = base;
+) -> Result<ComposedPrompt, ConversationError> {
+    let mut system = base;
+    let mut current: Vec<String> = Vec::new();
     for section in sections {
-        if let Some(text) = section.render(turn).await? {
-            prompt.push_str("\n\n");
-            prompt.push_str(&text);
+        let Some(text) = section.render(turn).await? else {
+            continue;
+        };
+        if section.volatile() {
+            current.push(text);
+        } else {
+            system.push_str("\n\n");
+            system.push_str(&text);
         }
     }
-    Ok(prompt)
+    Ok(ComposedPrompt {
+        system,
+        current_context: (!current.is_empty()).then(|| current.join("\n\n")),
+    })
 }
 
 #[cfg(test)]
@@ -51,11 +85,15 @@ mod tests {
 
     use super::*;
 
-    struct Fixed(Option<&'static str>);
+    struct Fixed(Option<&'static str>, bool);
 
     impl ContextSection for Fixed {
         fn render<'a>(&'a self, _turn: &'a TurnInfo<'a>) -> SectionFuture<'a> {
             Box::pin(async move { Ok(self.0.map(str::to_owned)) })
+        }
+
+        fn volatile(&self) -> bool {
+            self.1
         }
     }
 
@@ -68,17 +106,21 @@ mod tests {
             project: None,
         };
         let sections: Vec<Arc<dyn ContextSection>> = vec![
-            Arc::new(Fixed(Some("first"))),
-            Arc::new(Fixed(None)),
-            Arc::new(Fixed(Some("second"))),
+            Arc::new(Fixed(Some("first"), false)),
+            Arc::new(Fixed(Some("recent"), true)),
+            Arc::new(Fixed(None, false)),
+            Arc::new(Fixed(Some("second"), false)),
+            Arc::new(Fixed(Some("latest"), true)),
         ];
+        let composed = compose("persona".into(), &sections, &turn).await.unwrap();
+        assert_eq!(composed.system, "persona\n\nfirst\n\nsecond");
         assert_eq!(
-            compose("persona".into(), &sections, &turn).await.unwrap(),
-            "persona\n\nfirst\n\nsecond"
+            composed.current_context.as_deref(),
+            Some("recent\n\nlatest"),
+            "sections that change on their own stay out of the system prompt"
         );
-        assert_eq!(
-            compose("persona".into(), &[], &turn).await.unwrap(),
-            "persona"
-        );
+        let bare = compose("persona".into(), &[], &turn).await.unwrap();
+        assert_eq!(bare.system, "persona");
+        assert!(bare.current_context.is_none());
     }
 }

@@ -465,9 +465,22 @@ recent messages, recalled memories, your message, and the definitions of the off
 that uses tools makes several calls. Providers that cache prompts reuse the work for a prefix they
 saw recently and bill those tokens at a discount; `/usage` shows how many input tokens were cached.
 
-The request is ordered so consecutive calls share a long identical prefix: stable content first,
-the memories recalled for this turn and the new message last, and the always-offered tools first in
-a fixed order, with a loaded tool group added after them. With ChatGPT sign-in, each request also
+The request is ordered so consecutive calls share a long identical prefix: the always-offered
+tools first in a fixed order, then loaded tool groups, the system prompt, the summary and the
+history. Context that changes on its own (recent check-ins, recent moments, the mood hint), the
+memories recalled for this turn, and the new message come last. Three rules keep that prefix
+stable from turn to turn:
+
+- The summary is updated in batches, once 30 messages follow it, and then catches up to all but
+  the last 20. Between batches the summary and the start of the history stay the same.
+- A tool group the model loaded stays offered for as long as the turn that loaded it is in the
+  history, so the tool list doesn't change on the next turn.
+- Sections that change on their own sit after the history, so a new check-in or moment doesn't
+  invalidate it.
+
+The cache still resets when the conversation is idle for longer than the provider keeps it (about
+30 minutes for OpenAI), when the summary advances, and when you switch model or project, edit the
+companion's notes, or toggle low-energy mode. With ChatGPT sign-in, each request also
 carries a `prompt_cache_key` so newer models match the cache reliably. The key is a hash of the
 conversation (or, for check-ins, the owner), so it reveals nothing about you. Other providers don't
 get the key, because some OpenAI-compatible servers reject fields they don't know.

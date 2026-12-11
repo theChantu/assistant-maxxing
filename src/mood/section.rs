@@ -15,6 +15,10 @@ impl ContextSection for MoodHint {
             Ok(hard_week(&entries, turn.now).then(|| HINT.to_owned()))
         })
     }
+
+    fn volatile(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]

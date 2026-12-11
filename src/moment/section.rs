@@ -19,6 +19,10 @@ impl ContextSection for RecentMoments {
             Ok(prompt(&moments))
         })
     }
+
+    fn volatile(&self) -> bool {
+        true
+    }
 }
 
 fn prompt(moments: &[Moment]) -> Option<String> {

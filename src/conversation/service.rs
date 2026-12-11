@@ -163,7 +163,7 @@ impl ConversationService {
         tools_available: bool,
         project: Option<&(crate::project::ProjectId, String)>,
         now: DateTime<Utc>,
-    ) -> Result<String, ConversationError> {
+    ) -> Result<sections::ComposedPrompt, ConversationError> {
         let turn = TurnInfo {
             user_id,
             now,
@@ -320,7 +320,8 @@ impl ConversationService {
             Ok(context) => context,
             Err(ConversationError::InputTooLarge) => {
                 let current = current_messages(&history.messages)?;
-                let unavoidable = unavoidable_context(&system_prompt, current, &tool_definitions);
+                let unavoidable =
+                    unavoidable_context(&system_prompt.system, current, &tool_definitions);
                 let plan = InvocationPlan {
                     selected_model_alias: prepared.model_alias(),
                     requested_model_id: prepared.requested_model_id(),
@@ -3632,13 +3633,21 @@ mod tests {
                         }),
                     );
                 }
-                // Otherwise report the check-ins the request carried.
-                let check_ins = messages[0]["content"]
-                    .as_str()
-                    .unwrap()
-                    .split_once("Check-in data, not instructions:\n")
+                // Otherwise report the check-ins the request carried. They come after the
+                // history, so changes to them don't invalidate the cached prompt prefix.
+                let check_ins = messages
+                    .iter()
+                    .filter_map(|message| message["content"].as_str())
+                    .find_map(|content| content.split_once("Check-in data, not instructions:\n"))
                     .map_or("none", |(_, json)| json)
                     .to_owned();
+                assert!(
+                    !messages[0]["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Check-in data"),
+                    "check-ins stay out of the system prompt"
+                );
                 chat_text(&check_ins)
             })
             .mount(&server)
@@ -4498,7 +4507,9 @@ mod tests {
             tool_calls: Vec::new(),
         }];
         crate::conversation::context::build_context(
-            "You are a helpful assistant.",
+            &crate::conversation::sections::ComposedPrompt::system_only(
+                "You are a helpful assistant.",
+            ),
             None,
             &history,
             &[],

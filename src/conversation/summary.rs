@@ -29,6 +29,12 @@ use crate::{
 };
 
 pub(crate) const KEEP_RECENT_MESSAGES: u32 = 20;
+/// A summary is requested only once this many messages follow it (or the summary already
+/// requested), and then catches up to all but the last [`KEEP_RECENT_MESSAGES`]. Summarising in
+/// batches keeps the summary and the start of the history the same for several turns, so a
+/// provider's prompt cache keeps matching; moving them every turn would miss it every turn. It
+/// stays below the history limit so the summary can land before the history would overflow.
+pub(crate) const SUMMARY_HIGH_WATER_MESSAGES: u32 = 30;
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const CLAIM_LEASE: TimeDelta = TimeDelta::minutes(5);
 const INITIAL_RETRY_DELAY: Duration = Duration::from_secs(30);
@@ -924,7 +930,18 @@ mod tests {
         let conversations = ConversationStore::new(pool.clone());
         let mut latest_input = String::new();
         let mut conversation_id = String::new();
-        for index in 0..12 {
+        // Sixteen turns: the summary is requested only once 30 messages follow it.
+        for index in 0..16 {
+            if index == 15 {
+                assert!(
+                    SummaryStore::new(pool.clone())
+                        .claim_next(timestamp())
+                        .await
+                        .unwrap()
+                        .is_none(),
+                    "no summary below the high-water mark"
+                );
+            }
             let completed = complete_turn(
                 &conversations,
                 admin.id,
@@ -957,35 +974,35 @@ mod tests {
             .await
             .unwrap();
 
-        let second = summaries
-            .claim_next(timestamp())
-            .await
-            .unwrap()
-            .expect("newer requested boundary should remain pending");
-        assert_eq!(second.claim_through_sequence, 4);
-        summaries
-            .finish_claim(
-                &second,
-                "The first two exchanges were completed.",
-                "summary",
-                "summary-model",
-                timestamp(),
-            )
-            .await
-            .unwrap();
-        assert!(summaries.claim_next(timestamp()).await.unwrap().is_none());
+        // It catches up one exchange at a time, to all but the last 20 messages.
+        let mut through = first.claim_through_sequence;
+        while let Some(next) = summaries.claim_next(timestamp()).await.unwrap() {
+            assert_eq!(next.claim_through_sequence, through + 2);
+            through = next.claim_through_sequence;
+            summaries
+                .finish_claim(
+                    &next,
+                    "The earlier exchanges were completed.",
+                    "summary",
+                    "summary-model",
+                    timestamp(),
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(through, 12);
 
         let context = conversations
             .context_messages(admin.id, &conversation_id, &latest_input)
             .await
             .unwrap();
         let summary = context.summary.expect("summary should be available");
-        assert_eq!(summary.through_sequence, 4);
-        assert_eq!(summary.version, 2);
+        assert_eq!(summary.through_sequence, 12);
+        assert_eq!(summary.version, 6);
         assert_eq!(context.messages.len(), 19);
         assert_eq!(
             context.messages[0].content.as_deref(),
-            Some("user message 2")
+            Some("user message 6")
         );
         assert!(
             conversations
@@ -1036,7 +1053,7 @@ mod tests {
             .await
             .unwrap();
         sqlx::query(
-            "UPDATE conversation_summaries SET version = 3, content = 'newer summary' WHERE conversation_id = ?",
+            "UPDATE conversation_summaries SET version = 7, content = 'newer summary' WHERE conversation_id = ?",
         )
         .bind(&conversation_id)
         .execute(&pool)
@@ -1056,7 +1073,7 @@ mod tests {
             .summary
             .as_ref()
             .expect("summary should be included in owner export");
-        assert_eq!(exported_summary.version, 3);
+        assert_eq!(exported_summary.version, 7);
         assert_eq!(exported_summary.content, "newer summary");
         assert!(!format!("{export:?}").contains("newer summary"));
 
@@ -1090,7 +1107,7 @@ mod tests {
             .await
             .unwrap();
         let conversations = ConversationStore::new(pool.clone());
-        for index in 0..11 {
+        for index in 0..16 {
             complete_turn(
                 &conversations,
                 admin.id,
@@ -1160,7 +1177,7 @@ mod tests {
             .await
             .unwrap();
         let conversations = ConversationStore::new(pool.clone());
-        for index in 0..11 {
+        for index in 0..16 {
             complete_turn(
                 &conversations,
                 admin.id,
@@ -1282,7 +1299,7 @@ mod tests {
             .await
             .unwrap();
         let conversations = ConversationStore::new(pool.clone());
-        for index in 0..11 {
+        for index in 0..16 {
             complete_turn(
                 &conversations,
                 admin.id,
