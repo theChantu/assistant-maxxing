@@ -5,218 +5,92 @@ use chrono_tz::Tz;
 use uuid::Uuid;
 
 use crate::{
-    api_token::{
-        ApiTokenError, ApiTokenId, ApiTokenMetadata, ApiTokenStore, CreatedApiToken, authenticate,
-    },
+    api_token::{ApiTokenError, ApiTokenId, ApiTokenMetadata, CreatedApiToken, authenticate},
+    app_context::AppContext,
     automation::{
         AgentActionDecisionRequest, AgentActionSummary, AgentRoutine, AgentRoutineDashboardItem,
         AgentRunActivity, AgentRunActivityDetail, Automation, AutomationError, AutomationId,
         AutomationListFilter, AutomationMutationOutcome, CreateAutomationRequest, RecurrenceRule,
-        ResumeResolution, RoutineActionPolicy, RoutineActionScope, service::AutomationService,
+        ResumeResolution, RoutineActionPolicy, RoutineActionScope,
     },
-    behavior::{BehaviorError, BehaviorSettings, BehaviorStore, CompanionProfile},
+    behavior::{BehaviorError, BehaviorSettings, CompanionProfile},
     calendar::{
-        CalendarAgenda, CalendarError, CalendarService, CalendarSource, CalendarSourceId,
-        CalendarSyncCadence,
+        CalendarAgenda, CalendarError, CalendarSource, CalendarSourceId, CalendarSyncCadence,
     },
-    companion::{
-        CompanionError, CompanionSelf, SaveOutcome, SelfFields, SelfRevision, Source,
-        store::CompanionStore,
-    },
+    companion::{CompanionError, CompanionSelf, SaveOutcome, SelfFields, SelfRevision, Source},
     conversation::{
         ApprovalAuditEvent, ApprovalDecision, ApprovalProvenance, ApprovalResult, ApprovalSummary,
         ConversationError, ConversationExport, ConversationSummary, InvocationOrigin, TurnOutcome,
         service::{ApprovalRequest, ConversationService},
     },
-    delivery::DeliveryOperationLocks,
-    follow_up::{CancelFollowUpOutcome, FollowUp, FollowUpError, FollowUpId, store::FollowUpStore},
+    follow_up::{CancelFollowUpOutcome, FollowUp, FollowUpError, FollowUpId},
     game_advisor::{self, GameAdvisorError, ReflectionAdvice, ReflectionAdviceInput},
     game_session::{GameSessionError, GameSessionId, GameSessionStore, IssuedGameSession},
-    identity::{ExecutionClaim, IdentityError, IdentityStore, InviteCode, User},
+    identity::{ExecutionClaim, IdentityError, InviteCode, User},
     memory::{
         CreateMemoryOutcome, EditMemoryOutcome, MemoryError, MemoryExport, MemoryFilter, MemoryId,
-        MemoryRecord, SupersedeMemoryOutcome, store::MemoryStore,
+        MemoryRecord, SupersedeMemoryOutcome,
     },
     model::{
         ModelProfile, ModelProvider, NewModelProfile, NewProvider,
-        catalog::{CatalogError, ModelCatalogStore, SelectableModels},
+        catalog::{CatalogError, SelectableModels},
     },
-    observability::{ObservabilityError, ObservabilityStore, UsageReport, UsageWindow},
-    proactive::{ProactiveError, ProactiveSettings, store::ProactiveStore},
+    observability::{ObservabilityError, UsageReport, UsageWindow},
+    proactive::{ProactiveError, ProactiveSettings},
     project::{
         Project, ProjectDetails, ProjectError, ProjectHealth, ProjectId, ProjectListFilter,
-        ProjectMutationOutcome, ProjectResourceKind, ProjectReviewItem, store::ProjectStore,
+        ProjectMutationOutcome, ProjectResourceKind, ProjectReviewItem,
     },
     reminder::{
         CancelReminderOutcome, Reminder, ReminderListFilter, SnoozeReminderOutcome,
-        store::{ReminderStore, StoreError as ReminderStoreError},
+        store::StoreError as ReminderStoreError,
     },
     skill::{
         Skill, SkillError, SkillRevisionInfo, SkillSaveOutcome, SkillSummary,
         file::{SkillFileError, SkillImportPreview},
-        store::SkillStore,
     },
-    terminal::{TerminalInboxError, TerminalInboxItem, TerminalInboxStore},
+    terminal::{TerminalInboxError, TerminalInboxItem},
     today::{TodayError, TodayLoader, TodaySnapshot},
     todo::{
         CreateTodoRequest, Todo, TodoDetails, TodoError, TodoId, TodoListFilter,
-        TodoMutationOutcome, TodoPatch, service::TodoService,
+        TodoMutationOutcome, TodoPatch,
     },
     transport::{DeliveryTarget, Principal, SourceEvent, Transport},
-    user_data::{RestoreSummary, UserDataArchive, UserDataError, UserDataStore},
+    user_data::{RestoreSummary, UserDataArchive, UserDataError},
 };
 
 #[derive(Clone)]
 pub(crate) struct ApplicationServices {
-    api_tokens: ApiTokenStore,
+    /// Every store, built once; features read what they need from here.
+    context: AppContext,
+    /// The conversation service, which also holds the assistant and its tools.
     conversations: ConversationService,
-    identities: IdentityStore,
-    behaviors: BehaviorStore,
-    observability: ObservabilityStore,
-    model_catalog: ModelCatalogStore,
-    memories: MemoryStore,
-    reminders: ReminderStore,
-    automations: AutomationService,
-    delivery_operation_locks: DeliveryOperationLocks,
-    todos: TodoService,
-    memory_model_alias: Option<String>,
-    proactive: ProactiveStore,
-    proactive_model_alias: Option<String>,
-    terminal_inbox: TerminalInboxStore,
-    projects: ProjectStore,
-    follow_ups: FollowUpStore,
-    skills: SkillStore,
-    companions: CompanionStore,
-    moments: crate::moment::store::MomentStore,
-    moods: crate::mood::store::MoodStore,
-    calendars: CalendarService,
-    user_data: UserDataStore,
     game_sessions: GameSessionStore,
     recall: crate::recall::RecallReporter,
-}
-
-pub(crate) struct ApplicationMemory {
-    store: MemoryStore,
-    model_alias: Option<String>,
-}
-
-pub(crate) struct ApplicationUserServices {
-    identities: IdentityStore,
-    behaviors: BehaviorStore,
-    observability: ObservabilityStore,
-    user_data: UserDataStore,
-}
-
-pub(crate) struct ApplicationProductivity {
-    reminders: ReminderStore,
-    delivery_operation_locks: DeliveryOperationLocks,
-    todos: TodoService,
-    automations: AutomationService,
-    proactive: ProactiveStore,
+    memory_model_alias: Option<String>,
     proactive_model_alias: Option<String>,
-    terminal_inbox: TerminalInboxStore,
-    projects: ProjectStore,
-    skills: SkillStore,
-    calendars: CalendarService,
-}
-
-impl ApplicationProductivity {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) const fn new(
-        reminders: ReminderStore,
-        delivery_operation_locks: DeliveryOperationLocks,
-        todos: TodoService,
-        automations: AutomationService,
-        proactive: ProactiveStore,
-        proactive_model_alias: Option<String>,
-        terminal_inbox: TerminalInboxStore,
-        projects: ProjectStore,
-        skills: SkillStore,
-        calendars: CalendarService,
-    ) -> Self {
-        Self {
-            reminders,
-            delivery_operation_locks,
-            todos,
-            automations,
-            proactive,
-            proactive_model_alias,
-            terminal_inbox,
-            projects,
-            skills,
-            calendars,
-        }
-    }
-}
-
-impl ApplicationMemory {
-    pub(crate) const fn new(store: MemoryStore, model_alias: Option<String>) -> Self {
-        Self { store, model_alias }
-    }
-}
-
-impl ApplicationUserServices {
-    pub(crate) const fn new(
-        identities: IdentityStore,
-        behaviors: BehaviorStore,
-        observability: ObservabilityStore,
-        user_data: UserDataStore,
-    ) -> Self {
-        Self {
-            identities,
-            behaviors,
-            observability,
-            user_data,
-        }
-    }
 }
 
 impl ApplicationServices {
     pub(crate) fn new(
-        api_tokens: ApiTokenStore,
+        context: AppContext,
         conversations: ConversationService,
-        users: ApplicationUserServices,
-        model_catalog: ModelCatalogStore,
-        memory: ApplicationMemory,
-        productivity: ApplicationProductivity,
+        memory_model_alias: Option<String>,
+        proactive_model_alias: Option<String>,
     ) -> Self {
         Self {
-            api_tokens,
+            context,
             conversations,
-            identities: users.identities,
-            behaviors: users.behaviors,
-            observability: users.observability,
-            model_catalog,
-            memories: memory.store,
-            reminders: productivity.reminders,
-            automations: productivity.automations,
-            delivery_operation_locks: productivity.delivery_operation_locks,
-            todos: productivity.todos,
-            memory_model_alias: memory.model_alias,
-            proactive: productivity.proactive,
-            proactive_model_alias: productivity.proactive_model_alias,
-            terminal_inbox: productivity.terminal_inbox,
-            follow_ups: FollowUpStore::from_connection(productivity.projects.connection()),
-            companions: CompanionStore::from_connection(productivity.projects.connection()),
-            moments: crate::moment::store::MomentStore::from_connection(
-                productivity.projects.connection(),
-            ),
-            moods: crate::mood::store::MoodStore::from_connection(
-                productivity.projects.connection(),
-            ),
-            projects: productivity.projects,
-            skills: productivity.skills,
-            calendars: productivity.calendars,
-            user_data: users.user_data,
             game_sessions: GameSessionStore::default(),
             recall: crate::recall::RecallReporter::default(),
+            memory_model_alias,
+            proactive_model_alias,
         }
     }
 
     /// Reports how search finds things for `/settings`, and recalls moments by meaning once the
     /// model has loaded.
     pub(crate) fn with_recall(mut self, recall: crate::recall::RecallReporter) -> Self {
-        self.moments = self.moments.clone().with_recall(recall.recall().clone());
         self.recall = recall;
         self
     }
@@ -238,7 +112,13 @@ impl ApplicationServices {
         credential: &str,
         now: DateTime<Utc>,
     ) -> Result<User, ApiTokenError> {
-        authenticate(&self.api_tokens, &self.identities, credential, now).await
+        authenticate(
+            &self.context.api_tokens,
+            &self.context.identities,
+            credential,
+            now,
+        )
+        .await
     }
 
     pub(crate) async fn create_api_token(
@@ -247,14 +127,14 @@ impl ApplicationServices {
         label: &str,
         now: DateTime<Utc>,
     ) -> Result<CreatedApiToken, ApiTokenError> {
-        self.api_tokens.create(user.id, label, now).await
+        self.context.api_tokens.create(user.id, label, now).await
     }
 
     pub(crate) async fn list_api_tokens(
         &self,
         user: &User,
     ) -> Result<Vec<ApiTokenMetadata>, ApiTokenError> {
-        self.api_tokens.list(user.id).await
+        self.context.api_tokens.list(user.id).await
     }
 
     pub(crate) async fn revoke_api_token(
@@ -263,14 +143,14 @@ impl ApplicationServices {
         token_id: ApiTokenId,
         now: DateTime<Utc>,
     ) -> Result<(), ApiTokenError> {
-        self.api_tokens.revoke(user.id, token_id, now).await
+        self.context.api_tokens.revoke(user.id, token_id, now).await
     }
 
     pub(crate) async fn resolve_principal(
         &self,
         principal: &Principal,
     ) -> Result<Option<User>, IdentityError> {
-        self.identities.resolve_principal(principal).await
+        self.context.identities.resolve_principal(principal).await
     }
 
     pub(crate) fn issue_game_session(
@@ -289,7 +169,7 @@ impl ApplicationServices {
         let Some(principal) = self.game_sessions.authenticate(credential, now) else {
             return Ok(None);
         };
-        self.identities.resolve_principal(&principal).await
+        self.context.identities.resolve_principal(&principal).await
     }
 
     pub(crate) fn refresh_game_session(
@@ -310,7 +190,8 @@ impl ApplicationServices {
         user: &User,
         transport: &Transport,
     ) -> Result<Option<DeliveryTarget>, IdentityError> {
-        self.identities
+        self.context
+            .identities
             .owned_delivery_target(user.id, transport)
             .await
     }
@@ -319,7 +200,7 @@ impl ApplicationServices {
         &self,
         user: &User,
     ) -> Result<BehaviorSettings, BehaviorError> {
-        self.behaviors.settings(user.id).await
+        self.context.behaviors.settings(user.id).await
     }
 
     pub(crate) async fn export_user_data(
@@ -328,8 +209,8 @@ impl ApplicationServices {
         now: DateTime<Utc>,
     ) -> Result<UserDataArchive, UserDataError> {
         let _conversation_guard = self.conversations.user_guard(user.id).await;
-        let _delivery_guard = self.delivery_operation_locks.guard(user.id).await;
-        self.user_data.export(user.id, now).await
+        let _delivery_guard = self.context.delivery_locks.guard(user.id).await;
+        self.context.user_data.export(user.id, now).await
     }
 
     pub(crate) async fn restore_user_data(
@@ -340,16 +221,17 @@ impl ApplicationServices {
         now: DateTime<Utc>,
     ) -> Result<RestoreSummary, UserDataError> {
         let _conversation_guard = self.conversations.user_guard(user.id).await;
-        let _delivery_guard = self.delivery_operation_locks.guard(user.id).await;
-        self.user_data
+        let _delivery_guard = self.context.delivery_locks.guard(user.id).await;
+        self.context
+            .user_data
             .restore(user.id, archive, idempotency_key, now)
             .await
     }
 
     pub(crate) async fn delete_account(&self, user: &User) -> Result<(), IdentityError> {
         let _conversation_guard = self.conversations.user_guard(user.id).await;
-        let _delivery_guard = self.delivery_operation_locks.guard(user.id).await;
-        self.identities.delete_account(user.id).await
+        let _delivery_guard = self.context.delivery_locks.guard(user.id).await;
+        self.context.identities.delete_account(user.id).await
     }
 
     pub(crate) async fn set_companion_profile(
@@ -358,7 +240,10 @@ impl ApplicationServices {
         profile: CompanionProfile,
         now: DateTime<Utc>,
     ) -> Result<(), BehaviorError> {
-        self.behaviors.set_profile(user.id, profile, now).await
+        self.context
+            .behaviors
+            .set_profile(user.id, profile, now)
+            .await
     }
 
     pub(crate) async fn set_low_energy_until(
@@ -367,7 +252,8 @@ impl ApplicationServices {
         until: Option<DateTime<Utc>>,
         now: DateTime<Utc>,
     ) -> Result<(), BehaviorError> {
-        self.behaviors
+        self.context
+            .behaviors
             .set_low_energy_until(user.id, until, now)
             .await
     }
@@ -377,7 +263,7 @@ impl ApplicationServices {
         user: &User,
         now: DateTime<Utc>,
     ) -> Result<(), BehaviorError> {
-        self.behaviors.reset(user.id, now).await
+        self.context.behaviors.reset(user.id, now).await
     }
 
     /// Live progress of running chat turns.
@@ -388,18 +274,18 @@ impl ApplicationServices {
     /// Moments are owner data with no rules across features, so their commands use the store
     /// directly.
     pub(crate) fn moments(&self) -> &crate::moment::store::MomentStore {
-        &self.moments
+        &self.context.moments
     }
 
     pub(crate) fn moods(&self) -> &crate::mood::store::MoodStore {
-        &self.moods
+        &self.context.moods
     }
 
     pub(crate) async fn companion_self(
         &self,
         user: &User,
     ) -> Result<CompanionSelf, CompanionError> {
-        self.companions.current(user.id).await
+        self.context.companions.current(user.id).await
     }
 
     pub(crate) async fn companion_revision(
@@ -407,14 +293,14 @@ impl ApplicationServices {
         user: &User,
         revision: u64,
     ) -> Result<SelfRevision, CompanionError> {
-        self.companions.revision(user.id, revision).await
+        self.context.companions.revision(user.id, revision).await
     }
 
     pub(crate) async fn companion_history(
         &self,
         user: &User,
     ) -> Result<Vec<SelfRevision>, CompanionError> {
-        self.companions.history(user.id).await
+        self.context.companions.history(user.id).await
     }
 
     /// Saves an owner edit made against `expected_revision`.
@@ -426,6 +312,7 @@ impl ApplicationServices {
         now: DateTime<Utc>,
     ) -> Result<CompanionSelf, CompanionError> {
         match self
+            .context
             .companions
             .save(user.id, fields, expected_revision, Source::Owner, None, now)
             .await?
@@ -440,7 +327,7 @@ impl ApplicationServices {
         user: &User,
         now: DateTime<Utc>,
     ) -> Result<CompanionSelf, CompanionError> {
-        self.companions.undo(user.id, now).await
+        self.context.companions.undo(user.id, now).await
     }
 
     pub(crate) async fn rollback_companion_self(
@@ -449,7 +336,10 @@ impl ApplicationServices {
         to_revision: u64,
         now: DateTime<Utc>,
     ) -> Result<CompanionSelf, CompanionError> {
-        self.companions.rollback(user.id, to_revision, now).await
+        self.context
+            .companions
+            .rollback(user.id, to_revision, now)
+            .await
     }
 
     pub(crate) async fn usage_report(
@@ -462,7 +352,8 @@ impl ApplicationServices {
         if all_users && !user.is_admin() {
             return Err(ObservabilityError::Forbidden);
         }
-        self.observability
+        self.context
+            .observability
             .report(user.id, all_users, window, now)
             .await
     }
@@ -474,9 +365,9 @@ impl ApplicationServices {
         now: DateTime<Utc>,
     ) -> Result<ReflectionAdvice, GameAdvisorError> {
         game_advisor::advise(
-            &self.model_catalog,
-            &self.behaviors,
-            &self.observability,
+            &self.context.model_catalog,
+            &self.context.behaviors,
+            &self.context.observability,
             user.id,
             input,
             now,
@@ -492,7 +383,8 @@ impl ApplicationServices {
         command_class: &str,
         now: DateTime<Utc>,
     ) -> Result<ExecutionClaim, IdentityError> {
-        self.identities
+        self.context
+            .identities
             .claim_execution(user, idempotency_key, payload_sha256, command_class, now)
             .await
     }
@@ -503,7 +395,8 @@ impl ApplicationServices {
         idempotency_key: &str,
         now: DateTime<Utc>,
     ) -> Result<(), IdentityError> {
-        self.identities
+        self.context
+            .identities
             .complete_execution(user, idempotency_key, now)
             .await
     }
@@ -514,7 +407,8 @@ impl ApplicationServices {
         idempotency_key: &str,
         now: DateTime<Utc>,
     ) -> Result<(), IdentityError> {
-        self.identities
+        self.context
+            .identities
             .fail_execution(user, idempotency_key, now)
             .await
     }
@@ -524,13 +418,14 @@ impl ApplicationServices {
         user: &User,
         idempotency_key: &str,
     ) -> Result<(), IdentityError> {
-        self.identities
+        self.context
+            .identities
             .release_execution(user, idempotency_key)
             .await
     }
 
     pub(crate) async fn is_ready(&self) -> Result<(), IdentityError> {
-        self.identities.is_ready().await
+        self.context.identities.is_ready().await
     }
 
     pub(crate) async fn redeem_invite(
@@ -540,7 +435,8 @@ impl ApplicationServices {
         timezone: Tz,
         now: DateTime<Utc>,
     ) -> Result<User, IdentityError> {
-        self.identities
+        self.context
+            .identities
             .redeem_invite(principal, token, timezone, now)
             .await
     }
@@ -550,7 +446,7 @@ impl ApplicationServices {
         user: &User,
         now: DateTime<Utc>,
     ) -> Result<InviteCode, IdentityError> {
-        self.identities.create_invite(user.id, now).await
+        self.context.identities.create_invite(user.id, now).await
     }
 
     #[allow(
@@ -563,7 +459,8 @@ impl ApplicationServices {
         principal: &Principal,
         now: DateTime<Utc>,
     ) -> Result<User, IdentityError> {
-        self.identities
+        self.context
+            .identities
             .link_principal(user.id, principal, now)
             .await
     }
@@ -574,8 +471,11 @@ impl ApplicationServices {
         target: &User,
         now: DateTime<Utc>,
     ) -> Result<(), IdentityError> {
-        let _guard = self.delivery_operation_locks.guard(target.id).await;
-        self.identities.disable_user(actor.id, target.id, now).await
+        let _guard = self.context.delivery_locks.guard(target.id).await;
+        self.context
+            .identities
+            .disable_user(actor.id, target.id, now)
+            .await
     }
 
     pub(crate) async fn update_timezone(
@@ -584,7 +484,8 @@ impl ApplicationServices {
         timezone: Tz,
         now: DateTime<Utc>,
     ) -> Result<(), IdentityError> {
-        self.identities
+        self.context
+            .identities
             .update_timezone(user.id, timezone, now)
             .await
     }
@@ -593,7 +494,7 @@ impl ApplicationServices {
         &self,
         user: &User,
     ) -> Result<ProactiveSettings, ProactiveError> {
-        self.proactive.settings(user.id).await
+        self.context.proactive.settings(user.id).await
     }
 
     pub(crate) async fn terminal_inbox(
@@ -601,7 +502,7 @@ impl ApplicationServices {
         user: &User,
         limit: u32,
     ) -> Result<Vec<TerminalInboxItem>, TerminalInboxError> {
-        self.terminal_inbox.list(user.id, limit).await
+        self.context.terminal_inbox.list(user.id, limit).await
     }
 
     pub(crate) async fn mark_terminal_inbox_read(
@@ -610,7 +511,10 @@ impl ApplicationServices {
         id: Uuid,
         now: DateTime<Utc>,
     ) -> Result<bool, TerminalInboxError> {
-        self.terminal_inbox.mark_read(user.id, id, now).await
+        self.context
+            .terminal_inbox
+            .mark_read(user.id, id, now)
+            .await
     }
 
     pub(crate) async fn set_proactive_enabled(
@@ -627,13 +531,19 @@ impl ApplicationServices {
                 .proactive_model_alias
                 .as_deref()
                 .ok_or(ProactiveError::Unavailable)?;
-            let profile = match self.model_catalog.model_for_alias(user.id, alias).await {
+            let profile = match self
+                .context
+                .model_catalog
+                .model_for_alias(user.id, alias)
+                .await
+            {
                 Ok(profile) => profile,
                 Err(CatalogError::ModelUnavailable) => return Err(ProactiveError::Unavailable),
                 Err(error) => return Err(ProactiveError::Catalog(error)),
             };
             if !profile.capabilities.structured_output
                 || !self
+                    .context
                     .identities
                     .owns_delivery_target(user.id, target)
                     .await
@@ -645,8 +555,9 @@ impl ApplicationServices {
                 return Err(ProactiveError::Unavailable);
             }
         }
-        let _guard = self.delivery_operation_locks.guard(user.id).await;
-        self.proactive
+        let _guard = self.context.delivery_locks.guard(user.id).await;
+        self.context
+            .proactive
             .set_enabled_for_event(
                 user.id,
                 enabled,
@@ -667,8 +578,9 @@ impl ApplicationServices {
         event_sequence: i64,
         now: DateTime<Utc>,
     ) -> Result<bool, ProactiveError> {
-        let _guard = self.delivery_operation_locks.guard(user.id).await;
-        self.proactive
+        let _guard = self.context.delivery_locks.guard(user.id).await;
+        self.context
+            .proactive
             .set_quiet_hours_for_event(user.id, start, end, occurred_at, event_sequence, now)
             .await
     }
@@ -681,8 +593,9 @@ impl ApplicationServices {
         event_sequence: i64,
         now: DateTime<Utc>,
     ) -> Result<bool, ProactiveError> {
-        let _guard = self.delivery_operation_locks.guard(user.id).await;
-        self.proactive
+        let _guard = self.context.delivery_locks.guard(user.id).await;
+        self.context
+            .proactive
             .set_daily_limit_for_event(user.id, limit, occurred_at, event_sequence, now)
             .await
     }
@@ -695,8 +608,9 @@ impl ApplicationServices {
         event_sequence: i64,
         now: DateTime<Utc>,
     ) -> Result<bool, ProactiveError> {
-        let _guard = self.delivery_operation_locks.guard(user.id).await;
-        self.proactive
+        let _guard = self.context.delivery_locks.guard(user.id).await;
+        self.context
+            .proactive
             .set_snoozed_until_for_event(user.id, until, occurred_at, event_sequence, now)
             .await
     }
@@ -710,6 +624,7 @@ impl ApplicationServices {
     ) -> Result<TurnOutcome, ConversationError> {
         if !source_belongs_to_principal(user, &origin)
             || !self
+                .context
                 .identities
                 .owns_delivery_target(user.id, &origin.delivery_target)
                 .await?
@@ -731,6 +646,7 @@ impl ApplicationServices {
     ) -> Result<TurnOutcome, ConversationError> {
         if !source_belongs_to_principal(user, &origin)
             || !self
+                .context
                 .identities
                 .owns_delivery_target(user.id, &origin.delivery_target)
                 .await?
@@ -879,7 +795,7 @@ impl ApplicationServices {
         filter: ReminderListFilter,
         limit: u32,
     ) -> Result<Vec<Reminder>, ReminderStoreError> {
-        self.reminders.list(user.id, filter, limit).await
+        self.context.reminders.list(user.id, filter, limit).await
     }
 
     pub(crate) async fn remember(
@@ -891,7 +807,8 @@ impl ApplicationServices {
         now: DateTime<Utc>,
     ) -> Result<CreateMemoryOutcome, MemoryError> {
         let idempotency_key = direct_memory_idempotency_key(source);
-        self.memories
+        self.context
+            .memories
             .create_explicit(
                 user.id,
                 content,
@@ -910,7 +827,7 @@ impl ApplicationServices {
         filter: MemoryFilter,
         limit: u32,
     ) -> Result<Vec<MemoryRecord>, MemoryError> {
-        self.memories.list(user.id, filter, limit).await
+        self.context.memories.list(user.id, filter, limit).await
     }
 
     pub(crate) async fn show_memory(
@@ -918,7 +835,7 @@ impl ApplicationServices {
         user: &User,
         id: MemoryId,
     ) -> Result<MemoryRecord, MemoryError> {
-        self.memories.show(user.id, id).await
+        self.context.memories.show(user.id, id).await
     }
 
     pub(crate) async fn edit_memory(
@@ -928,7 +845,7 @@ impl ApplicationServices {
         content: &str,
         now: DateTime<Utc>,
     ) -> Result<EditMemoryOutcome, MemoryError> {
-        self.memories.edit(user.id, id, content, now).await
+        self.context.memories.edit(user.id, id, content, now).await
     }
 
     pub(crate) async fn supersede_memory(
@@ -939,7 +856,8 @@ impl ApplicationServices {
         source: &SourceEvent,
         now: DateTime<Utc>,
     ) -> Result<SupersedeMemoryOutcome, MemoryError> {
-        self.memories
+        self.context
+            .memories
             .supersede(
                 user.id,
                 id,
@@ -959,7 +877,8 @@ impl ApplicationServices {
         expires_at: Option<DateTime<Utc>>,
         now: DateTime<Utc>,
     ) -> Result<bool, MemoryError> {
-        self.memories
+        self.context
+            .memories
             .set_expiration(user.id, id, expires_at, now)
             .await
     }
@@ -970,7 +889,10 @@ impl ApplicationServices {
         user: &User,
         now: DateTime<Utc>,
     ) -> Result<Option<crate::memory::AnswerMemories>, MemoryError> {
-        self.memories.answer_memories(user.id, None, now).await
+        self.context
+            .memories
+            .answer_memories(user.id, None, now)
+            .await
     }
 
     pub(crate) async fn follow_ups(
@@ -978,11 +900,11 @@ impl ApplicationServices {
         user: &User,
         now: DateTime<Utc>,
     ) -> Result<Vec<FollowUp>, FollowUpError> {
-        self.follow_ups.list(user.id, now).await
+        self.context.follow_ups.list(user.id, now).await
     }
 
     pub(crate) async fn scheduled_follow_ups(&self, user: &User) -> Result<u64, FollowUpError> {
-        self.follow_ups.scheduled_count(user.id).await
+        self.context.follow_ups.scheduled_count(user.id).await
     }
 
     pub(crate) async fn cancel_follow_up(
@@ -991,7 +913,7 @@ impl ApplicationServices {
         id: FollowUpId,
         now: DateTime<Utc>,
     ) -> Result<CancelFollowUpOutcome, FollowUpError> {
-        self.follow_ups.cancel(user.id, id, now).await
+        self.context.follow_ups.cancel(user.id, id, now).await
     }
 
     pub(crate) async fn undo_correction(
@@ -1000,7 +922,10 @@ impl ApplicationServices {
         id: MemoryId,
         now: DateTime<Utc>,
     ) -> Result<crate::memory::UndoneCorrection, MemoryError> {
-        self.memories.undo_correction(user.id, id, now).await
+        self.context
+            .memories
+            .undo_correction(user.id, id, now)
+            .await
     }
 
     pub(crate) async fn forget_memory(
@@ -1008,7 +933,7 @@ impl ApplicationServices {
         user: &User,
         id: MemoryId,
     ) -> Result<bool, MemoryError> {
-        self.memories.forget(user.id, id).await
+        self.context.memories.forget(user.id, id).await
     }
 
     pub(crate) async fn export_memories(
@@ -1016,11 +941,11 @@ impl ApplicationServices {
         user: &User,
         id: Option<MemoryId>,
     ) -> Result<MemoryExport, MemoryError> {
-        self.memories.export(user.id, id).await
+        self.context.memories.export(user.id, id).await
     }
 
     pub(crate) async fn memory_inference_enabled(&self, user: &User) -> Result<bool, MemoryError> {
-        self.memories.inference_enabled(user.id).await
+        self.context.memories.inference_enabled(user.id).await
     }
 
     pub(crate) async fn set_memory_inference_enabled(
@@ -1034,7 +959,12 @@ impl ApplicationServices {
                 .memory_model_alias
                 .as_deref()
                 .ok_or(MemoryError::InferenceUnavailable)?;
-            let profile = match self.model_catalog.model_for_alias(user.id, alias).await {
+            let profile = match self
+                .context
+                .model_catalog
+                .model_for_alias(user.id, alias)
+                .await
+            {
                 Ok(profile) => profile,
                 Err(CatalogError::ModelUnavailable) => {
                     return Err(MemoryError::InferenceUnavailable);
@@ -1045,7 +975,8 @@ impl ApplicationServices {
                 return Err(MemoryError::InferenceUnavailable);
             }
         }
-        self.memories
+        self.context
+            .memories
             .set_inference_enabled(user.id, enabled, now)
             .await
     }
@@ -1057,8 +988,9 @@ impl ApplicationServices {
         idempotency_key: &str,
         now: DateTime<Utc>,
     ) -> Result<CancelReminderOutcome, ReminderStoreError> {
-        let _guard = self.delivery_operation_locks.guard(user.id).await;
-        self.reminders
+        let _guard = self.context.delivery_locks.guard(user.id).await;
+        self.context
+            .reminders
             .cancel(user.id, id, idempotency_key, now)
             .await
     }
@@ -1071,8 +1003,9 @@ impl ApplicationServices {
         idempotency_key: &str,
         now: DateTime<Utc>,
     ) -> Result<SnoozeReminderOutcome, ReminderStoreError> {
-        let _guard = self.delivery_operation_locks.guard(user.id).await;
-        self.reminders
+        let _guard = self.context.delivery_locks.guard(user.id).await;
+        self.context
+            .reminders
             .snooze(user.id, id, snoozed_until, idempotency_key, now)
             .await
     }
@@ -1084,7 +1017,8 @@ impl ApplicationServices {
         idempotency_key: &str,
         now: DateTime<Utc>,
     ) -> Result<AutomationMutationOutcome, AutomationError> {
-        self.automations
+        self.context
+            .automations
             .create(user.id, request, idempotency_key, now)
             .await
     }
@@ -1096,7 +1030,8 @@ impl ApplicationServices {
         idempotency_key: &str,
         now: DateTime<Utc>,
     ) -> Result<AutomationMutationOutcome, AutomationError> {
-        self.automations
+        self.context
+            .automations
             .create(user.id, request, idempotency_key, now)
             .await
     }
@@ -1114,7 +1049,12 @@ impl ApplicationServices {
     }
 
     pub(crate) async fn selected_model_alias(&self, user: &User) -> Result<String, CatalogError> {
-        Ok(self.model_catalog.model_for_user(user.id).await?.alias)
+        Ok(self
+            .context
+            .model_catalog
+            .model_for_user(user.id)
+            .await?
+            .alias)
     }
 
     pub(crate) async fn list_agent_routines(
@@ -1123,7 +1063,8 @@ impl ApplicationServices {
         filter: AutomationListFilter,
         limit: u32,
     ) -> Result<Vec<AgentRoutine>, AutomationError> {
-        self.automations
+        self.context
+            .automations
             .list_agent_routines(user.id, filter, limit)
             .await
     }
@@ -1133,7 +1074,10 @@ impl ApplicationServices {
         user: &User,
         id: AutomationId,
     ) -> Result<AgentRoutine, AutomationError> {
-        self.automations.show_agent_routine(user.id, id).await
+        self.context
+            .automations
+            .show_agent_routine(user.id, id)
+            .await
     }
 
     pub(crate) async fn list_agent_runs(
@@ -1142,7 +1086,8 @@ impl ApplicationServices {
         automation_id: Option<AutomationId>,
         limit: u32,
     ) -> Result<Vec<AgentRunActivity>, AutomationError> {
-        self.automations
+        self.context
+            .automations
             .list_agent_runs(user.id, automation_id, limit)
             .await
     }
@@ -1152,7 +1097,7 @@ impl ApplicationServices {
         user: &User,
         id: &str,
     ) -> Result<AgentRunActivityDetail, AutomationError> {
-        self.automations.show_agent_run(user.id, id).await
+        self.context.automations.show_agent_run(user.id, id).await
     }
 
     pub(crate) async fn agent_routine_dashboard(
@@ -1160,7 +1105,10 @@ impl ApplicationServices {
         user: &User,
         now: DateTime<Utc>,
     ) -> Result<Vec<AgentRoutineDashboardItem>, AutomationError> {
-        self.automations.agent_routine_dashboard(user.id, now).await
+        self.context
+            .automations
+            .agent_routine_dashboard(user.id, now)
+            .await
     }
 
     pub(crate) async fn set_agent_routine_action_policy(
@@ -1170,7 +1118,8 @@ impl ApplicationServices {
         policy: RoutineActionPolicy,
         now: DateTime<Utc>,
     ) -> Result<AgentRoutine, AutomationError> {
-        self.automations
+        self.context
+            .automations
             .set_agent_routine_action_policy(user.id, id, policy, now)
             .await
     }
@@ -1182,7 +1131,8 @@ impl ApplicationServices {
         scope: RoutineActionScope,
         now: DateTime<Utc>,
     ) -> Result<AgentRoutine, AutomationError> {
-        self.automations
+        self.context
+            .automations
             .set_agent_routine_action_scope(user.id, id, scope, now)
             .await
     }
@@ -1194,7 +1144,8 @@ impl ApplicationServices {
         goal: &str,
         now: DateTime<Utc>,
     ) -> Result<AgentRoutine, AutomationError> {
-        self.automations
+        self.context
+            .automations
             .set_agent_routine_goal(user.id, id, goal, now)
             .await
     }
@@ -1206,7 +1157,8 @@ impl ApplicationServices {
         recurrence: RecurrenceRule,
         now: DateTime<Utc>,
     ) -> Result<AgentRoutine, AutomationError> {
-        self.automations
+        self.context
+            .automations
             .set_agent_routine_schedule(user.id, id, recurrence, now)
             .await
     }
@@ -1216,7 +1168,10 @@ impl ApplicationServices {
         user: &User,
         alias: &str,
     ) -> Result<(), CatalogError> {
-        self.model_catalog.model_for_alias(user.id, alias).await?;
+        self.context
+            .model_catalog
+            .model_for_alias(user.id, alias)
+            .await?;
         Ok(())
     }
 
@@ -1227,7 +1182,8 @@ impl ApplicationServices {
         model_alias: &str,
         now: DateTime<Utc>,
     ) -> Result<AgentRoutine, AutomationError> {
-        self.automations
+        self.context
+            .automations
             .set_agent_routine_model(user.id, id, model_alias, now)
             .await
     }
@@ -1239,7 +1195,8 @@ impl ApplicationServices {
         pin: Option<&crate::automation::SkillPin>,
         now: DateTime<Utc>,
     ) -> Result<AgentRoutine, AutomationError> {
-        self.automations
+        self.context
+            .automations
             .set_agent_routine_skill(user.id, id, pin, now)
             .await
     }
@@ -1250,7 +1207,8 @@ impl ApplicationServices {
         id: AutomationId,
         now: DateTime<Utc>,
     ) -> Result<AgentRoutine, AutomationError> {
-        self.automations
+        self.context
+            .automations
             .run_agent_routine_now(user.id, id, now)
             .await
     }
@@ -1262,7 +1220,8 @@ impl ApplicationServices {
         limit: u32,
         now: DateTime<Utc>,
     ) -> Result<Vec<AgentActionSummary>, AutomationError> {
-        self.automations
+        self.context
+            .automations
             .list_agent_actions(user.id, active_only, limit, now)
             .await
     }
@@ -1273,7 +1232,10 @@ impl ApplicationServices {
         id: &str,
         now: DateTime<Utc>,
     ) -> Result<AgentActionSummary, AutomationError> {
-        self.automations.show_agent_action(user.id, id, now).await
+        self.context
+            .automations
+            .show_agent_action(user.id, id, now)
+            .await
     }
 
     pub(crate) async fn decide_agent_action(
@@ -1284,7 +1246,8 @@ impl ApplicationServices {
         method: &str,
         now: DateTime<Utc>,
     ) -> Result<(), AutomationError> {
-        self.automations
+        self.context
+            .automations
             .decide_agent_action(AgentActionDecisionRequest {
                 user_id: user.id,
                 id,
@@ -1303,7 +1266,7 @@ impl ApplicationServices {
         filter: AutomationListFilter,
         limit: u32,
     ) -> Result<Vec<Automation>, AutomationError> {
-        self.automations.list(user.id, filter, limit).await
+        self.context.automations.list(user.id, filter, limit).await
     }
 
     pub(crate) async fn show_automation(
@@ -1311,14 +1274,14 @@ impl ApplicationServices {
         user: &User,
         id: AutomationId,
     ) -> Result<Automation, AutomationError> {
-        self.automations.show(user.id, id).await
+        self.context.automations.show(user.id, id).await
     }
 
     pub(crate) async fn today_delivery(
         &self,
         user: &User,
     ) -> Result<Option<Automation>, AutomationError> {
-        self.automations.today_delivery(user.id).await
+        self.context.automations.today_delivery(user.id).await
     }
 
     pub(crate) async fn set_today_delivery(
@@ -1328,7 +1291,8 @@ impl ApplicationServices {
         recurrence: RecurrenceRule,
         now: DateTime<Utc>,
     ) -> Result<Automation, AutomationError> {
-        self.automations
+        self.context
+            .automations
             .set_today_delivery(user.id, delivery_target, user.timezone, recurrence, now)
             .await
     }
@@ -1341,7 +1305,8 @@ impl ApplicationServices {
         idempotency_key: &str,
         now: DateTime<Utc>,
     ) -> Result<AutomationMutationOutcome, AutomationError> {
-        self.automations
+        self.context
+            .automations
             .pause(user.id, id, expected_revision, idempotency_key, now)
             .await
     }
@@ -1355,7 +1320,8 @@ impl ApplicationServices {
         idempotency_key: &str,
         now: DateTime<Utc>,
     ) -> Result<AutomationMutationOutcome, AutomationError> {
-        self.automations
+        self.context
+            .automations
             .resume(
                 user.id,
                 id,
@@ -1375,7 +1341,8 @@ impl ApplicationServices {
         idempotency_key: &str,
         now: DateTime<Utc>,
     ) -> Result<AutomationMutationOutcome, AutomationError> {
-        self.automations
+        self.context
+            .automations
             .cancel(user.id, id, expected_revision, idempotency_key, now)
             .await
     }
@@ -1387,7 +1354,8 @@ impl ApplicationServices {
         idempotency_key: &str,
         now: DateTime<Utc>,
     ) -> Result<TodoMutationOutcome, TodoError> {
-        self.todos
+        self.context
+            .todos
             .create(user.id, request, idempotency_key, now)
             .await
     }
@@ -1399,7 +1367,7 @@ impl ApplicationServices {
         limit: u32,
         now: DateTime<Utc>,
     ) -> Result<Vec<Todo>, TodoError> {
-        self.todos.list(user.id, filter, limit, now).await
+        self.context.todos.list(user.id, filter, limit, now).await
     }
 
     pub(crate) async fn show_todo(
@@ -1407,7 +1375,7 @@ impl ApplicationServices {
         user: &User,
         id: TodoId,
     ) -> Result<TodoDetails, TodoError> {
-        self.todos.show(user.id, id).await
+        self.context.todos.show(user.id, id).await
     }
 
     pub(crate) async fn create_project(
@@ -1417,7 +1385,8 @@ impl ApplicationServices {
         idempotency_key: &str,
         now: DateTime<Utc>,
     ) -> Result<ProjectMutationOutcome, ProjectError> {
-        self.projects
+        self.context
+            .projects
             .create(user.id, name, idempotency_key, now)
             .await
     }
@@ -1428,11 +1397,11 @@ impl ApplicationServices {
         filter: ProjectListFilter,
         limit: u32,
     ) -> Result<Vec<Project>, ProjectError> {
-        self.projects.list(user.id, filter, limit).await
+        self.context.projects.list(user.id, filter, limit).await
     }
 
     pub(crate) async fn list_skills(&self, user: &User) -> Result<Vec<SkillSummary>, SkillError> {
-        self.skills.list(user.id).await
+        self.context.skills.list(user.id).await
     }
 
     pub(crate) async fn show_skill(
@@ -1441,7 +1410,7 @@ impl ApplicationServices {
         name: &str,
         revision: Option<u64>,
     ) -> Result<Skill, SkillError> {
-        self.skills.get(user.id, name, revision).await
+        self.context.skills.get(user.id, name, revision).await
     }
 
     pub(crate) async fn skill_history(
@@ -1449,7 +1418,7 @@ impl ApplicationServices {
         user: &User,
         name: &str,
     ) -> Result<Vec<SkillRevisionInfo>, SkillError> {
-        self.skills.history(user.id, name).await
+        self.context.skills.history(user.id, name).await
     }
 
     pub(crate) async fn rollback_skill(
@@ -1459,12 +1428,15 @@ impl ApplicationServices {
         to_revision: u64,
         now: DateTime<Utc>,
     ) -> Result<Skill, SkillError> {
-        self.skills.rollback(user.id, name, to_revision, now).await
+        self.context
+            .skills
+            .rollback(user.id, name, to_revision, now)
+            .await
     }
 
     pub(crate) async fn export_skill(&self, user: &User, name: &str) -> Result<String, SkillError> {
         Ok(crate::skill::file::render(
-            &self.skills.get(user.id, name, None).await?,
+            &self.context.skills.get(user.id, name, None).await?,
         ))
     }
 
@@ -1477,7 +1449,7 @@ impl ApplicationServices {
     ) -> Result<SkillImportPreview, SkillFileError> {
         let bytes = crate::skill::file::read_source(source, user.is_admin()).await?;
         let file = crate::skill::file::parse(&bytes)?;
-        let current = match self.skills.get(user.id, &file.name, None).await {
+        let current = match self.context.skills.get(user.id, &file.name, None).await {
             Ok(skill) => skill.revision,
             Err(SkillError::NotFound) => 0,
             Err(error) => return Err(error.into()),
@@ -1501,14 +1473,19 @@ impl ApplicationServices {
             return Err(SkillFileError::ConfirmationMismatch);
         }
         let key = format!("skill-import:{}", preview.code);
-        match self.skills.save(user.id, &preview.draft, &key, now).await? {
+        match self
+            .context
+            .skills
+            .save(user.id, &preview.draft, &key, now)
+            .await?
+        {
             SkillSaveOutcome::Applied(skill) | SkillSaveOutcome::Replayed(skill) => Ok(skill),
             SkillSaveOutcome::IdempotencyConflict => Err(SkillFileError::ConfirmationMismatch),
         }
     }
 
     pub(crate) async fn delete_skill(&self, user: &User, name: &str) -> Result<(), SkillError> {
-        self.skills.delete(user.id, name).await
+        self.context.skills.delete(user.id, name).await
     }
 
     pub(crate) async fn show_project(
@@ -1516,7 +1493,7 @@ impl ApplicationServices {
         user: &User,
         id: ProjectId,
     ) -> Result<ProjectDetails, ProjectError> {
-        self.projects.show(user.id, id).await
+        self.context.projects.show(user.id, id).await
     }
 
     /// Returns to a project: reopens its most recently active conversation, or starts a new
@@ -1528,12 +1505,15 @@ impl ApplicationServices {
         idempotency_key: &str,
         now: DateTime<Utc>,
     ) -> Result<ResumedProject, ResumeProjectError> {
-        let project = self.projects.show(user.id, id).await?.project;
+        let project = self.context.projects.show(user.id, id).await?.project;
         if project.status != crate::project::ProjectStatus::Active {
             return Err(ResumeProjectError::Project(ProjectError::Archived));
         }
-        if let Some((conversation_id, active_at)) =
-            self.projects.latest_conversation(user.id, id).await?
+        if let Some((conversation_id, active_at)) = self
+            .context
+            .projects
+            .latest_conversation(user.id, id)
+            .await?
         {
             self.conversations
                 .activate_conversation(user.id, &conversation_id, now)
@@ -1546,6 +1526,7 @@ impl ApplicationServices {
         }
         let conversation_id = self.conversations.new_conversation(user.id, now).await?;
         let outcome = self
+            .context
             .projects
             .attach(
                 user.id,
@@ -1572,7 +1553,7 @@ impl ApplicationServices {
         user: &User,
         id: ProjectId,
     ) -> Result<Vec<crate::project::notes::ProjectNote>, ProjectError> {
-        self.projects.notes(user.id, id).await
+        self.context.projects.notes(user.id, id).await
     }
 
     pub(crate) async fn project_catch_up(
@@ -1581,7 +1562,7 @@ impl ApplicationServices {
         id: ProjectId,
         now: DateTime<Utc>,
     ) -> Result<crate::project::notes::ProjectCatchUp, ProjectError> {
-        self.projects.catch_up(user.id, id, now).await
+        self.context.projects.catch_up(user.id, id, now).await
     }
 
     pub(crate) async fn rename_project(
@@ -1593,7 +1574,8 @@ impl ApplicationServices {
         idempotency_key: &str,
         now: DateTime<Utc>,
     ) -> Result<ProjectMutationOutcome, ProjectError> {
-        self.projects
+        self.context
+            .projects
             .rename(user.id, id, expected_revision, name, idempotency_key, now)
             .await
     }
@@ -1606,7 +1588,8 @@ impl ApplicationServices {
         idempotency_key: &str,
         now: DateTime<Utc>,
     ) -> Result<ProjectMutationOutcome, ProjectError> {
-        self.projects
+        self.context
+            .projects
             .archive(user.id, id, expected_revision, idempotency_key, now)
             .await
     }
@@ -1622,7 +1605,8 @@ impl ApplicationServices {
         idempotency_key: &str,
         now: DateTime<Utc>,
     ) -> Result<ProjectMutationOutcome, ProjectError> {
-        self.projects
+        self.context
+            .projects
             .attach(
                 user.id,
                 id,
@@ -1646,7 +1630,8 @@ impl ApplicationServices {
         idempotency_key: &str,
         now: DateTime<Utc>,
     ) -> Result<ProjectMutationOutcome, ProjectError> {
-        self.projects
+        self.context
+            .projects
             .detach(
                 user.id,
                 id,
@@ -1664,7 +1649,7 @@ impl ApplicationServices {
         user: &User,
         now: DateTime<Utc>,
     ) -> Result<Vec<ProjectHealth>, ProjectError> {
-        self.projects.dashboard(user.id, now).await
+        self.context.projects.dashboard(user.id, now).await
     }
 
     pub(crate) async fn project_review(
@@ -1672,7 +1657,7 @@ impl ApplicationServices {
         user: &User,
         now: DateTime<Utc>,
     ) -> Result<Vec<ProjectReviewItem>, ProjectError> {
-        self.projects.review(user.id, now).await
+        self.context.projects.review(user.id, now).await
     }
 
     pub(crate) async fn add_calendar_source(
@@ -1683,7 +1668,8 @@ impl ApplicationServices {
         idempotency_key: &str,
         now: DateTime<Utc>,
     ) -> Result<CalendarSource, CalendarError> {
-        self.calendars
+        self.context
+            .calendars
             .add_source(user.id, name, locator, idempotency_key, now)
             .await
     }
@@ -1692,7 +1678,7 @@ impl ApplicationServices {
         &self,
         user: &User,
     ) -> Result<Vec<CalendarSource>, CalendarError> {
-        self.calendars.list_sources(user.id).await
+        self.context.calendars.list_sources(user.id).await
     }
 
     pub(crate) async fn refresh_calendar_source(
@@ -1703,7 +1689,8 @@ impl ApplicationServices {
         idempotency_key: &str,
         now: DateTime<Utc>,
     ) -> Result<CalendarSource, CalendarError> {
-        self.calendars
+        self.context
+            .calendars
             .refresh(
                 user.id,
                 source_id,
@@ -1724,7 +1711,8 @@ impl ApplicationServices {
         idempotency_key: &str,
         now: DateTime<Utc>,
     ) -> Result<CalendarSource, CalendarError> {
-        self.calendars
+        self.context
+            .calendars
             .set_sync_cadence(
                 user.id,
                 source_id,
@@ -1744,7 +1732,8 @@ impl ApplicationServices {
         idempotency_key: &str,
         now: DateTime<Utc>,
     ) -> Result<CalendarSource, CalendarError> {
-        self.calendars
+        self.context
+            .calendars
             .remove_source(user.id, source_id, expected_revision, idempotency_key, now)
             .await
     }
@@ -1755,7 +1744,8 @@ impl ApplicationServices {
         days: u32,
         now: DateTime<Utc>,
     ) -> Result<CalendarAgenda, CalendarError> {
-        self.calendars
+        self.context
+            .calendars
             .agenda(user.id, user.timezone, now, days)
             .await
     }
@@ -1770,12 +1760,12 @@ impl ApplicationServices {
 
     pub(crate) fn today_loader(&self) -> TodayLoader {
         TodayLoader {
-            todos: self.todos.clone(),
-            reminders: self.reminders.clone(),
+            todos: self.context.todos.clone(),
+            reminders: self.context.reminders.clone(),
             conversations: self.conversations.store().clone(),
-            automations: self.automations.clone(),
-            projects: self.projects.clone(),
-            calendars: self.calendars.clone(),
+            automations: self.context.automations.clone(),
+            projects: self.context.projects.clone(),
+            calendars: self.context.calendars.clone(),
         }
     }
 
@@ -1787,7 +1777,8 @@ impl ApplicationServices {
         idempotency_key: &str,
         now: DateTime<Utc>,
     ) -> Result<TodoMutationOutcome, TodoError> {
-        self.todos
+        self.context
+            .todos
             .update(user.id, id, patch, idempotency_key, now)
             .await
     }
@@ -1799,7 +1790,10 @@ impl ApplicationServices {
         idempotency_key: &str,
         now: DateTime<Utc>,
     ) -> Result<TodoMutationOutcome, TodoError> {
-        self.todos.complete(user.id, id, idempotency_key, now).await
+        self.context
+            .todos
+            .complete(user.id, id, idempotency_key, now)
+            .await
     }
 
     pub(crate) async fn reopen_todo(
@@ -1809,7 +1803,10 @@ impl ApplicationServices {
         idempotency_key: &str,
         now: DateTime<Utc>,
     ) -> Result<TodoMutationOutcome, TodoError> {
-        self.todos.reopen(user.id, id, idempotency_key, now).await
+        self.context
+            .todos
+            .reopen(user.id, id, idempotency_key, now)
+            .await
     }
 
     pub(crate) async fn cancel_todo(
@@ -1819,14 +1816,17 @@ impl ApplicationServices {
         idempotency_key: &str,
         now: DateTime<Utc>,
     ) -> Result<TodoMutationOutcome, TodoError> {
-        self.todos.cancel(user.id, id, idempotency_key, now).await
+        self.context
+            .todos
+            .cancel(user.id, id, idempotency_key, now)
+            .await
     }
 
     pub(crate) async fn selectable_models(
         &self,
         user: &User,
     ) -> Result<SelectableModels, CatalogError> {
-        self.model_catalog.selectable_models(user.id).await
+        self.context.model_catalog.selectable_models(user.id).await
     }
 
     pub(crate) async fn select_model(
@@ -1835,7 +1835,10 @@ impl ApplicationServices {
         alias: &str,
         now: DateTime<Utc>,
     ) -> Result<(), CatalogError> {
-        self.model_catalog.select_model(user.id, alias, now).await
+        self.context
+            .model_catalog
+            .select_model(user.id, alias, now)
+            .await
     }
 
     pub(crate) async fn cached_candidates(
@@ -1843,7 +1846,10 @@ impl ApplicationServices {
         user: &User,
         source: &str,
     ) -> Result<Vec<crate::model::discovery::Candidate>, CatalogError> {
-        self.model_catalog.cached_candidates(user.id, source).await
+        self.context
+            .model_catalog
+            .cached_candidates(user.id, source)
+            .await
     }
 
     pub(crate) async fn browse_models(
@@ -1853,7 +1859,8 @@ impl ApplicationServices {
         refresh: bool,
         now: DateTime<Utc>,
     ) -> Result<crate::model::discovery::BrowseResult, CatalogError> {
-        self.model_catalog
+        self.context
+            .model_catalog
             .browse(user.id, source, refresh, now)
             .await
     }
@@ -1867,7 +1874,8 @@ impl ApplicationServices {
         options: crate::model::discovery::Overrides,
         now: DateTime<Utc>,
     ) -> Result<String, CatalogError> {
-        self.model_catalog
+        self.context
+            .model_catalog
             .enable_choice(user.id, source, choice, alias, options, now)
             .await
     }
@@ -1877,7 +1885,10 @@ impl ApplicationServices {
         user: &User,
         now: DateTime<Utc>,
     ) -> Result<(), CatalogError> {
-        self.model_catalog.reset_model_selection(user.id, now).await
+        self.context
+            .model_catalog
+            .reset_model_selection(user.id, now)
+            .await
     }
 
     pub(crate) async fn save_provider_key(
@@ -1886,7 +1897,8 @@ impl ApplicationServices {
         name: &str,
         key: String,
     ) -> Result<(), CatalogError> {
-        self.model_catalog
+        self.context
+            .model_catalog
             .save_provider_key(user.id, name, key, Utc::now())
             .await
     }
@@ -1895,15 +1907,15 @@ impl ApplicationServices {
         &self,
         user: &User,
     ) -> Result<Vec<ModelProvider>, CatalogError> {
-        self.model_catalog.list_providers(user.id).await
+        self.context.model_catalog.list_providers(user.id).await
     }
 
     pub(crate) async fn model_catalog(
         &self,
         user: &User,
     ) -> Result<(ModelProfile, Vec<ModelProfile>), CatalogError> {
-        let models = self.model_catalog.list_models(user.id).await?;
-        let default = self.model_catalog.default_model().await?;
+        let models = self.context.model_catalog.list_models(user.id).await?;
+        let default = self.context.model_catalog.default_model().await?;
         Ok((default, models))
     }
 
@@ -1913,7 +1925,8 @@ impl ApplicationServices {
         provider: &NewProvider,
         now: DateTime<Utc>,
     ) -> Result<(), CatalogError> {
-        self.model_catalog
+        self.context
+            .model_catalog
             .add_provider(user.id, provider, now)
             .await
     }
@@ -1924,7 +1937,8 @@ impl ApplicationServices {
         name: &str,
         now: DateTime<Utc>,
     ) -> Result<(), CatalogError> {
-        self.model_catalog
+        self.context
+            .model_catalog
             .disable_provider(user.id, name, now)
             .await
     }
@@ -1935,7 +1949,10 @@ impl ApplicationServices {
         model: &NewModelProfile,
         now: DateTime<Utc>,
     ) -> Result<(), CatalogError> {
-        self.model_catalog.add_model(user.id, model, now).await
+        self.context
+            .model_catalog
+            .add_model(user.id, model, now)
+            .await
     }
 
     pub(crate) async fn set_default_model(
@@ -1944,7 +1961,8 @@ impl ApplicationServices {
         alias: &str,
         now: DateTime<Utc>,
     ) -> Result<(), CatalogError> {
-        self.model_catalog
+        self.context
+            .model_catalog
             .set_default_model(user.id, alias, now)
             .await
     }
@@ -1955,7 +1973,10 @@ impl ApplicationServices {
         alias: &str,
         now: DateTime<Utc>,
     ) -> Result<(), CatalogError> {
-        self.model_catalog.disable_model(user.id, alias, now).await
+        self.context
+            .model_catalog
+            .disable_model(user.id, alias, now)
+            .await
     }
 }
 

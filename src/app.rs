@@ -16,11 +16,8 @@ use tokio::{
 };
 
 use crate::{
-    api_token::ApiTokenStore,
     app_context::AppContext,
-    application::{
-        ApplicationMemory, ApplicationProductivity, ApplicationServices, ApplicationUserServices,
-    },
+    application::ApplicationServices,
     assistant::Assistant,
     automation::{
         AutomationError,
@@ -58,13 +55,12 @@ use crate::{
     storage::{self, StorageError},
     telegram::{TelegramBot, TelegramError},
     terminal::{
-        TerminalDelivery, TerminalInboxStore,
+        TerminalDelivery,
         control::{LocalControlClient, LocalControlError, LocalControlServer},
         tui::TuiError,
     },
     tools::{ToolError, ToolRegistry},
     transport::{ExternalId, Principal, Transport},
-    user_data::UserDataStore,
     web::WebService,
 };
 
@@ -98,11 +94,6 @@ impl App {
             .web
             .map(|settings| WebService::from_connection(db.clone(), settings));
         let ctx = AppContext::new(db.clone(), web);
-        let observability_store =
-            crate::observability::ObservabilityStore::from_connection(db.clone());
-        let user_data_store = UserDataStore::from_connection(db.clone());
-        let api_tokens = ApiTokenStore::from_connection(db.clone());
-        let identities = IdentityStore::from_connection(db.clone());
         let telegram_owner = config.telegram.as_ref().map(|telegram| {
             Principal::new(
                 Transport::telegram(),
@@ -111,7 +102,7 @@ impl App {
             )
         });
         let admin = bootstrap_owner(
-            &identities,
+            &ctx.identities,
             telegram_owner.as_ref(),
             config.user_defaults.timezone,
             chrono::Utc::now(),
@@ -134,7 +125,6 @@ impl App {
             .recover_interrupted(chrono::Utc::now())
             .await?;
         let delivery_store = DeliveryStore::from_connection(db.clone());
-        let terminal_inbox = TerminalInboxStore::from_connection(db.clone());
         let calendar_sync_worker = CalendarSyncWorker::new(ctx.calendars.clone());
         let model_gateway = ModelGateway::new(model_catalog.clone());
         let memory_alias =
@@ -182,35 +172,14 @@ impl App {
         .with_self_section(Arc::new(crate::companion::section::SelfSection(
             ctx.companions.clone(),
         )));
-        let services = ApplicationServices::new(
-            api_tokens,
-            conversations,
-            ApplicationUserServices::new(
-                identities,
-                ctx.behaviors.clone(),
-                observability_store,
-                user_data_store,
-            ),
-            model_catalog,
-            ApplicationMemory::new(ctx.memories.clone(), memory_alias),
-            ApplicationProductivity::new(
-                ctx.reminders.clone(),
-                ctx.delivery_locks.clone(),
-                ctx.todos.clone(),
-                ctx.automations.clone(),
-                ctx.proactive.clone(),
-                proactive_alias,
-                terminal_inbox.clone(),
-                ctx.projects.clone(),
-                ctx.skills.clone(),
-                ctx.calendars.clone(),
-            ),
-        )
-        .with_recall(crate::recall::RecallReporter::new(
+        let recall = crate::recall::RecallReporter::new(
             config.recall.mode,
             ctx.recall.clone(),
             ctx.embeddings.clone(),
-        ));
+        );
+        let services =
+            ApplicationServices::new(ctx.clone(), conversations, memory_alias, proactive_alias)
+                .with_recall(recall);
         let telegram_bot = config.telegram.map(|telegram| {
             TelegramBot::new(
                 telegram.bot_token,
@@ -229,7 +198,7 @@ impl App {
             AgentRoutineWorker::new(ctx.automation_store.clone(), model_gateway, tools);
         let delivery_router = DeliveryRouter::new(
             telegram_bot.as_ref().map(TelegramBot::client),
-            TerminalDelivery::new(terminal_inbox),
+            TerminalDelivery::new(ctx.terminal_inbox.clone()),
         );
         let delivery_worker = DeliveryWorker::with_operation_locks(
             delivery_store,

@@ -1037,10 +1037,7 @@ mod tests {
 
     use crate::{
         api_token::ApiTokenStore,
-        application::{
-            ApplicationMemory, ApplicationProductivity, ApplicationServices,
-            ApplicationUserServices,
-        },
+        application::ApplicationServices,
         assistant::Assistant,
         command::{
             CommandContext, ParsedInput, execute,
@@ -1048,14 +1045,12 @@ mod tests {
             parse,
         },
         config::InitialModelSettings,
-        conversation::{InvocationOrigin, service::ConversationService, store::ConversationStore},
-        delivery::DeliveryOperationLocks,
+        conversation::{InvocationOrigin, service::ConversationService},
         identity::{IdentityStore, User},
         memory::{MemoryCategory, MemorySource, store::MemoryStore},
         model::{
             ModelCapabilities, ProviderKind, catalog::ModelCatalogStore, gateway::ModelGateway,
         },
-        reminder::store::ReminderStore,
         storage::connect_with_options,
         tools::ToolRegistry,
         transport::{DeliveryTarget, ExternalId, OperationId, Principal, SourceEvent, Transport},
@@ -2519,53 +2514,22 @@ mod tests {
             )
             .await
             .unwrap();
-        let reminders = ReminderStore::new(pool.clone());
-        let memories = MemoryStore::new(pool.clone());
-        let todos = crate::todo::service::TodoService::new(crate::todo::store::TodoStore::new(
-            pool.clone(),
-        ));
-        let delivery_operation_locks = DeliveryOperationLocks::default();
-        let automations = crate::automation::service::AutomationService::new(
-            crate::automation::store::AutomationStore::new(pool.clone()),
-            delivery_operation_locks.clone(),
-        );
         let fixture_pool = pool.clone();
-        let behaviors = crate::behavior::BehaviorStore::new(pool.clone());
-        let observability = crate::observability::ObservabilityStore::new(pool.clone());
+        let context = crate::app_context::AppContext::for_tests(&pool);
         let conversations = ConversationService::new(
-            ConversationStore::new(pool.clone()),
-            memories.clone(),
-            behaviors.clone(),
+            context.conversations.clone(),
+            context.memories.clone(),
+            context.behaviors.clone(),
             Assistant::new(ModelGateway::new(catalog.clone())),
-            ToolRegistry::from_features(&crate::app_context::AppContext::for_tests(&pool)).unwrap(),
+            ToolRegistry::from_features(&context).unwrap(),
             None,
             false,
         );
         let services = ApplicationServices::new(
-            api_tokens,
+            context,
             conversations,
-            ApplicationUserServices::new(
-                identities,
-                behaviors,
-                observability,
-                crate::user_data::UserDataStore::new(pool.clone()),
-            ),
-            catalog,
-            ApplicationMemory::new(memories, Some("default".to_owned())),
-            ApplicationProductivity::new(
-                reminders,
-                delivery_operation_locks,
-                todos,
-                automations,
-                crate::proactive::store::ProactiveStore::new(pool.clone()),
-                Some("default".to_owned()),
-                crate::terminal::TerminalInboxStore::new(pool.clone()),
-                crate::project::store::ProjectStore::new(pool.clone()),
-                crate::skill::store::SkillStore::new(pool.clone()),
-                crate::calendar::CalendarService::from_connection(
-                    sea_orm::SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone()),
-                ),
-            ),
+            Some("default".to_owned()),
+            Some("default".to_owned()),
         );
 
         Fixture {

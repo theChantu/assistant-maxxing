@@ -1714,23 +1714,16 @@ mod tests {
     use sqlx::sqlite::SqliteConnectOptions;
 
     use crate::{
-        api_token::ApiTokenStore,
-        application::{
-            ApplicationMemory, ApplicationProductivity, ApplicationServices,
-            ApplicationUserServices,
-        },
+        application::ApplicationServices,
         assistant::Assistant,
         config::InitialModelSettings,
-        conversation::{service::ConversationService, store::ConversationStore},
-        delivery::DeliveryOperationLocks,
+        conversation::service::ConversationService,
         identity::{IdentityStore, User},
-        memory::store::MemoryStore,
         model::{
             ModelCapabilities, ProviderKind, catalog::ModelCatalogStore, gateway::ModelGateway,
         },
         reminder::{NewReminder, store::ReminderStore},
         storage::connect_with_options,
-        todo::{service::TodoService, store::TodoStore},
         tools::ToolRegistry,
         transport::{DeliveryTarget, ExternalId, Principal, Transport},
     };
@@ -2198,51 +2191,18 @@ mod tests {
             )
             .await
             .unwrap();
-        let reminders = ReminderStore::new(pool.clone());
-        let memories = MemoryStore::new(pool.clone());
-        let todos = TodoService::new(TodoStore::new(pool.clone()));
-        let delivery_operation_locks = DeliveryOperationLocks::default();
-        let automations = crate::automation::service::AutomationService::new(
-            crate::automation::store::AutomationStore::new(pool.clone()),
-            delivery_operation_locks.clone(),
-        );
-        let behaviors = crate::behavior::BehaviorStore::new(pool.clone());
-        let observability = crate::observability::ObservabilityStore::new(pool.clone());
+        let context = crate::app_context::AppContext::for_tests(&pool);
+        let reminders = context.reminders.clone();
         let conversations = ConversationService::new(
-            ConversationStore::new(pool.clone()),
-            memories.clone(),
-            behaviors.clone(),
+            context.conversations.clone(),
+            context.memories.clone(),
+            context.behaviors.clone(),
             Assistant::new(ModelGateway::new(catalog.clone())),
-            ToolRegistry::from_features(&crate::app_context::AppContext::for_tests(&pool)).unwrap(),
+            ToolRegistry::from_features(&context).unwrap(),
             None,
             false,
         );
-        let services = ApplicationServices::new(
-            ApiTokenStore::new(pool.clone()),
-            conversations,
-            ApplicationUserServices::new(
-                identities,
-                behaviors,
-                observability,
-                crate::user_data::UserDataStore::new(pool.clone()),
-            ),
-            catalog,
-            ApplicationMemory::new(memories, None),
-            ApplicationProductivity::new(
-                reminders.clone(),
-                delivery_operation_locks,
-                todos,
-                automations,
-                crate::proactive::store::ProactiveStore::new(pool.clone()),
-                None,
-                crate::terminal::TerminalInboxStore::new(pool.clone()),
-                crate::project::store::ProjectStore::new(pool.clone()),
-                crate::skill::store::SkillStore::new(pool.clone()),
-                crate::calendar::CalendarService::from_connection(
-                    sea_orm::SqlxSqliteConnector::from_sqlx_sqlite_pool(pool),
-                ),
-            ),
-        );
+        let services = ApplicationServices::new(context, conversations, None, None);
         (directory, services, user, reminders)
     }
 }

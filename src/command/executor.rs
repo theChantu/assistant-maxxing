@@ -125,10 +125,7 @@ mod tests {
 
     use crate::{
         api_token::ApiTokenStore,
-        application::{
-            ApplicationMemory, ApplicationProductivity, ApplicationServices,
-            ApplicationUserServices,
-        },
+        application::ApplicationServices,
         assistant::Assistant,
         behavior::CompanionProfile,
         config::InitialModelSettings,
@@ -136,7 +133,6 @@ mod tests {
             ConversationError, InvocationOrigin, service::ConversationService,
             store::ConversationStore,
         },
-        delivery::DeliveryOperationLocks,
         identity::{IdentityStore, User},
         memory::store::MemoryStore,
         model::{
@@ -145,12 +141,8 @@ mod tests {
             gateway::ModelGateway,
         },
         project::ProjectListFilter,
-        reminder::store::ReminderStore,
         storage::connect_with_options,
-        todo::{
-            TodoDueFilter, TodoError, TodoMutationOutcome, TodoPriority, TodoStatusFilter,
-            service::TodoService, store::TodoStore,
-        },
+        todo::{TodoDueFilter, TodoError, TodoMutationOutcome, TodoPriority, TodoStatusFilter},
         tools::ToolRegistry,
         transport::{
             DeliveryTarget, ExternalId, OperationId, SourceEvent, Transport, test_principal,
@@ -1974,7 +1966,7 @@ mod tests {
             .create_if_missing(true)
             .foreign_keys(true);
         let pool = connect_with_options(options).await.unwrap();
-        let api_tokens = ApiTokenStore::new(pool.clone());
+        let _api_tokens = ApiTokenStore::new(pool.clone());
         let identities = IdentityStore::new(pool.clone());
         let user = identities
             .bootstrap_admin(&test_principal("user-1"), chrono_tz::UTC, timestamp())
@@ -1999,54 +1991,23 @@ mod tests {
             )
             .await
             .unwrap();
-        let reminders = ReminderStore::new(pool.clone());
-        let memories = MemoryStore::new(pool.clone());
-        let todos = TodoService::new(TodoStore::new(pool.clone()));
-        let delivery_operation_locks = DeliveryOperationLocks::default();
-        let automations = crate::automation::service::AutomationService::new(
-            crate::automation::store::AutomationStore::new(pool.clone()),
-            delivery_operation_locks.clone(),
-        );
-        let conversation_store = ConversationStore::new(pool.clone());
-        let behaviors = crate::behavior::BehaviorStore::new(pool.clone());
-        let observability = crate::observability::ObservabilityStore::new(pool.clone());
+        let context = crate::app_context::AppContext::for_tests(&pool);
+        let memories = context.memories.clone();
+        let conversation_store = context.conversations.clone();
         let conversations = ConversationService::new(
             conversation_store.clone(),
-            memories.clone(),
-            behaviors.clone(),
+            context.memories.clone(),
+            context.behaviors.clone(),
             Assistant::new(ModelGateway::new(catalog.clone())),
-            ToolRegistry::from_features(&crate::app_context::AppContext::for_tests(&pool)).unwrap(),
+            ToolRegistry::from_features(&context).unwrap(),
             None,
             false,
         );
         let services = ApplicationServices::new(
-            api_tokens,
+            context,
             conversations,
-            ApplicationUserServices::new(
-                identities,
-                behaviors,
-                observability,
-                crate::user_data::UserDataStore::new(pool.clone()),
-            ),
-            catalog,
-            ApplicationMemory::new(
-                memories.clone(),
-                inference_available.then(|| "default".to_owned()),
-            ),
-            ApplicationProductivity::new(
-                reminders,
-                delivery_operation_locks,
-                todos,
-                automations,
-                crate::proactive::store::ProactiveStore::new(pool.clone()),
-                Some("default".to_owned()),
-                crate::terminal::TerminalInboxStore::new(pool.clone()),
-                crate::project::store::ProjectStore::new(pool.clone()),
-                crate::skill::store::SkillStore::new(pool.clone()),
-                crate::calendar::CalendarService::from_connection(
-                    sea_orm::SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone()),
-                ),
-            ),
+            inference_available.then(|| "default".to_owned()),
+            Some("default".to_owned()),
         );
         (directory, services, user, memories, conversation_store)
     }

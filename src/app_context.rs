@@ -5,6 +5,7 @@
 use sea_orm::DatabaseConnection;
 
 use crate::{
+    api_token::ApiTokenStore,
     automation::{service::AutomationService, store::AutomationStore},
     behavior::BehaviorStore,
     calendar::CalendarService,
@@ -12,17 +13,21 @@ use crate::{
     conversation::store::ConversationStore,
     delivery::DeliveryOperationLocks,
     follow_up::store::FollowUpStore,
+    identity::IdentityStore,
     memory::store::MemoryStore,
     model::catalog::ModelCatalogStore,
     moment::store::MomentStore,
     mood::store::MoodStore,
+    observability::ObservabilityStore,
     proactive::store::ProactiveStore,
     project::store::ProjectStore,
     recall::{Recall, store::EmbeddingStore},
     reminder::store::ReminderStore,
     skill::store::SkillStore,
+    terminal::TerminalInboxStore,
     today::TodayLoader,
     todo::{service::TodoService, store::TodoStore},
+    user_data::UserDataStore,
     web::WebService,
 };
 
@@ -30,6 +35,11 @@ use crate::{
 pub(crate) struct AppContext {
     /// Shared by everything that changes a deliverable item, so delivery and edits never race.
     pub(crate) delivery_locks: DeliveryOperationLocks,
+    pub(crate) identities: IdentityStore,
+    pub(crate) api_tokens: ApiTokenStore,
+    pub(crate) observability: ObservabilityStore,
+    pub(crate) user_data: UserDataStore,
+    pub(crate) terminal_inbox: TerminalInboxStore,
     pub(crate) behaviors: BehaviorStore,
     pub(crate) model_catalog: ModelCatalogStore,
     pub(crate) conversations: ConversationStore,
@@ -59,6 +69,11 @@ impl AppContext {
         let automation_store = AutomationStore::from_connection(db.clone());
         let recall = Recall::default();
         Self {
+            identities: IdentityStore::from_connection(db.clone()),
+            api_tokens: ApiTokenStore::from_connection(db.clone()),
+            observability: ObservabilityStore::from_connection(db.clone()),
+            user_data: UserDataStore::from_connection(db.clone()),
+            terminal_inbox: TerminalInboxStore::from_connection(db.clone()),
             behaviors: BehaviorStore::from_connection(db.clone()),
             model_catalog: ModelCatalogStore::from_connection(db.clone()),
             conversations: ConversationStore::from_connection(db.clone())

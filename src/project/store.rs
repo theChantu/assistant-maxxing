@@ -38,11 +38,6 @@ impl ProjectStore {
         Self { db }
     }
 
-    /// The shared database connection, for stores that live alongside projects.
-    pub(crate) fn connection(&self) -> DatabaseConnection {
-        self.db.clone()
-    }
-
     #[cfg(test)]
     pub(crate) fn new(pool: SqlitePool) -> Self {
         Self {
