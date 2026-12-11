@@ -262,7 +262,11 @@ pub(crate) fn agent_actions(actions: &[AgentActionSummary], timezone: Tz) -> Str
     output
 }
 
-pub(crate) fn agent_action(action: &AgentActionSummary, timezone: Tz) -> String {
+pub(crate) fn agent_action(
+    action: &AgentActionSummary,
+    timezone: Tz,
+    now: chrono::DateTime<chrono::Utc>,
+) -> String {
     format!(
         "Routine action\nID: {}\nStatus: {}\nTool: {}\nRisk: {}\nAttempts: {}\nCreated: {}\nExpires: {}\nFailure: {}\n\n{}",
         action.id,
@@ -270,8 +274,8 @@ pub(crate) fn agent_action(action: &AgentActionSummary, timezone: Tz) -> String 
         action.tool_name,
         action.risk,
         action.attempt_count,
-        action.created_at.with_timezone(&timezone).to_rfc3339(),
-        action.expires_at.with_timezone(&timezone).to_rfc3339(),
+        short_time(action.created_at, timezone, now),
+        short_time(action.expires_at, timezone, now),
         action.failure_kind.as_deref().unwrap_or("none"),
         safe_content(&action.summary)
     )

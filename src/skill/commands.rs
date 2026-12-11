@@ -177,7 +177,7 @@ pub(crate) async fn execute(
                 .await
                 .map_err(conversation_error)?;
             let mut outcome = CommandOutcome::default();
-            append_turn_outcome(&mut outcome, turn, user.timezone);
+            append_turn_outcome(&mut outcome, turn, user.timezone, context.now);
             Ok(outcome)
         }
         SkillCommand::Show { arguments } => {

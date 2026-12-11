@@ -24,7 +24,6 @@ pub(super) enum Click {
     Argument(usize),
     Command(usize),
     Approval(usize),
-    Confirm,
     Action(KeyCode),
 }
 
@@ -301,18 +300,6 @@ pub(super) fn approval_controls(
             hits,
         );
     }
-    button(
-        frame,
-        &mut row,
-        "Confirm",
-        Click::Confirm,
-        if selected == 2 {
-            theme::danger()
-        } else {
-            theme::control()
-        },
-        hits,
-    );
     row
 }
 
@@ -470,9 +457,7 @@ pub(super) async fn handle_mouse(
     if mouse.kind != MouseEventKind::Down(MouseButton::Left) {
         return Ok(());
     }
-    if state.active_approval().is_some()
-        && !matches!(target, Some(Click::Approval(_) | Click::Confirm))
-    {
+    if state.active_approval().is_some() && !matches!(target, Some(Click::Approval(_))) {
         return Ok(());
     }
     let key = match target {
@@ -525,11 +510,12 @@ pub(super) async fn handle_mouse(
             state.model_index = i;
             Some(KeyCode::Enter)
         }
+        // A click is deliberate, so it decides at once; the letter keys only choose, so typing
+        // into the composer can never answer an approval.
         Some(Click::Approval(i)) => {
             state.approval_selection = i;
-            None
+            Some(KeyCode::Enter)
         }
-        Some(Click::Confirm) => Some(KeyCode::Enter),
         Some(Click::Action(KeyCode::Enter)) => {
             if state.tab == Tab::Today {
                 start_today_operation(client, state, TodayOperation::Open);
@@ -609,19 +595,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn selecting_an_approval_by_mouse_does_not_confirm_it() {
+    async fn clicking_an_approval_choice_decides_it() {
         let mut state = WorkspaceState::default();
         state.queue_approvals(&[crate::terminal::control::ControlApproval {
             id: "pending".into(),
             text: "Review this".into(),
         }]);
         click(&mut state, Click::Approval(1), 50, 12).await;
-        assert_eq!(state.approval_selection, 1);
-        assert!(state.pending.is_none());
-        assert!(state.active_approval().is_some());
-        click(&mut state, Click::Confirm, 50, 12).await;
-        assert!(state.pending.is_some());
         assert!(state.approval_queue.is_empty());
+        assert_eq!(
+            sent_command(&mut state).await.as_deref(),
+            Some("/approve pending")
+        );
+    }
+
+    /// The command a decision started, if any.
+    async fn sent_command(state: &mut WorkspaceState) -> Option<String> {
+        let task = state.pending.take()?;
+        Some(task.await.expect("the command task finishes").0)
     }
 
     #[tokio::test]
@@ -629,18 +620,17 @@ mod tests {
         let client =
             LocalControlClient::new("127.0.0.1:1".parse().unwrap(), "test".into()).unwrap();
         for width in [64, 30] {
-            let mut state = WorkspaceState::default();
-            state.queue_approvals(&[crate::terminal::control::ControlApproval {
-                id: "pending".into(),
-                text: "Review the proposed change before deciding on this request".into(),
-            }]);
-            for (label, selection) in [
-                ("deciding", 0),
-                ("Reject", 2),
-                ("Later", 0),
-                ("Approve", 1),
-                ("Confirm", 1),
+            for (label, choice) in [
+                ("deciding", None),
+                ("Later", Some(None)),
+                ("Approve", Some(Some("/approve pending"))),
+                ("Reject", Some(Some("/reject pending"))),
             ] {
+                let mut state = WorkspaceState::default();
+                state.queue_approvals(&[crate::terminal::control::ControlApproval {
+                    id: "pending".into(),
+                    text: "Review the proposed change before deciding on this request".into(),
+                }]);
                 let buffer = super::super::chat_view::draw_chat_for_test(&mut state, width, 20);
                 let (column, row) = buffer
                     .content
@@ -664,13 +654,19 @@ mod tests {
                 )
                 .await
                 .unwrap();
-                if label == "Confirm" {
-                    assert!(state.pending.is_some());
-                    assert!(state.approval_queue.is_empty());
-                } else {
-                    assert_eq!(state.approval_selection, selection);
-                    assert!(state.active_approval().is_some());
-                    assert!(state.pending.is_none());
+                match choice {
+                    Some(command) => {
+                        assert!(state.active_approval().is_none(), "{label} decides");
+                        assert_eq!(
+                            sent_command(&mut state).await.as_deref(),
+                            command,
+                            "{label} at {width}"
+                        );
+                    }
+                    None => assert!(
+                        state.active_approval().is_some(),
+                        "the text decides nothing"
+                    ),
                 }
             }
         }

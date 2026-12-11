@@ -26,18 +26,15 @@ const TODAY_PREVIEW_CHARS: usize = 120;
 
 const DELIVERY_CONTENT_BYTES: usize = 4_096;
 
-pub(crate) fn today(snapshot: &TodaySnapshot) -> String {
+pub(crate) fn today(snapshot: &TodaySnapshot, now: DateTime<Utc>) -> String {
     let attention = snapshot
         .attention
         .iter()
         .map(|item| match item {
             TodayAttention::Approval(approval) => format!(
-                "Approval {} | expires {} | {}",
-                approval.id,
-                DateTime::from_timestamp(approval.expires_at_unix, 0)
-                    .map(|value| value.with_timezone(&snapshot.timezone).to_rfc3339())
-                    .unwrap_or_else(|| "invalid".to_owned()),
+                "Approval: {} | expires {}",
                 today_preview(&approval.summary),
+                expiry(approval.expires_at_unix, snapshot.timezone, now),
             ),
             TodayAttention::RoutineAction(action) => format!(
                 "Routine action {} | {} | {} | {}",
@@ -211,8 +208,8 @@ pub(crate) fn today(snapshot: &TodaySnapshot) -> String {
     output
 }
 
-pub(crate) fn today_delivery(snapshot: &TodaySnapshot) -> String {
-    truncate_utf8_bytes(today(snapshot), DELIVERY_CONTENT_BYTES)
+pub(crate) fn today_delivery(snapshot: &TodaySnapshot, now: DateTime<Utc>) -> String {
+    truncate_utf8_bytes(today(snapshot, now), DELIVERY_CONTENT_BYTES)
 }
 
 pub(crate) fn today_delivery_settings(delivery: Option<&Automation>) -> String {
@@ -447,22 +444,25 @@ pub(crate) fn calendar_event_line(event: &CalendarEvent, timezone: Tz) -> String
     )
 }
 
-pub(crate) fn approvals(approvals: Vec<ApprovalSummary>, timezone: Tz) -> Vec<PresentedApproval> {
+/// Approvals as the owner reads them: what would happen and until when it can be decided. The
+/// id travels beside the text for buttons and commands; nobody needs to read it.
+pub(crate) fn approvals(
+    approvals: Vec<ApprovalSummary>,
+    timezone: Tz,
+    now: DateTime<Utc>,
+) -> Vec<PresentedApproval> {
     approvals
         .into_iter()
         .map(|approval| {
             let detail = if approval.status == "pending_decision" {
                 format!(
-                    "Expires: {}",
-                    DateTime::from_timestamp(approval.expires_at_unix, 0).map_or_else(
-                        || "unknown".to_owned(),
-                        |value| value.with_timezone(&timezone).to_rfc3339(),
-                    )
+                    "Expires {}",
+                    expiry(approval.expires_at_unix, timezone, now)
                 )
             } else {
                 format!("Execution: {}", approval.status)
             };
-            let text = format!("Approval {}\n{}\n{}", approval.id, approval.summary, detail);
+            let text = format!("{}\n{}", approval.summary, detail);
             PresentedApproval {
                 id: approval.id,
                 display: PlainDisplay::one(text),
@@ -519,6 +519,12 @@ pub(crate) fn approval_audit(
 pub(crate) fn one_line(value: &str) -> String {
     let joined = value.split_whitespace().collect::<Vec<_>>().join(" ");
     truncate_chars(&safe_content(&joined), 120)
+}
+
+/// When an approval stops waiting for a decision, read at a glance.
+fn expiry(expires_at_unix: i64, timezone: Tz, now: DateTime<Utc>) -> String {
+    DateTime::from_timestamp(expires_at_unix, 0)
+        .map_or_else(|| "unknown".to_owned(), |at| short_time(at, timezone, now))
 }
 
 /// A time as the owner reads it at a glance: "Aug 20 07:00", with the year when it isn't this
@@ -651,11 +657,15 @@ mod tests {
                 status: "pending_decision".into(),
             }],
             chrono_tz::America::New_York,
+            DateTime::from_timestamp(1_785_990_000, 0).unwrap(),
         );
 
         assert_eq!(values[0].id, "approval-1");
-        assert!(values[0].display.render().contains("Expires: 2026-08-06T"));
-        assert!(values[0].display.render().contains("-04:00"));
+        assert_eq!(
+            values[0].display.render(),
+            "Cancel reminder\nExpires Aug 6 03:06",
+            "readable, in the owner's timezone, without the id"
+        );
     }
 
     #[test]
@@ -747,31 +757,35 @@ mod tests {
             recent_failed_count: 1,
             pending_action_count: 0,
         }];
-        let output = today(&TodaySnapshot::build(
-            TodaySources {
-                todos: vec![base, overdue],
-                completed: vec![CompletedTodo {
-                    todo: completed_todo,
-                    completed_at: now,
-                }],
-                reminders: vec![reminder],
-                approvals: approvals.into(),
-                routine_actions: Vec::new(),
-                routines: routines.into(),
-                projects: Vec::new(),
-                calendar: crate::calendar::CalendarAgenda {
-                    events: Vec::new(),
-                    conflicts: Vec::new(),
-                    free_windows: Vec::new(),
-                    sync_attention: Vec::new(),
+        let output = today(
+            &TodaySnapshot::build(
+                TodaySources {
+                    todos: vec![base, overdue],
+                    completed: vec![CompletedTodo {
+                        todo: completed_todo,
+                        completed_at: now,
+                    }],
+                    reminders: vec![reminder],
+                    approvals: approvals.into(),
+                    routine_actions: Vec::new(),
+                    routines: routines.into(),
+                    projects: Vec::new(),
+                    calendar: crate::calendar::CalendarAgenda {
+                        events: Vec::new(),
+                        conflicts: Vec::new(),
+                        free_windows: Vec::new(),
+                        sync_attention: Vec::new(),
+                    },
                 },
-            },
-            chrono_tz::America::New_York,
+                chrono_tz::America::New_York,
+                now,
+            ),
             now,
-        ));
+        );
 
         assert!(output.starts_with("Today — 2026-08-20 (America/New_York)"));
-        assert!(output.contains("Approval approval-id"));
+        assert!(output.contains("Approval: Send update | expires Aug 20 "));
+        assert!(!output.contains("approval-id"));
         assert!(output.contains("Routine routine-id | degraded"));
         assert!(output.contains("OVERDUE\n- "));
         assert!(output.contains("DUE TODAY\n- "));

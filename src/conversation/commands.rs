@@ -146,7 +146,7 @@ pub(crate) async fn execute(
                 .await
                 .map_err(conversation_error)?;
             let mut outcome = CommandOutcome::default();
-            append_turn_outcome(&mut outcome, turn, user.timezone);
+            append_turn_outcome(&mut outcome, turn, user.timezone, context.now);
             Ok(outcome)
         }
         ConversationCommand::Revert { message_id } => {
@@ -331,6 +331,7 @@ pub(crate) fn append_turn_outcome(
     outcome: &mut CommandOutcome,
     turn: TurnOutcome,
     timezone: chrono_tz::Tz,
+    now: chrono::DateTime<chrono::Utc>,
 ) {
     match turn {
         TurnOutcome::Completed(response) => {
@@ -340,7 +341,7 @@ pub(crate) fn append_turn_outcome(
         TurnOutcome::AwaitingApproval(approvals) => {
             outcome
                 .approvals
-                .extend(presentation::approvals(approvals, timezone));
+                .extend(presentation::approvals(approvals, timezone, now));
         }
     }
 }

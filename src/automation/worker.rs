@@ -603,7 +603,7 @@ impl AutomationWorker {
                     continue;
                 }
                 let snapshot = self.services.today(&user, now).await?;
-                let content = presentation::today_delivery(&snapshot);
+                let content = presentation::today_delivery(&snapshot, now);
                 self.store
                     .queue_today_delivery(&occurrence, &content, Utc::now())
                     .await?;

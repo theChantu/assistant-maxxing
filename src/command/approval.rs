@@ -111,7 +111,11 @@ pub(crate) async fn execute(
                 Ok(display("No actions are waiting for approval."))
             } else {
                 Ok(CommandOutcome {
-                    approvals: crate::command::presentation::approvals(approvals, user.timezone),
+                    approvals: crate::command::presentation::approvals(
+                        approvals,
+                        user.timezone,
+                        context.now,
+                    ),
                     ..CommandOutcome::default()
                 })
             }
@@ -176,7 +180,7 @@ pub(crate) async fn execute(
                 mutated("Action rejected or expired.")
             };
             if let Some(turn) = result.outcome {
-                append_turn_outcome(&mut outcome, turn, user.timezone);
+                append_turn_outcome(&mut outcome, turn, user.timezone, context.now);
             }
             Ok(outcome)
         }

@@ -68,7 +68,10 @@ pub(crate) async fn execute(
                 Ok(snapshot) => snapshot,
                 Err(error) => return today_failure(error),
             };
-            Ok(display(crate::command::presentation::today(&snapshot)))
+            Ok(display(crate::command::presentation::today(
+                &snapshot,
+                context.now,
+            )))
         }
         TodayCommand::Delivery { arguments } => {
             let fields = arguments.split_whitespace().collect::<Vec<_>>();

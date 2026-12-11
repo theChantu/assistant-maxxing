@@ -273,9 +273,9 @@ fn draw_approval_card(
     );
     let remaining = workspace_ui::approval_controls(frame, row, state.approval_selection, hits);
     let hint = if max_scroll > 0 {
-        "Enter confirms · PgUp/PgDn scroll"
+        "PgUp/PgDn scroll"
     } else {
-        "Enter confirms"
+        ""
     };
     frame.render_widget(Paragraph::new(hint).style(theme::muted()), remaining);
 }

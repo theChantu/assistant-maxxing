@@ -657,6 +657,7 @@ pub(crate) async fn execute(
             Ok(display(crate::automation::presentation::agent_action(
                 &action,
                 user.timezone,
+                context.now,
             )))
         }
         RoutineCommand::DecideAction { id, approve } => {

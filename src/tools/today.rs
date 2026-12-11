@@ -43,7 +43,7 @@ impl Tool for GetTodayTool {
                 .load(context.user_id, context.timezone, context.now)
                 .await
                 .map_err(|_| ToolError::Execution)?;
-            Ok(json!({"today": presentation::today(&snapshot)}))
+            Ok(json!({"today": presentation::today(&snapshot, context.now)}))
         })
     }
 }
