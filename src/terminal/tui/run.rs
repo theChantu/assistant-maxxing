@@ -51,6 +51,28 @@ fn spawn_heartbeat(
 /// How long the loop sleeps between frames when nothing animates.
 const IDLE_WAKE: Duration = Duration::from_millis(250);
 
+/// Moves every input event that has already arrived into `queued`, without waiting for more.
+/// The loop handles them all before drawing, so a burst of keys costs one frame rather than one
+/// each, and typing keeps up even when frames are slow.
+fn take_ready<S>(
+    events: &mut S,
+    queued: &mut std::collections::VecDeque<Event>,
+) -> std::io::Result<()>
+where
+    S: futures_util::Stream<Item = std::io::Result<Event>> + Unpin,
+{
+    while let Some(Some(next)) = events.next().now_or_never() {
+        queued.push_back(next?);
+    }
+    Ok(())
+}
+
+/// Whether handling `event` can't change the screen, so it needs no frame of its own: a key's
+/// release, which Windows reports after every press.
+fn changes_nothing(event: &Event) -> bool {
+    matches!(event, Event::Key(key) if key.kind == KeyEventKind::Release)
+}
+
 pub(super) async fn run_attached(client: &LocalControlClient) -> Result<Exit, TuiError> {
     theme::detect();
     let mut screen = Screen::enter()?;
@@ -67,6 +89,8 @@ pub(super) async fn run_attached(client: &LocalControlClient) -> Result<Exit, Tu
     // Events that arrived together with one being handled, waiting their turn.
     let mut queued = std::collections::VecDeque::new();
     let mut last_paste = None;
+    // Set after an event that left the screen as it was, so the next pass doesn't draw it again.
+    let mut unchanged = false;
     loop {
         finish_pending(client, &mut state).await?;
         window::finish(client, &mut state).await;
@@ -84,8 +108,13 @@ pub(super) async fn run_attached(client: &LocalControlClient) -> Result<Exit, Tu
                 let _ = sender.send(Background::Tab(tab, Box::new(data)));
             });
         }
-        state.advance_frame();
-        screen.render(&mut state)?;
+        take_ready(&mut events, &mut queued)?;
+        // Input already waiting is handled first; the frame after it shows all of it at once.
+        if queued.is_empty() && !unchanged {
+            state.advance_frame();
+            screen.render(&mut state)?;
+        }
+        unchanged = false;
         let wake = if state.animating() {
             motion::FRAME
         } else {
@@ -117,9 +146,7 @@ pub(super) async fn run_attached(client: &LocalControlClient) -> Result<Exit, Tu
             }
         };
         if paste::is_text(&event) {
-            while let Some(Some(next)) = events.next().now_or_never() {
-                queued.push_back(next?);
-            }
+            take_ready(&mut events, &mut queued)?;
             let now = std::time::Instant::now();
             if let Some((text, used)) =
                 paste::burst(std::iter::once(&event).chain(&queued), last_paste, now)
@@ -144,6 +171,7 @@ pub(super) async fn run_attached(client: &LocalControlClient) -> Result<Exit, Tu
             _ => continue,
         };
         if key.kind != KeyEventKind::Press {
+            unchanged = changes_nothing(&Event::Key(key));
             continue;
         }
         state.selection = None;
@@ -244,4 +272,45 @@ fn restore_terminal() {
         LeaveAlternateScreen
     );
     let _ = disable_raw_mode();
+}
+
+#[cfg(test)]
+mod tests {
+    use crossterm::event::{KeyCode, KeyEvent, KeyEventState, KeyModifiers};
+    use futures_util::stream;
+
+    use super::*;
+
+    fn key(character: char, kind: KeyEventKind) -> Event {
+        Event::Key(KeyEvent {
+            code: KeyCode::Char(character),
+            modifiers: KeyModifiers::NONE,
+            kind,
+            state: KeyEventState::NONE,
+        })
+    }
+
+    #[test]
+    fn takes_what_has_arrived_and_stops_at_what_has_not() {
+        let arrived = vec![
+            Ok(key('a', KeyEventKind::Press)),
+            Ok(key('a', KeyEventKind::Release)),
+            Ok(key('b', KeyEventKind::Press)),
+        ];
+        let mut events = stream::iter(arrived).chain(stream::pending());
+        let mut queued = std::collections::VecDeque::new();
+        take_ready(&mut events, &mut queued).unwrap();
+        assert_eq!(queued.len(), 3);
+        // Nothing more has arrived, so a second call returns at once with nothing new.
+        take_ready(&mut events, &mut queued).unwrap();
+        assert_eq!(queued.len(), 3);
+    }
+
+    #[test]
+    fn only_key_releases_skip_a_frame() {
+        assert!(changes_nothing(&key('a', KeyEventKind::Release)));
+        assert!(!changes_nothing(&key('a', KeyEventKind::Press)));
+        assert!(!changes_nothing(&key('a', KeyEventKind::Repeat)));
+        assert!(!changes_nothing(&Event::Resize(80, 24)));
+    }
 }

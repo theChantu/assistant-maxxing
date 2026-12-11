@@ -1341,3 +1341,47 @@ async fn page_keys_scroll_the_chat_a_screen_at_a_time() {
         .unwrap();
     assert_eq!(state.chat_scroll, 0);
 }
+
+/// How long one frame of a long conversation takes to draw while typing. Timing only, so it is
+/// ignored by default: `cargo test --lib frame_time -- --ignored --nocapture` (add `--release` to
+/// compare with an optimised build).
+#[test]
+#[ignore = "prints a timing"]
+fn frame_time() {
+    let mut state = WorkspaceState::default();
+    for turn in 0..150 {
+        let reply = if turn % 3 == 0 {
+            format!(
+                "Here is turn {turn}, with **some** markdown:\n\n```rust\nfn turn_{turn}() -> u32 {{\n    let total = (0..{turn}).sum();\n    total\n}}\n```\n\n- one point\n- another point"
+            )
+        } else {
+            format!("A plain reply for turn {turn}. ").repeat(8)
+        };
+        state.chat.push(ChatEntry::response(
+            format!("Question number {turn}, asked in a sentence or two."),
+            reply,
+            super::ChatFormat::Markdown,
+        ));
+    }
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 50)).unwrap();
+    // The first frame renders every entry into the cache, as on startup.
+    terminal
+        .draw(|frame| super::draw::draw_screen(frame, &mut state))
+        .unwrap();
+    let mut frames: Vec<std::time::Duration> = (0..50)
+        .map(|_| {
+            state.input.push('a');
+            let started = std::time::Instant::now();
+            terminal
+                .draw(|frame| super::draw::draw_screen(frame, &mut state))
+                .unwrap();
+            started.elapsed()
+        })
+        .collect();
+    frames.sort();
+    println!(
+        "frame while typing, 300-message conversation at 160x50: median {:.2} ms, slowest {:.2} ms",
+        frames[frames.len() / 2].as_secs_f64() * 1e3,
+        frames[frames.len() - 1].as_secs_f64() * 1e3
+    );
+}
