@@ -120,6 +120,16 @@ pub(crate) struct HistoryMatch {
     pub(crate) date_utc: String,
     pub(crate) role: String,
     pub(crate) excerpt: String,
+    /// Found by meaning rather than by the phrase.
+    pub(crate) related: bool,
+}
+
+/// A history match with its stored vector, before scoring.
+#[derive(FromQueryResult)]
+pub(crate) struct SimilarMessage {
+    #[sea_orm(nested)]
+    pub(crate) hit: HistoryMatch,
+    pub(crate) vector: Vec<u8>,
 }
 
 /// One message of an opened exchange.

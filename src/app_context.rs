@@ -61,7 +61,8 @@ impl AppContext {
         Self {
             behaviors: BehaviorStore::from_connection(db.clone()),
             model_catalog: ModelCatalogStore::from_connection(db.clone()),
-            conversations: ConversationStore::from_connection(db.clone()),
+            conversations: ConversationStore::from_connection(db.clone())
+                .with_recall(recall.clone()),
             memories: MemoryStore::from_connection(db.clone()).with_recall(recall.clone()),
             reminders: ReminderStore::from_connection(db.clone()),
             todos: TodoService::with_operation_locks(

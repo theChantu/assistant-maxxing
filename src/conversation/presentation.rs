@@ -15,8 +15,9 @@ pub(crate) fn history_matches(matches: &[crate::conversation::search::HistoryMat
         .iter()
         .map(|hit| {
             let excerpt = hit.excerpt.replace(char::is_control, " ");
+            let related = if hit.related { " (related)" } else { "" };
             format!(
-                "{} UTC | {}\n“{}”\n/history exchange {}\n/history open {}",
+                "{} UTC | {}{related}\n“{}”\n/history exchange {}\n/history open {}",
                 hit.date_utc, hit.role, excerpt, hit.message_id, hit.conversation_id
             )
         })

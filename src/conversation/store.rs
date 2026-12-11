@@ -40,6 +40,7 @@ pub(crate) struct ConversationStore {
     #[cfg(test)]
     pub(super) pool: SqlitePool,
     db: DatabaseConnection,
+    meaning: crate::recall::Recall,
 }
 
 impl ConversationStore {
@@ -49,7 +50,14 @@ impl ConversationStore {
             #[cfg(test)]
             pool: SqlitePool::connect_lazy("sqlite::memory:")
                 .expect("test placeholder pool URL is valid"),
+            meaning: crate::recall::Recall::default(),
         }
+    }
+
+    /// Also finds history by meaning once `meaning`'s model has loaded.
+    pub(crate) fn with_recall(mut self, meaning: crate::recall::Recall) -> Self {
+        self.meaning = meaning;
+        self
     }
 
     #[cfg(test)]
@@ -58,6 +66,7 @@ impl ConversationStore {
             db: SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone()),
             #[cfg(test)]
             pool,
+            meaning: crate::recall::Recall::default(),
         }
     }
 
@@ -1982,7 +1991,88 @@ impl ConversationStore {
         Ok(conversation_id)
     }
 
+    /// Messages containing the search phrase, newest first, then (once the embedding model has
+    /// loaded) messages close to it in meaning, marked related, in the slots left. Every match
+    /// passes the same project and date filters.
     pub(crate) async fn search_history(
+        &self,
+        user_id: UserId,
+        search: &super::search::HistorySearch,
+        exclude_message_id: Option<&str>,
+    ) -> Result<Vec<super::search::HistoryMatch>, ConversationError> {
+        let mut matches = self
+            .phrase_matches(user_id, search, exclude_message_id)
+            .await?;
+        let room = (super::search::MAX_MATCHES as usize).saturating_sub(matches.len());
+        let Some(phrase) = search.phrase.as_deref().filter(|_| room > 0) else {
+            return Ok(matches);
+        };
+        let Some(meaning) = self.meaning.query_vector(phrase).await else {
+            return Ok(matches);
+        };
+        let found: std::collections::HashSet<String> =
+            matches.iter().map(|hit| hit.message_id.clone()).collect();
+        let mut related: Vec<(super::search::HistoryMatch, f32)> = self
+            .similar_messages(user_id, search, exclude_message_id, &meaning)
+            .await?
+            .into_iter()
+            .filter(|(hit, similarity)| {
+                *similarity >= crate::recall::fuse::MIN_SIMILARITY
+                    && !found.contains(&hit.message_id)
+            })
+            .collect();
+        related.sort_by(|left, right| right.1.total_cmp(&left.1));
+        matches.extend(related.into_iter().take(room).map(|(hit, _)| hit));
+        Ok(matches)
+    }
+
+    /// The owner's messages within the filters that have a current vector from `meaning`'s
+    /// model, with their similarity to it.
+    async fn similar_messages(
+        &self,
+        user_id: UserId,
+        search: &super::search::HistorySearch,
+        exclude_message_id: Option<&str>,
+        meaning: &crate::recall::QueryVector,
+    ) -> Result<Vec<(super::search::HistoryMatch, f32)>, ConversationError> {
+        let rows = super::search::SimilarMessage::find_by_statement(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            r#"
+            SELECT m.id AS message_id, m.conversation_id,
+                   datetime(m.created_at_unix, 'unixepoch') AS date_utc, m.role,
+                   substr(m.content, 1, 180) AS excerpt, 1 AS related, e.vector
+            FROM messages m
+            JOIN message_embeddings e ON e.message_id = m.id AND e.model = ?1
+            WHERE m.user_id = ?2 AND EXISTS (SELECT 1 FROM users WHERE id = ?2 AND status = 'active')
+              AND m.role IN ('user', 'assistant') AND m.content IS NOT NULL AND m.id IS NOT ?3
+              AND (?4 IS NULL OR m.conversation_id IN (
+                      SELECT conversation_id FROM project_conversations
+                      WHERE project_id = ?4 AND user_id = ?2)
+                  OR m.id IN (
+                      SELECT source_message_id FROM project_notes
+                      WHERE project_id = ?4 AND user_id = ?2))
+              AND (?5 IS NULL OR m.created_at_unix >= ?5)
+              AND (?6 IS NULL OR m.created_at_unix < ?6)
+            "#,
+            [
+                meaning.model.clone().into(),
+                user_id.as_i64().into(),
+                exclude_message_id.into(),
+                search.project.map(|id| id.to_string()).into(),
+                search.from.map(|at| at.timestamp()).into(),
+                search.to.map(|at| at.timestamp()).into(),
+            ],
+        ))
+        .all(&self.db)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| Some((row.hit, meaning.similarity(&row.vector)?)))
+            .collect())
+    }
+
+    /// Messages containing the phrase (or any message, without one), newest first.
+    async fn phrase_matches(
         &self,
         user_id: UserId,
         search: &super::search::HistorySearch,
@@ -1997,7 +2087,7 @@ impl ConversationStore {
                    datetime(m.created_at_unix, 'unixepoch') AS date_utc, m.role,
                    CASE WHEN ?1 IS NULL THEN substr(m.content, 1, 180)
                         ELSE substr(m.content, max(1, instr(lower(m.content), lower(?1)) - 40), 180)
-                   END AS excerpt
+                   END AS excerpt, 0 AS related
             FROM messages m
             WHERE m.user_id = ?2 AND EXISTS (SELECT 1 FROM users WHERE id = ?2 AND status = 'active')
               AND m.role IN ('user', 'assistant') AND m.content IS NOT NULL AND m.id IS NOT ?3
@@ -3286,6 +3376,92 @@ mod tests {
             .unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].conversation_id, second_id);
+    }
+
+    #[tokio::test]
+    async fn history_search_adds_messages_related_in_meaning_after_phrase_matches() {
+        use crate::conversation::search::HistorySearch;
+        use crate::recall::{
+            Recall, embedder::FakeEmbedder, store::EmbeddingStore, worker::IndexWorker,
+        };
+
+        let (_directory, store, _, admin, _) = test_store().await;
+        let meaning = Recall::with_embedder(FakeEmbedder::new());
+        let store = store.with_recall(meaning.clone());
+        let day_one = timestamp();
+        let day_two = timestamp() + chrono::Duration::days(1);
+        let texts = [
+            ("a", "We were walking the dog today", day_one),
+            (
+                "b",
+                "Walked the puppy",
+                day_one + chrono::Duration::seconds(1),
+            ),
+            (
+                "c",
+                "Parking is required",
+                day_one + chrono::Duration::seconds(2),
+            ),
+        ];
+        for (operation, text, at) in texts {
+            store
+                .append_inbound(admin.id, &source(operation, text), text, at)
+                .await
+                .unwrap();
+        }
+        let worker = IndexWorker::new(EmbeddingStore::new(store.pool.clone()), meaning.clone());
+        while worker
+            .index_once(meaning.embedder().unwrap())
+            .await
+            .unwrap()
+            > 0
+        {}
+
+        let search =
+            HistorySearch::new(Some("walking the dog"), None, None, None, chrono_tz::UTC).unwrap();
+        let hits = store.search_history(admin.id, &search, None).await.unwrap();
+        let found: Vec<(&str, bool)> = hits
+            .iter()
+            .map(|hit| (hit.excerpt.as_str(), hit.related))
+            .collect();
+        assert_eq!(
+            found,
+            vec![
+                ("We were walking the dog today", false),
+                ("Walked the puppy", true)
+            ]
+        );
+        assert!(
+            crate::conversation::presentation::history_matches(&hits).contains("| user (related)")
+        );
+
+        // Related messages pass the same date filters.
+        let later = HistorySearch::new(
+            Some("walking the dog"),
+            None,
+            Some(day_two.date_naive()),
+            None,
+            chrono_tz::UTC,
+        )
+        .unwrap();
+        assert!(
+            store
+                .search_history(admin.id, &later, None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Without the model, only the phrase matches.
+        let keyword_only = ConversationStore::new(store.pool.clone());
+        assert_eq!(
+            keyword_only
+                .search_history(admin.id, &search, None)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[tokio::test]
