@@ -1,4 +1,4 @@
-use futures_util::{FutureExt, StreamExt};
+use futures_util::StreamExt;
 use tokio::sync::mpsc;
 
 use super::*;
@@ -53,18 +53,33 @@ const IDLE_WAKE: Duration = Duration::from_millis(250);
 
 /// Moves every input event that has already arrived into `queued`, without waiting for more.
 /// The loop handles them all before drawing, so a burst of keys costs one frame rather than one
-/// each, and typing keeps up even when frames are slow.
-fn take_ready<S>(
+/// each.
+///
+/// The stream is polled with this task's own waker. crossterm keeps the waker from the first poll
+/// that finds nothing and wakes only that one when the next key arrives, so polling with a
+/// throwaway waker (as `now_or_never` does) leaves keys unnoticed until something else wakes
+/// the loop.
+async fn take_ready<S>(
     events: &mut S,
     queued: &mut std::collections::VecDeque<Event>,
 ) -> std::io::Result<()>
 where
     S: futures_util::Stream<Item = std::io::Result<Event>> + Unpin,
 {
-    while let Some(Some(next)) = events.next().now_or_never() {
-        queued.push_back(next?);
-    }
-    Ok(())
+    std::future::poll_fn(|context| {
+        loop {
+            match events.poll_next_unpin(context) {
+                std::task::Poll::Ready(Some(Ok(event))) => queued.push_back(event),
+                std::task::Poll::Ready(Some(Err(error))) => {
+                    return std::task::Poll::Ready(Err(error));
+                }
+                std::task::Poll::Ready(None) | std::task::Poll::Pending => {
+                    return std::task::Poll::Ready(Ok(()));
+                }
+            }
+        }
+    })
+    .await
 }
 
 /// Whether handling `event` can't change the screen, so it needs no frame of its own: a key's
@@ -108,7 +123,7 @@ pub(super) async fn run_attached(client: &LocalControlClient) -> Result<Exit, Tu
                 let _ = sender.send(Background::Tab(tab, Box::new(data)));
             });
         }
-        take_ready(&mut events, &mut queued)?;
+        take_ready(&mut events, &mut queued).await?;
         // Input already waiting is handled first; the frame after it shows all of it at once.
         if queued.is_empty() && !unchanged {
             state.advance_frame();
@@ -146,7 +161,7 @@ pub(super) async fn run_attached(client: &LocalControlClient) -> Result<Exit, Tu
             }
         };
         if paste::is_text(&event) {
-            take_ready(&mut events, &mut queued)?;
+            take_ready(&mut events, &mut queued).await?;
             let now = std::time::Instant::now();
             if let Some((text, used)) =
                 paste::burst(std::iter::once(&event).chain(&queued), last_paste, now)
@@ -276,6 +291,13 @@ fn restore_terminal() {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        collections::VecDeque,
+        pin::Pin,
+        sync::{Arc, Mutex},
+        task::{Context, Poll, Waker},
+    };
+
     use crossterm::event::{KeyCode, KeyEvent, KeyEventState, KeyModifiers};
     use futures_util::stream;
 
@@ -290,8 +312,8 @@ mod tests {
         })
     }
 
-    #[test]
-    fn takes_what_has_arrived_and_stops_at_what_has_not() {
+    #[tokio::test]
+    async fn takes_what_has_arrived_and_stops_at_what_has_not() {
         let arrived = vec![
             Ok(key('a', KeyEventKind::Press)),
             Ok(key('a', KeyEventKind::Release)),
@@ -299,11 +321,61 @@ mod tests {
         ];
         let mut events = stream::iter(arrived).chain(stream::pending());
         let mut queued = std::collections::VecDeque::new();
-        take_ready(&mut events, &mut queued).unwrap();
+        take_ready(&mut events, &mut queued).await.unwrap();
         assert_eq!(queued.len(), 3);
         // Nothing more has arrived, so a second call returns at once with nothing new.
-        take_ready(&mut events, &mut queued).unwrap();
+        take_ready(&mut events, &mut queued).await.unwrap();
         assert_eq!(queued.len(), 3);
+    }
+
+    /// Input that, like crossterm's, remembers only the waker of the first poll that finds
+    /// nothing, and wakes that one when a key arrives.
+    #[derive(Clone, Default)]
+    struct FirstWakerInput(Arc<Mutex<(VecDeque<Event>, Option<Waker>)>>);
+
+    impl FirstWakerInput {
+        fn arrive(&self, event: Event) {
+            let mut inner = self.0.lock().unwrap();
+            inner.0.push_back(event);
+            if let Some(waker) = inner.1.take() {
+                waker.wake();
+            }
+        }
+    }
+
+    impl futures_util::Stream for FirstWakerInput {
+        type Item = std::io::Result<Event>;
+
+        fn poll_next(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            let mut inner = self.0.lock().unwrap();
+            if let Some(event) = inner.0.pop_front() {
+                return Poll::Ready(Some(Ok(event)));
+            }
+            if inner.1.is_none() {
+                inner.1 = Some(context.waker().clone());
+            }
+            Poll::Pending
+        }
+    }
+
+    #[tokio::test]
+    async fn a_key_arriving_after_a_check_wakes_the_loop() {
+        let mut input = FirstWakerInput::default();
+        let mut queued = VecDeque::new();
+        take_ready(&mut input, &mut queued).await.unwrap();
+        assert!(queued.is_empty());
+        let typist = input.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            typist.arrive(key('a', KeyEventKind::Press));
+        });
+        let waiting = std::time::Instant::now();
+        let next = tokio::time::timeout(Duration::from_secs(2), input.next()).await;
+        assert!(matches!(next, Ok(Some(Ok(_)))));
+        assert!(
+            waiting.elapsed() < Duration::from_secs(1),
+            "the key should wake the waiting loop at once, not sit unnoticed"
+        );
     }
 
     #[test]
