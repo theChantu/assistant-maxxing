@@ -124,6 +124,18 @@ pub(crate) struct HistoryMatch {
     pub(crate) related: bool,
 }
 
+/// How many nearest messages one search by meaning considers before the similarity floor and
+/// the remaining filters; far more than the matches shown.
+pub(crate) const NEAREST_CANDIDATES: i64 = 50;
+
+/// A history match found by sqlite-vec, with its cosine distance from the query.
+#[derive(FromQueryResult)]
+pub(crate) struct NearestMessage {
+    #[sea_orm(nested)]
+    pub(crate) hit: HistoryMatch,
+    pub(crate) distance: f64,
+}
+
 /// A history match with its stored vector, before scoring.
 #[derive(FromQueryResult)]
 pub(crate) struct SimilarMessage {

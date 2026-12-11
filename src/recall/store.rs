@@ -55,8 +55,9 @@ impl ItemKind {
         }
     }
 
-    /// Saves `?1`'s vector if the item still exists in the state it was read in; a vector for
-    /// an item deleted or edited meanwhile is dropped, and the next pass catches up.
+    /// Saves `?1`'s vector (`?5`) if the item still exists in the state it was read in; a vector
+    /// for an item deleted or edited meanwhile is dropped, and the next pass catches up. A
+    /// message's vector goes to `message_vectors` separately; this records it.
     fn save_sql(self) -> &'static str {
         match self {
             Self::Memory => {
@@ -80,14 +81,38 @@ impl ItemKind {
                        vector = excluded.vector"#
             }
             Self::Message => {
-                r#"INSERT INTO message_embeddings (message_id, user_id, model, vector)
-                   SELECT ?1, ?2, ?3, ?5
-                   WHERE ?4 = 0 AND EXISTS (SELECT 1 FROM messages WHERE id = ?1 AND user_id = ?2)
-                   ON CONFLICT (message_id) DO UPDATE SET model = excluded.model,
-                       vector = excluded.vector"#
+                r#"INSERT INTO message_embeddings (message_id, user_id, model)
+                   SELECT ?1, ?2, ?3
+                   WHERE ?4 = 0 AND ?5 IS NOT NULL
+                       AND EXISTS (SELECT 1 FROM messages WHERE id = ?1 AND user_id = ?2)
+                   ON CONFLICT (message_id) DO UPDATE SET model = excluded.model"#
             }
         }
     }
+}
+
+/// Replaces the message's row in `message_vectors` (which has no upsert).
+async fn save_message_vector<C: ConnectionTrait>(
+    connection: &C,
+    message_id: &str,
+    vector: &[f32],
+) -> Result<(), DbErr> {
+    connection
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "DELETE FROM message_vectors WHERE rowid = (SELECT rowid FROM messages WHERE id = ?1)",
+            [message_id.into()],
+        ))
+        .await?;
+    connection
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            r#"INSERT INTO message_vectors (rowid, user_id, created_at_unix, embedding)
+               SELECT rowid, user_id, created_at_unix, ?2 FROM messages WHERE id = ?1"#,
+            [message_id.into(), super::vector::encode(vector).into()],
+        ))
+        .await?;
+    Ok(())
 }
 
 /// An item whose vector is missing or stale.
@@ -157,7 +182,7 @@ impl EmbeddingStore {
         use sea_orm::TransactionTrait;
         let transaction = self.db.begin().await?;
         for (item, vector) in items.iter().zip(vectors) {
-            transaction
+            let saved = transaction
                 .execute_raw(Statement::from_sql_and_values(
                     DbBackend::Sqlite,
                     kind.save_sql(),
@@ -169,7 +194,12 @@ impl EmbeddingStore {
                         super::vector::encode(vector).into(),
                     ],
                 ))
-                .await?;
+                .await?
+                .rows_affected()
+                > 0;
+            if saved && kind == ItemKind::Message {
+                save_message_vector(&transaction, &item.id, vector).await?;
+            }
         }
         transaction.commit().await
     }

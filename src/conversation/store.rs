@@ -2026,10 +2026,85 @@ impl ConversationStore {
     }
 
     /// The owner's messages within the filters that have a current vector from `meaning`'s
-    /// model, with their similarity to it.
+    /// model, with their similarity to it: the nearest few found by sqlite-vec, or, within a
+    /// project (which a nearest-neighbour query cannot filter by), all of the project's messages.
     pub(crate) async fn similar_messages(
         &self,
         user_id: UserId,
+        search: &super::search::HistorySearch,
+        exclude_message_id: Option<&str>,
+        meaning: &crate::recall::QueryVector,
+    ) -> Result<Vec<(super::search::HistoryMatch, f32)>, ConversationError> {
+        match search.project {
+            None => {
+                self.nearest_messages(user_id, search, exclude_message_id, meaning)
+                    .await
+            }
+            Some(project) => {
+                self.project_messages_by_meaning(
+                    user_id,
+                    project,
+                    search,
+                    exclude_message_id,
+                    meaning,
+                )
+                .await
+            }
+        }
+    }
+
+    /// The owner's messages nearest to `meaning` within the dates, found inside SQLite.
+    async fn nearest_messages(
+        &self,
+        user_id: UserId,
+        search: &super::search::HistorySearch,
+        exclude_message_id: Option<&str>,
+        meaning: &crate::recall::QueryVector,
+    ) -> Result<Vec<(super::search::HistoryMatch, f32)>, ConversationError> {
+        // A nearest-neighbour query allows only comparisons, so open dates become wide bounds.
+        let rows =
+            super::search::NearestMessage::find_by_statement(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                r#"
+            WITH nearest AS (
+                SELECT rowid, distance FROM message_vectors
+                WHERE embedding MATCH ?1 AND k = ?5 AND user_id = ?2
+                    AND created_at_unix >= ?3 AND created_at_unix < ?4
+            )
+            SELECT m.id AS message_id, m.conversation_id,
+                   datetime(m.created_at_unix, 'unixepoch') AS date_utc, m.role,
+                   substr(m.content, 1, 180) AS excerpt, 1 AS related, nearest.distance
+            FROM nearest
+            JOIN messages m ON m.rowid = nearest.rowid
+            JOIN message_embeddings e ON e.message_id = m.id AND e.model = ?6
+            WHERE EXISTS (SELECT 1 FROM users WHERE id = ?2 AND status = 'active')
+              AND m.role IN ('user', 'assistant') AND m.content IS NOT NULL AND m.id IS NOT ?7
+            ORDER BY nearest.distance
+            "#,
+                [
+                    crate::recall::vector::encode(&meaning.vector).into(),
+                    user_id.as_i64().into(),
+                    search.from.map_or(i64::MIN, |at| at.timestamp()).into(),
+                    search.to.map_or(i64::MAX, |at| at.timestamp()).into(),
+                    super::search::NEAREST_CANDIDATES.into(),
+                    meaning.model.clone().into(),
+                    exclude_message_id.into(),
+                ],
+            ))
+            .all(&self.db)
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| (row.hit, 1.0 - row.distance as f32))
+            .collect())
+    }
+
+    /// A project's messages within the dates, each with its similarity to `meaning`. A project's
+    /// exchanges are the messages of its attached conversations and the messages its notes cite.
+    async fn project_messages_by_meaning(
+        &self,
+        user_id: UserId,
+        project: crate::project::ProjectId,
         search: &super::search::HistorySearch,
         exclude_message_id: Option<&str>,
         meaning: &crate::recall::QueryVector,
@@ -2039,12 +2114,13 @@ impl ConversationStore {
             r#"
             SELECT m.id AS message_id, m.conversation_id,
                    datetime(m.created_at_unix, 'unixepoch') AS date_utc, m.role,
-                   substr(m.content, 1, 180) AS excerpt, 1 AS related, e.vector
+                   substr(m.content, 1, 180) AS excerpt, 1 AS related, v.embedding AS vector
             FROM messages m
             JOIN message_embeddings e ON e.message_id = m.id AND e.model = ?1
+            JOIN message_vectors v ON v.rowid = m.rowid
             WHERE m.user_id = ?2 AND EXISTS (SELECT 1 FROM users WHERE id = ?2 AND status = 'active')
               AND m.role IN ('user', 'assistant') AND m.content IS NOT NULL AND m.id IS NOT ?3
-              AND (?4 IS NULL OR m.conversation_id IN (
+              AND (m.conversation_id IN (
                       SELECT conversation_id FROM project_conversations
                       WHERE project_id = ?4 AND user_id = ?2)
                   OR m.id IN (
@@ -2057,7 +2133,7 @@ impl ConversationStore {
                 meaning.model.clone().into(),
                 user_id.as_i64().into(),
                 exclude_message_id.into(),
-                search.project.map(|id| id.to_string()).into(),
+                project.to_string().into(),
                 search.from.map(|at| at.timestamp()).into(),
                 search.to.map(|at| at.timestamp()).into(),
             ],
@@ -3449,6 +3525,63 @@ mod tests {
                 .await
                 .unwrap()
                 .is_empty()
+        );
+
+        // Within a project, only its conversations are searched by meaning.
+        use crate::project::{ProjectMutationOutcome, ProjectResourceKind, store::ProjectStore};
+        let attached = hits[0].conversation_id.clone();
+        store.new_conversation(admin.id, day_two).await.unwrap();
+        let elsewhere = "Walked the pup again";
+        store
+            .append_inbound(admin.id, &source("d", elsewhere), elsewhere, day_two)
+            .await
+            .unwrap();
+        while worker
+            .index_once(meaning.embedder().unwrap())
+            .await
+            .unwrap()
+            > 0
+        {}
+        let projects = ProjectStore::new(store.pool.clone());
+        let ProjectMutationOutcome::Applied(project) = projects
+            .create(admin.id, "Dog", "project", day_one)
+            .await
+            .unwrap()
+        else {
+            panic!("project creation should apply");
+        };
+        projects
+            .attach(
+                admin.id,
+                project.id,
+                1,
+                ProjectResourceKind::Conversation,
+                &attached,
+                "attach",
+                day_one,
+            )
+            .await
+            .unwrap();
+        let everywhere = store.search_history(admin.id, &search, None).await.unwrap();
+        assert!(everywhere.iter().any(|hit| hit.excerpt == elsewhere));
+        let in_project = HistorySearch::new(
+            Some("walking the dog"),
+            Some(project.id),
+            None,
+            None,
+            chrono_tz::UTC,
+        )
+        .unwrap();
+        let found: Vec<String> = store
+            .search_history(admin.id, &in_project, None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|hit| hit.excerpt)
+            .collect();
+        assert_eq!(
+            found,
+            vec!["We were walking the dog today", "Walked the puppy"]
         );
 
         // Without the model, only the phrase matches.

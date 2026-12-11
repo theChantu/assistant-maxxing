@@ -183,7 +183,7 @@ mod tests {
         let sql = match kind {
             ItemKind::Memory => "SELECT COUNT(*) FROM memory_embeddings",
             ItemKind::Moment => "SELECT COUNT(*) FROM moment_embeddings",
-            ItemKind::Message => "SELECT COUNT(*) FROM message_embeddings",
+            ItemKind::Message => "SELECT COUNT(*) FROM message_vectors",
         };
         sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
     }
@@ -357,6 +357,45 @@ mod tests {
         // Only the replacement keeps its vector.
         assert_eq!(count(&fixture.pool, ItemKind::Memory).await, 1);
         assert_eq!(fixture.worker.index_once(embedder).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn deleting_a_conversation_deletes_its_message_vectors() {
+        let fixture = fixture().await;
+        add_exchange(&fixture.pool, fixture.user).await;
+        index_all(&fixture.worker, &fake()).await;
+        assert_eq!(count(&fixture.pool, ItemKind::Message).await, 2);
+
+        sqlx::query("DELETE FROM conversations WHERE user_id = ?")
+            .bind(fixture.user.as_i64())
+            .execute(&fixture.pool)
+            .await
+            .unwrap();
+        assert_eq!(count(&fixture.pool, ItemKind::Message).await, 0);
+        let recorded: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM message_embeddings")
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+        assert_eq!(recorded, 0);
+    }
+
+    #[tokio::test]
+    async fn a_new_model_replaces_message_vectors() {
+        let fixture = fixture().await;
+        add_exchange(&fixture.pool, fixture.user).await;
+        index_all(&fixture.worker, &fake()).await;
+        let newer: Arc<dyn Embedder> = Arc::new(FakeEmbedder {
+            model_id: "fake-embedder-2",
+        });
+        index_all(&fixture.worker, &newer).await;
+        // Replaced, not duplicated.
+        assert_eq!(count(&fixture.pool, ItemKind::Message).await, 2);
+        let models: Vec<String> =
+            sqlx::query_scalar("SELECT DISTINCT model FROM message_embeddings")
+                .fetch_all(&fixture.pool)
+                .await
+                .unwrap();
+        assert_eq!(models, vec!["fake-embedder-2".to_owned()]);
     }
 
     #[tokio::test]

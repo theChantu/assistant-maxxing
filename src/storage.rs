@@ -591,6 +591,8 @@ mod tests {
     #[tokio::test]
     async fn action_notification_migration_preserves_delivery_state() {
         let directory = tempfile::tempdir().unwrap();
+        // The later migrations create vec0 tables.
+        super::register_sqlite_vec();
         let pool = SqlitePool::connect_with(
             SqliteConnectOptions::new()
                 .filename(directory.path().join("assistant.db"))

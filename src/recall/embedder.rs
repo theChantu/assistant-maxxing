@@ -118,7 +118,8 @@ pub(crate) struct FakeEmbedder {
 
 #[cfg(test)]
 impl FakeEmbedder {
-    const DIMENSIONS: usize = 64;
+    /// The real model's size, which the `message_vectors` table expects.
+    const DIMENSIONS: usize = 384;
     const SYNONYMS: &'static [&'static [&'static str]] = &[
         &["anxious", "anxiety", "nervous", "worried", "scared"],
         &["flight", "flights", "flying", "fly", "plane"],

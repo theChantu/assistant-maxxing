@@ -1,5 +1,6 @@
-//! How long a history search by meaning takes as the history grows: the current scan, which
-//! reads every message vector into Rust, against a sqlite-vec `vec0` KNN query that scans inside
+//! How long a history search by meaning takes as the history grows: reading every message
+//! vector into Rust and scoring it there (how search worked before sqlite-vec, and how a project's
+//! search still works), against the real search, a sqlite-vec nearest-neighbour query inside
 //! SQLite. Synthetic messages with random unit vectors; one owner; a year of history.
 //!
 //! Slow to build, so it is ignored by default. Run it optimised:
@@ -47,8 +48,7 @@ impl Random {
     }
 }
 
-/// Adds messages, with vectors in both the current table and a `vec0` table, until there are
-/// `total`.
+/// Adds indexed messages until there are `total`.
 async fn grow(
     pool: &SqlitePool,
     user: UserId,
@@ -81,18 +81,21 @@ async fn grow(
         .await
         .unwrap();
         let bytes = vector::encode(&random.unit_vector());
+        sqlx::query("INSERT INTO message_embeddings (message_id, user_id, model) VALUES (?, ?, ?)")
+            .bind(&id)
+            .bind(user.as_i64())
+            .bind(MODEL)
+            .execute(&mut *transaction)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO bench_blobs (message_id, vector) VALUES (?, ?)")
+            .bind(&id)
+            .bind(&bytes)
+            .execute(&mut *transaction)
+            .await
+            .unwrap();
         sqlx::query(
-            "INSERT INTO message_embeddings (message_id, user_id, model, vector) VALUES (?, ?, ?, ?)",
-        )
-        .bind(&id)
-        .bind(user.as_i64())
-        .bind(MODEL)
-        .bind(&bytes)
-        .execute(&mut *transaction)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO bench_vectors (rowid, user_id, created_at_unix, embedding)
+            "INSERT INTO message_vectors (rowid, user_id, created_at_unix, embedding)
              VALUES (?, ?, ?, ?)",
         )
         .bind(rowid)
@@ -131,11 +134,8 @@ async fn history_search() {
     let conversations = ConversationStore::new(pool.clone());
     let conversation = conversations.new_conversation(user, now()).await.unwrap();
     sqlx::query(
-        "CREATE VIRTUAL TABLE bench_vectors USING vec0(
-             user_id integer partition key,
-             created_at_unix integer,
-             embedding float[384] distance_metric=cosine
-         )",
+        // The vectors as a plain table, as message vectors were stored before sqlite-vec.
+        "CREATE TABLE bench_blobs (message_id TEXT PRIMARY KEY NOT NULL, vector BLOB NOT NULL)",
     )
     .execute(&pool)
     .await
@@ -149,16 +149,18 @@ async fn history_search() {
     };
     let search = HistorySearch {
         phrase: Some("anything".to_owned()),
+        from: Some(now() - chrono::Duration::days(400)),
+        to: Some(now() + chrono::Duration::seconds(1)),
         ..HistorySearch::default()
     };
     let (from, to) = (
-        now().timestamp() - 400 * 24 * 60 * 60,
-        now().timestamp() + 1,
+        search.from.unwrap().timestamp(),
+        search.to.unwrap().timestamp(),
     );
 
     println!(
         "\n{:>9} | {:>12} | {:>12} | speed-up",
-        "messages", "scan", "vec0 KNN"
+        "messages", "Rust scan", "sqlite-vec"
     );
     let mut built = 0;
     for size in SIZES {
@@ -169,32 +171,31 @@ async fn history_search() {
         let mut knn = Vec::new();
         for _ in 0..RUNS {
             let started = Instant::now();
-            let scored = conversations
-                .similar_messages(user, &search, None, &query)
-                .await
-                .unwrap();
-            scan.push(started.elapsed());
-            assert_eq!(scored.len(), size);
-
-            let started = Instant::now();
-            let nearest: Vec<(String, f64)> = sqlx::query_as(
-                "WITH nearest AS (
-                     SELECT rowid, distance FROM bench_vectors
-                     WHERE embedding MATCH ? AND k = 50 AND user_id = ?
-                         AND created_at_unix >= ? AND created_at_unix < ?
-                 )
-                 SELECT m.id, nearest.distance FROM nearest
-                 JOIN messages m ON m.rowid = nearest.rowid
-                 WHERE m.role IN ('user', 'assistant') AND m.content IS NOT NULL
-                 ORDER BY nearest.distance",
+            let rows: Vec<(String, Vec<u8>)> = sqlx::query_as(
+                "SELECT m.id, b.vector FROM messages m
+                 JOIN bench_blobs b ON b.message_id = m.id
+                 WHERE m.user_id = ? AND m.role IN ('user', 'assistant')
+                     AND m.content IS NOT NULL
+                     AND m.created_at_unix >= ? AND m.created_at_unix < ?",
             )
-            .bind(vector::encode(&query.vector))
             .bind(user.as_i64())
             .bind(from)
             .bind(to)
             .fetch_all(&pool)
             .await
             .unwrap();
+            let scored = rows
+                .iter()
+                .filter_map(|(id, bytes)| Some((id, query.similarity(bytes)?)))
+                .count();
+            scan.push(started.elapsed());
+            assert_eq!(scored, size);
+
+            let started = Instant::now();
+            let nearest = conversations
+                .similar_messages(user, &search, None, &query)
+                .await
+                .unwrap();
             knn.push(started.elapsed());
             assert_eq!(nearest.len(), 50);
         }
