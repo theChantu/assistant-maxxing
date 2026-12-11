@@ -102,8 +102,9 @@ fn truncated(text: &str) -> &str {
     }
 }
 
-/// A deterministic stand-in for tests: words are hashed into a small vector, and words in the
-/// same synonym group share a slot, so paraphrases built from them are similar.
+/// A deterministic stand-in for tests: words other than stop words are hashed into a small
+/// vector, and words in the same synonym group share a slot, so paraphrases built from them are
+/// similar.
 #[cfg(test)]
 pub(crate) struct FakeEmbedder {
     pub(crate) model_id: &'static str,
@@ -117,6 +118,10 @@ impl FakeEmbedder {
         &["flight", "flights", "flying", "fly", "plane"],
         &["dog", "puppy", "pup"],
         &["sad", "down", "upset"],
+        &["walk", "walked", "walking"],
+    ];
+    const STOP_WORDS: &'static [&'static str] = &[
+        "about", "any", "has", "how", "is", "my", "our", "the", "was", "with",
     ];
 
     pub(crate) fn new() -> Self {
@@ -129,8 +134,8 @@ impl FakeEmbedder {
         let mut vector = vec![0.0; Self::DIMENSIONS];
         let words = text
             .split(|character: char| !character.is_alphanumeric())
-            .filter(|word| word.len() > 2)
-            .map(str::to_lowercase);
+            .map(str::to_lowercase)
+            .filter(|word| word.len() > 2 && !Self::STOP_WORDS.contains(&word.as_str()));
         for word in words {
             let key = Self::SYNONYMS
                 .iter()

@@ -213,8 +213,10 @@ impl ApplicationServices {
         }
     }
 
-    /// Reports how search finds things, for `/settings`.
+    /// Reports how search finds things for `/settings`, and recalls moments by meaning once the
+    /// model has loaded.
     pub(crate) fn with_recall(mut self, recall: crate::recall::RecallReporter) -> Self {
+        self.moments = self.moments.clone().with_recall(recall.recall().clone());
         self.recall = recall;
         self
     }

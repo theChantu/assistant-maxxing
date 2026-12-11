@@ -27,7 +27,7 @@ use crate::{
     },
     identity::UserId,
     project::ProjectId,
-    recall::{Recall, fuse, vector},
+    recall::{QueryVector, Recall, fuse},
 };
 
 use super::{
@@ -762,14 +762,7 @@ impl MemoryStore {
             return Err(MemoryError::InvalidContextLimit);
         }
         let fts_query = safe_fts_query(query);
-        let semantic = match self.recall.embedder() {
-            Some(embedder) => self
-                .recall
-                .embed_query(query)
-                .await
-                .map(|vector| (embedder, vector)),
-            None => None,
-        };
+        let semantic = self.recall.query_vector(query).await;
         if fts_query.is_empty() && project.is_none() && semantic.is_none() {
             require_active_user_orm(&self.db, user_id).await?;
             return Ok(Vec::new());
@@ -785,9 +778,9 @@ impl MemoryStore {
             .await?;
         let rows = match semantic {
             None => keyword.into_iter().map(|row| row.context).collect(),
-            Some((embedder, vector)) => {
+            Some(meaning) => {
                 let similar = self
-                    .similar_context(user_id, project, embedder.model_id(), &vector, now)
+                    .similar_context(user_id, project, &meaning, now)
                     .await?;
                 fuse_context(keyword, similar, limit)
             }
@@ -861,14 +854,13 @@ impl MemoryStore {
         )
     }
 
-    /// Every eligible memory with a current vector from `model`, with its similarity to
-    /// `query`.
+    /// Every eligible memory with a current vector from `meaning`'s model, with its similarity
+    /// to it.
     async fn similar_context(
         &self,
         user_id: UserId,
         project: Option<ProjectId>,
-        model: &str,
-        query: &[f32],
+        meaning: &QueryVector,
         now: DateTime<Utc>,
     ) -> Result<Vec<(CandidateRow, f32)>, MemoryError> {
         let rows = SimilarRow::find_by_statement(Statement::from_sql_and_values(
@@ -885,7 +877,7 @@ impl MemoryStore {
             [
                 user_id.as_i64().into(),
                 now.timestamp().into(),
-                model.into(),
+                meaning.model.clone().into(),
                 project.map(|id| id.to_string()).into(),
             ],
         ))
@@ -894,7 +886,7 @@ impl MemoryStore {
         Ok(rows
             .into_iter()
             .filter_map(|row| {
-                let similarity = vector::similarity(query, &vector::decode(&row.vector)?)?;
+                let similarity = meaning.similarity(&row.vector)?;
                 Some((row.candidate, similarity))
             })
             .collect())

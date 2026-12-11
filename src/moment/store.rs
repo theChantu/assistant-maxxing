@@ -3,13 +3,18 @@ use chrono::{DateTime, NaiveDate, Utc};
 use sea_orm::SqlxSqliteConnector;
 use sea_orm::{
     ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait,
-    QueryFilter, QueryOrder, QuerySelect, SqliteTransactionMode, Statement, TransactionOptions,
-    TransactionTrait, sea_query::Expr,
+    FromQueryResult, QueryFilter, QueryOrder, QuerySelect, SqliteTransactionMode, Statement,
+    TransactionOptions, TransactionTrait, sea_query::Expr,
 };
 #[cfg(test)]
 use sqlx::SqlitePool;
 
-use crate::{entity::moment as moment_entity, identity::UserId, memory::store::safe_fts_query};
+use crate::{
+    entity::moment as moment_entity,
+    identity::UserId,
+    memory::store::safe_fts_query,
+    recall::{QueryVector, fuse},
+};
 
 use super::{
     AddMomentOutcome, MAX_LISTED, Moment, MomentError, MomentId, NewMoment, Recall, Source,
@@ -21,18 +26,26 @@ const DATE_FORMAT: &str = "%Y-%m-%d";
 #[derive(Clone, Debug)]
 pub(crate) struct MomentStore {
     db: DatabaseConnection,
+    meaning: crate::recall::Recall,
 }
 
 impl MomentStore {
     pub(crate) fn from_connection(db: DatabaseConnection) -> Self {
-        Self { db }
+        Self {
+            db,
+            meaning: crate::recall::Recall::default(),
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn new(pool: SqlitePool) -> Self {
-        Self {
-            db: SqlxSqliteConnector::from_sqlx_sqlite_pool(pool),
-        }
+        Self::from_connection(SqlxSqliteConnector::from_sqlx_sqlite_pool(pool))
+    }
+
+    /// Recalls moments by meaning as well as words once `meaning`'s model has loaded.
+    pub(crate) fn with_recall(mut self, meaning: crate::recall::Recall) -> Self {
+        self.meaning = meaning;
+        self
     }
 
     async fn begin_immediate(&self) -> Result<sea_orm::DatabaseTransaction, MomentError> {
@@ -168,24 +181,30 @@ impl MomentStore {
         self.recall(user_id, &recall, limit).await
     }
 
-    /// Moments matching `recall`: by words, best match first, or by date alone, newest first. A
-    /// query without searchable words finds nothing.
+    /// Moments matching `recall`: by words and meaning, best match first, or by date alone,
+    /// newest first. A query that matches nothing by either finds nothing.
     pub(crate) async fn recall(
         &self,
         user_id: UserId,
         recall: &Recall,
         limit: u64,
     ) -> Result<Vec<Moment>, MomentError> {
-        self::recall(&self.db, user_id, recall, limit).await
+        let meaning = match &recall.query {
+            Some(query) => self.meaning.query_vector(query).await,
+            None => None,
+        };
+        self::recall(&self.db, user_id, recall, meaning.as_ref(), limit).await
     }
 }
 
 /// Moments matching `recall`, on any connection, so a check-in claim can read them inside its own
-/// transaction.
+/// transaction. With `meaning`, the query's embedding, moments close to it in meaning are fused
+/// with the word matches.
 pub(crate) async fn recall<C: ConnectionTrait>(
     connection: &C,
     user_id: UserId,
     recall: &Recall,
+    meaning: Option<&QueryVector>,
     limit: u64,
 ) -> Result<Vec<Moment>, MomentError> {
     let from = recall.from.map(|date| date.format(DATE_FORMAT).to_string());
@@ -210,10 +229,52 @@ pub(crate) async fn recall<C: ConnectionTrait>(
             .collect();
     };
     let fts_query = safe_fts_query(query);
-    if fts_query.is_empty() {
-        return Ok(Vec::new());
-    }
-    moment_entity::Entity::find()
+    let keyword = if fts_query.is_empty() {
+        Vec::new()
+    } else {
+        // With meaning to fuse in, take more word matches so fusion can reorder them.
+        let keyword_limit = if meaning.is_some() {
+            limit.max(FUSION_CANDIDATES)
+        } else {
+            limit
+        };
+        keyword_moments(connection, user_id, &fts_query, &from, &to, keyword_limit).await?
+    };
+    let Some(meaning) = meaning else {
+        return keyword.into_iter().map(Moment::try_from).collect();
+    };
+    let similar = similar_moments(connection, user_id, &from, &to, meaning).await?;
+    let keyword_ids: Vec<String> = keyword.iter().map(|row| row.id.clone()).collect();
+    let similar_ids: Vec<(String, f32)> = similar
+        .iter()
+        .map(|(row, similarity)| (row.id.clone(), *similarity))
+        .collect();
+    let mut rows: std::collections::HashMap<String, moment_entity::Model> = similar
+        .into_iter()
+        .map(|(row, _)| (row.id.clone(), row))
+        .chain(keyword.into_iter().map(|row| (row.id.clone(), row)))
+        .collect();
+    fuse::fuse(&keyword_ids, &similar_ids, fuse::MIN_SIMILARITY)
+        .into_iter()
+        .filter_map(|id| rows.remove(&id))
+        .take(usize::try_from(limit).unwrap_or(usize::MAX))
+        .map(Moment::try_from)
+        .collect()
+}
+
+/// How many word matches fusion considers.
+const FUSION_CANDIDATES: u64 = 20;
+
+/// The owner's moments within the dates whose words match `fts_query`, best first.
+async fn keyword_moments<C: ConnectionTrait>(
+    connection: &C,
+    user_id: UserId,
+    fts_query: &str,
+    from: &Option<String>,
+    to: &Option<String>,
+    limit: u64,
+) -> Result<Vec<moment_entity::Model>, MomentError> {
+    Ok(moment_entity::Entity::find()
         .from_raw_sql(Statement::from_sql_and_values(
             DbBackend::Sqlite,
             r#"
@@ -231,16 +292,57 @@ pub(crate) async fn recall<C: ConnectionTrait>(
             [
                 fts_query.into(),
                 user_id.as_i64().into(),
-                from.into(),
-                to.into(),
+                from.clone().into(),
+                to.clone().into(),
                 i64::try_from(limit).unwrap_or(i64::MAX).into(),
             ],
         ))
         .all(connection)
-        .await?
+        .await?)
+}
+
+#[derive(FromQueryResult)]
+struct SimilarMoment {
+    #[sea_orm(nested)]
+    moment: moment_entity::Model,
+    vector: Vec<u8>,
+}
+
+/// The owner's moments within the dates that have a current vector from `meaning`'s model, with
+/// their similarity to it.
+async fn similar_moments<C: ConnectionTrait>(
+    connection: &C,
+    user_id: UserId,
+    from: &Option<String>,
+    to: &Option<String>,
+    meaning: &QueryVector,
+) -> Result<Vec<(moment_entity::Model, f32)>, MomentError> {
+    let rows = SimilarMoment::find_by_statement(Statement::from_sql_and_values(
+        DbBackend::Sqlite,
+        r#"
+        SELECT moments.id, moments.user_id, moments.happened_on, moments.text,
+               moments.source, moments.idempotency_key, moments.created_at_unix,
+               moments.updated_at_unix, e.vector
+        FROM moments
+        JOIN moment_embeddings e ON e.moment_id = moments.id
+        WHERE moments.user_id = ?1 AND e.model = ?2
+            AND e.source_updated_at_unix = moments.updated_at_unix
+            AND (?3 IS NULL OR moments.happened_on >= ?3)
+            AND (?4 IS NULL OR moments.happened_on <= ?4)
+        "#,
+        [
+            user_id.as_i64().into(),
+            meaning.model.clone().into(),
+            from.clone().into(),
+            to.clone().into(),
+        ],
+    ))
+    .all(connection)
+    .await?;
+    Ok(rows
         .into_iter()
-        .map(Moment::try_from)
-        .collect()
+        .filter_map(|row| Some((row.moment, meaning.similarity(&row.vector)?)))
+        .collect())
 }
 
 async fn fetch<C: ConnectionTrait>(
@@ -397,6 +499,46 @@ pub(crate) mod tests {
         assert!(!store.forget(other, created.id).await.unwrap());
         assert!(store.forget(owner, created.id).await.unwrap());
         assert!(store.find(owner, created.id).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_paraphrase_finds_a_moment_within_the_dates_and_only_the_owner_s() {
+        use crate::recall::{
+            Recall as Meaning, embedder::FakeEmbedder, store::EmbeddingStore, worker::IndexWorker,
+        };
+        let (_directory, pool, store, owner, other) = test_store().await;
+        let meaning = Meaning::with_embedder(FakeEmbedder::new());
+        let store = store.with_recall(meaning.clone());
+        add(&store, owner, "2026-11-15", "Walked the puppy").await;
+        add(&store, owner, "2026-12-01", "First snow in the garden").await;
+        add(&store, other, "2026-11-20", "Our dog learned to sit").await;
+        let worker = IndexWorker::new(EmbeddingStore::new(pool), meaning.clone());
+        while worker
+            .index_once(meaning.embedder().unwrap())
+            .await
+            .unwrap()
+            > 0
+        {}
+
+        let dog_walks = Recall {
+            query: Some("walking my dog".into()),
+            ..Recall::default()
+        };
+        let found = store.recall(owner, &dog_walks, 5).await.unwrap();
+        let texts: Vec<&str> = found.iter().map(|moment| moment.text.as_str()).collect();
+        assert_eq!(texts, vec!["Walked the puppy"]);
+
+        let in_december = Recall {
+            from: Some(date("2026-12-01")),
+            ..dog_walks
+        };
+        assert!(
+            store
+                .recall(owner, &in_december, 5)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]

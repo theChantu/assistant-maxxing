@@ -92,6 +92,7 @@ pub(crate) struct ProactiveStore {
     db: DatabaseConnection,
     retry_cursor: Arc<AtomicI64>,
     candidate_cursor: Arc<AtomicI64>,
+    meaning: crate::recall::Recall,
 }
 
 impl ProactiveStore {
@@ -100,7 +101,14 @@ impl ProactiveStore {
             db,
             retry_cursor: Arc::new(AtomicI64::new(0)),
             candidate_cursor: Arc::new(AtomicI64::new(0)),
+            meaning: crate::recall::Recall::default(),
         }
+    }
+
+    /// Relates moments to a follow-up by meaning as well as words once the model has loaded.
+    pub(crate) fn with_recall(mut self, meaning: crate::recall::Recall) -> Self {
+        self.meaning = meaning;
+        self
     }
 
     #[cfg(test)]
@@ -109,6 +117,7 @@ impl ProactiveStore {
             db: SqlxSqliteConnector::from_sqlx_sqlite_pool(pool),
             retry_cursor: Arc::new(AtomicI64::new(0)),
             candidate_cursor: Arc::new(AtomicI64::new(0)),
+            meaning: crate::recall::Recall::default(),
         }
     }
 
@@ -371,7 +380,7 @@ impl ProactiveStore {
             }
             let mut claim = claim_pending(&transaction, row, now).await?;
             claim.gentle = hard_week(&transaction, claim.user_id, now).await?;
-            claim.related_moments = related_moments(&transaction, &claim).await?;
+            claim.related_moments = related_moments(&transaction, &claim, &self.meaning).await?;
             transaction.commit().await?;
             return Ok(Some(claim));
         }
@@ -429,7 +438,7 @@ impl ProactiveStore {
             )
             .await?;
             claim.gentle = gentle;
-            claim.related_moments = related_moments(&transaction, &claim).await?;
+            claim.related_moments = related_moments(&transaction, &claim, &self.meaning).await?;
             transaction.commit().await?;
             return Ok(Some(claim));
         }
@@ -684,10 +693,11 @@ async fn hard_week<C: ConnectionTrait>(
     Ok(crate::mood::hard_week(&entries, now))
 }
 
-/// Saved moments that share words with a follow-up's topic.
+/// Saved moments that share words or meaning with a follow-up's topic.
 async fn related_moments<C: ConnectionTrait>(
     connection: &C,
     claim: &ProactiveClaim,
+    meaning: &crate::recall::Recall,
 ) -> Result<Vec<crate::moment::Moment>, ProactiveError> {
     let ProactiveSubject::FollowUp { topic, .. } = &claim.subject else {
         return Ok(Vec::new());
@@ -696,10 +706,16 @@ async fn related_moments<C: ConnectionTrait>(
         query: Some(topic.clone()),
         ..Default::default()
     };
-    Ok(
-        crate::moment::store::recall(connection, claim.user_id, &recall, MAX_RELATED_MOMENTS)
-            .await?,
+    // Embedding one short topic takes milliseconds, so it may run inside the claim.
+    let topic_vector = meaning.query_vector(topic).await;
+    Ok(crate::moment::store::recall(
+        connection,
+        claim.user_id,
+        &recall,
+        topic_vector.as_ref(),
+        MAX_RELATED_MOMENTS,
     )
+    .await?)
 }
 
 async fn fresh_candidates<C: ConnectionTrait>(

@@ -92,11 +92,12 @@ impl Recall {
 
     /// The query's vector, or `None` when there is no model or embedding fails, in which case
     /// the caller searches by keyword alone.
-    pub(crate) async fn embed_query(&self, query: &str) -> Option<Vec<f32>> {
+    pub(crate) async fn query_vector(&self, query: &str) -> Option<QueryVector> {
         let embedder = self.embedder()?;
+        let model = embedder.model_id().to_owned();
         let query = query.to_owned();
         match tokio::task::spawn_blocking(move || embedder.embed_query(&query)).await {
-            Ok(Ok(vector)) => Some(vector),
+            Ok(Ok(vector)) => Some(QueryVector { model, vector }),
             Ok(Err(error)) => {
                 warn!(%error, "query embedding failed; searching by keyword");
                 None
@@ -106,6 +107,22 @@ impl Recall {
                 None
             }
         }
+    }
+}
+
+/// A search query's embedding, and the model that made it; only vectors from the same model
+/// are compared with it.
+#[derive(Clone, Debug)]
+pub(crate) struct QueryVector {
+    pub(crate) model: String,
+    pub(crate) vector: Vec<f32>,
+}
+
+impl QueryVector {
+    /// The similarity of a stored vector to this query, or `None` when it is unreadable or from
+    /// another model's shape.
+    pub(crate) fn similarity(&self, stored: &[u8]) -> Option<f32> {
+        vector::similarity(&self.vector, &vector::decode(stored)?)
     }
 }
 
@@ -159,6 +176,11 @@ impl RecallReporter {
             recall,
             store: Some(store),
         }
+    }
+
+    /// The model handle, for searches that should use it.
+    pub(crate) fn recall(&self) -> &Recall {
+        &self.recall
     }
 
     pub(crate) async fn status(&self, user_id: UserId) -> Result<RecallStatus, sea_orm::DbErr> {
@@ -233,9 +255,11 @@ mod tests {
 
     #[tokio::test]
     async fn without_a_model_there_is_no_query_vector() {
-        assert!(Recall::default().embed_query("anything").await.is_none());
+        assert!(Recall::default().query_vector("anything").await.is_none());
         let recall = Recall::with_embedder(FakeEmbedder::new());
-        assert!(recall.embed_query("anything").await.is_some());
+        let query = recall.query_vector("anything").await.unwrap();
+        assert_eq!(query.model, "fake-embedder");
+        assert!((query.similarity(&vector::encode(&query.vector)).unwrap() - 1.0).abs() < 1e-6);
     }
 
     #[tokio::test]
