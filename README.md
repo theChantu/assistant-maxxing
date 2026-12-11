@@ -502,7 +502,9 @@ write leaves the machine to be searched.
 - Each search fuses the word ranking with the meaning ranking. A result found only by meaning
   needs a cosine similarity of at least 0.6, so unrelated memories stay out of the context.
 - History search lists messages containing the phrase first, then messages related in meaning,
-  marked "(related)".
+  marked "(related)". Message vectors live in a [sqlite-vec](https://github.com/asg017/sqlite-vec)
+  table, so the nearest ones are found inside SQLite rather than by reading every vector out;
+  within a project, the project's own messages are scored directly.
 - Vectors are derived data: they are deleted with their memory, moment or message (and a memory's
   when it stops being active), are not exported, and are rebuilt after a restore.
 - Until the model has loaded, or if it can't load, search is by words only. `/settings` says which.
@@ -516,6 +518,15 @@ results per question):
 |---|---|---|---|
 | Words only | 4 of 29 (MRR 0.14) | 14 of 14 | 7 of 11 (12 wrong results) |
 | Words and meaning | 25 of 29 (MRR 0.76) | 14 of 14 | 7 of 11 (13 wrong results) |
+
+History search by meaning stays fast as history grows (`cargo test --release --lib
+history_search -- --ignored --nocapture`, synthetic messages, median of 5):
+
+| Messages | Reading every vector into Rust | sqlite-vec |
+|---|---|---|
+| 10,000 | 36 ms | 13 ms |
+| 100,000 | 1,823 ms | 115 ms |
+| 200,000 | 3,684 ms | 231 ms |
 
 The no-answer misses come from word matches ("binary search works" finds "Works as a nurse").
 BGE's suggested query instruction found fewer paraphrases (21 of 29), so queries are embedded as
