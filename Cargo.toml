@@ -58,8 +58,11 @@ wiremock = "0.6.5"
 debug = 1
 incremental = false
 
+# Dependencies (rendering, markdown, highlighting, SQLite, the embedding model) run optimised
+# under `cargo run`, so the workspace stays responsive; the app's own code still builds fast.
 [profile.dev.package."*"]
 debug = 0
+opt-level = 2
 
 [profile.dev.package.assistant-maxxing]
 debug = 1
@@ -73,6 +76,7 @@ incremental = false
 
 [profile.test.package."*"]
 debug = 0
+opt-level = 2
 
 [profile.test.package.assistant-maxxing]
 debug = 1
