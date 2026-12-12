@@ -13,8 +13,8 @@ use chrono_tz::Tz;
 #[cfg(test)]
 use sea_orm::SqlxSqliteConnector;
 use sea_orm::{
-    ConnectionTrait, DatabaseConnection, DbBackend, FromQueryResult, SqliteTransactionMode,
-    Statement, TransactionOptions, TransactionTrait,
+    ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend, FromQueryResult,
+    SqliteTransactionMode, Statement, TransactionOptions, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -63,6 +63,9 @@ impl UserDataStore {
             SELECT settings.timezone, profiles.alias AS selected_model_alias,
                 settings.memory_inference_enabled, settings.memory_inference_changed_at_unix,
                 settings.companion_profile, settings.low_energy_until_unix,
+                vision.alias AS vision_model_alias,
+                transcription.name AS transcription_source,
+                settings.transcription_model_id,
                 proactive.enabled AS proactive_enabled,
                 proactive.quiet_start_local, proactive.quiet_end_local,
                 proactive.daily_limit, proactive.snoozed_until_unix,
@@ -70,6 +73,9 @@ impl UserDataStore {
             FROM user_settings AS settings
             JOIN users ON users.id = settings.user_id AND users.status = 'active'
             LEFT JOIN model_profiles AS profiles ON profiles.id = settings.selected_model_profile_id
+            LEFT JOIN model_profiles AS vision ON vision.id = settings.vision_model_profile_id
+            LEFT JOIN model_providers AS transcription
+                ON transcription.id = settings.transcription_provider_id
             JOIN proactive_settings AS proactive ON proactive.user_id = settings.user_id
             WHERE settings.user_id = ?
             "#,
@@ -167,24 +173,44 @@ impl UserDataStore {
             .timezone
             .parse()
             .map_err(|_| UserDataError::InvalidArchive("timezone"))?;
-        let selected_model_id =
-            if let Some(alias) = archive.settings.selected_model_alias.as_deref() {
+        let selected_model_id = enabled_profile_id(
+            &transaction,
+            archive.settings.selected_model_alias.as_deref(),
+            "",
+        )
+        .await?;
+        // Media choices only come back where the model can still do the job; otherwise they're off.
+        let vision_model_id = enabled_profile_id(
+            &transaction,
+            archive.settings.vision_model_alias.as_deref(),
+            "AND supports_vision = 1",
+        )
+        .await?;
+        let transcription = match (
+            archive.settings.transcription_source.as_deref(),
+            archive.settings.transcription_model_id.as_deref(),
+        ) {
+            (Some(source), Some(model_id)) => {
                 ScalarI64::find_by_statement(Statement::from_sql_and_values(
                     DbBackend::Sqlite,
-                    "SELECT id AS value FROM model_profiles WHERE alias = ? AND enabled = 1",
-                    [alias.into()],
+                    "SELECT id AS value FROM model_providers \
+                     WHERE name = ? AND enabled = 1 AND kind = 'openai_compatible'",
+                    [source.into()],
                 ))
                 .one(&transaction)
                 .await?
-                .map(|row| row.value)
-            } else {
-                None
-            };
+                .map(|row| (row.value, model_id.to_owned()))
+            }
+            _ => None,
+        };
+        let (transcription_provider_id, transcription_model_id) = transcription.unzip();
         transaction
             .execute_raw(Statement::from_sql_and_values(
                 DbBackend::Sqlite,
                 r#"
             UPDATE user_settings SET timezone = ?, selected_model_profile_id = ?,
+                vision_model_profile_id = ?, transcription_provider_id = ?,
+                transcription_model_id = ?,
                 memory_inference_enabled = ?, memory_inference_changed_at_unix = ?,
                 companion_profile = ?, low_energy_until_unix = ?, updated_at_unix = ?
             WHERE user_id = ?
@@ -192,6 +218,9 @@ impl UserDataStore {
                 [
                     timezone.name().into(),
                     selected_model_id.into(),
+                    vision_model_id.into(),
+                    transcription_provider_id.into(),
+                    transcription_model_id.into(),
                     i64::from(archive.settings.memory_inference_enabled).into(),
                     archive.settings.memory_inference_changed_at_unix.into(),
                     archive.settings.companion_profile.clone().into(),
@@ -421,6 +450,9 @@ pub(crate) struct ArchivedSettings {
     pub(crate) memory_inference_changed_at_unix: i64,
     pub(crate) companion_profile: String,
     pub(crate) low_energy_until_unix: Option<i64>,
+    pub(crate) vision_model_alias: Option<String>,
+    pub(crate) transcription_source: Option<String>,
+    pub(crate) transcription_model_id: Option<String>,
     pub(crate) proactive_enabled: bool,
     pub(crate) quiet_start_local: String,
     pub(crate) quiet_end_local: String,
@@ -437,6 +469,9 @@ struct SettingsRow {
     memory_inference_changed_at_unix: i64,
     companion_profile: String,
     low_energy_until_unix: Option<i64>,
+    vision_model_alias: Option<String>,
+    transcription_source: Option<String>,
+    transcription_model_id: Option<String>,
     proactive_enabled: i64,
     quiet_start_local: String,
     quiet_end_local: String,
@@ -454,6 +489,9 @@ impl From<SettingsRow> for ArchivedSettings {
             memory_inference_changed_at_unix: row.memory_inference_changed_at_unix,
             companion_profile: row.companion_profile,
             low_energy_until_unix: row.low_energy_until_unix,
+            vision_model_alias: row.vision_model_alias,
+            transcription_source: row.transcription_source,
+            transcription_model_id: row.transcription_model_id,
             proactive_enabled: row.proactive_enabled != 0,
             quiet_start_local: row.quiet_start_local,
             quiet_end_local: row.quiet_end_local,
@@ -477,6 +515,27 @@ struct IdentityRow {
 #[derive(FromQueryResult)]
 struct ScalarI64 {
     value: i64,
+}
+
+/// The id of the enabled model with `alias`, if there is one; `condition` narrows it further.
+async fn enabled_profile_id(
+    transaction: &DatabaseTransaction,
+    alias: Option<&str>,
+    condition: &'static str,
+) -> Result<Option<i64>, UserDataError> {
+    let Some(alias) = alias else {
+        return Ok(None);
+    };
+    Ok(ScalarI64::find_by_statement(Statement::from_sql_and_values(
+        DbBackend::Sqlite,
+        format!(
+            "SELECT id AS value FROM model_profiles WHERE alias = ? AND enabled = 1 {condition}"
+        ),
+        [alias.into()],
+    ))
+    .one(transaction)
+    .await?
+    .map(|row| row.value))
 }
 
 #[derive(FromQueryResult)]
@@ -785,6 +844,91 @@ mod tests {
         let automations = exported.records::<crate::automation::archive::Section>();
         assert_eq!(automations.len(), 1);
         assert_eq!(automations[0].kind, "today");
+    }
+
+    #[tokio::test]
+    async fn media_choices_round_trip_and_turn_off_where_the_model_cannot_follow() {
+        use crate::model::{
+            ModelCapabilities, NewModelProfile, ProviderKind,
+            catalog::{ModelCatalogStore, Transcriber},
+        };
+
+        let (_directory, store, user) = test_store().await;
+        let now = timestamp();
+        let catalog = ModelCatalogStore::from_connection(store.db.clone());
+        let settings = crate::config::InitialModelSettings {
+            provider_kind: ProviderKind::OpenAiCompatible,
+            base_url: reqwest::Url::parse("http://localhost:8080/v1").unwrap(),
+            api_key_env: None,
+            model: "chat-model".to_owned(),
+            context_window: 8_192,
+            max_output_tokens: 2_048,
+            capabilities: ModelCapabilities::default(),
+        };
+        catalog.initialize(Some(&settings), now).await.unwrap();
+        let eyes = NewModelProfile::new(
+            "eyes",
+            "default",
+            "eyes-model",
+            ModelCapabilities {
+                vision: true,
+                ..ModelCapabilities::default()
+            },
+            8_192,
+            2_048,
+        )
+        .unwrap();
+        catalog.add_model(user.id, &eyes, now).await.unwrap();
+        catalog
+            .set_vision_model(user.id, Some("eyes"), now)
+            .await
+            .unwrap();
+        catalog
+            .set_transcription_model(user.id, Some(("default", "whisper-1")), now)
+            .await
+            .unwrap();
+
+        let archive = store.export(user.id, now).await.unwrap();
+        assert_eq!(archive.settings.vision_model_alias.as_deref(), Some("eyes"));
+        assert_eq!(
+            archive.settings.transcription_source.as_deref(),
+            Some("default")
+        );
+        assert_eq!(
+            archive.settings.transcription_model_id.as_deref(),
+            Some("whisper-1")
+        );
+
+        catalog.set_vision_model(user.id, None, now).await.unwrap();
+        catalog
+            .set_transcription_model(user.id, None, now)
+            .await
+            .unwrap();
+        store
+            .restore(user.id, &archive, "media-restore", now)
+            .await
+            .unwrap();
+        let restored = catalog.media_models(user.id).await.unwrap();
+        assert_eq!(
+            restored.vision.map(|profile| profile.alias),
+            Some("eyes".to_owned())
+        );
+        assert!(matches!(
+            restored.transcription,
+            Some(Transcriber { ref model_id, .. }) if model_id == "whisper-1"
+        ));
+
+        let mut elsewhere = archive.clone();
+        elsewhere.settings.vision_model_alias = Some("missing".to_owned());
+        elsewhere.settings.transcription_source = Some("missing".to_owned());
+        store
+            .restore(user.id, &elsewhere, "media-restore-elsewhere", now)
+            .await
+            .unwrap();
+        assert_eq!(
+            catalog.media_models(user.id).await.unwrap(),
+            crate::model::catalog::MediaModels::default()
+        );
     }
 
     #[tokio::test]

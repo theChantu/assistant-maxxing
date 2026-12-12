@@ -73,9 +73,18 @@ CREATE TABLE user_settings (
     companion_profile TEXT NOT NULL DEFAULT 'balanced'
         CHECK (companion_profile IN ('balanced', 'warm', 'direct')),
     low_energy_until_unix INTEGER,
+    -- The model the owner lets see their photos, and the one that transcribes their voice notes.
+    vision_model_profile_id INTEGER
+        REFERENCES model_profiles (id) ON DELETE RESTRICT,
+    transcription_provider_id INTEGER
+        REFERENCES model_providers (id) ON DELETE RESTRICT,
+    transcription_model_id TEXT
+        CHECK (transcription_model_id IS NULL
+            OR length(transcription_model_id) BETWEEN 1 AND 128),
     created_at_unix INTEGER NOT NULL,
     updated_at_unix INTEGER NOT NULL,
-    CHECK (low_energy_until_unix IS NULL OR low_energy_until_unix > created_at_unix)
+    CHECK (low_energy_until_unix IS NULL OR low_energy_until_unix > created_at_unix),
+    CHECK ((transcription_provider_id IS NULL) = (transcription_model_id IS NULL))
 ) STRICT;
 
 CREATE INDEX user_settings_selected_model_idx

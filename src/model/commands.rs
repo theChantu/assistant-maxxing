@@ -539,7 +539,9 @@ pub(crate) async fn execute(
 pub(crate) fn catalog_failure(error: CatalogError) -> Result<CommandOutcome, CommandError> {
     match error {
         CatalogError::DiscoveryUnavailable(reason) => Err(CommandError::unavailable(reason, error)),
-        CatalogError::Discovery(message) => Ok(validation(message)),
+        CatalogError::Discovery(message) | CatalogError::Unsuitable(message) => {
+            Ok(validation(message))
+        }
         CatalogError::NotFound => Ok(not_found("Catalog entry was not found.")),
         CatalogError::CannotDisableDefault => Ok(conflict(
             "The active default model or its provider cannot be disabled.",

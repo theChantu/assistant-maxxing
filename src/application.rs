@@ -1827,6 +1827,39 @@ impl ApplicationServices {
         self.context.model_catalog.selectable_models(user.id).await
     }
 
+    /// The models the owner lets see their photos and hear their voice notes.
+    pub(crate) async fn media_models(
+        &self,
+        user: &User,
+    ) -> Result<crate::model::catalog::MediaModels, CatalogError> {
+        self.context.model_catalog.media_models(user.id).await
+    }
+
+    pub(crate) async fn set_vision_model(
+        &self,
+        user: &User,
+        alias: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<(), CatalogError> {
+        self.context
+            .model_catalog
+            .set_vision_model(user.id, alias, now)
+            .await
+    }
+
+    /// `choice` is a model source's name and the speech model's id there.
+    pub(crate) async fn set_transcription_model(
+        &self,
+        user: &User,
+        choice: Option<(&str, &str)>,
+        now: DateTime<Utc>,
+    ) -> Result<(), CatalogError> {
+        self.context
+            .model_catalog
+            .set_transcription_model(user.id, choice, now)
+            .await
+    }
+
     pub(crate) async fn select_model(
         &self,
         user: &User,

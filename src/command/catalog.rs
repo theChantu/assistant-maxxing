@@ -185,6 +185,7 @@ pub(crate) fn commands() -> &'static [CommandSpec] {
             crate::proactive::commands::SPECS,
             crate::companion::commands::SPECS,
             super::settings::SPECS,
+            crate::media::commands::SPECS,
             crate::model::commands::SPECS,
             super::account::SPECS,
         ]

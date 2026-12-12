@@ -347,6 +347,165 @@ impl ModelCatalogStore {
         }
     }
 
+    /// The models the owner has chosen for photos and voice notes, while they can still be used.
+    pub(crate) async fn media_models(&self, user_id: UserId) -> Result<MediaModels, CatalogError> {
+        let settings = user_setting::Entity::find_by_id(user_id.as_i64())
+            .filter(user_setting::Column::UserId.in_subquery(active_user_ids()))
+            .one(&self.db)
+            .await?
+            .ok_or(CatalogError::ModelUnavailable)?;
+        let vision = match settings.vision_model_profile_id {
+            Some(id) => self.profile_by_id(id).await?.filter(|profile| {
+                profile.enabled && profile.provider.enabled && profile.capabilities.vision
+            }),
+            None => None,
+        };
+        let transcription = match (
+            settings.transcription_provider_id,
+            settings.transcription_model_id,
+        ) {
+            (Some(provider_id), Some(model_id)) => model_provider::Entity::find_by_id(provider_id)
+                .one(&self.db)
+                .await?
+                .map(ModelProvider::try_from)
+                .transpose()?
+                .filter(|provider| {
+                    provider.enabled && provider.kind == ProviderKind::OpenAiCompatible
+                })
+                .map(|provider| Transcriber { provider, model_id }),
+            _ => None,
+        };
+        Ok(MediaModels {
+            vision,
+            transcription,
+        })
+    }
+
+    /// Lets the model `alias` see the owner's photos, or nothing with `None`. Only an enabled model
+    /// with the vision capability qualifies.
+    pub(crate) async fn set_vision_model(
+        &self,
+        user_id: UserId,
+        alias: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<(), CatalogError> {
+        let profile_id = match alias {
+            Some(alias) => {
+                let (profile, provider) = model_profile::Entity::find()
+                    .filter(model_profile::Column::Alias.eq(alias))
+                    .filter(model_profile::Column::Enabled.eq(1))
+                    .find_also_related(model_provider::Entity)
+                    .filter(model_provider::Column::Enabled.eq(1))
+                    .one(&self.db)
+                    .await?
+                    .ok_or(CatalogError::Unsuitable("No enabled model has that alias."))?;
+                let id = profile.id;
+                let profile = ModelProfile::try_from((
+                    profile,
+                    provider.ok_or(CatalogError::ModelUnavailable)?,
+                ))?;
+                if !profile.capabilities.vision {
+                    return Err(CatalogError::Unsuitable(
+                        "That model can't see images. Choose one with the vision capability.",
+                    ));
+                }
+                Some(id)
+            }
+            None => None,
+        };
+        self.update_settings(
+            user_id,
+            [(
+                user_setting::Column::VisionModelProfileId,
+                Expr::value(profile_id),
+            )],
+            now,
+        )
+        .await
+    }
+
+    /// Transcribes the owner's voice notes with `model_id` on the source named `source`, or turns
+    /// transcription off with `None`. Only an enabled OpenAI-compatible source qualifies: the others
+    /// have no transcription endpoint.
+    pub(crate) async fn set_transcription_model(
+        &self,
+        user_id: UserId,
+        choice: Option<(&str, &str)>,
+        now: DateTime<Utc>,
+    ) -> Result<(), CatalogError> {
+        let (provider_id, model_id) = match choice {
+            Some((source, model_id)) => {
+                let model_id = model_id.trim();
+                if model_id.is_empty()
+                    || model_id.len() > MAX_TRANSCRIPTION_MODEL_ID
+                    || model_id
+                        .chars()
+                        .any(|c| c.is_whitespace() || c.is_control())
+                {
+                    return Err(CatalogError::Unsuitable("That isn't a valid model id."));
+                }
+                let provider = model_provider::Entity::find()
+                    .filter(model_provider::Column::Name.eq(source))
+                    .filter(model_provider::Column::Enabled.eq(1))
+                    .one(&self.db)
+                    .await?
+                    .ok_or(CatalogError::Unsuitable(
+                        "No enabled model source has that name.",
+                    ))?;
+                let id = provider.id;
+                if ModelProvider::try_from(provider)?.kind != ProviderKind::OpenAiCompatible {
+                    return Err(CatalogError::Unsuitable(
+                        "Only an OpenAI-compatible source, such as Groq or OpenAI, can transcribe.",
+                    ));
+                }
+                (Some(id), Some(model_id.to_owned()))
+            }
+            None => (None, None),
+        };
+        self.update_settings(
+            user_id,
+            [
+                (
+                    user_setting::Column::TranscriptionProviderId,
+                    Expr::value(provider_id),
+                ),
+                (
+                    user_setting::Column::TranscriptionModelId,
+                    Expr::value(model_id),
+                ),
+            ],
+            now,
+        )
+        .await
+    }
+
+    /// Sets columns of an active owner's settings.
+    async fn update_settings<const N: usize>(
+        &self,
+        user_id: UserId,
+        values: [(user_setting::Column, Expr); N],
+        now: DateTime<Utc>,
+    ) -> Result<(), CatalogError> {
+        let mut update = user_setting::Entity::update_many();
+        for (column, value) in values {
+            update = update.col_expr(column, value);
+        }
+        let result = update
+            .col_expr(
+                user_setting::Column::UpdatedAtUnix,
+                Expr::value(now.timestamp()),
+            )
+            .filter(user_setting::Column::UserId.eq(user_id.as_i64()))
+            .filter(user_setting::Column::UserId.in_subquery(active_user_ids()))
+            .exec(&self.db)
+            .await?;
+        if result.rows_affected == 1 {
+            Ok(())
+        } else {
+            Err(CatalogError::ModelUnavailable)
+        }
+    }
+
     pub(crate) async fn selectable_models(
         &self,
         user_id: UserId,
@@ -1099,7 +1258,29 @@ pub(crate) enum CatalogError {
 
     #[error("stored model catalog field {0} is invalid")]
     InvalidStoredValue(&'static str),
+
+    /// A model or source that can't do what it was chosen for; the text says why, for the owner.
+    #[error("{0}")]
+    Unsuitable(&'static str),
 }
+
+/// The models an owner lets see their photos and hear their voice notes. Each is `None` while
+/// unchosen, and also once it has been disabled or can no longer do the job.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MediaModels {
+    pub(crate) vision: Option<ModelProfile>,
+    pub(crate) transcription: Option<Transcriber>,
+}
+
+/// A speech-to-text model: an OpenAI-compatible source and the model id it knows it by.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Transcriber {
+    pub(crate) provider: ModelProvider,
+    pub(crate) model_id: String,
+}
+
+/// The longest model id a transcriber may be given.
+const MAX_TRANSCRIPTION_MODEL_ID: usize = 128;
 
 #[cfg(test)]
 mod tests {
@@ -1113,8 +1294,8 @@ mod tests {
     };
 
     use super::{
-        CatalogError, ModelCapabilities, ModelCatalogStore, NewModelProfile, NewProvider,
-        ProviderKind,
+        CatalogError, MediaModels, ModelCapabilities, ModelCatalogStore, NewModelProfile,
+        NewProvider, ProviderKind,
     };
 
     #[tokio::test]
@@ -1802,6 +1983,119 @@ mod tests {
             disabled_resolution,
             CatalogError::ModelUnavailable
         ));
+    }
+
+    #[tokio::test]
+    async fn only_a_model_that_can_see_images_is_allowed_photos() {
+        let (_directory, catalog, admin, member) = test_catalog().await;
+        let seeing = ModelCapabilities {
+            vision: true,
+            ..ModelCapabilities::default()
+        };
+        let model = NewModelProfile::new("eyes", "default", "eyes-model", seeing, 8_192, 2_048)
+            .expect("model should be valid");
+        catalog
+            .add_model(admin.id, &model, timestamp())
+            .await
+            .expect("model should be added");
+
+        let blind = catalog
+            .set_vision_model(member.id, Some("default"), timestamp())
+            .await
+            .expect_err("a model without vision should be refused");
+        let unknown = catalog
+            .set_vision_model(member.id, Some("missing"), timestamp())
+            .await
+            .expect_err("an unknown alias should be refused");
+        catalog
+            .set_vision_model(member.id, Some("eyes"), timestamp())
+            .await
+            .expect("a vision model should be allowed");
+        let chosen = catalog.media_models(member.id).await.unwrap();
+
+        assert!(matches!(blind, CatalogError::Unsuitable(_)));
+        assert!(matches!(unknown, CatalogError::Unsuitable(_)));
+        assert_eq!(
+            chosen.vision.map(|profile| profile.alias),
+            Some("eyes".to_owned())
+        );
+        assert_eq!(
+            catalog.media_models(admin.id).await.unwrap(),
+            MediaModels::default(),
+            "one owner's choice is not another's"
+        );
+
+        catalog
+            .disable_model(admin.id, "eyes", timestamp())
+            .await
+            .expect("model should disable");
+        assert_eq!(
+            catalog.media_models(member.id).await.unwrap().vision,
+            None,
+            "a disabled model no longer sees photos"
+        );
+        catalog
+            .set_vision_model(member.id, None, timestamp())
+            .await
+            .expect("photos should turn off");
+        assert_eq!(
+            catalog.media_models(member.id).await.unwrap(),
+            MediaModels::default()
+        );
+    }
+
+    #[tokio::test]
+    async fn only_an_openai_compatible_source_transcribes_voice_notes() {
+        let (_directory, catalog, admin, member) = test_catalog().await;
+        let router = NewProvider::new(
+            "router",
+            ProviderKind::OpenRouter,
+            Url::parse("https://openrouter.ai/api/v1").expect("URL should parse"),
+            None,
+        )
+        .expect("provider should be valid");
+        catalog
+            .add_provider(admin.id, &router, timestamp())
+            .await
+            .expect("provider should be added");
+
+        let wrong_kind = catalog
+            .set_transcription_model(member.id, Some(("router", "whisper-1")), timestamp())
+            .await
+            .expect_err("OpenRouter has no transcription endpoint");
+        let bad_id = catalog
+            .set_transcription_model(member.id, Some(("default", "two words")), timestamp())
+            .await
+            .expect_err("a model id has no spaces");
+        let unknown = catalog
+            .set_transcription_model(member.id, Some(("missing", "whisper-1")), timestamp())
+            .await
+            .expect_err("an unknown source should be refused");
+        catalog
+            .set_transcription_model(member.id, Some(("default", "whisper-1")), timestamp())
+            .await
+            .expect("an OpenAI-compatible source should transcribe");
+        let chosen = catalog
+            .media_models(member.id)
+            .await
+            .unwrap()
+            .transcription
+            .expect("transcription should be on");
+
+        assert!(matches!(wrong_kind, CatalogError::Unsuitable(_)));
+        assert!(matches!(bad_id, CatalogError::Unsuitable(_)));
+        assert!(matches!(unknown, CatalogError::Unsuitable(_)));
+        assert_eq!(chosen.provider.name, "default");
+        assert_eq!(chosen.model_id, "whisper-1");
+
+        catalog
+            .set_transcription_model(member.id, None, timestamp())
+            .await
+            .expect("voice notes should turn off");
+        assert_eq!(
+            catalog.media_models(member.id).await.unwrap().transcription,
+            None
+        );
     }
 
     async fn test_catalog() -> (
