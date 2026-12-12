@@ -636,6 +636,15 @@ impl ApplicationServices {
             .await
     }
 
+    /// Describes a photo the owner sent, with the model they let see photos and no other.
+    pub(crate) async fn describe_photo(
+        &self,
+        user: &User,
+        image: crate::model::types::ImageContent,
+    ) -> Result<String, crate::media::MediaError> {
+        self.conversations.describe_photo(user.id, image).await
+    }
+
     /// Answers one of the owner's messages again, after removing everything that followed it.
     pub(crate) async fn retry_turn(
         &self,

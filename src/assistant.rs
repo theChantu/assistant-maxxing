@@ -2,14 +2,15 @@ use thiserror::Error;
 
 use reqwest::StatusCode;
 
+use crate::media::MediaError;
 use crate::{
     identity::UserId,
     model::{
         gateway::{ModelError, ModelFailureKind, ModelGateway, PreparedModel},
         stream::TextListener,
         types::{
-            FinishReason, ModelMessage, ModelRequest, ModelUsage, StructuredOutput, ToolCall,
-            ToolDefinition,
+            FinishReason, ImageContent, ModelMessage, ModelRequest, ModelUsage, StructuredOutput,
+            ToolCall, ToolDefinition,
         },
     },
 };
@@ -43,6 +44,23 @@ impl Assistant {
             model: self.model_gateway.prepare_alias(user_id, alias).await?,
             cache_key: None,
         })
+    }
+
+    /// Describes a photo with the model the owner lets see photos, and only that model.
+    pub(crate) async fn describe_photo(
+        &self,
+        user_id: UserId,
+        image: ImageContent,
+    ) -> Result<String, MediaError> {
+        let model = self
+            .model_gateway
+            .prepare_vision(user_id)
+            .await?
+            .ok_or(MediaError::NotChosen)?;
+        let response = model
+            .complete(crate::media::describe::request(image))
+            .await?;
+        crate::media::describe::description(response.text.as_deref()).ok_or(MediaError::Empty)
     }
 }
 

@@ -69,6 +69,17 @@ impl ModelGateway {
         Ok(self.prepared(user_id, profile))
     }
 
+    /// The model the owner lets see their photos, while their choice can still see them. `None`
+    /// means no model may: the photo goes nowhere.
+    pub(crate) async fn prepare_vision(
+        &self,
+        user_id: UserId,
+    ) -> Result<Option<PreparedModel>, ModelError> {
+        let models = self.catalog.media_models(user_id).await?;
+
+        Ok(models.vision.map(|profile| self.prepared(user_id, profile)))
+    }
+
     fn prepared(&self, user_id: UserId, profile: super::ModelProfile) -> PreparedModel {
         PreparedModel {
             profile,
@@ -1028,6 +1039,67 @@ mod tests {
         ));
         assert_eq!(default_server.received_requests().await.unwrap().len(), 2);
         assert_eq!(alternate_server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_photo_goes_only_to_the_model_its_owner_chose() {
+        let chat_server = MockServer::start().await;
+        let vision_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_partial_json(json!({"model": "eyes-model", "max_tokens": 300})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{"finish_reason": "stop", "message": {"content": " A dog\non a beach. "}}]
+            })))
+            .expect(1)
+            .mount(&vision_server)
+            .await;
+        let (_directory, gateway, owner, pool) =
+            gateway(&chat_server, ProviderKind::OpenAiCompatible, false).await;
+        let catalog = ModelCatalogStore::new(pool);
+        let provider = NewProvider::new(
+            "vision",
+            ProviderKind::OpenAiCompatible,
+            Url::parse(&format!("{}/v1", vision_server.uri())).unwrap(),
+            None,
+        )
+        .unwrap();
+        catalog
+            .add_provider(owner, &provider, timestamp())
+            .await
+            .unwrap();
+        let seeing = ModelCapabilities {
+            vision: true,
+            ..ModelCapabilities::default()
+        };
+        let model =
+            NewModelProfile::new("eyes", "vision", "eyes-model", seeing, 8_192, 2_048).unwrap();
+        catalog.add_model(owner, &model, timestamp()).await.unwrap();
+        let assistant = crate::assistant::Assistant::new(gateway);
+        let photo = || ImageContent {
+            media_type: "image/jpeg".to_owned(),
+            data: vec![0xFF, 0xD8, 0xFF],
+        };
+
+        let unchosen = assistant
+            .describe_photo(owner, photo())
+            .await
+            .expect_err("no model may see photos until one is chosen");
+        catalog
+            .set_vision_model(owner, Some("eyes"), timestamp())
+            .await
+            .unwrap();
+        let described = assistant.describe_photo(owner, photo()).await.unwrap();
+
+        assert!(matches!(unchosen, crate::media::MediaError::NotChosen));
+        assert_eq!(described, "A dog on a beach.");
+        assert!(chat_server.received_requests().await.unwrap().is_empty());
+        let sent = vision_server.received_requests().await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&sent[0].body).unwrap();
+        assert_eq!(
+            body["messages"][1]["content"][0]["image_url"]["url"],
+            "data:image/jpeg;base64,/9j/"
+        );
     }
 
     #[tokio::test]

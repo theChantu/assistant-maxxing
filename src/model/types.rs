@@ -123,7 +123,6 @@ impl ModelMessage {
 #[derive(Clone, PartialEq)]
 pub(crate) enum ContentPart {
     Text(String),
-    #[allow(dead_code, reason = "Telegram image ingestion is a later milestone")]
     Image(ImageContent),
 }
 

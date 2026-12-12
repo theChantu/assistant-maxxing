@@ -173,6 +173,15 @@ impl ConversationService {
         sections::compose(behavior.system_prompt(now), &self.sections, &turn).await
     }
 
+    /// Describes a photo the owner sent, with the model they let see photos.
+    pub(crate) async fn describe_photo(
+        &self,
+        user_id: UserId,
+        image: crate::model::types::ImageContent,
+    ) -> Result<String, crate::media::MediaError> {
+        self.assistant.describe_photo(user_id, image).await
+    }
+
     pub(crate) async fn respond(
         &self,
         user_id: UserId,

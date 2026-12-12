@@ -12,6 +12,8 @@ use thiserror::Error;
 use tokio::sync::watch;
 use tracing::{error, info, warn};
 
+mod media;
+
 use crate::{
     application::ApplicationServices,
     command::{
@@ -227,7 +229,7 @@ async fn receive_message(
         return Ok(());
     }
     let Some(text) = message.text() else {
-        return Ok(());
+        return media::receive(&bot, &message, &services, sender.id, &bot_username).await;
     };
     if command_targets_other_bot(text, &bot_username) {
         return Ok(());
@@ -247,29 +249,9 @@ async fn receive_message(
         .await;
     }
 
-    let principal = telegram_principal(sender.id);
-    let Some(user) = services.resolve_principal(&principal).await? else {
-        warn!(
-            chat_id = message.chat.id.0,
-            telegram_user_id = sender.id.0,
-            message_id = message.id.0,
-            "ignored unregistered Telegram user"
-        );
-        bot.send_message(message.chat.id, ACCESS_REQUIRED_MESSAGE)
-            .await?;
+    let Some(user) = active_user(&bot, &message, &services, sender.id).await? else {
         return Ok(());
     };
-    if !user.is_active() {
-        warn!(
-            user_id = user.id.as_i64(),
-            telegram_user_id = sender.id.0,
-            message_id = message.id.0,
-            "ignored disabled Telegram user"
-        );
-        bot.send_message(message.chat.id, ACCESS_REQUIRED_MESSAGE)
-            .await?;
-        return Ok(());
-    }
     if parse_start_token(text).is_some() {
         bot.send_message(message.chat.id, "Your account is already active.")
             .await?;
@@ -296,28 +278,84 @@ async fn receive_message(
             return Ok(());
         }
     };
-    let context = telegram_context(
+    run_command(
+        &bot,
+        &message,
+        &services,
         &user,
+        command,
+        text.as_bytes(),
+        &bot_username,
+    )
+    .await
+}
+
+/// The registered, active owner who sent `message`. Anyone else is told they need access.
+async fn active_user(
+    bot: &Bot,
+    message: &Message,
+    services: &ApplicationServices,
+    sender: UserId,
+) -> Result<Option<User>, TelegramError> {
+    let principal = telegram_principal(sender);
+    let Some(user) = services.resolve_principal(&principal).await? else {
+        warn!(
+            chat_id = message.chat.id.0,
+            telegram_user_id = sender.0,
+            message_id = message.id.0,
+            "ignored unregistered Telegram user"
+        );
+        bot.send_message(message.chat.id, ACCESS_REQUIRED_MESSAGE)
+            .await?;
+        return Ok(None);
+    };
+    if !user.is_active() {
+        warn!(
+            user_id = user.id.as_i64(),
+            telegram_user_id = sender.0,
+            message_id = message.id.0,
+            "ignored disabled Telegram user"
+        );
+        bot.send_message(message.chat.id, ACCESS_REQUIRED_MESSAGE)
+            .await?;
+        return Ok(None);
+    }
+    Ok(Some(user))
+}
+
+/// Runs a command from the owner's `message` and sends its result. `payload` identifies what the
+/// message carried, so a redelivered message is answered once.
+async fn run_command(
+    bot: &Bot,
+    message: &Message,
+    services: &ApplicationServices,
+    user: &User,
+    command: Command,
+    payload: &[u8],
+    bot_username: &str,
+) -> Result<(), TelegramError> {
+    let context = telegram_context(
+        user,
         message.chat.id,
         message.id.0.to_string(),
-        text.as_bytes(),
+        payload,
         "command",
         message.date,
         i64::from(message.id.0),
     );
     let chat_source =
         matches!(command, Command::SubmitText { .. }).then(|| context.origin.source.clone());
-    let outcome = execute(&services, command, context).await;
+    let outcome = execute(services, command, context).await;
     // Offer actions on the message the assistant answered, whether or not the turn succeeded.
     let answered = match chat_source {
         Some(source) => services
-            .inbound_message_id(&user, &source)
+            .inbound_message_id(user, &source)
             .await
             .ok()
             .flatten(),
         None => None,
     };
-    send_result(&bot, message.chat.id, outcome, &bot_username, answered).await
+    send_result(bot, message.chat.id, outcome, bot_username, answered).await
 }
 
 async fn receive_callback(
@@ -806,6 +844,9 @@ fn telegram_delivery_failure(error: RequestError) -> DeliveryFailure {
 pub(crate) enum TelegramError {
     #[error("Telegram request failed")]
     Request(#[from] teloxide::RequestError),
+
+    #[error("Telegram file download failed")]
+    Download(#[source] Box<dyn std::error::Error + Send + Sync>),
 
     #[error(transparent)]
     Identity(#[from] IdentityError),
