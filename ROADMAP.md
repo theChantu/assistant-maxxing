@@ -641,6 +641,13 @@ indexes are the next step.
 
 ### Phase 24: Voice and Images
 
+**Status: implemented.** `/media` lets each owner choose a vision alias and a transcription model
+on an OpenAI-compatible source; both start off. Telegram photos become `[Photo: description]` plus
+the caption, and voice notes become `[Voice note] transcript`, with `🎙 Heard` shown above the reply
+and on approval cards. Uncertain transcripts wait for Send it / Discard. No image or audio is
+stored. A possible follow-up is local transcription (whisper.cpp or ONNX Whisper) for owners who
+don't want audio to leave the machine. Not yet checked live on Telegram.
+
 - Accept Telegram voice notes and photos. Transcribe voice before acting, and show uncertain
   transcriptions before any action. Describe images with a capable model only when the owner sends
   them.

@@ -1130,6 +1130,37 @@ successful list remains available with its timestamp and a warning. Without a ca
 or credentials and retry. An enabled alias missing from a later complete list is marked in `/model`;
 no catalog or chat error deletes it or changes its routing.
 
+## Voice Notes and Photos
+
+On Telegram you can send your companion a voice note or a photo, and it replies as if you had
+typed. Each owner chooses which models may receive them; until you choose, both are declined and
+nothing is downloaded.
+
+```text
+/media
+/media vision <alias>
+/media voice groq whisper-large-v3-turbo
+/media vision off
+/media voice off
+```
+
+- **Photos** go to an enabled model alias with the vision capability. It describes the photo in a
+  few sentences and quotes any text it can read. Your message becomes `[Photo: …]` followed by your
+  caption, and your usual chat model answers it. Photos up to 5 MB are accepted.
+- **Voice notes** go to a speech model on an OpenAI-compatible source with an
+  `/audio/transcriptions` endpoint, such as Groq or OpenAI. The model must support
+  `response_format=verbose_json`, as Whisper models do. Your message becomes `[Voice note] …`.
+  The reply, and every approval card it asks for, starts with `🎙 Heard: “…”`. Voice notes up to
+  five minutes are accepted.
+- **Uncertain transcriptions** don't run. Whisper's own measures decide this: likely silence, low
+  confidence or repeated text. You see the transcript with **Send it** and **Discard** buttons;
+  it waits in memory for ten minutes and is forgotten on restart.
+
+What is kept: the photo and the audio leave your machine only for the model you chose, once each.
+They are never stored, logged or exported. The description or transcript is kept, as your message,
+so history, search, memory and Retry work as for typed text. The two choices travel in the portable
+archive; on restore, a choice the new runtime can't honour is turned off.
+
 ## Evaluation Harness
 
 The repository includes a deterministic, provider-independent behavior scorer covering memory
