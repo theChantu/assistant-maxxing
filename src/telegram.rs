@@ -93,7 +93,8 @@ impl TelegramBot {
             .dependencies(dptree::deps![
                 self.services,
                 self.default_timezone,
-                bot_username
+                bot_username,
+                media::PendingVoiceNotes::default()
             ])
             .error_handler(LoggingErrorHandler::with_custom_text(
                 "Telegram update handler failed",
@@ -207,6 +208,7 @@ async fn receive_message(
     services: ApplicationServices,
     default_timezone: chrono_tz::Tz,
     bot_username: String,
+    pending: media::PendingVoiceNotes,
 ) -> Result<(), TelegramError> {
     if reject_non_private_message(&message) {
         return Ok(());
@@ -229,7 +231,15 @@ async fn receive_message(
         return Ok(());
     }
     let Some(text) = message.text() else {
-        return media::receive(&bot, &message, &services, sender.id, &bot_username).await;
+        return media::receive(
+            &bot,
+            &message,
+            &services,
+            sender.id,
+            &pending,
+            &bot_username,
+        )
+        .await;
     };
     if command_targets_other_bot(text, &bot_username) {
         return Ok(());
@@ -278,16 +288,27 @@ async fn receive_message(
             return Ok(());
         }
     };
-    run_command(
-        &bot,
-        &message,
-        &services,
-        &user,
-        command,
-        text.as_bytes(),
-        &bot_username,
-    )
-    .await
+    let received = Received::of(&message);
+    let (outcome, answered) = run_for(&services, &user, &received, command, text.as_bytes()).await;
+    send_result(&bot, received.chat, outcome, &bot_username, answered).await
+}
+
+/// Where and when one of the owner's messages arrived: what a command run for it answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Received {
+    chat: ChatId,
+    message_id: i32,
+    date: chrono::DateTime<chrono::Utc>,
+}
+
+impl Received {
+    fn of(message: &Message) -> Self {
+        Self {
+            chat: message.chat.id,
+            message_id: message.id.0,
+            date: message.date,
+        }
+    }
 }
 
 /// The registered, active owner who sent `message`. Anyone else is told they need access.
@@ -323,25 +344,24 @@ async fn active_user(
     Ok(Some(user))
 }
 
-/// Runs a command from the owner's `message` and sends its result. `payload` identifies what the
-/// message carried, so a redelivered message is answered once.
-async fn run_command(
-    bot: &Bot,
-    message: &Message,
+/// Runs a command for one of the owner's messages. `payload` identifies what the message
+/// carried, so a redelivered message is answered once. Returns the result and, for a chat turn,
+/// the id of the message it answered.
+async fn run_for(
     services: &ApplicationServices,
     user: &User,
+    received: &Received,
     command: Command,
     payload: &[u8],
-    bot_username: &str,
-) -> Result<(), TelegramError> {
+) -> (Result<CommandOutcome, CommandError>, Option<String>) {
     let context = telegram_context(
         user,
-        message.chat.id,
-        message.id.0.to_string(),
+        received.chat,
+        received.message_id.to_string(),
         payload,
         "command",
-        message.date,
-        i64::from(message.id.0),
+        received.date,
+        i64::from(received.message_id),
     );
     let chat_source =
         matches!(command, Command::SubmitText { .. }).then(|| context.origin.source.clone());
@@ -355,7 +375,7 @@ async fn run_command(
             .flatten(),
         None => None,
     };
-    send_result(bot, message.chat.id, outcome, bot_username, answered).await
+    (outcome, answered)
 }
 
 async fn receive_callback(
@@ -363,6 +383,7 @@ async fn receive_callback(
     query: CallbackQuery,
     services: ApplicationServices,
     bot_username: String,
+    pending: media::PendingVoiceNotes,
 ) -> Result<(), TelegramError> {
     bot.answer_callback_query(query.id.clone()).await?;
     let Some(callback) = query.data.as_deref().and_then(parse_callback) else {
@@ -389,6 +410,17 @@ async fn receive_callback(
                 .reply_markup(message_actions(&message_id, failed))
                 .await?;
             return Ok(());
+        }
+        Callback::VoiceNote { key, send } => {
+            // Take the buttons off so the voice note can't be sent twice.
+            bot.edit_message_reply_markup(chat.id, message.id()).await?;
+            let incoming = media::Incoming {
+                bot: &bot,
+                services: &services,
+                user: &user,
+                bot_username: &bot_username,
+            };
+            return media::answer_check(&incoming, chat.id, &pending, &key, send).await;
         }
         Callback::Rewind(command, id) => {
             // Take the buttons off so the same message can't be retried or reverted twice.
@@ -598,6 +630,11 @@ enum Callback {
     },
     /// Retry or revert a message, then take its buttons off.
     Rewind(Command, String),
+    /// Go ahead with a voice note held for checking, or let it go.
+    VoiceNote {
+        key: String,
+        send: bool,
+    },
 }
 
 fn parse_callback(value: &str) -> Option<Callback> {
@@ -617,6 +654,10 @@ fn parse_callback(value: &str) -> Option<Callback> {
             }),
             message_id,
         )),
+        "voice-send" | "voice-drop" => Some(Callback::VoiceNote {
+            key: message_id,
+            send: action == "voice-send",
+        }),
         "revert" => Some(Callback::Rewind(
             Command::Conversation(ConversationCommand::Revert {
                 message_id: message_id.clone(),
@@ -965,6 +1006,22 @@ mod tests {
             ))
         );
         assert_eq!(parse_callback("retry:not-a-uuid"), None);
+        let key = "8f0c3b0e-3c55-4a4e-9a55-3b8f6f7d2f10";
+        assert_eq!(
+            parse_callback(&format!("voice-send:{key}")),
+            Some(Callback::VoiceNote {
+                key: key.to_owned(),
+                send: true,
+            })
+        );
+        assert_eq!(
+            parse_callback(&format!("voice-drop:{key}")),
+            Some(Callback::VoiceNote {
+                key: key.to_owned(),
+                send: false,
+            })
+        );
+        assert_eq!(parse_callback("voice-send:not-a-uuid"), None);
         let labels = |failed| {
             let value = serde_json::to_value(message_actions(id, failed)).unwrap();
             value["inline_keyboard"][0]

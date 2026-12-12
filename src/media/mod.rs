@@ -5,6 +5,7 @@
 pub(crate) mod commands;
 pub(crate) mod describe;
 mod presentation;
+pub(crate) mod transcribe;
 
 use thiserror::Error;
 
@@ -21,6 +22,10 @@ pub(crate) enum MediaError {
     #[error(transparent)]
     Model(#[from] ModelError),
 }
+
+/// What the owner sees when a voice note can't be transcribed.
+pub(crate) const VOICE_OFF: &str =
+    "I can't listen to voice notes yet. Choose a transcription model with /media.";
 
 /// What the owner sees when a photo can't be described.
 pub(crate) const PHOTOS_OFF: &str =

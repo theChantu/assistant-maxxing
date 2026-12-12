@@ -173,6 +173,15 @@ impl ConversationService {
         sections::compose(behavior.system_prompt(now), &self.sections, &turn).await
     }
 
+    /// Transcribes a voice note the owner sent, with the model they chose for it.
+    pub(crate) async fn transcribe_voice(
+        &self,
+        user_id: UserId,
+        audio: crate::model::transcription::Audio,
+    ) -> Result<crate::media::transcribe::Heard, crate::media::MediaError> {
+        self.assistant.transcribe_voice(user_id, audio).await
+    }
+
     /// Describes a photo the owner sent, with the model they let see photos.
     pub(crate) async fn describe_photo(
         &self,

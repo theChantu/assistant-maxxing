@@ -12,6 +12,7 @@ use super::{
     ProviderKind,
     catalog::{CatalogError, ModelCatalogStore},
     stream::{ChatStream, EventLines, TextListener},
+    transcription::{Audio, Transcription},
     types::{
         ContentPart, FinishReason, MessageRole, ModelCapability, ModelMessage, ModelRequest,
         ModelResponse, ModelUsage, StructuredOutput, ToolCall, ToolDefinition,
@@ -78,6 +79,26 @@ impl ModelGateway {
         let models = self.catalog.media_models(user_id).await?;
 
         Ok(models.vision.map(|profile| self.prepared(user_id, profile)))
+    }
+
+    /// Transcribes a voice note with the model the owner chose for them. `None` means they
+    /// haven't chosen one that still can: the audio goes nowhere.
+    pub(crate) async fn transcribe(
+        &self,
+        user_id: UserId,
+        audio: Audio,
+    ) -> Result<Option<Transcription>, ModelError> {
+        let Some(transcriber) = self.catalog.media_models(user_id).await?.transcription else {
+            return Ok(None);
+        };
+        let api_key = transcriber
+            .provider
+            .api_key(|key| (self.secret_lookup)(key))
+            .await
+            .map_err(|reason| ModelError::MissingCredential(reason.to_owned()))?;
+        super::transcription::transcribe(&self.http_client, &transcriber, api_key.as_deref(), audio)
+            .await
+            .map(Some)
     }
 
     fn prepared(&self, user_id: UserId, profile: super::ModelProfile) -> PreparedModel {
@@ -183,7 +204,7 @@ impl PreparedModel {
             });
         }
         let mut retries = 0;
-        let mut response = loop {
+        let response = loop {
             let mut request_builder = self
                 .http_client
                 .post(endpoint.clone())
@@ -228,16 +249,26 @@ impl PreparedModel {
         {
             return read_stream(response, on_text).await;
         }
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            if body.len().saturating_add(chunk.len()) > MAX_MODEL_RESPONSE_BYTES {
-                return Err(ModelError::ResponseTooLarge);
-            }
-            body.extend_from_slice(&chunk);
-        }
-
-        parse_response(&body)
+        parse_response(&read_body(response).await?)
     }
+}
+
+/// A provider's whole response body, refused once it passes the size limit.
+pub(super) async fn read_body(mut response: reqwest::Response) -> Result<Vec<u8>, ModelError> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_MODEL_RESPONSE_BYTES as u64)
+    {
+        return Err(ModelError::ResponseTooLarge);
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if body.len().saturating_add(chunk.len()) > MAX_MODEL_RESPONSE_BYTES {
+            return Err(ModelError::ResponseTooLarge);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 fn is_event_stream(headers: &reqwest::header::HeaderMap) -> bool {
@@ -1100,6 +1131,68 @@ mod tests {
             body["messages"][1]["content"][0]["image_url"]["url"],
             "data:image/jpeg;base64,/9j/"
         );
+    }
+
+    #[tokio::test]
+    async fn a_voice_note_goes_only_to_the_transcriber_its_owner_chose() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "text": " Remind me to call mum at 6. ",
+                "segments": [
+                    {"avg_logprob": -0.2, "no_speech_prob": 0.01, "compression_ratio": 1.2},
+                    {"avg_logprob": -1.5, "no_speech_prob": 0.02, "compression_ratio": 1.1}
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (_directory, gateway, owner, pool) =
+            gateway(&server, ProviderKind::OpenAiCompatible, false).await;
+        let catalog = ModelCatalogStore::new(pool);
+        let assistant = crate::assistant::Assistant::new(gateway);
+        let voice = || crate::model::transcription::Audio {
+            file_name: "voice.ogg".to_owned(),
+            media_type: "audio/ogg".to_owned(),
+            data: b"OggS-voice".to_vec(),
+        };
+
+        let unchosen = assistant
+            .transcribe_voice(owner, voice())
+            .await
+            .expect_err("no model may hear voice notes until one is chosen");
+        assert!(server.received_requests().await.unwrap().is_empty());
+        catalog
+            .set_transcription_model(
+                owner,
+                Some(("default", "whisper-large-v3-turbo")),
+                timestamp(),
+            )
+            .await
+            .unwrap();
+        let heard = assistant.transcribe_voice(owner, voice()).await.unwrap();
+
+        assert!(matches!(unchosen, crate::media::MediaError::NotChosen));
+        assert_eq!(heard.text, "Remind me to call mum at 6.");
+        assert!(heard.uncertain, "the second segment is low confidence");
+        let sent = server.received_requests().await.unwrap();
+        let body = String::from_utf8_lossy(&sent[0].body);
+        assert!(
+            sent[0].headers["content-type"]
+                .to_str()
+                .unwrap()
+                .starts_with("multipart/form-data")
+        );
+        for part in [
+            "name=\"model\"\r\n\r\nwhisper-large-v3-turbo",
+            "name=\"response_format\"\r\n\r\nverbose_json",
+            "filename=\"voice.ogg\"",
+            "Content-Type: audio/ogg",
+            "OggS-voice",
+        ] {
+            assert!(body.contains(part), "{part} missing from the request");
+        }
     }
 
     #[tokio::test]

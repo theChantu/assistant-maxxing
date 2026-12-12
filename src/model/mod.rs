@@ -5,6 +5,7 @@ pub(crate) mod discovery;
 pub(crate) mod gateway;
 pub(crate) mod presentation;
 pub(crate) mod stream;
+pub(crate) mod transcription;
 pub(crate) mod types;
 
 use reqwest::Url;

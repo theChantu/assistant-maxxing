@@ -2,7 +2,6 @@ use thiserror::Error;
 
 use reqwest::StatusCode;
 
-use crate::media::MediaError;
 use crate::{
     identity::UserId,
     model::{
@@ -13,6 +12,10 @@ use crate::{
             ToolCall, ToolDefinition,
         },
     },
+};
+use crate::{
+    media::{MediaError, transcribe::Heard},
+    model::transcription::Audio,
 };
 
 #[derive(Clone)]
@@ -44,6 +47,20 @@ impl Assistant {
             model: self.model_gateway.prepare_alias(user_id, alias).await?,
             cache_key: None,
         })
+    }
+
+    /// Transcribes a voice note with the model the owner chose for them, and only that model.
+    pub(crate) async fn transcribe_voice(
+        &self,
+        user_id: UserId,
+        audio: Audio,
+    ) -> Result<Heard, MediaError> {
+        let transcription = self
+            .model_gateway
+            .transcribe(user_id, audio)
+            .await?
+            .ok_or(MediaError::NotChosen)?;
+        Ok(Heard::from(&transcription))
     }
 
     /// Describes a photo with the model the owner lets see photos, and only that model.

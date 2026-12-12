@@ -636,6 +636,15 @@ impl ApplicationServices {
             .await
     }
 
+    /// Transcribes a voice note the owner sent, with the model they chose for it and no other.
+    pub(crate) async fn transcribe_voice(
+        &self,
+        user: &User,
+        audio: crate::model::transcription::Audio,
+    ) -> Result<crate::media::transcribe::Heard, crate::media::MediaError> {
+        self.conversations.transcribe_voice(user.id, audio).await
+    }
+
     /// Describes a photo the owner sent, with the model they let see photos and no other.
     pub(crate) async fn describe_photo(
         &self,
